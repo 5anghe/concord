@@ -20,7 +20,7 @@ use concord_proto::{ApiError, ErrorData};
 use concord_test_support::{free_port, port_to_bind_later};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tracing_subscriber::layer::SubscriberExt;
@@ -112,6 +112,65 @@ async fn see_queries(events: &mut EventStream<DnsEntry>, seen: &mut Vec<DnsEntry
     {
         seen.push(next(events).await);
     }
+}
+
+#[tokio::test]
+async fn a_network_update_reopens_dns_connections_without_system_servers() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let mut old_connections = Vec::new();
+        for last_octet in 1..=3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let mut answer = b"\0\0\x81\x80\0\x01\0\x01\0\0\0\0\x04node\x04test\0\0\x01\0\x01\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\xc0\0\x02".to_vec();
+            answer.push(last_octet);
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                answer.len()
+            );
+            stream
+                .get_mut()
+                .write_all(headers.as_bytes())
+                .await
+                .unwrap();
+            stream.get_mut().write_all(&answer).await.unwrap();
+            old_connections.push(stream);
+        }
+    });
+
+    let rig = Rig::new().await;
+    rig.write_config(&format!(
+        "dns:\n  enable: true\n  nameserver: ['http://{address}/dns-query']\n"
+    ));
+    rig.apply().await.unwrap();
+    let lookup = || {
+        rig.control.dns_query(DnsQueryParams {
+            name: "node.test".into(),
+            qtype: Some("A".into()),
+        })
+    };
+    assert_eq!(lookup().await.unwrap().answers[0].data, "192.0.2.1");
+    for (interface_changed, expected) in [(false, "192.0.2.2"), (true, "192.0.2.3")] {
+        rig.control
+            .network_update(NetworkUpdateParams {
+                dns_servers: None,
+                interface_changed,
+            })
+            .await
+            .unwrap();
+        assert_eq!(lookup().await.unwrap().answers[0].data, expected);
+    }
+    upstream.await.unwrap();
+    rig.finish().await;
 }
 
 async fn eventually<E: Send + 'static>(

@@ -124,6 +124,7 @@ These are host tests. Android was exercised by hand in an embedding app on an em
 | # | Behaviour | Status | Tests and notes |
 |---|---|---|---|
 | 53 | `engine.start` opens the inbound listeners, the desktop TUN and `dns.listen`, and `engine.stop` closes them, in whichever order `engine.start` and the first `config.apply` arrive; an apply alone opens none of them. A stop leaves health checks, provider and geo updates, NTP, established connections and the external controller running | partial | `concord-engine::engine::lifecycle_tests::{engine_stop_ends_everything_engine_start_began, a_start_before_the_first_apply_opens_what_the_apply_brings, engine_stop_leaves_an_established_connection_relaying}`, `concord-controller::routes::the_controller_outlives_an_engine_stop`. The TUN and NTP are not asserted |
+| 68 | `network.update` resets the DNS upstream connections and clears the answer cache, including when the host omits `dnsServers` | verified | `concord-api::behaviour::a_network_update_reopens_dns_connections_without_system_servers` |
 
 ## MITM modules
 

@@ -613,6 +613,7 @@ impl Engine {
 
     pub fn network_changed(&self) {
         self.shared.platform.network_changed();
+        self.reset_resolver_connections();
         self.clear_dns_cache();
         self.mitm.network_changed();
         if let Some(outbounds) = self.outbounds() {
