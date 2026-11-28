@@ -12,6 +12,9 @@ pub(crate) const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub(crate) const TAG_LEN: usize = 16;
 pub(crate) const RECORD_OVERHEAD: usize = 5 + 1 + TAG_LEN;
 
+/// RFC 8446 §5.1; Go's `maxPlaintext` (`common.go:65`).
+pub(crate) const MAX_PLAINTEXT: usize = 16384;
+pub(crate) const CT_CHANGE_CIPHER_SPEC: u8 = 20;
 pub(crate) const CT_ALERT: u8 = 21;
 pub(crate) const CT_HANDSHAKE: u8 = 22;
 pub(crate) const CT_APPLICATION_DATA: u8 = 23;

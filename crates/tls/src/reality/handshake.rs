@@ -30,21 +30,21 @@ use crate::record::RecordStream;
 use crate::record_io::RecordIo;
 use crate::{RealityOptions, TlsError, TlsOptions, TrustStore};
 
-const HS_SERVER_HELLO: u8 = 2;
+pub(super) const HS_SERVER_HELLO: u8 = 2;
 pub(super) const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
 pub(super) const HS_CERTIFICATE: u8 = 11;
 pub(super) const HS_CERTIFICATE_VERIFY: u8 = 15;
 pub(super) const HS_FINISHED: u8 = 20;
 const HS_COMPRESSED_CERTIFICATE: u8 = 25;
 pub(super) const SCHEME_ED25519: u16 = 0x0807;
-const MAX_HANDSHAKE: usize = 65_536;
+pub(super) const MAX_HANDSHAKE: usize = 65_536;
 const MAX_CERTIFICATE_MESSAGE: usize = 262_144;
 const MAX_DECOMPRESSED: usize = (1 << 24) - 1;
 const HELLO_RETRY_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
-const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+pub(super) const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 
 pub type SessionIdSealer<'a> =
     &'a (dyn Fn(&[u8]) -> io::Result<[u8; SESSION_ID_LEN]> + Send + Sync);

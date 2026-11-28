@@ -10,7 +10,9 @@ use aws_lc_rs::rand::fill;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
-use crate::reality::server::{ClientHello, RealityAuth, RealityCert, ServerFlight, server_share};
+use crate::reality::server::{
+    ClientHello, RealityAuth, RealityCert, ServerFlight, mirror_client_hello, server_share,
+};
 use crate::reality::{CT_APPLICATION_DATA, CT_HANDSHAKE, RecordKey, Suite, put_u24};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +104,10 @@ fn bad(text: &str) -> io::Error {
 
 impl MockReality {
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S) -> io::Result<()> {
-        let (_, hello) = read_record(&mut io).await?;
+        let hello = mirror_client_hello(&mut io, &mut tokio::io::sink())
+            .await?
+            .ok_or_else(|| bad("not a ClientHello"))?
+            .message;
         let parsed = ClientHello::parse(&hello)?;
 
         if self.fault == Fault::Garbage {

@@ -106,3 +106,39 @@ pub(super) fn sealed_hello(
     seal(&mut message, &client, server, short_id, unix);
     message
 }
+
+pub(super) fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind, 3, 3];
+    out.extend_from_slice(&u16_bytes(payload.len()));
+    out.extend_from_slice(payload);
+    out
+}
+
+pub(super) fn server_hello(cipher: u16, group: u16, share_len: usize, tls13: bool) -> Vec<u8> {
+    let mut extensions = Vec::new();
+    if tls13 {
+        extensions.extend_from_slice(&extension(SUPPORTED_VERSIONS, &[3, 4]));
+    }
+    let mut share = group.to_be_bytes().to_vec();
+    share.extend_from_slice(&u16_bytes(share_len));
+    share.extend(std::iter::repeat_n(1, share_len));
+    extensions.extend_from_slice(&extension(KEY_SHARE, &share));
+    server_hello_with(cipher, Some(&extensions))
+}
+
+pub(super) fn server_hello_with(cipher: u16, extensions: Option<&[u8]>) -> Vec<u8> {
+    let mut body = vec![3, 3];
+    body.extend_from_slice(&[5; 32]);
+    body.push(32);
+    body.extend_from_slice(&[9; 32]);
+    body.extend_from_slice(&cipher.to_be_bytes());
+    body.push(0);
+    if let Some(extensions) = extensions {
+        body.extend_from_slice(&u16_bytes(extensions.len()));
+        body.extend_from_slice(extensions);
+    }
+    let mut message = vec![2];
+    crate::reality::put_u24(&mut message, body.len());
+    message.extend_from_slice(&body);
+    message
+}
