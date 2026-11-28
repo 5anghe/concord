@@ -1,3 +1,4 @@
+pub mod framed;
 #[cfg(unix)]
 mod reclaim;
 #[cfg(unix)]
@@ -19,6 +20,29 @@ pub struct HomeDir {
     #[cfg(unix)]
     owner: Option<secure::Owner>,
     counter: AtomicU64,
+}
+
+#[cfg(unix)]
+pub(super) fn is_unsupported_dir_sync(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) || err.raw_os_error() == Some(libc::EINVAL)
+        || err.raw_os_error() == Some(libc::ENOTSUP)
+        || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> io::Result<()> {
+    match File::open(parent)?.sync_all() {
+        Err(err) if is_unsupported_dir_sync(&err) => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -290,8 +314,39 @@ impl HomeDir {
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&temp_path);
+            return written;
         }
-        written
+        sync_parent_dir(parent)
+    }
+
+    pub fn append_data(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+        let confined = self.confine(path)?;
+        #[cfg(unix)]
+        if let Some(owner) = self.owner {
+            let (base, names) = self.relative_components(&confined)?;
+            return secure::append_file(&base, &names, owner, bytes);
+        }
+        let mut file = OpenOptions::new().append(true).open(&confined)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("not a regular file"));
+        }
+        file.write_all(bytes)?;
+        file.sync_data()
+    }
+
+    pub fn truncate_file(&self, path: impl AsRef<Path>, len: u64) -> io::Result<()> {
+        let confined = self.confine(path)?;
+        #[cfg(unix)]
+        if let Some(owner) = self.owner {
+            let (base, names) = self.relative_components(&confined)?;
+            return secure::truncate_file(&base, &names, owner, len);
+        }
+        let file = OpenOptions::new().write(true).open(&confined)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("not a regular file"));
+        }
+        file.set_len(len)?;
+        file.sync_data()
     }
 
     fn temp_name(&self, name: &str) -> OsString {

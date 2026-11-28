@@ -1,6 +1,6 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, fchown};
@@ -106,6 +106,29 @@ fn split_name(names: &[OsString]) -> io::Result<(&[OsString], &OsString)> {
     }
 }
 
+fn sync_dir(dir: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: `dir` is an open directory descriptor.
+    match cvt(unsafe { libc::fsync(dir.as_raw_fd()) }) {
+        Err(err) if super::is_unsupported_dir_sync(&err) => Ok(()),
+        other => other,
+    }
+}
+
+/// Unix elevated-mode guard for in-place writes; Windows `HomeDir` has no elevated-owner mode,
+/// so a `SYSTEM` helper there does not reject hard links or junctions (pre-existing gap shared
+/// with `write_atomic`, tracked separately).
+fn verify_modifiable_regular(file: &File, owner: Owner) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner.uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to modify non-regular, linked, or foreign-owned file",
+        ));
+    }
+    Ok(())
+}
+
 pub fn write_file(
     base: &Path,
     names: &[OsString],
@@ -125,8 +148,29 @@ pub fn write_file(
     })();
     if written.is_err() {
         let _ = unlinkat(dir.as_fd(), temp);
+        return written;
     }
-    written
+    sync_dir(dir.as_fd())
+}
+
+pub fn append_file(base: &Path, names: &[OsString], owner: Owner, bytes: &[u8]) -> io::Result<()> {
+    let (parents, name) = split_name(names)?;
+    let dir = open_dir(base, parents, None)?;
+    let flags = libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let mut file = File::from(openat(dir.as_fd(), name, flags, 0)?);
+    verify_modifiable_regular(&file, owner)?;
+    file.write_all(bytes)?;
+    file.sync_data()
+}
+
+pub fn truncate_file(base: &Path, names: &[OsString], owner: Owner, len: u64) -> io::Result<()> {
+    let (parents, name) = split_name(names)?;
+    let dir = open_dir(base, parents, None)?;
+    let flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = File::from(openat(dir.as_fd(), name, flags, 0)?);
+    verify_modifiable_regular(&file, owner)?;
+    file.set_len(len)?;
+    file.sync_data()
 }
 
 pub fn read_file(base: &Path, names: &[OsString]) -> io::Result<Vec<u8>> {
@@ -265,5 +309,49 @@ mod tests {
         for name in ["soft", "pipe"] {
             assert!(read_file(dir.path(), &names(&[name])).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn append_and_truncate_refuse_hard_links_and_keep_target_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        std::fs::hard_link(&victim, dir.path().join("cache")).unwrap();
+
+        let owner = current();
+        let append_err = append_file(dir.path(), &names(&["cache"]), owner, b"injected")
+            .expect_err("hard link append must be rejected");
+        assert_eq!(append_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let trunc_err = truncate_file(dir.path(), &names(&["cache"]), owner, 0)
+            .expect_err("hard link truncate must be rejected");
+        assert_eq!(trunc_err.kind(), io::ErrorKind::PermissionDenied);
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+    }
+
+    #[test]
+    fn append_and_truncate_refuse_foreign_uid_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("owned");
+        std::fs::write(&file, "precious").unwrap();
+        symlink(&file, dir.path().join("soft")).unwrap();
+
+        let owner = current();
+        let foreign = Owner {
+            uid: owner.uid.wrapping_add(1),
+            gid: owner.gid,
+        };
+        let append_uid_err = append_file(dir.path(), &names(&["owned"]), foreign, b"injected")
+            .expect_err("foreign uid append must be rejected");
+        assert_eq!(append_uid_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let trunc_uid_err = truncate_file(dir.path(), &names(&["owned"]), foreign, 0)
+            .expect_err("foreign uid truncate must be rejected");
+        assert_eq!(trunc_uid_err.kind(), io::ErrorKind::PermissionDenied);
+
+        assert!(append_file(dir.path(), &names(&["soft"]), owner, b"injected").is_err());
+        assert!(truncate_file(dir.path(), &names(&["soft"]), owner, 0).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious");
     }
 }

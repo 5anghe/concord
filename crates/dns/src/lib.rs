@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 pub use dialer::{RESPECT_RULES, UpstreamDialer, no_node_dns};
 pub use engine::{Resolver, ResolverDeps};
-pub use fakeip::FakeIpPool;
+pub use fakeip::{CACHE_MAGIC, FakeIpPool};
 pub use hosts::{HostValue, Hosts};
 pub use matchers::{CidrSet, domain_matchers, ip_matchers};
 pub use msg::{Admission, admit};

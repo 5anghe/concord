@@ -1537,6 +1537,40 @@ async fn stored_fake_ips_outlive_a_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_fake_ips_flush_on_reload() {
+    let port = port_to_bind_later();
+    let stored = format!(
+        "profile:\n  store-fake-ip: true\n\
+         dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - 127.0.0.1:1\n"
+    );
+    let unstored = format!(
+        "profile:\n  store-fake-ip: false\n\
+         dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - 127.0.0.1:1\n"
+    );
+    let rig = Rig::new();
+    rig.apply(&stored).await.unwrap();
+    rig.engine.start_listeners().await;
+    let kept = fake_ip_of(port, "reloaded.test").await;
+    let cache = rig.home.path().join("fake-ip.cache");
+    assert!(!cache.exists(), "write should be coalesced before reload");
+
+    rig.apply(&unstored).await.unwrap();
+    assert!(
+        eventually(|| cache.exists()).await,
+        "reload did not flush pending fake-ip mappings"
+    );
+    rig.engine.shutdown().await;
+    let Rig { engine, home, .. } = rig;
+    drop(engine);
+
+    let rig = Rig::at(home);
+    rig.apply(&stored).await.unwrap();
+    rig.engine.start_listeners().await;
+    assert_eq!(fake_ip_of(port, "reloaded.test").await, kept);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sniffed_name_is_what_rules_see() {
     let (server, _) = http_server(HashMap::from([("/", "hello".to_string())])).await;
     let (upstream, seen) = upstream_socks().await;

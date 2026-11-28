@@ -132,16 +132,14 @@ impl Resolver {
         }
     }
 
-    pub fn restore_fake_ip(&self, read: impl Fn(&str) -> Option<Vec<u8>>) {
-        for (name, pool) in self.fake_ip_pools() {
-            if let Some(bytes) = read(name)
-                && !pool.restore(&bytes)
-            {
-                tracing::warn!(
-                    "[FakeIP] {name} belongs to another range or is damaged, starting empty"
-                );
-            }
-        }
+    pub fn fake_ip_version(&self) -> u64 {
+        self.enhancer
+            .pools()
+            .fold(0u64, |acc, pool| acc.wrapping_add(pool.version()))
+    }
+
+    pub fn has_pending_fake_ip(&self) -> bool {
+        self.enhancer.pools().any(FakeIpPool::has_pending)
     }
 
     pub fn patch_from(&self, old: &Resolver) {

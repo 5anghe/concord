@@ -1304,6 +1304,7 @@ dependencies = [
  "async-trait",
  "concord-common",
  "concord-test-support",
+ "crc32fast",
  "libc",
  "mio",
  "rustls-native-certs",
