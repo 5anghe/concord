@@ -100,6 +100,10 @@ These crates.io releases are copied into `vendor/` with changes and replace the 
 | shadowsocks | 1.25.0 | MIT |
 | tun-rs | 2.8.16 | Apache-2.0 |
 
+`vendor/h2-tests/` copies `tests/h2-support` and `tests/h2-tests` from `hyperium/h2` tag `v0.4.20`
+(MIT, Copyright (c) 2017 h2 authors; full text in `vendor/h2-tests/LICENSE`) to run the upstream
+integration suite against `vendor/h2`.
+
 ## Licence texts
 
 ### BSD-3-Clause (Go Authors, as used by uTLS and x/net)

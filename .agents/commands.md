@@ -62,6 +62,7 @@ done
 cargo xtask check-layers
 cargo xtask schema --check
 cargo xtask check-go                                     # crates/tsnet/go; skipped where go is missing
+cargo xtask test-h2                                      # vendor/h2 unit/doc + vendor/h2-tests (stock & split)
 cargo deny check
 cargo check --manifest-path fuzz/Cargo.toml
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

@@ -1598,6 +1598,13 @@ where
         Ok((send_request, SplitConnection { inner }))
     }
 
+    /// Sets the target window size for the whole connection.
+    // Concord: parity with `Connection` accessors so client suites run under `handshake_split`.
+    pub fn set_target_window_size(&mut self, size: u32) {
+        assert!(size <= proto::MAX_WINDOW_SIZE);
+        self.inner.set_target_window_size(size);
+    }
+
     /// Sets a new `INITIAL_WINDOW_SIZE` setting for stream-level receive flow control.
     pub fn set_initial_window_size(&mut self, size: u32) -> Result<(), crate::Error> {
         assert!(size <= proto::MAX_WINDOW_SIZE);
@@ -1608,6 +1615,18 @@ where
     /// Takes a `PingPong` instance from the connection.
     pub fn ping_pong(&mut self) -> Option<PingPong> {
         self.inner.take_user_pings().map(PingPong::new)
+    }
+
+    /// Returns the maximum number of concurrent streams that may be initiated by this client.
+    // Concord: parity with `Connection::max_concurrent_send_streams` for split-client suites.
+    pub fn max_concurrent_send_streams(&self) -> usize {
+        self.inner.max_send_streams()
+    }
+
+    /// Returns the maximum number of concurrent streams that may be initiated by the server.
+    // Concord: parity with `Connection::max_concurrent_recv_streams` for split-client suites.
+    pub fn max_concurrent_recv_streams(&self) -> usize {
+        self.inner.max_recv_streams()
     }
 }
 
