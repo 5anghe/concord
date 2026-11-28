@@ -32,7 +32,7 @@ pub use self::release::{Released, release_endpoint};
 pub use self::session_socket::SessionSocket;
 pub use self::sessions::{Fragment, Inbox, Sessions};
 pub use self::shared::{DatagramHub, SharedConn};
-pub use self::socket::Hop;
+pub use self::socket::{Hop, SocketOpener};
 use self::socket::{Obfs, WrappedSocket};
 pub use self::tasks::{TrackedRuntime, close_on_stop};
 pub use self::transport::{
@@ -142,7 +142,7 @@ impl ObfsSpec {
 pub fn wrap_socket(
     raw: Arc<dyn AsyncUdpSocket>,
     obfs: &ObfsSpec,
-    hop: Option<(u16, Hop)>,
+    hop: Option<(u16, Hop, Option<SocketOpener>)>,
     tasks: &Tasks,
 ) -> Arc<dyn AsyncUdpSocket> {
     match (obfs, hop) {

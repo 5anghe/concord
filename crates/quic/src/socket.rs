@@ -2,9 +2,9 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use concord_common::Tasks;
@@ -22,8 +22,13 @@ pub(crate) enum Obfs {
     Gecko(Mutex<Gecko>),
 }
 
+/// Opens a replacement local UDP socket for each port hop.
+pub type SocketOpener = Arc<dyn Fn() -> io::Result<Arc<dyn AsyncUdpSocket>> + Send + Sync>;
+
+type CachedPoller = Mutex<Option<(u64, Pin<Box<dyn UdpPoller>>)>>;
+
 /// The port-hopping schedule. The connection keeps its first server address
-/// while datagrams leave for whichever port the schedule picked last.
+/// while datagrams leave for whichever port and local socket the schedule picked last.
 #[derive(Clone)]
 pub struct Hop {
     pub ports: Vec<u16>,
@@ -31,9 +36,24 @@ pub struct Hop {
     pub max: Duration,
 }
 
-struct HopState {
+struct HopSockets {
+    generation: u64,
+    port: u16,
+    current: Arc<dyn AsyncUdpSocket>,
+    prev: Option<Arc<dyn AsyncUdpSocket>>,
+    recv_waker: Option<Waker>,
+    write_wakers: Vec<Waker>,
+    pollers: Vec<Weak<CachedPoller>>,
+}
+
+struct HopShared {
     base_port: u16,
-    current: Arc<AtomicU16>,
+    prefer_prev: AtomicBool,
+    sockets: Mutex<HopSockets>,
+}
+
+struct HopState {
+    shared: Arc<HopShared>,
     task: JoinHandle<()>,
 }
 
@@ -44,18 +64,32 @@ impl Drop for HopState {
 }
 
 impl HopState {
-    fn start(base_port: u16, hop: Hop, tasks: &Tasks) -> Self {
-        let current = Arc::new(AtomicU16::new(base_port));
-        let task = tasks.spawn(hop_loop(Arc::downgrade(&current), hop));
-        HopState {
+    fn start(
+        base_port: u16,
+        initial: Arc<dyn AsyncUdpSocket>,
+        hop: Hop,
+        opener: Option<SocketOpener>,
+        tasks: &Tasks,
+    ) -> Self {
+        let shared = Arc::new(HopShared {
             base_port,
-            current,
-            task,
-        }
+            prefer_prev: AtomicBool::new(false),
+            sockets: Mutex::new(HopSockets {
+                generation: 0,
+                port: base_port,
+                current: initial,
+                prev: None,
+                recv_waker: None,
+                write_wakers: Vec::new(),
+                pollers: Vec::new(),
+            }),
+        });
+        let task = tasks.spawn(hop_loop(Arc::downgrade(&shared), hop, opener));
+        HopState { shared, task }
     }
 }
 
-async fn hop_loop(current: Weak<AtomicU16>, hop: Hop) {
+async fn hop_loop(shared: Weak<HopShared>, hop: Hop, opener: Option<SocketOpener>) {
     loop {
         let wait = if hop.max > hop.min {
             let span = u64::try_from((hop.max - hop.min).as_millis()).unwrap_or(0);
@@ -64,22 +98,136 @@ async fn hop_loop(current: Weak<AtomicU16>, hop: Hop) {
             hop.min
         };
         tokio::time::sleep(wait).await;
-        let Some(current) = current.upgrade() else {
+        let Some(shared) = shared.upgrade() else {
             return;
         };
         let pick = rand::rng().random_range(0..hop.ports.len().max(1));
-        if let Some(port) = hop.ports.get(pick) {
-            current.store(*port, Ordering::Relaxed);
+        let Some(&port) = hop.ports.get(pick) else {
+            continue;
+        };
+        rotate_hop(&shared, port, opener.as_ref());
+    }
+}
+
+fn rotate_hop(shared: &HopShared, port: u16, opener: Option<&SocketOpener>) {
+    let Some(opener) = opener else {
+        lock(&shared.sockets).port = port;
+        return;
+    };
+    let Ok(next_socket) = opener() else {
+        return;
+    };
+    let (new_epoch, old_prev, recv_waker, write_wakers, pollers) = {
+        let mut state = lock(&shared.sockets);
+        state.port = port;
+        state.generation = state.generation.wrapping_add(1);
+        let prev = std::mem::replace(&mut state.current, next_socket);
+        let old_prev = state.prev.replace(prev);
+        let recv_waker = state.recv_waker.take();
+        let write_wakers = std::mem::take(&mut state.write_wakers);
+        state.pollers.retain(|weak| weak.strong_count() > 0);
+        let pollers: Vec<_> = state.pollers.iter().filter_map(Weak::upgrade).collect();
+        (
+            state.generation,
+            old_prev,
+            recv_waker,
+            write_wakers,
+            pollers,
+        )
+    };
+    for slot in pollers {
+        let stale = lock(&slot).take_if(|(epoch, _)| *epoch != new_epoch);
+        drop(stale);
+    }
+    drop(old_prev);
+    if let Some(waker) = recv_waker {
+        waker.wake();
+    }
+    for waker in write_wakers {
+        waker.wake();
+    }
+}
+
+struct HopPoller {
+    shared: Arc<HopShared>,
+    slot: Arc<CachedPoller>,
+}
+
+impl fmt::Debug for HopPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HopPoller").finish_non_exhaustive()
+    }
+}
+
+impl HopPoller {
+    fn new(shared: Arc<HopShared>) -> Self {
+        let slot = Arc::new(Mutex::new(None));
+        {
+            let mut state = lock(&shared.sockets);
+            state.pollers.retain(|weak| weak.strong_count() > 0);
+            state.pollers.push(Arc::downgrade(&slot));
+        }
+        HopPoller { shared, slot }
+    }
+}
+
+impl UdpPoller for HopPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            let (epoch, socket) = {
+                let state = lock(&this.shared.sockets);
+                (state.generation, state.current.clone())
+            };
+            let polled = {
+                let mut guard = lock(&this.slot);
+                let needs_new = guard.as_ref().is_none_or(|(cached, _)| *cached != epoch);
+                if needs_new {
+                    *guard = Some((epoch, socket.create_io_poller()));
+                }
+                match guard.as_mut() {
+                    Some((_, inner)) => inner.as_mut().poll_writable(cx),
+                    None => Poll::Ready(Ok(())),
+                }
+            };
+            match polled {
+                Poll::Ready(result) => {
+                    if result.is_err() && lock(&this.shared.sockets).generation != epoch {
+                        continue;
+                    }
+                    return Poll::Ready(result);
+                }
+                Poll::Pending => {
+                    let mut state = lock(&this.shared.sockets);
+                    if state.generation != epoch {
+                        continue;
+                    }
+                    if !state.write_wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                        state.write_wakers.push(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+            }
         }
     }
 }
 
-/// Obfuscates datagrams and hops the server port over whatever socket the
-/// factory produced, so quinn sees one peer address throughout.
+enum SocketTransport {
+    Fixed(Arc<dyn AsyncUdpSocket>),
+    Hopping(HopState),
+}
+
+struct RecvTarget<'a> {
+    socket: &'a dyn AsyncUdpSocket,
+    is_prev: bool,
+    epoch: u64,
+}
+
+/// Obfuscates datagrams and hops the server port (and local UDP socket when an opener is
+/// given) over whatever socket the factory produced, so quinn sees one peer address throughout.
 pub(crate) struct WrappedSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
+    transport: SocketTransport,
     obfs: Obfs,
-    hop: Option<HopState>,
     scratch: Mutex<Vec<u8>>,
 }
 
@@ -93,16 +241,18 @@ impl WrappedSocket {
     pub(crate) fn new(
         inner: Arc<dyn AsyncUdpSocket>,
         obfs: Obfs,
-        hop: Option<(u16, Hop)>,
+        hop: Option<(u16, Hop, Option<SocketOpener>)>,
         tasks: &Tasks,
     ) -> Arc<Self> {
-        let hop = hop
-            .filter(|(_, hop)| !hop.ports.is_empty())
-            .map(|(base, hop)| HopState::start(base, hop, tasks));
+        let transport = match hop.filter(|(_, hop, _)| !hop.ports.is_empty()) {
+            Some((base, hop, opener)) => {
+                SocketTransport::Hopping(HopState::start(base, inner, hop, opener, tasks))
+            }
+            None => SocketTransport::Fixed(inner),
+        };
         Arc::new(WrappedSocket {
-            inner,
+            transport,
             obfs,
-            hop,
             scratch: Mutex::new(Vec::new()),
         })
     }
@@ -111,28 +261,168 @@ impl WrappedSocket {
         !matches!(self.obfs, Obfs::None)
     }
 
-    fn destination(&self, wanted: SocketAddr) -> SocketAddr {
-        let mut to = wanted;
-        if let Some(hop) = &self.hop {
-            to.set_port(hop.current.load(Ordering::Relaxed));
+    fn current_socket(&self) -> Arc<dyn AsyncUdpSocket> {
+        match &self.transport {
+            SocketTransport::Fixed(inner) => inner.clone(),
+            SocketTransport::Hopping(hop) => lock(&hop.shared.sockets).current.clone(),
         }
-        to
+    }
+
+    fn send_target(&self, wanted: SocketAddr) -> (Arc<dyn AsyncUdpSocket>, SocketAddr) {
+        match &self.transport {
+            SocketTransport::Fixed(inner) => (inner.clone(), wanted),
+            SocketTransport::Hopping(hop) => {
+                let state = lock(&hop.shared.sockets);
+                let mut to = wanted;
+                to.set_port(state.port);
+                (state.current.clone(), to)
+            }
+        }
     }
 
     fn send_raw(
-        &self,
+        socket: &dyn AsyncUdpSocket,
         original: &Transmit<'_>,
         destination: SocketAddr,
         data: &[u8],
         segment_size: Option<usize>,
     ) -> io::Result<()> {
-        self.inner.try_send(&Transmit {
+        socket.try_send(&Transmit {
             destination,
             ecn: original.ecn,
             contents: data,
             segment_size,
             src_ip: original.src_ip,
         })
+    }
+
+    fn filter_batch(
+        &self,
+        received: usize,
+        base_port: Option<u16>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> usize {
+        if !self.obfuscating() && base_port.is_none() {
+            return received;
+        }
+        let mut kept = 0;
+        for index in 0..received {
+            let (Some(buf), Some(mut info)) = (bufs.get_mut(index), meta.get(index).copied())
+            else {
+                break;
+            };
+            if !self.open_received(buf, &mut info) {
+                continue;
+            }
+            if let Some(port) = base_port {
+                info.addr.set_port(port);
+            }
+            if let Some(slot) = meta.get_mut(kept) {
+                *slot = info;
+            }
+            if kept != index {
+                bufs.swap(kept, index);
+            }
+            kept += 1;
+        }
+        kept
+    }
+
+    fn poll_one_hopping(
+        &self,
+        hop: &HopState,
+        target: RecvTarget<'_>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Option<io::Result<usize>> {
+        loop {
+            match target.socket.poll_recv(cx, bufs, meta) {
+                Poll::Pending => return None,
+                Poll::Ready(Ok(received)) => {
+                    let kept = self.filter_batch(received, Some(hop.shared.base_port), bufs, meta);
+                    if kept > 0 {
+                        return Some(Ok(kept));
+                    }
+                }
+                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                Poll::Ready(Err(err)) => {
+                    if target.is_prev {
+                        let dropped = {
+                            let mut state = lock(&hop.shared.sockets);
+                            if state.generation == target.epoch {
+                                state.prev.take()
+                            } else {
+                                None
+                            }
+                        };
+                        drop(dropped);
+                        return None;
+                    }
+                    if lock(&hop.shared.sockets).generation != target.epoch {
+                        return None;
+                    }
+                    return Some(Err(err));
+                }
+            }
+        }
+    }
+
+    fn poll_recv_hopping(
+        &self,
+        hop: &HopState,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            let (epoch, first, second, first_is_prev) = {
+                let state = lock(&hop.shared.sockets);
+                let epoch = state.generation;
+                let current = state.current.clone();
+                match state.prev.clone() {
+                    Some(prev) => {
+                        if hop.shared.prefer_prev.load(Ordering::Relaxed) {
+                            (epoch, prev, Some(current), true)
+                        } else {
+                            (epoch, current, Some(prev), false)
+                        }
+                    }
+                    None => (epoch, current, None, false),
+                }
+            };
+            for (socket, is_prev) in [
+                Some((first, first_is_prev)),
+                second.map(|s| (s, !first_is_prev)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(result) = self.poll_one_hopping(
+                    hop,
+                    RecvTarget {
+                        socket: &*socket,
+                        is_prev,
+                        epoch,
+                    },
+                    cx,
+                    bufs,
+                    meta,
+                ) {
+                    if result.is_ok() {
+                        hop.shared.prefer_prev.store(!is_prev, Ordering::Relaxed);
+                    }
+                    return Poll::Ready(result);
+                }
+            }
+            let mut state = lock(&hop.shared.sockets);
+            if state.generation != epoch {
+                continue;
+            }
+            state.recv_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
     }
 
     fn open_received(&self, buf: &mut [u8], meta: &mut RecvMeta) -> bool {
@@ -258,24 +548,33 @@ impl AsyncUdpSocket for SingleReceive {
 
 impl AsyncUdpSocket for WrappedSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        match &self.transport {
+            SocketTransport::Fixed(inner) => inner.clone().create_io_poller(),
+            SocketTransport::Hopping(hop) => Box::pin(HopPoller::new(hop.shared.clone())),
+        }
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let to = self.destination(transmit.destination);
+        let (socket, to) = self.send_target(transmit.destination);
         match &self.obfs {
-            Obfs::None => self.send_raw(transmit, to, transmit.contents, transmit.segment_size),
+            Obfs::None => Self::send_raw(
+                &*socket,
+                transmit,
+                to,
+                transmit.contents,
+                transmit.segment_size,
+            ),
             Obfs::Seal(seal) => {
                 let mut scratch = lock(&self.scratch);
                 scratch.clear();
                 seal.seal(transmit.contents, &mut scratch);
-                self.send_raw(transmit, to, &scratch, None)
+                Self::send_raw(&*socket, transmit, to, &scratch, None)
             }
             Obfs::Gecko(gecko) => {
                 let mut datagrams = Vec::new();
                 lock(gecko).seal(transmit.contents, &mut datagrams);
                 for (index, datagram) in datagrams.iter().enumerate() {
-                    match self.send_raw(transmit, to, datagram, None) {
+                    match Self::send_raw(&*socket, transmit, to, datagram, None) {
                         Ok(()) => {}
                         Err(err) if index == 0 => return Err(err),
                         Err(_) => break,
@@ -292,46 +591,27 @@ impl AsyncUdpSocket for WrappedSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        loop {
-            let received = ready!(self.inner.poll_recv(cx, bufs, meta))?;
-            if !self.obfuscating() && self.hop.is_none() {
-                return Poll::Ready(Ok(received));
-            }
-            let mut kept = 0;
-            for index in 0..received {
-                let (Some(buf), Some(mut info)) = (bufs.get_mut(index), meta.get(index).copied())
-                else {
-                    break;
-                };
-                if !self.open_received(buf, &mut info) {
-                    continue;
+        match &self.transport {
+            SocketTransport::Fixed(inner) => loop {
+                let received = ready!(inner.poll_recv(cx, bufs, meta))?;
+                let kept = self.filter_batch(received, None, bufs, meta);
+                if kept > 0 {
+                    return Poll::Ready(Ok(kept));
                 }
-                if let Some(hop) = &self.hop {
-                    info.addr.set_port(hop.base_port);
-                }
-                if let Some(slot) = meta.get_mut(kept) {
-                    *slot = info;
-                }
-                if kept != index {
-                    bufs.swap(kept, index);
-                }
-                kept += 1;
-            }
-            if kept > 0 {
-                return Poll::Ready(Ok(kept));
-            }
+            },
+            SocketTransport::Hopping(hop) => self.poll_recv_hopping(hop, cx, bufs, meta),
         }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
+        self.current_socket().local_addr()
     }
 
     fn max_transmit_segments(&self) -> usize {
         if self.obfuscating() {
             1
         } else {
-            self.inner.max_transmit_segments()
+            self.current_socket().max_transmit_segments()
         }
     }
 
@@ -339,12 +619,12 @@ impl AsyncUdpSocket for WrappedSocket {
         if cfg!(windows) {
             1
         } else {
-            self.inner.max_receive_segments()
+            self.current_socket().max_receive_segments()
         }
     }
 
     fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
+        self.current_socket().may_fragment()
     }
 }
 
@@ -354,20 +634,40 @@ impl AsyncUdpSocket for WrappedSocket {
     reason = "the tests talk to loopback sockets directly"
 )]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
     use quinn::{Runtime, TokioRuntime};
+    use tokio::sync::oneshot::{self, error::TryRecvError};
 
     use super::*;
     use crate::obfs::Salamander;
 
+    fn bind_loopback() -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        std_sock.set_nonblocking(true)?;
+        TokioRuntime.wrap_udp_socket(std_sock)
+    }
+
+    fn held_loopback() -> io::Result<(Arc<dyn AsyncUdpSocket>, oneshot::Receiver<()>)> {
+        Ok(crate::release::hold(bind_loopback()?))
+    }
+
     fn wrap(
         socket: tokio::net::UdpSocket,
         obfs: Obfs,
-        hop: Option<(u16, Hop)>,
+        hop: Option<(u16, Hop, Option<SocketOpener>)>,
     ) -> Arc<WrappedSocket> {
         let inner = TokioRuntime
             .wrap_udp_socket(socket.into_std().unwrap())
             .unwrap();
         WrappedSocket::new(inner, obfs, hop, &Default::default())
+    }
+
+    async fn advance_hop(period: Duration) {
+        tokio::task::yield_now().await;
+        tokio::time::advance(period).await;
+        tokio::task::yield_now().await;
     }
 
     async fn send(socket: &Arc<WrappedSocket>, to: SocketAddr, data: &[u8]) {
@@ -405,31 +705,359 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn datagrams_follow_the_hop_schedule_but_replies_keep_the_base_port() {
+        let (client, mut gone0) = held_loopback().unwrap();
+        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let base = first.local_addr().unwrap();
+        let other = second.local_addr().unwrap();
+        let period = Duration::from_secs(5);
+        let hop = Hop {
+            ports: vec![other.port()],
+            min: period,
+            max: period,
+        };
+        let socket = WrappedSocket::new(
+            client,
+            Obfs::None,
+            Some((base.port(), hop, Some(Arc::new(bind_loopback)))),
+            &Default::default(),
+        );
+        send(&socket, base, b"one").await;
+        let mut buf = [0u8; 16];
+        let (len, from0) = first.recv_from(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..len), Some(&b"one"[..]));
+
+        advance_hop(period).await;
+        send(&socket, base, b"two").await;
+        let (len, from1) = second.recv_from(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..len), Some(&b"two"[..]));
+        assert_ne!(
+            from1.port(),
+            from0.port(),
+            "a hop should send from a new local UDP port"
+        );
+        assert_eq!(gone0.try_recv(), Err(TryRecvError::Empty));
+
+        // Even after a reply arrives on the new socket, a delayed reply to the previous
+        // source port still reaches the connection until the next hop.
+        second.send_to(b"fresh", from1).await.unwrap();
+        let (data, source) = receive(&socket).await;
+        assert_eq!(data, b"fresh");
+        assert_eq!(source.port(), base.port());
+
+        first.send_to(b"delayed", from0).await.unwrap();
+        let (data, source) = receive(&socket).await;
+        assert_eq!(data, b"delayed");
+        assert_eq!(source.port(), base.port());
+
+        advance_hop(period).await;
+        assert_eq!(
+            gone0.try_recv(),
+            Err(TryRecvError::Closed),
+            "the earlier previous socket should close on the next hop"
+        );
+        send(&socket, base, b"three").await;
+        let (len, from2) = second.recv_from(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..len), Some(&b"three"[..]));
+        assert_ne!(from2.port(), from1.port());
+
+        second.send_to(b"prev-reply", from1).await.unwrap();
+        let (data, source) = receive(&socket).await;
+        assert_eq!(data, b"prev-reply");
+        assert_eq!(source.port(), base.port());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hop_skips_when_socket_opener_fails() {
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let base = first.local_addr().unwrap();
         let other = second.local_addr().unwrap();
+        let period = Duration::from_secs(5);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let opener: SocketOpener = Arc::new({
+            let attempts = attempts.clone();
+            move || {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(io::Error::other("simulated bind failure"));
+                }
+                bind_loopback()
+            }
+        });
         let hop = Hop {
             ports: vec![other.port()],
-            min: Duration::from_secs(5),
-            max: Duration::from_secs(5),
+            min: period,
+            max: period,
         };
-        let socket = wrap(client, Obfs::None, Some((base.port(), hop)));
+        let socket = wrap(client, Obfs::None, Some((base.port(), hop, Some(opener))));
+
         send(&socket, base, b"one").await;
         let mut buf = [0u8; 16];
-        let (len, from) = first.recv_from(&mut buf).await.unwrap();
+        let (len, from0) = first.recv_from(&mut buf).await.unwrap();
         assert_eq!(buf.get(..len), Some(&b"one"[..]));
 
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        send(&socket, base, b"two").await;
-        let (len, _) = second.recv_from(&mut buf).await.unwrap();
-        assert_eq!(buf.get(..len), Some(&b"two"[..]));
+        advance_hop(period).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        send(&socket, base, b"still-first").await;
+        let (len, still_from0) = first.recv_from(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..len), Some(&b"still-first"[..]));
+        assert_eq!(still_from0, from0);
 
-        second.send_to(b"back", from).await.unwrap();
-        let (data, source) = receive(&socket).await;
-        assert_eq!(data, b"back");
-        assert_eq!(source.port(), base.port());
+        advance_hop(period).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        send(&socket, base, b"now-second").await;
+        let (len, from1) = second.recv_from(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..len), Some(&b"now-second"[..]));
+        assert_ne!(from1.port(), from0.port());
+    }
+
+    #[derive(Debug)]
+    struct QueueSocket {
+        addr: SocketAddr,
+        from: SocketAddr,
+        inbox: Mutex<VecDeque<io::Result<Vec<u8>>>>,
+        poller_creates: AtomicUsize,
+    }
+
+    impl QueueSocket {
+        fn new(port: u16, from: SocketAddr) -> Arc<Self> {
+            Arc::new(QueueSocket {
+                addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                from,
+                inbox: Mutex::new(VecDeque::new()),
+                poller_creates: AtomicUsize::new(0),
+            })
+        }
+
+        fn push(&self, payload: &[u8]) {
+            lock(&self.inbox).push_back(Ok(payload.to_vec()));
+        }
+
+        fn push_error(&self, kind: io::ErrorKind) {
+            lock(&self.inbox).push_back(Err(io::Error::from(kind)));
+        }
+
+        fn poller_creates(&self) -> usize {
+            self.poller_creates.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReadyPoller;
+
+    impl UdpPoller for ReadyPoller {
+        fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncUdpSocket for QueueSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            self.poller_creates.fetch_add(1, Ordering::SeqCst);
+            Box::pin(ReadyPoller)
+        }
+
+        fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            let Some(item) = lock(&self.inbox).pop_front() else {
+                return Poll::Pending;
+            };
+            let packet = match item {
+                Ok(packet) => packet,
+                Err(err) => return Poll::Ready(Err(err)),
+            };
+            let (Some(buf), Some(slot)) = (bufs.first_mut(), meta.first_mut()) else {
+                return Poll::Ready(Ok(0));
+            };
+            let len = packet.len().min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..len), packet.get(..len)) {
+                dst.copy_from_slice(src);
+            }
+            *slot = RecvMeta {
+                addr: self.from,
+                len,
+                stride: len,
+                ecn: None,
+                dst_ip: None,
+            };
+            Poll::Ready(Ok(1))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.addr)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_recv_does_not_starve_current_while_prev_is_busy() {
+        let base = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let hopped = SocketAddr::from(([127, 0, 0, 1], 5544));
+        let prev = QueueSocket::new(40000, base);
+        let curr = QueueSocket::new(40001, hopped);
+        let period = Duration::from_secs(5);
+        let hop = Hop {
+            ports: vec![hopped.port()],
+            min: period,
+            max: period,
+        };
+        let next = curr.clone();
+        let opener: SocketOpener = Arc::new(move || Ok(next.clone()));
+        let socket = WrappedSocket::new(
+            prev.clone(),
+            Obfs::None,
+            Some((base.port(), hop, Some(opener))),
+            &Default::default(),
+        );
+        advance_hop(period).await;
+        assert_eq!(socket.local_addr().unwrap(), curr.local_addr().unwrap());
+
+        // First serve `prev` when `current` is empty, then make both continuously ready:
+        // `current` must be polled next instead of letting `prev` win twice in a row.
+        prev.push(b"prev-0");
+        assert_eq!(receive(&socket).await.0, b"prev-0");
+
+        prev.push(b"prev-flood");
+        curr.push(b"curr-0");
+        assert_eq!(receive(&socket).await.0, b"curr-0");
+
+        for i in 1..=3 {
+            prev.push(b"prev-flood");
+            curr.push(format!("curr-{i}").as_bytes());
+            let (first, src_first) = receive(&socket).await;
+            assert_eq!(first, b"prev-flood");
+            assert_eq!(src_first.port(), base.port());
+            prev.push(b"prev-flood");
+            let (second, src_second) = receive(&socket).await;
+            assert_eq!(second, format!("curr-{i}").as_bytes());
+            assert_eq!(src_second.port(), base.port());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prev_socket_ignores_connection_reset_and_keeps_receiving() {
+        let base = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let hopped = SocketAddr::from(([127, 0, 0, 1], 5544));
+        let prev = QueueSocket::new(40010, base);
+        let curr = QueueSocket::new(40011, hopped);
+        let (held_prev, mut gone_prev) = crate::release::hold(prev.clone());
+        let period = Duration::from_secs(5);
+        let hop = Hop {
+            ports: vec![hopped.port()],
+            min: period,
+            max: period,
+        };
+        let next = curr.clone();
+        let opener: SocketOpener = Arc::new(move || Ok(next.clone()));
+        let socket = WrappedSocket::new(
+            held_prev,
+            Obfs::None,
+            Some((base.port(), hop, Some(opener))),
+            &Default::default(),
+        );
+        advance_hop(period).await;
+
+        prev.push_error(io::ErrorKind::ConnectionReset);
+        prev.push(b"after-reset");
+        let Ok((data, src)) = tokio::time::timeout(Duration::from_secs(1), receive(&socket)).await
+        else {
+            panic!("prev should keep receiving after ConnectionReset");
+        };
+        assert_eq!(data, b"after-reset");
+        assert_eq!(src.port(), base.port());
+        assert_eq!(gone_prev.try_recv(), Err(TryRecvError::Empty));
+
+        prev.push_error(io::ErrorKind::BrokenPipe);
+        prev.push(b"after-broken-pipe");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), receive(&socket))
+                .await
+                .is_err(),
+            "non-ConnectionReset error should drop prev without delivering later packets"
+        );
+        assert_eq!(
+            gone_prev.try_recv(),
+            Err(TryRecvError::Closed),
+            "non-ConnectionReset error should drop prev"
+        );
+
+        curr.push(b"from-curr");
+        let Ok((data, src)) = tokio::time::timeout(Duration::from_secs(1), receive(&socket)).await
+        else {
+            panic!("current should still receive after prev drops");
+        };
+        assert_eq!(data, b"from-curr");
+        assert_eq!(src.port(), base.port());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hop_poller_switches_to_new_socket_and_releases_old_one() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let sock0 = QueueSocket::new(40100, peer);
+        let sock1 = QueueSocket::new(40101, peer);
+        let sock2 = QueueSocket::new(40102, peer);
+        let (held0, mut gone0) = crate::release::hold(sock0.clone());
+        let (held1, mut gone1) = crate::release::hold(sock1.clone());
+        let (held2, _gone2) = crate::release::hold(sock2.clone());
+        let queue = Arc::new(Mutex::new(VecDeque::from([held1, held2])));
+        let opener: SocketOpener = Arc::new({
+            let queue = queue.clone();
+            move || {
+                lock(&queue)
+                    .pop_front()
+                    .ok_or_else(|| io::Error::other("no more test sockets"))
+            }
+        });
+        let period = Duration::from_secs(5);
+        let hop = Hop {
+            ports: vec![peer.port()],
+            min: period,
+            max: period,
+        };
+        let socket = WrappedSocket::new(
+            held0,
+            Obfs::None,
+            Some((peer.port(), hop, Some(opener))),
+            &Default::default(),
+        );
+        let mut poller = socket.clone().create_io_poller();
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
+        assert_eq!(sock0.poller_creates(), 1);
+        assert_eq!(sock1.poller_creates(), 0);
+        assert_eq!(sock2.poller_creates(), 0);
+        assert_eq!(gone0.try_recv(), Err(TryRecvError::Empty));
+
+        advance_hop(period).await;
+        assert_eq!(gone0.try_recv(), Err(TryRecvError::Empty));
+        advance_hop(period).await;
+        assert_eq!(
+            gone0.try_recv(),
+            Err(TryRecvError::Closed),
+            "HopPoller must release the previous socket poller across hops even while idle"
+        );
+        assert_eq!(gone1.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(sock2.poller_creates(), 0);
+
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
+        assert_eq!(sock0.poller_creates(), 1);
+        assert_eq!(sock1.poller_creates(), 0);
+        assert_eq!(
+            sock2.poller_creates(),
+            1,
+            "HopPoller must create its next poller on the post-hop current socket"
+        );
     }
 
     #[tokio::test]

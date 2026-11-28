@@ -1,18 +1,18 @@
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
-use concord_common::{Address, ConnStep, DialCx, Initiator, SockOpts, Tasks};
+use concord_common::{Address, ConnStep, DialCx, Initiator, SockOpts, SocketFactory, Tasks};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
 use rand::RngExt;
 
 use concord_config::proxy::TlsOpts;
 use concord_quic::{
-    CappedFrame, Hop, ObfsSpec, QuicConn, SessionSocket, TrackedRuntime, close_on_stop, io_error,
-    wrap_socket,
+    CappedFrame, Hop, ObfsSpec, QuicConn, SessionSocket, SocketOpener, TrackedRuntime,
+    close_on_stop, io_error, wrap_socket,
 };
 use concord_tls::{QuicTls, TlsOptions, TrustStore};
 
@@ -132,12 +132,21 @@ pub(crate) fn client_config(
     Ok(config)
 }
 
+fn bind_udp_socket(
+    sockets: &Arc<dyn SocketFactory>,
+    peer: IpAddr,
+    opts: &SockOpts,
+) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    let socket = sockets.bind_udp(peer, opts)?;
+    TokioRuntime.wrap_udp_socket(socket.into_std()?)
+}
+
 impl QuicLink {
     async fn open_socket(
         &self,
         cx: &DialCx<'_>,
         remote: SocketAddr,
-    ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    ) -> io::Result<(Arc<dyn AsyncUdpSocket>, Option<SocketOpener>)> {
         if let Some(via) = self.egress.via() {
             let inner = cx.enter(self.egress.name())?;
             let session = cx
@@ -145,14 +154,20 @@ impl QuicLink {
                 .nodes
                 .associate_via(via, &inner, &Address::Socket(remote))
                 .await?;
-            return Ok(SessionSocket::new(session, remote, &self.tasks));
+            return Ok((SessionSocket::new(session, remote, &self.tasks), None));
         }
         let opts = SockOpts {
             tunnel_udp_buffers: true,
             ..self.egress.sock_opts(cx.env)
         };
-        let socket = cx.env.sockets.bind_udp(remote.ip(), &opts)?;
-        TokioRuntime.wrap_udp_socket(socket.into_std()?)
+        let peer = remote.ip();
+        let raw = bind_udp_socket(&cx.env.sockets, peer, &opts)?;
+        let opener = self.hop.as_ref().map(|_| {
+            let sockets = Arc::clone(&cx.env.sockets);
+            let opener: SocketOpener = Arc::new(move || bind_udp_socket(&sockets, peer, &opts));
+            opener
+        });
+        Ok((raw, opener))
     }
 
     /// `remote` with the first port the hopping schedule picked, if any.
@@ -175,8 +190,8 @@ impl QuicLink {
         endpoint: EndpointConfig,
     ) -> io::Result<QuicConn> {
         let remote = self.first_port(remote);
-        let raw = self.open_socket(cx, remote).await?;
-        self.handshake(cx, raw, remote, endpoint).await
+        let (raw, opener) = self.open_socket(cx, remote).await?;
+        self.handshake(cx, raw, opener, remote, endpoint).await
     }
 
     /// Dials the server's first address and completes the QUIC handshake, as mihomo's
@@ -219,7 +234,7 @@ impl QuicLink {
         remote: SocketAddr,
     ) -> io::Result<QuicConn> {
         let raw = TokioRuntime.wrap_udp_socket(socket)?;
-        self.handshake(cx, raw, remote, client_endpoint_config())
+        self.handshake(cx, raw, None, remote, client_endpoint_config())
             .await
     }
 
@@ -227,13 +242,16 @@ impl QuicLink {
         &self,
         cx: &DialCx<'_>,
         raw: Arc<dyn AsyncUdpSocket>,
+        opener: Option<SocketOpener>,
         remote: SocketAddr,
         endpoint_config: EndpointConfig,
     ) -> io::Result<QuicConn> {
         let socket = wrap_socket(
             raw,
             &self.obfs,
-            self.hop.as_ref().map(|hop| (remote.port(), hop.clone())),
+            self.hop
+                .as_ref()
+                .map(|hop| (remote.port(), hop.clone(), opener)),
             &self.tasks,
         );
         let endpoint = Endpoint::new_with_abstract_socket(

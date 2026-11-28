@@ -201,3 +201,184 @@ fn the_client_rate_picks_brutal_or_bbr_as_sing_quic_does() {
         );
     }
 }
+
+#[derive(Debug)]
+struct ObservingSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    seen_ports: Arc<Mutex<Vec<u16>>>,
+}
+
+impl quinn::AsyncUdpSocket for ObservingSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+        let mut seen = lock(&self.seen_ports);
+        for info in meta.iter().take(count) {
+            let port = info.addr.port();
+            if seen.last().copied() != Some(port) {
+                seen.push(port);
+            }
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "loopback echo server and QUIC endpoint for port-hopping test"
+)]
+#[tokio::test]
+async fn client_port_hopping_rotates_source_port_across_two_hops() {
+    use concord_common::{DialCx, Initiator, Tasks};
+    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use quinn::Runtime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::super::quic_testing::Flows;
+    use crate::ctx::BuildCtx;
+
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut peer, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 64];
+            while let Ok(n) = peer.read(&mut buf).await {
+                if n == 0 || peer.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let service = server(&[("alice", "secret")]);
+    let raw_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = raw_udp.local_addr().unwrap();
+    let seen_ports = Arc::new(Mutex::new(Vec::new()));
+    let wrapped: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(ObservingSocket {
+        inner: quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
+        seen_ports: seen_ports.clone(),
+    });
+    let tasks = Tasks::default();
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(service.config()),
+        wrapped,
+        Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
+    )
+    .unwrap();
+    let flows = Arc::new(Flows::default());
+    flows.forward();
+    let inbound_cx = Arc::new(InboundCx {
+        name: "in".into(),
+        special: None,
+        handler: flows.clone(),
+        tasks: tasks.clone(),
+    });
+    let accept_task = tasks.spawn({
+        let endpoint = endpoint.clone();
+        let service = service.clone();
+        let inbound_cx = inbound_cx.clone();
+        async move {
+            if let Some(incoming) = endpoint.accept().await {
+                let peer = Peer {
+                    src: incoming.remote_address(),
+                    local: server_addr,
+                };
+                service.connection(incoming, peer, inbound_cx).await;
+            }
+        }
+    });
+
+    let node = serde_json::json!({
+        "name": "hy2-hop",
+        "type": "hysteria2",
+        "server": "127.0.0.1",
+        "port": server_addr.port(),
+        "ports": server_addr.port().to_string(),
+        "hop-interval": "5",
+        "password": "secret",
+        "sni": "localhost",
+        "skip-cert-verify": true,
+    });
+    let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
+    else {
+        panic!("hysteria2 node should parse");
+    };
+    let outbound = crate::build_outbound(
+        &def,
+        &BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new())),
+    )
+    .unwrap();
+
+    let env = crate::testing::test_env();
+    let cx = DialCx::new(&env, Initiator::Other, None);
+    let mut stream = outbound
+        .connect(&cx, &Address::Socket(echo_addr))
+        .await
+        .unwrap();
+
+    async fn roundtrip(stream: &mut concord_common::BoxStream, payload: &[u8]) {
+        stream.write_all(payload).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, payload);
+    }
+
+    roundtrip(&mut stream, b"before-hop").await;
+    let port0 = *lock(&seen_ports).last().unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+
+    roundtrip(&mut stream, b"after-hop-1").await;
+    let port1 = *lock(&seen_ports).last().unwrap();
+    assert_ne!(port1, port0, "first hop must rotate client source port");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+
+    roundtrip(&mut stream, b"after-hop-2").await;
+    let port2 = *lock(&seen_ports).last().unwrap();
+    assert_ne!(port2, port1, "second hop must rotate client source port");
+
+    drop(stream);
+    drop(outbound);
+    endpoint.close(VarInt::from_u32(0), b"");
+    accept_task.abort();
+}
