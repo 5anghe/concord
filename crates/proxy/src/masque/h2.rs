@@ -44,8 +44,7 @@ pub(super) async fn connect_io(
         .header("accept-encoding", "gzip")
         .body(())
         .map_err(io_error)?;
-    let mut builder = client_builder();
-    builder.max_header_list_size(10 << 20);
+    let builder = client_builder();
     let (sender, connection) = handshake_split(&builder, io).await?;
     let activity = Activity::new();
     spawn_connection(

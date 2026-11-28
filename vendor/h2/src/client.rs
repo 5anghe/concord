@@ -1576,14 +1576,21 @@ where
         if let Some(sz) = target_window {
             inner.set_target_window_size(sz);
             let mut state = writer.lock();
+            let sink = state.sink_mut().map_err(crate::Error::from_io)?;
             inner
                 .streams()
-                .buffer_connection_window_update(&mut *state.sink)
+                .buffer_connection_window_update(sink)
                 .map_err(crate::Error::from_io)?;
         }
-        crate::poll_fn(|cx| writer.lock().sink.flush(cx))
-            .await
-            .map_err(crate::Error::from_io)?;
+        crate::poll_fn(|cx| {
+            let mut state = writer.lock();
+            match state.sink_mut() {
+                Ok(sink) => sink.flush(cx),
+                Err(io_err) => Poll::Ready(Err(io_err)),
+            }
+        })
+        .await
+        .map_err(crate::Error::from_io)?;
         let send_request = SendRequest {
             inner: inner.streams().clone(),
             pending: None,

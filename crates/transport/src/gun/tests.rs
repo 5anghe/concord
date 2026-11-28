@@ -90,23 +90,6 @@ fn opts() -> GrpcOptions {
     }
 }
 
-#[tokio::test]
-async fn advertises_the_reference_h2_flow_control_and_frame_limits() {
-    let (near, mut far) = duplex(1 << 16);
-    let observed = tokio::spawn(async move { crate::h2io::tests::client_settings(&mut far).await });
-    let io = Box::new(near) as BoxStream;
-    let (sender, conn) = client_builder().handshake::<_, Bytes>(io).await.unwrap();
-    let driver = tokio::spawn(conn);
-    let (settings, update) = observed.await.unwrap();
-    assert_eq!(settings.get(&2), Some(&0));
-    assert_eq!(settings.get(&4), Some(&(4 << 20)));
-    assert_eq!(settings.get(&5), Some(&(1 << 20)));
-    assert_eq!(settings.get(&6), Some(&(10 << 20)));
-    assert_eq!(update, 1 << 30);
-    drop(sender);
-    driver.abort();
-}
-
 #[test]
 fn service_paths_match_gun() {
     assert_eq!(service_path(""), "/GunService/Tun");

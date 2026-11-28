@@ -1621,7 +1621,7 @@ impl<B> StreamRef<B> {
 }
 
 impl<B: Buf> StreamRef<B> {
-    fn record_direct_io_error(&self, io_err: io::Error) -> crate::Error {
+    fn record_direct_io_error_locked(&self, io_err: io::Error) -> (crate::Error, Option<Waker>) {
         let err = proto::Error::Io(io_err.kind(), Some(io_err.to_string()));
         let ret = crate::Error::from_io(io_err);
         let wake = {
@@ -1629,10 +1629,7 @@ impl<B: Buf> StreamRef<B> {
             me.handle_error(&self.send_buffer, err);
             me.actions.task.take()
         };
-        if let Some(w) = wake {
-            w.wake();
-        }
-        ret
+        (ret, wake)
     }
 
     fn current_stream_send_error(stream: &store::Ptr) -> crate::Error {
@@ -1663,15 +1660,26 @@ impl<B: Buf> StreamRef<B> {
         in_flight: &mut Option<DirectInFlight>,
         pending: DirectInFlight,
     ) -> Poll<Result<(), crate::Error>> {
-        match state.sink.flush(&mut Context::from_waker(cx.waker())) {
+        let poll_res = match state.sink_mut() {
+            Ok(sink) => sink.flush(&mut Context::from_waker(cx.waker())),
+            Err(io_err) => Poll::Ready(Err(io_err)),
+        };
+        match poll_res {
             Poll::Pending => {
+                state.owner_waker = Some(cx.waker().clone());
                 *in_flight = Some(pending);
                 Poll::Pending
             }
             Poll::Ready(Err(io_err)) => {
+                // Concord: record the real I/O error before fail() drops the sink and wakes
+                // the connection task so the driver observes io_err.kind() instead of BrokenPipe.
+                let (ret, conn_task) = self.record_direct_io_error_locked(io_err);
                 DirectWriterState::fail(state);
+                if let Some(w) = conn_task {
+                    w.wake();
+                }
                 *in_flight = None;
-                Poll::Ready(Err(self.record_direct_io_error(io_err)))
+                Poll::Ready(Err(ret))
             }
             Poll::Ready(Ok(())) => {
                 state.reclaim_flushed(|sink| {
@@ -1750,9 +1758,33 @@ impl<B: Buf> StreamRef<B> {
                 state.enqueue_waiter(key, cx.waker());
                 return Poll::Pending;
             }
-            state.owner = Some(WriteOwner::Stream(key));
+            let action = {
+                let s = &mut *state;
+                let Some(sink) = s.sink.as_deref_mut() else {
+                    drop(state);
+                    return Poll::Ready(Err(self.lost_writer_error()));
+                };
+                s.owner = Some(WriteOwner::Stream(key));
+                let action = self.next_direct_action(cx, sink, len, end_of_stream);
+                if let DirectAction::WriteData {
+                    stream_id,
+                    take,
+                    eos,
+                } = action
+                {
+                    let payload = make_buf.take().expect("make_buf called once")(take);
+                    debug_assert_eq!(payload.remaining(), take);
+                    let mut frame =
+                        frame::Data::new(stream_id, Prioritized::direct(payload, eos, key));
+                    frame.set_end_stream(eos);
+                    s.is_direct_data_frame = true;
+                    sink.buffer(Frame::Data(frame))
+                        .expect("direct DATA frame within max_frame_size");
+                }
+                action
+            };
 
-            match self.next_direct_action(cx, &mut state, len, end_of_stream) {
+            match action {
                 DirectAction::Error(err) => {
                     DirectWriterState::release(state);
                     return Poll::Ready(Err(err));
@@ -1766,20 +1798,7 @@ impl<B: Buf> StreamRef<B> {
                     let pending = DirectInFlight::PendingFlush;
                     ready!(self.finish_direct_flush(cx, state, in_flight, pending))?;
                 }
-                DirectAction::WriteData {
-                    stream_id,
-                    take,
-                    eos,
-                } => {
-                    let payload = make_buf.take().expect("make_buf called once")(take);
-                    debug_assert_eq!(payload.remaining(), take);
-                    let mut frame = frame::Data::new(stream_id, Prioritized::direct(payload, eos, key));
-                    frame.set_end_stream(eos);
-                    state.is_direct_data_frame = true;
-                    state
-                        .sink
-                        .buffer(Frame::Data(frame))
-                        .expect("direct DATA frame within max_frame_size");
+                DirectAction::WriteData { take, .. } => {
                     let pending = DirectInFlight::Data(take);
                     ready!(self.finish_direct_flush(cx, state, in_flight, pending))?;
                     return Poll::Ready(Ok(take));
@@ -1794,12 +1813,12 @@ impl<B: Buf> StreamRef<B> {
     fn next_direct_action(
         &self,
         cx: &Context,
-        state: &mut DirectWriterState<B>,
+        sink: &mut dyn crate::codec::FrameSink<Prioritized<B>>,
         len: usize,
         end_of_stream: bool,
     ) -> DirectAction {
         let key = self.opaque.key;
-        let max_frame = state.sink.max_send_frame_size();
+        let max_frame = sink.max_send_frame_size();
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
         // A received GOAWAY sets the connection error yet leaves streams up to its last
@@ -1810,8 +1829,8 @@ impl<B: Buf> StreamRef<B> {
         }
         if stream.is_pending_open || !stream.pending_send.is_empty() {
             drop(stream);
-            return match me.buffer_pending(&self.send_buffer, &mut *state.sink) {
-                Ok(_) if state.sink.is_write_empty() => {
+            return match me.buffer_pending(&self.send_buffer, sink) {
+                Ok(_) if sink.is_write_empty() => {
                     // Stream is blocked on peer max_concurrent_streams.
                     me.store.resolve(key).wait_send(cx);
                     DirectAction::Pending

@@ -772,11 +772,11 @@ where
     fn poll_control_frames(&mut self, cx: &mut Context) -> Poll<Result<Option<()>, Error>> {
         let mut state = ready!(acquire_writer(&self.writer, &self.inner.streams, cx))?;
 
-        let go_away_res = match self
-            .inner
-            .go_away
-            .send_pending_go_away(cx, &mut *state.sink)
-        {
+        let go_away_res = match state.sink_mut() {
+            Ok(sink) => self.inner.go_away.send_pending_go_away(cx, sink),
+            Err(io_err) => Poll::Ready(Some(Err(io_err))),
+        };
+        let go_away_res = match go_away_res {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Some(Err(io_err))) => {
                 DirectWriterState::fail(state);
@@ -789,7 +789,11 @@ where
         if let Some(reason) = go_away_res {
             if self.inner.go_away.should_close_now() {
                 // Flush the buffered GOAWAY frame before transitioning to Closing/Closed.
-                match state.sink.flush(cx) {
+                let flush_res = match state.sink_mut() {
+                    Ok(sink) => sink.flush(cx),
+                    Err(io_err) => Poll::Ready(Err(io_err)),
+                };
+                match flush_res {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(io_err)) => {
                         DirectWriterState::fail(state);
@@ -809,19 +813,18 @@ where
         }
 
         let ready_res: Poll<Result<(), Error>> = (|| {
-            ready!(self.inner.ping_pong.send_pending_pong(cx, &mut *state.sink))?;
-            ready!(self.inner.ping_pong.send_pending_ping(cx, &mut *state.sink))?;
+            let sink = state.sink_mut()?;
+            ready!(self.inner.ping_pong.send_pending_pong(cx, sink))?;
+            ready!(self.inner.ping_pong.send_pending_ping(cx, sink))?;
             ready!(self.inner.settings.poll_send(
                 cx,
-                &mut *state.sink,
+                sink,
                 &mut self.inner.streams
             ))?;
             if let Some(id) = self.inner.pending_refusal {
-                ready!(state.sink.poll_ready(cx))?;
+                ready!(sink.poll_ready(cx))?;
                 self.inner.streams.count_pending_refusal()?;
-                state
-                    .sink
-                    .buffer(frame::Reset::new(id, Reason::REFUSED_STREAM).into())
+                sink.buffer(frame::Reset::new(id, Reason::REFUSED_STREAM).into())
                     .expect("invalid RST_STREAM frame");
                 self.inner.pending_refusal = None;
             }
@@ -831,18 +834,26 @@ where
         match ready_res {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(err)) => {
-                if state.sink.is_write_empty() {
+                if state.is_sink_empty() {
                     DirectWriterState::release(state);
-                } else {
+                } else if matches!(err, Error::Io(..)) {
                     DirectWriterState::fail(state);
+                } else {
+                    // Concord: protocol errors keep the sink so already-buffered control
+                    // frames, GOAWAY, and shutdown can still flush before closing.
+                    DirectWriterState::fail_keep_sink(state);
                 }
                 return Poll::Ready(Err(err));
             }
             Poll::Ready(Ok(())) => {}
         }
 
-        if !state.sink.is_write_empty() {
-            match state.sink.flush(cx) {
+        if !state.is_sink_empty() {
+            let flush_res = match state.sink_mut() {
+                Ok(sink) => sink.flush(cx),
+                Err(io_err) => Poll::Ready(Err(io_err)),
+            };
+            match flush_res {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(io_err)) => {
                     DirectWriterState::fail(state);
@@ -862,10 +873,9 @@ where
             }
             let mut state = ready!(acquire_writer(&self.writer, &self.inner.streams, cx))?;
 
-            let codec_full = match self
-                .inner
-                .streams
-                .buffer_pending_for_split(cx, &mut *state.sink)
+            let codec_full = match state
+                .sink_mut()
+                .and_then(|sink| self.inner.streams.buffer_pending_for_split(cx, sink))
             {
                 Ok(codec_full) => codec_full,
                 Err(io_err) => {
@@ -875,18 +885,24 @@ where
             };
 
             let mut reclaimed = false;
-            if !state.sink.is_write_empty() {
-                match state.sink.flush(cx) {
+            if !state.is_sink_empty() {
+                let flush_res = match state.sink_mut() {
+                    Ok(sink) => sink.flush(cx),
+                    Err(io_err) => Poll::Ready(Err(io_err)),
+                };
+                match flush_res {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(io_err)) => {
                         DirectWriterState::fail(state);
                         return Poll::Ready(Err(io_err.into()));
                     }
                     Poll::Ready(Ok(())) => {
-                        reclaimed = self
-                            .inner
-                            .streams
-                            .reclaim_written_frame_for_split(&mut *state.sink);
+                        if let Ok(sink) = state.sink_mut() {
+                            reclaimed = self
+                                .inner
+                                .streams
+                                .reclaim_written_frame_for_split(sink);
+                        }
                     }
                 }
             }
@@ -971,15 +987,19 @@ where
                 State::Closing(reason, initiator) => {
                     let mut state = self.writer.lock();
                     ready!(state.take_for_connection(cx));
-                    match state.sink.shutdown(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(io_err)) => {
-                            DirectWriterState::fail(state);
-                            return Poll::Ready(Err(io_err.into()));
+                    if let Some(sink) = state.sink.as_deref_mut() {
+                        match sink.shutdown(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(io_err)) => {
+                                DirectWriterState::fail(state);
+                                return Poll::Ready(Err(io_err.into()));
+                            }
+                            Poll::Ready(Ok(())) => {
+                                DirectWriterState::fail(state);
+                            }
                         }
-                        Poll::Ready(Ok(())) => {
-                            DirectWriterState::fail(state);
-                        }
+                    } else {
+                        DirectWriterState::fail(state);
                     }
                     self.inner.state = State::Closed(reason, initiator);
                 }
@@ -1031,8 +1051,10 @@ where
     B: Buf,
 {
     fn drop(&mut self) {
-        let _ = self.inner.streams.recv_eof(true);
+        // Concord: drop the write half and mark broken before recv_eof so woken
+        // direct writers immediately take the lost_writer_error fast path.
         self.writer.wake_all_on_close();
+        let _ = self.inner.streams.recv_eof(true);
     }
 }
 

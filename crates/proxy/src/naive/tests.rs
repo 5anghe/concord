@@ -38,6 +38,7 @@ enum Answer {
 #[derive(Default)]
 pub(super) struct Seen {
     pub(super) connections: AtomicUsize,
+    closed_connections: AtomicUsize,
     early_data: AtomicUsize,
     pub(super) requests: Mutex<Vec<(String, HeaderMap)>>,
     preface: Mutex<Vec<u8>>,
@@ -109,7 +110,12 @@ async fn server(answer: Answer) -> Server {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
             shared.connections.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(serve(tcp, acceptor.clone(), answer, shared.clone()));
+            let shared = shared.clone();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                serve(tcp, acceptor, answer, shared.clone()).await;
+                shared.closed_connections.fetch_add(1, Ordering::Release);
+            });
         }
     });
     Server { addr, seen, task }
@@ -588,4 +594,24 @@ async fn udp_needs_udp_over_tcp() {
 fn windows_follow_naive_and_cronet_go() {
     assert_eq!(Windows::new(0), Windows::new(128 << 20));
     assert_ne!(Windows::new(0), Windows::new(1 << 20));
+}
+
+#[tokio::test]
+async fn reset_sessions_closes_underlying_connection_while_old_tunnel_is_held() {
+    let server = server(Answer::Padded).await;
+    let node = node(&server, json!({}));
+    let mut old = tunnel(&*node).await;
+    assert_eq!(server.seen.connections.load(Ordering::Acquire), 1);
+
+    node.reset_sessions();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while server.seen.closed_connections.load(Ordering::Acquire) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reset_sessions must close the underlying TCP/TLS connection even while a tunnel handle lives");
+
+    assert!(old.write_all(b"after reset").await.is_err());
+    drop(old);
 }

@@ -16,13 +16,6 @@ pub(crate) use frame::gun_framed;
 
 const DEFAULT_SERVICE: &str = "GunService";
 const DEFAULT_USER_AGENT: &str = "grpc-go/1.36.0";
-const MAX_HEADER_LIST_SIZE: u32 = 10 << 20;
-
-fn client_builder() -> h2::client::Builder {
-    let mut builder = crate::h2io::client_builder();
-    builder.max_header_list_size(MAX_HEADER_LIST_SIZE);
-    builder
-}
 
 #[derive(Clone, Debug, Default)]
 pub struct GrpcOptions {
@@ -108,8 +101,13 @@ impl GunClient {
 
     async fn sender(&self, slot: &ClientSlot) -> io::Result<(SendRequest<Bytes>, Arc<Activity>)> {
         let interval = Duration::from_secs(u64::from(self.opts.ping_interval));
-        slot.ready_sender(&self.dial, &client_builder(), &self.tasks, Some(interval))
-            .await
+        slot.ready_sender(
+            &self.dial,
+            &crate::h2io::client_builder(),
+            &self.tasks,
+            Some(interval),
+        )
+        .await
     }
 
     pub async fn dial(&self) -> io::Result<BoxStream> {

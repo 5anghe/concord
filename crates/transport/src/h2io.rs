@@ -36,6 +36,7 @@ fn end_padding() -> u8 {
 pub(crate) const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 pub(crate) const CONN_WINDOW: u32 = 65_535 + (1 << 30);
 pub(crate) const MAX_FRAME_SIZE: u32 = 1 << 20;
+pub(crate) const MAX_HEADER_LIST_SIZE: u32 = 10 << 20;
 pub(crate) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 pub(crate) const DEFAULT_MAX_SEND_STREAMS: usize = 1000;
 
@@ -59,6 +60,7 @@ pub fn client_builder() -> h2::client::Builder {
         .initial_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONN_WINDOW)
         .max_frame_size(MAX_FRAME_SIZE)
+        .max_header_list_size(MAX_HEADER_LIST_SIZE)
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS)
         .enable_push(false);
     builder
@@ -293,6 +295,16 @@ impl H2Reader {
         }
     }
 
+    fn release_pending(&mut self) {
+        let unread = self.pending.len();
+        self.pending = Bytes::new();
+        if unread > 0
+            && let Incoming::Body(recv) = &mut self.incoming
+        {
+            let _ = recv.flow_control().release_capacity(unread);
+        }
+    }
+
     fn finish_read(&mut self, released: usize, saw_data: bool) {
         if released > 0
             && let Incoming::Body(recv) = &mut self.incoming
@@ -302,6 +314,12 @@ impl H2Reader {
         if saw_data && let Some(activity) = &self.activity {
             activity.touch();
         }
+    }
+}
+
+impl Drop for H2Reader {
+    fn drop(&mut self) {
+        self.release_pending();
     }
 }
 
@@ -315,8 +333,8 @@ impl AsyncRead for H2Reader {
         if let Some(ended) = &this.ended
             && ended.poll_ended(cx)
         {
+            this.release_pending();
             this.incoming = Incoming::Done;
-            this.pending = Bytes::new();
             this.pending_err = None;
             return Poll::Ready(Ok(()));
         }
@@ -325,15 +343,18 @@ impl AsyncRead for H2Reader {
         }
 
         let mut copied = 0usize;
+        let mut released = 0usize;
         if !this.pending.is_empty() {
             let take = this.pending.len().min(buf.remaining());
             let chunk = this.pending.get(..take).ok_or(io::ErrorKind::InvalidData)?;
             buf.put_slice(chunk);
             copied += take;
+            released += take;
             if take == this.pending.len() {
                 this.pending = Bytes::new();
             } else {
                 this.pending.advance(take);
+                this.finish_read(released, false);
                 return Poll::Ready(Ok(()));
             }
         }
@@ -342,7 +363,6 @@ impl AsyncRead for H2Reader {
             return Poll::Ready(Err(err));
         }
 
-        let mut released = 0usize;
         let mut saw_data = false;
         while buf.remaining() > 0 {
             match &mut this.incoming {
@@ -398,7 +418,6 @@ impl AsyncRead for H2Reader {
                     }
                     Poll::Ready(Some(Ok(mut data))) => {
                         saw_data = true;
-                        released += data.len();
                         if data.is_empty() {
                             continue;
                         }
@@ -406,6 +425,7 @@ impl AsyncRead for H2Reader {
                         let chunk = data.get(..take).ok_or(io::ErrorKind::InvalidData)?;
                         buf.put_slice(chunk);
                         copied += take;
+                        released += take;
                         if take < data.len() {
                             data.advance(take);
                             this.pending = data;

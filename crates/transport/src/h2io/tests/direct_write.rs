@@ -885,7 +885,7 @@ async fn split_direct_write_max_concurrent_streams_pending_open_does_not_spin_or
     let server = tokio::spawn(async move {
         let mut sb = h2::server::Builder::new();
         sb.max_concurrent_streams(2);
-        let mut conn = sb.handshake(server_io).await.unwrap();
+        let mut conn = sb.handshake::<_, Bytes>(server_io).await.unwrap();
         let mut tasks = Vec::new();
         while let Some(next) = conn.accept().await {
             let (req, mut respond) = next.unwrap();
@@ -957,4 +957,247 @@ async fn split_direct_write_max_concurrent_streams_pending_open_does_not_spin_or
         .await
         .expect("server did not finish")
         .unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "loopback test peer")]
+async fn split_connection_drop_closes_write_half_while_handles_live() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(tcp).await.unwrap();
+        let mut holds = Vec::new();
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            holds.push((req, send));
+        }
+        let _ = closed_tx.send(());
+    });
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tasks = concord_common::Tasks::default();
+    let (sender, activity) = checked_handshake(&client_builder(), Box::new(tcp), &tasks)
+        .await
+        .unwrap();
+    let (resp, send) = sender
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(http::Request::new(()), false)
+        .unwrap();
+    let mut body = H2Body::new(send, Incoming::Body(resp.await.unwrap().into_body()));
+
+    activity.close();
+    tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .expect("peer must observe EOF once SplitConnection drops even while handles live")
+        .unwrap();
+    assert!(body.write(b"after close").await.is_err());
+
+    drop((body, sender));
+    server.abort();
+}
+
+#[tokio::test]
+async fn split_connection_drop_wakes_active_flush_and_queued_writers() {
+    let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server_io).await.unwrap();
+        let mut holds = Vec::new();
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            holds.push((req, send));
+        }
+    });
+
+    let tasks = concord_common::Tasks::default();
+    let (sender, activity) = checked_handshake(&client_builder(), client_io, &tasks)
+        .await
+        .unwrap();
+    let (r1, s1) = sender
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(http::Request::new(()), false)
+        .unwrap();
+    let (r2, s2) = sender
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(http::Request::new(()), false)
+        .unwrap();
+    let mut body1 = H2Body::new(s1, Incoming::Body(r1.await.unwrap().into_body()));
+    let mut body2 = H2Body::new(s2, Incoming::Body(r2.await.unwrap().into_body()));
+
+    ctrl.set_paused(true);
+    let t1 = tokio::spawn(async move { body1.write(&[1u8; 1024]).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let t2 = tokio::spawn(async move { body2.write(&[2u8; 1024]).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    activity.close();
+
+    let res1 = tokio::time::timeout(Duration::from_secs(2), t1)
+        .await
+        .expect("active flushing writer must wake on SplitConnection drop")
+        .unwrap();
+    let res2 = tokio::time::timeout(Duration::from_secs(2), t2)
+        .await
+        .expect("queued writer must wake on SplitConnection drop")
+        .unwrap();
+    assert!(res1.is_err());
+    assert!(res2.is_err());
+    drop(sender);
+    server.abort();
+}
+
+#[tokio::test]
+async fn split_connection_drop_wakes_flow_control_window_waiter() {
+    let (client_io, server_io) = duplex(1 << 16);
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut sb = h2::server::Builder::new();
+        sb.initial_window_size(0);
+        let mut conn = sb.handshake::<_, Bytes>(server_io).await.unwrap();
+        let mut holds = Vec::new();
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            holds.push((req, send));
+        }
+        let _ = closed_tx.send(());
+    });
+
+    let tasks = concord_common::Tasks::default();
+    let (sender, activity) = checked_handshake(&client_builder(), Box::new(client_io), &tasks)
+        .await
+        .unwrap();
+    let (resp, send) = sender
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(http::Request::new(()), false)
+        .unwrap();
+    let mut body = H2Body::new(send, Incoming::Body(resp.await.unwrap().into_body()));
+
+    let write_task = tokio::spawn(async move { body.write(&[9u8; 1024]).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !write_task.is_finished(),
+        "writer should wait while peer grants zero window"
+    );
+
+    activity.close();
+
+    tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .expect("peer must observe FIN immediately on SplitConnection drop while sender lives")
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(2), write_task)
+        .await
+        .expect("window-blocked writer must wake on SplitConnection drop")
+        .unwrap();
+    assert!(res.is_err());
+    drop(sender);
+    server.abort();
+}
+
+#[tokio::test]
+async fn split_connection_sends_ack_and_goaway_on_settings_window_overflow() {
+    let (near, mut far) = duplex(1 << 16);
+    let peer = tokio::spawn(async move {
+        let mut preface = [0u8; 24];
+        far.read_exact(&mut preface).await.unwrap();
+        // Send empty server SETTINGS so client handshake completes.
+        far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+
+        let mut seen = Vec::new();
+        let mut sent_overflow = false;
+        loop {
+            let mut header = [0u8; 9];
+            if far.read_exact(&mut header).await.is_err() {
+                return seen;
+            }
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut payload = vec![0u8; length];
+            if far.read_exact(&mut payload).await.is_err() {
+                return seen;
+            }
+            let kind = header[3];
+            let flags = header[4];
+            seen.push((kind, flags, payload));
+            // Once stream 1 HEADERS arrives, push its send window to 2^31 - 1 and
+            // then send SETTINGS_INITIAL_WINDOW_SIZE = 65536 (+1) to overflow it.
+            if kind == 1 && !sent_overflow {
+                sent_overflow = true;
+                let inc: u32 = 0x7fff_ffff - 65_535;
+                let mut wu = [0u8; 13];
+                wu[2] = 4;
+                wu[3] = 8; // WINDOW_UPDATE
+                wu[8] = 1; // stream 1
+                wu[9..13].copy_from_slice(&inc.to_be_bytes());
+                far.write_all(&wu).await.unwrap();
+
+                let mut settings = [0u8; 15];
+                settings[2] = 6;
+                settings[3] = 4; // SETTINGS
+                settings[9..11].copy_from_slice(&4u16.to_be_bytes()); // INITIAL_WINDOW_SIZE
+                settings[11..15].copy_from_slice(&65_536u32.to_be_bytes());
+                far.write_all(&settings).await.unwrap();
+            }
+        }
+    });
+
+    let (sender, conn) = handshake_split(&client_builder(), Box::new(near))
+        .await
+        .unwrap();
+    let driver = tokio::spawn(conn);
+    let (_resp, _send) = sender
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(http::Request::new(()), false)
+        .unwrap();
+
+    let driver_err = tokio::time::timeout(Duration::from_secs(2), driver)
+        .await
+        .expect("SplitConnection must terminate on SETTINGS window overflow")
+        .unwrap()
+        .expect_err("expected FLOW_CONTROL_ERROR from SplitConnection");
+    assert_eq!(driver_err.reason(), Some(h2::Reason::FLOW_CONTROL_ERROR));
+
+    let frames = tokio::time::timeout(Duration::from_secs(2), peer)
+        .await
+        .expect("peer must observe EOF after GOAWAY")
+        .unwrap();
+    // Expect two SETTINGS ACKs (for initial server SETTINGS and the overflow SETTINGS)
+    // followed by GOAWAY(FLOW_CONTROL_ERROR).
+    let acks = frames
+        .iter()
+        .filter(|(kind, flags, payload)| *kind == 4 && (*flags & 1) == 1 && payload.is_empty())
+        .count();
+    assert!(
+        acks >= 2,
+        "peer must receive SETTINGS ACK for overflow SETTINGS, frames={frames:?}"
+    );
+    let goaway = frames
+        .iter()
+        .find(|(kind, _, _)| *kind == 7)
+        .expect("peer must receive GOAWAY(FLOW_CONTROL_ERROR)");
+    assert!(goaway.2.len() >= 8);
+    let code = u32::from_be_bytes([goaway.2[4], goaway.2[5], goaway.2[6], goaway.2[7]]);
+    assert_eq!(code, u32::from(h2::Reason::FLOW_CONTROL_ERROR));
+    drop(sender);
 }

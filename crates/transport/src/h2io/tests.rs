@@ -280,6 +280,7 @@ async fn client_builder_advertises_the_reference_frame_size_and_windows() {
     assert_eq!(settings.get(&2), Some(&0));
     assert_eq!(settings.get(&4), Some(&(4 << 20)));
     assert_eq!(settings.get(&5), Some(&(1 << 20)));
+    assert_eq!(settings.get(&6), Some(&(10 << 20)));
     assert_eq!(update, 1 << 30);
     drop(sender);
     driver.abort();
@@ -327,7 +328,7 @@ async fn h2_reader_drains_ready_frames_in_one_read_and_keeps_tail() {
     assert_eq!(&first, b"aaaabbbbcc");
     assert_eq!(reader.pending.as_ref(), b"cc");
     if let Incoming::Body(recv) = &mut reader.incoming {
-        assert_eq!(recv.flow_control().used_capacity(), 0);
+        assert_eq!(recv.flow_control().used_capacity(), 2);
     } else {
         panic!("expected open body");
     }
@@ -337,6 +338,87 @@ async fn h2_reader_drains_ready_frames_in_one_read_and_keeps_tail() {
     assert_eq!(n, 2);
     assert_eq!(tail.get(..n), Some(b"cc".as_slice()));
     assert!(reader.pending.is_empty());
+    if let Incoming::Body(recv) = &mut reader.incoming {
+        assert_eq!(recv.flow_control().used_capacity(), 0);
+    } else {
+        panic!("expected open body");
+    }
+
+    driver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn h2_reader_drop_releases_unread_pending_capacity() {
+    let (near, far) = duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(far).await.unwrap();
+        let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+        let mut send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        send.send_data(Bytes::from_static(b"aaaa"), false).unwrap();
+        send.send_data(Bytes::from_static(b"bbbb"), false).unwrap();
+        send.send_data(Bytes::from_static(b"cccc"), false).unwrap();
+        while conn.accept().await.is_some() {}
+    });
+    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let (response, _send) = sender.send_request(http::Request::new(()), false).unwrap();
+    let response = response.await.unwrap();
+    let mut reader = H2Reader::new(Incoming::Body(response.into_body()));
+    wait_buffered(&mut reader, 12).await;
+
+    let mut first = [0u8; 10];
+    assert_eq!(reader.read(&mut first).await.unwrap(), 10);
+    let fc = match &mut reader.incoming {
+        Incoming::Body(recv) => recv.flow_control().clone(),
+        _ => panic!("expected open body"),
+    };
+    assert_eq!(fc.used_capacity(), 2);
+
+    drop(reader);
+    assert_eq!(fc.used_capacity(), 0);
+
+    driver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn h2_reader_ended_releases_unread_pending_capacity() {
+    let (near, far) = duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(far).await.unwrap();
+        let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+        let mut send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        send.send_data(Bytes::from_static(b"aaaa"), false).unwrap();
+        send.send_data(Bytes::from_static(b"bbbb"), false).unwrap();
+        send.send_data(Bytes::from_static(b"cccc"), false).unwrap();
+        while conn.accept().await.is_some() {}
+    });
+    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let (response, _send) = sender.send_request(http::Request::new(()), false).unwrap();
+    let response = response.await.unwrap();
+    let ended = Arc::new(Ended::default());
+    let mut reader = H2Reader::new(Incoming::Body(response.into_body()));
+    reader.ended = Some(ended.clone());
+    wait_buffered(&mut reader, 12).await;
+
+    let mut first = [0u8; 10];
+    assert_eq!(reader.read(&mut first).await.unwrap(), 10);
+    let fc = match &mut reader.incoming {
+        Incoming::Body(recv) => recv.flow_control().clone(),
+        _ => panic!("expected open body"),
+    };
+    assert_eq!(fc.used_capacity(), 2);
+
+    ended.end();
+    let mut tail = [0u8; 4];
+    assert_eq!(reader.read(&mut tail).await.unwrap(), 0);
+    assert_eq!(fc.used_capacity(), 0);
 
     driver.abort();
     server.abort();
