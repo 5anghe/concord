@@ -22,8 +22,8 @@ const WIRE: &str = "## Wire And Format Constants";
 const TUNABLE_COLUMNS: &[&str] = &["Item", "Value", "Basis", "Citation or derivation"];
 const WIRE_COLUMNS: &[&str] = &["Item or module", "Spec"];
 /// Entries in `xtask/tunables.txt`. It only comes down: lower it with the file.
-/// raised from 75: retracted three unsupported bases (`mitm::rules::index::MOST`,
-/// `tunnel::udp::sweep::TICK`, `api::control::mitm::PAGE_LIMIT`), values unchanged.
+/// unchanged at 78: removed `proxy::shadowquic::BRUTAL_MTU` (aligned ShadowQUIC Brutal),
+/// added `quic::congestion::HYSTERIA_BURST_INTERVAL` (named from an existing 4 ms literal without a derived basis yet).
 const RATCHET_CEILING: usize = 78;
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {

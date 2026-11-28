@@ -48,7 +48,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | h2 | `SendStream::send_reset_padded` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | mio | High-resolution timed waits on Windows | None | PR to tokio-rs/mio, citing Go's default poller path |
 | mio | Nanosecond timed waits through `epoll_pwait2` on Linux | None | PR to tokio-rs/mio |
-| quinn | `MAX_TRANSMIT_DATAGRAMS` 80 (`MAX_TRANSMIT_SEGMENTS` back to upstream's 10) | n0-computer/noq#636 (noq) | The segment cap is upstream's again; propose only the datagram limit to quinn-rs/quinn |
+| quinn | `MAX_TRANSMIT_DATAGRAMS` 80 (`MAX_TRANSMIT_SEGMENTS` stays at upstream's 10) | n0-computer/noq#636 (noq) | Propose raising the driver pass limit to quinn-rs/quinn with the bulk-upload yield and context-switch measurement |
 | quinn | Stamp each received batch with its own read time | None; quinn `main` `8fe66c3` passes one `now` | PR with `crates/proxy/tests/quinn_recv_time.rs` as the regression |
 | quinn | Lease receive scratch for a socket poll instead of an endpoint lifetime | None | Propose to quinn-rs/quinn with the endpoint sharing regression and receive-buffer lease contracts |
 | quinn | A connection whose driver has ended lets go of its socket | None | Propose to quinn-rs/quinn with the release contract of `crates/quic/src/release.rs` |
@@ -197,10 +197,15 @@ The package archive checksum is `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c
   The lease holds no cache borrow while a custom socket is called, supports reentrant polls, and frees normally
   if thread-local destruction has started. Contracts: `quic::receive_scratch_tests` and
   `crates/proxy/tests/quinn_recv_buffer.rs`.
-- `src/connection.rs`: `MAX_TRANSMIT_DATAGRAMS` 20 → 80, the value proposed in n0-computer/noq#636. A bulk sender
-  yields, and wakes another tokio worker, a quarter as often (`8452ddc`). `MAX_TRANSMIT_SEGMENTS` stays at upstream's
-  10: `8452ddc` raised it to 40 with #645, and a 40-datagram GSO packet cost the receiving Go server 30% more CPU per
-  GB on a WAN upload than ten (`clq_hy2_wan_burst_1`); quic-go never coalesces more than its ten-packet pacer burst.
+- `src/connection.rs`: `MAX_TRANSMIT_DATAGRAMS` 20 → 80, the value proposed in n0-computer/noq#636. During bulk
+  uploads, `ConnectionDriver::poll` calls `forward_app_events` (waking the relay writer into Tokio's LIFO slot)
+  right before yielding on the datagram limit, so Tokio's `should_notify_others()` still sees two local runnable
+  tasks and wakes a peer worker even after lone-yield suppression (`vendor/tokio`). Restoring 20 doubles
+  `ctx_per_mb` (20 → 38 on `hysteria2`, 19 → 39 on `tuic`; by construction the 4× smaller pass cap implies ~4×
+  as many yields per MB), raised core CPU per GB by 15–17%, and cut upload throughput by 6–7% on Linux arm64
+  loopback. `MAX_TRANSMIT_SEGMENTS` stays at upstream's 10: a 40-datagram GSO packet cost the receiving Go
+  server 30% more CPU per GB on a WAN upload than ten; quic-go never coalesces more than its ten-packet pacer
+  burst.
 - `src/endpoint.rs`: `RecvState::poll_socket` stamps each received batch with the time it was read, instead of the
   one `now` that `EndpointDriver::poll` took when the driver woke. A receive cycle runs until the socket is drained
   or the work limiter stops it, while connection tasks keep sending on other threads; an ACK for such a packet,

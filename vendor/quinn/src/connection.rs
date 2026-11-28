@@ -1358,8 +1358,9 @@ pub enum SendDatagramError {
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
 /// and allows other tasks (like receiving ACKs) to run in between.
-// Concord: 80 and 40 instead of 20 and 10, as in n0-computer/noq#636 and #645, so a bulk
-// sender yields, and wakes another runtime worker, a quarter as often.
+// Concord: 80 instead of 20 (as in n0-computer/noq#636); on bulk uploads `forward_app_events`
+// wakes the relay writer into Tokio's LIFO slot right before `ConnectionDriver` yields, so
+// `should_notify_others()` is still true and yielding 4x as often doubles context switches.
 const MAX_TRANSMIT_DATAGRAMS: usize = 80;
 
 /// The maximum amount of datagrams that are sent in a single transmit

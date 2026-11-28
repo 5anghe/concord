@@ -29,7 +29,7 @@ use crate::addr_codec::SOCKS;
 use crate::ctx::BuildCtx;
 use crate::node::Egress;
 use crate::quic::{Crypto, QuicLink};
-use crate::testing::{HeldLookup, quic_server, test_env};
+use crate::testing::{HeldLookup, quic_server, quic_server_tuned, test_env};
 
 type Routes = Arc<Mutex<HashMap<u16, (Arc<UdpSocket>, SocketAddr)>>>;
 
@@ -43,6 +43,7 @@ struct Seen {
 #[derive(Clone, Copy, Default)]
 struct Quirks {
     reply_before_introduction: bool,
+    brutal_reply: Option<(u64, bool)>,
 }
 
 async fn serve(endpoint: quinn::Endpoint, seen: Arc<Seen>, quirks: Quirks) {
@@ -146,8 +147,9 @@ async fn command(
             let mut frame = [0u8; 12];
             recv.read_exact(&mut frame).await.unwrap();
             *lock(&seen.brutal_rx) = Some(u64::from_be_bytes(frame[4..12].try_into().unwrap()));
-            let mut reply = vec![1u8, 1, 0, 8];
-            reply.extend_from_slice(&0u64.to_be_bytes());
+            let (rx, auto) = quirks.brutal_reply.unwrap_or((0, true));
+            let mut reply = vec![1u8, u8::from(auto), 0, 8];
+            reply.extend_from_slice(&rx.to_be_bytes());
             send.write_all(&reply).await.unwrap();
             let _ = send.finish();
         }
@@ -224,7 +226,7 @@ async fn associate(
     replies.abort();
 }
 
-fn client_link(port: u16) -> QuicLink {
+fn client_link(port: u16, controllers: Arc<SwitchFactory>) -> QuicLink {
     let options = TlsOptions {
         server_name: Some("localhost".to_string()),
         alpn: vec!["h3".to_string()],
@@ -233,11 +235,6 @@ fn client_link(port: u16) -> QuicLink {
     };
     let tls = concord_tls::quic_client_config(&options, TrustStore::new(b"", Vec::new()), &["h3"])
         .unwrap();
-    let controllers = SwitchFactory::new(controller(
-        "",
-        concord_quic::bbr_window(0),
-        BbrProfile::Standard,
-    ));
     let mut link = QuicLink {
         tasks: Default::default(),
         egress: Egress::new("sq", &Default::default()),
@@ -253,7 +250,11 @@ fn client_link(port: u16) -> QuicLink {
     link
 }
 
-fn outbound(port: u16, settings: Settings) -> ShadowQuic {
+fn outbound_with_controllers(
+    port: u16,
+    settings: Settings,
+    controllers: Arc<SwitchFactory>,
+) -> ShadowQuic {
     ShadowQuic {
         info: crate::node::info(
             "sq",
@@ -262,16 +263,21 @@ fn outbound(port: u16, settings: Settings) -> ShadowQuic {
             port,
             true,
         ),
-        link: client_link(port),
+        link: client_link(port, controllers.clone()),
         settings,
-        controllers: SwitchFactory::new(controller(
-            "",
-            concord_quic::bbr_window(0),
-            BbrProfile::Standard,
-        )),
+        controllers,
         current: crate::session_slot::SessionSlot::default(),
         connecting: tokio::sync::Mutex::new(()),
     }
+}
+
+fn outbound(port: u16, settings: Settings) -> ShadowQuic {
+    let controllers = SwitchFactory::new(controller(
+        "",
+        concord_quic::bbr_window(0),
+        BbrProfile::Standard,
+    ));
+    outbound_with_controllers(port, settings, controllers)
 }
 
 fn plain() -> Settings {
@@ -504,6 +510,7 @@ async fn a_reply_ahead_of_its_introduction_is_held() {
         false,
         Quirks {
             reply_before_introduction: true,
+            ..Quirks::default()
         },
     )
     .await;
@@ -588,4 +595,173 @@ async fn a_server_that_cannot_prove_itself_is_refused() {
         err.to_string().contains("jls authentication failed"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn stream_open_failure_does_not_retry_on_a_new_connection() {
+    use std::future::Future;
+
+    let (endpoint, port) = quic_server_tuned(
+        b"h3",
+        |socket| socket,
+        |transport| {
+            transport.max_concurrent_bidi_streams(1u32.into());
+        },
+    );
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel::<quinn::Connection>();
+    let server = {
+        let endpoint = endpoint.clone();
+        let accepted = accepted.clone();
+        tokio::spawn(async move {
+            let mut first_tx = Some(first_tx);
+            while let Some(incoming) = endpoint.accept().await {
+                let count = accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                let Ok(conn) = incoming.await else {
+                    continue;
+                };
+                if count == 1 {
+                    if let Some(tx) = first_tx.take() {
+                        let _ = tx.send(conn.clone());
+                    }
+                    let _ = conn.accept_bi().await;
+                } else {
+                    tokio::spawn(async move {
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            let _ = recv.read_u8().await;
+                            let _ = SOCKS.read(&mut recv).await;
+                            let _ = send.write_all(b"ok").await;
+                            let _ = send.finish();
+                        }
+                    });
+                }
+            }
+        })
+    };
+
+    let node = outbound(port, plain());
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let target = Address::new("127.0.0.1", 80);
+    let _held = node.connect(&cx, &target).await.unwrap();
+    let first_conn = tokio::time::timeout(Duration::from_secs(5), first_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    let mut second = std::pin::pin!(node.connect(&cx, &target));
+    std::future::poll_fn(|poll_cx| {
+        assert!(second.as_mut().poll(poll_cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    first_conn.close(0u32.into(), b"closed while opening stream");
+    let err = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    assert!(matches!(
+        err.get_ref()
+            .and_then(|inner| inner.downcast_ref::<quinn::ConnectionError>()),
+        Some(quinn::ConnectionError::ApplicationClosed(_))
+    ));
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "a failed open_bi must not silently dial a replacement connection"
+    );
+
+    let mut fresh = node.connect(&cx, &target).await.unwrap();
+    let mut reply = [0u8; 2];
+    fresh.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ok");
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn brutal_negotiation_installs_shadowquic_pacer_and_auto_falls_back_to_bbr() {
+    use quinn::congestion::Controller as _;
+
+    let (port, _seen, _server) = running(Quirks {
+        brutal_reply: Some((500_000, false)),
+        ..Quirks::default()
+    })
+    .await;
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let node = outbound(
+        port,
+        Settings {
+            up: 1_000_000,
+            down: 2_000_000,
+            ..plain()
+        },
+    );
+    let target = udp_echo().await;
+    let _session = node.associate(&cx, &address(target)).await.unwrap();
+    let mut metrics = None;
+    for _ in 0..50 {
+        if let Some(switch) = node.controllers.handle() {
+            let current = switch.metrics();
+            if current.send_quantum.is_some() {
+                metrics = Some(current);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let metrics = metrics.expect("shadowquic brutal pacer was not installed");
+    assert_eq!(metrics.pacing_rate, Some(500_000 * 8));
+    assert_eq!(metrics.min_pacing_delay, Some(Duration::from_millis(1)));
+
+    struct SeedBrutalFactory;
+
+    impl quinn::congestion::ControllerFactory for SeedBrutalFactory {
+        fn build(
+            self: Arc<Self>,
+            now: std::time::Instant,
+            _current_mtu: u16,
+        ) -> Box<dyn quinn::congestion::Controller> {
+            Box::new(concord_quic::Brutal::shadowquic(
+                100_000,
+                Duration::ZERO,
+                now,
+            ))
+        }
+    }
+
+    let (auto_port, auto_seen, _auto_server) = running(Quirks {
+        brutal_reply: Some((0, true)),
+        ..Quirks::default()
+    })
+    .await;
+    let auto_node = outbound_with_controllers(
+        auto_port,
+        Settings {
+            up: 1_000_000,
+            down: 2_000_000,
+            ..plain()
+        },
+        SwitchFactory::new(Arc::new(SeedBrutalFactory)),
+    );
+    let _auto_session = auto_node.associate(&cx, &address(target)).await.unwrap();
+    let mut fallback = None;
+    for _ in 0..50 {
+        if let Some(switch) = auto_node.controllers.handle() {
+            let current = switch.metrics();
+            if current.send_quantum.is_none() && current.pacing_rate.is_some() {
+                fallback = Some(current);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let fallback = fallback.expect("shadowquic auto reply did not rebuild BBR controller");
+    assert_eq!(*lock(&auto_seen.brutal_rx), Some(2_000_000));
+    assert!(fallback.send_quantum.is_none());
+    assert!(fallback.pacing_rate.is_some());
 }

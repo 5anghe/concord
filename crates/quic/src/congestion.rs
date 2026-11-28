@@ -12,12 +12,17 @@ const MIN_SAMPLES: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
 const UNKNOWN_RTT_WINDOW: u64 = 10_240;
 const MIN_PACING_DELAY: Duration = Duration::from_millis(1);
+const HYSTERIA_INITIAL_MTU: u64 = 1252;
+const MAX_BURST_PACKETS: u64 = 10;
+const HYSTERIA_BURST_INTERVAL: Duration = Duration::from_millis(4);
+const BRUTAL_BURST_MULTIPLIER: u64 = 4;
+const HYSTERIA_WINDOW_FACTOR: f64 = 1.5;
+const BRUTAL_WINDOW_FACTOR: f64 = 2.0;
 
 #[derive(Clone, Copy)]
 enum BrutalProfile {
-    Legacy,
     Hysteria,
-    Hysteria2,
+    Doubled,
 }
 
 #[derive(Clone, Copy)]
@@ -41,22 +46,34 @@ pub struct Brutal {
 }
 
 impl Brutal {
-    pub fn new(bytes_per_sec: u64, mtu: u16, now: Instant) -> Self {
+    pub fn hysteria(bytes_per_sec: u64, rtt: Duration, now: Instant) -> Self {
         Self::with_profile(
             bytes_per_sec,
-            BrutalProfile::Legacy,
-            u64::from(mtu),
-            Duration::ZERO,
+            BrutalProfile::Hysteria,
+            HYSTERIA_INITIAL_MTU,
+            rtt,
             now,
         )
     }
 
-    pub fn hysteria(bytes_per_sec: u64, rtt: Duration, now: Instant) -> Self {
-        Self::with_profile(bytes_per_sec, BrutalProfile::Hysteria, 1252, rtt, now)
+    pub fn hysteria2(bytes_per_sec: u64, rtt: Duration, now: Instant) -> Self {
+        Self::with_profile(
+            bytes_per_sec,
+            BrutalProfile::Doubled,
+            HYSTERIA_INITIAL_MTU,
+            rtt,
+            now,
+        )
     }
 
-    pub fn hysteria2(bytes_per_sec: u64, rtt: Duration, now: Instant) -> Self {
-        Self::with_profile(bytes_per_sec, BrutalProfile::Hysteria2, 1252, rtt, now)
+    pub fn shadowquic(bytes_per_sec: u64, rtt: Duration, now: Instant) -> Self {
+        Self::with_profile(
+            bytes_per_sec,
+            BrutalProfile::Doubled,
+            crate::INITIAL_PACKET_SIZE,
+            rtt,
+            now,
+        )
     }
 
     fn with_profile(
@@ -86,8 +103,15 @@ impl Brutal {
     }
 
     fn burst(&self) -> u64 {
-        // Quinn needs the H2 scheduling headroom even for H1's smaller reference bucket.
-        (self.pacing_rate().saturating_mul(4) / 1000).max(10 * self.mtu)
+        let burst_nanos = match self.profile {
+            BrutalProfile::Hysteria => HYSTERIA_BURST_INTERVAL.as_nanos(),
+            BrutalProfile::Doubled => {
+                MIN_PACING_DELAY.as_nanos() * u128::from(BRUTAL_BURST_MULTIPLIER)
+            }
+        };
+        let by_rate =
+            (u128::from(self.pacing_rate()).saturating_mul(burst_nanos) / 1_000_000_000) as u64;
+        by_rate.max(MAX_BURST_PACKETS * self.mtu)
     }
 
     fn reference_window(&self) -> u64 {
@@ -95,27 +119,22 @@ impl Brutal {
             return UNKNOWN_RTT_WINDOW;
         }
         let factor = match self.profile {
-            BrutalProfile::Legacy => 1.25,
-            BrutalProfile::Hysteria => 1.5,
-            BrutalProfile::Hysteria2 => 2.0,
+            BrutalProfile::Hysteria => HYSTERIA_WINDOW_FACTOR,
+            BrutalProfile::Doubled => BRUTAL_WINDOW_FACTOR,
         };
         let window =
             (self.bytes_per_sec as f64 * self.rtt.as_secs_f64() * factor / self.ack_rate) as u64;
         match self.profile {
-            BrutalProfile::Legacy => window.max(10 * self.mtu),
             BrutalProfile::Hysteria => window.max(1),
-            BrutalProfile::Hysteria2 => window.max(self.mtu),
+            BrutalProfile::Doubled => window.max(self.mtu),
         }
     }
 
     fn admission_window(&self, reference_window: u64) -> u64 {
-        if matches!(self.profile, BrutalProfile::Legacy) {
-            return reference_window;
-        }
         // Quinn reserves the next packet before admission; the references compare bytes already in flight.
         reference_window
             .saturating_add(self.mtu)
-            .saturating_add(u64::from(matches!(self.profile, BrutalProfile::Hysteria2)))
+            .saturating_add(u64::from(matches!(self.profile, BrutalProfile::Doubled)))
     }
 
     fn second(&self, now: Instant) -> u64 {
@@ -162,7 +181,7 @@ impl Controller for Brutal {
     ) {
         self.rtt = match self.profile {
             BrutalProfile::Hysteria => rtt.conservative(),
-            BrutalProfile::Legacy | BrutalProfile::Hysteria2 => rtt.get(),
+            BrutalProfile::Doubled => rtt.get(),
         };
         let second = self.second(now);
         if let Some(slot) = self.slot_mut(second) {
@@ -182,9 +201,6 @@ impl Controller for Brutal {
     }
 
     fn on_packet_lost(&mut self, _bytes: u16, _pn: u64, now: Instant) {
-        if matches!(self.profile, BrutalProfile::Legacy) {
-            return;
-        }
         let second = self.second(now);
         if let Some(slot) = self.slot_mut(second) {
             slot.losses += 1;
@@ -194,19 +210,11 @@ impl Controller for Brutal {
 
     fn on_congestion_event(
         &mut self,
-        now: Instant,
+        _now: Instant,
         _sent: Instant,
         _persistent: bool,
-        lost_bytes: u64,
+        _lost_bytes: u64,
     ) {
-        if matches!(self.profile, BrutalProfile::Legacy) {
-            let packets = lost_bytes.div_ceil(self.mtu.max(1)).max(1);
-            let second = self.second(now);
-            if let Some(slot) = self.slot_mut(second) {
-                slot.losses += packets;
-            }
-            self.refresh_ack_rate(second);
-        }
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -220,9 +228,6 @@ impl Controller for Brutal {
     fn metrics(&self) -> ControllerMetrics {
         let mut metrics = ControllerMetrics::default();
         metrics.congestion_window = self.window();
-        if matches!(self.profile, BrutalProfile::Legacy) {
-            return metrics;
-        }
         metrics.pacing_rate = Some(self.pacing_rate().saturating_mul(8));
         metrics.send_quantum = Some(self.burst());
         metrics.min_pacing_delay = Some(MIN_PACING_DELAY);
@@ -234,12 +239,7 @@ impl Controller for Brutal {
     }
 
     fn initial_window(&self) -> u64 {
-        match self.profile {
-            BrutalProfile::Legacy => UNKNOWN_RTT_WINDOW.max(1252),
-            BrutalProfile::Hysteria | BrutalProfile::Hysteria2 => {
-                self.admission_window(UNKNOWN_RTT_WINDOW)
-            }
-        }
+        self.admission_window(UNKNOWN_RTT_WINDOW)
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -258,10 +258,6 @@ struct SwitchState {
 }
 
 impl Switch {
-    pub fn replace(&self, controller: Box<dyn Controller>) {
-        lock(&self.0).controller = controller;
-    }
-
     /// Puts in what `factory` builds for the path as it stands.
     pub fn rebuild(&self, factory: Arc<dyn ControllerFactory + Send + Sync>) {
         let mut state = lock(&self.0);
@@ -486,9 +482,9 @@ mod tests {
     #[test]
     fn switching_forwards_pacing_and_loss_notifications() {
         let start = Instant::now();
-        let cubic = || Arc::new(quinn::congestion::CubicConfig::default()).build(start, 1200);
+        let cubic_factory = Arc::new(quinn::congestion::CubicConfig::default());
         let mut switch = Switch(Arc::new(Mutex::new(SwitchState {
-            controller: cubic(),
+            controller: cubic_factory.clone().build(start, 1200),
             mtu: 1200,
         })));
         assert!(switch.metrics().send_quantum.is_none());
@@ -498,7 +494,7 @@ mod tests {
         }
         assert_eq!(switch.metrics().pacing_rate, Some(10_000_000));
         assert_eq!(switch.metrics().send_quantum, Some(12_000));
-        switch.replace(cubic());
+        switch.rebuild(cubic_factory);
         assert!(switch.metrics().send_quantum.is_none());
     }
 
@@ -518,25 +514,36 @@ mod tests {
     }
 
     #[test]
-    fn unselected_protocols_keep_their_original_controller_contract() {
+    fn shadowquic_matches_reference_brutal_contract() {
         let start = Instant::now();
-        let mut brutal = Brutal::new(1_000_000, 1200, start);
-        assert_eq!(brutal.window(), UNKNOWN_RTT_WINDOW);
-        assert_eq!(brutal.initial_window(), UNKNOWN_RTT_WINDOW);
-        assert!(brutal.metrics().send_quantum.is_none());
-        assert!(brutal.metrics().pacing_rate.is_none());
+        let mut brutal = Brutal::shadowquic(1_000_000, Duration::ZERO, start);
+        assert_eq!(brutal.mtu, crate::INITIAL_PACKET_SIZE);
+        assert_eq!(brutal.reference_window(), UNKNOWN_RTT_WINDOW);
+        assert_eq!(brutal.initial_window(), UNKNOWN_RTT_WINDOW + 1280 + 1);
+        assert_eq!(brutal.metrics().pacing_rate, Some(8_000_000));
+        assert_eq!(brutal.metrics().send_quantum, Some(12_800));
+        assert_eq!(brutal.metrics().min_pacing_delay, Some(MIN_PACING_DELAY));
+
         brutal.rtt = Duration::from_millis(100);
-        assert_eq!(brutal.window(), 125_000);
-        brutal.rtt = Duration::from_micros(1);
-        assert_eq!(brutal.window(), 12_000);
-        for _ in 0..100 {
-            brutal.slot_mut(0).unwrap().acks += 1;
+        assert_eq!(brutal.reference_window(), 200_000);
+        for in_flight in [199_999, 200_000, 200_001] {
+            assert_eq!(
+                in_flight + brutal.mtu < brutal.window(),
+                in_flight <= 200_000
+            );
         }
-        brutal.on_packet_lost(100, 0, start);
-        assert_eq!(brutal.slot_mut(0).unwrap().losses, 0);
-        brutal.on_congestion_event(start, start, false, 1200 * 100);
+
+        brutal.rtt = Duration::from_micros(1);
+        assert_eq!(brutal.reference_window(), 1280);
+        brutal.bytes_per_sec = 12_500_000;
+        assert_eq!(brutal.burst(), 50_000);
+
+        brutal.slot_mut(0).unwrap().acks = 80;
+        for pn in 0..20 {
+            brutal.on_packet_lost(100, pn, start);
+        }
         assert!((brutal.ack_rate - 0.8).abs() < f64::EPSILON);
-        brutal.on_congestion_event(start, start, false, 0);
-        assert_eq!(brutal.slot_mut(0).unwrap().losses, 101);
+        brutal.on_congestion_event(start, start, false, 1280 * 50);
+        assert_eq!(brutal.slot_mut(0).unwrap().losses, 20);
     }
 }

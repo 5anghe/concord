@@ -46,10 +46,12 @@ pub use self::transport::{
 pub fn transport_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     config
-        .initial_rtt(Duration::from_millis(100))
+        .initial_rtt(INITIAL_RTT)
         .congestion_controller_factory(Arc::new(cubic()));
     config
 }
+
+const INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// quic-go's `InitialPacketSize`, the datagram size its congestion controllers count in.
 pub const INITIAL_PACKET_SIZE: u64 = 1280;

@@ -66,7 +66,7 @@ proxy::hysteria::DATAGRAM_FRAME 1200  # Advertised max_datagram_frame_size 1200,
 proxy::mieru::packet::OUT_QUEUE 32  # Per-session outgoing queue 32 on the packet underlay; Concord's own, no reference found
 proxy::mieru::underlay::BATCH 16  # Frames coalesced per stream-underlay write 16; Concord's own, no reference found
 proxy::mieru::underlay::OUT_QUEUE 32  # Stream underlay outgoing frame queue 32; Concord's own, no reference found
-proxy::shadowquic::BRUTAL_MTU 1200  # Datagram size handed to the Brutal/BBR controller at switch; equals Quinn INITIAL_MTU 1200 (`vendor/quinn-proto/src/lib.rs:332`) but mihomo Brutal starts at quic-go InitialPacketSize 1280 (`transport/tuic/congestion_v2/brutal.go:39`, quic-go `internal/protocol/params.go:12`).
+quic::congestion::HYSTERIA_BURST_INTERVAL 4 ms  # Hysteria v1 burst bucket; mihomo uses 2 ms (`transport/hysteria/congestion/pacer.go:11-13`), 3 ms regressed -8.56% [-9.10%, -7.88%] on 6-round OrbStack VM (2 vCPU, shared host, --cpus off) WAN tcp-up ABAB; needs a measured timer late-wake distribution under Quinn's deficit pacer to derive a basis
 rpc::server::OUTBOX_DEPTH 16  # mihomo writes push frames inline with no queue (`hub/route/server.go:530-561`); depth one with backpressure changes how replies wait on each other. Needs a host-side measurement.
 rules::runs::KEYWORD_AUTOMATON_FROM 16  # Either drop is possible (always automaton, as aho-corasick advises, or always linear, as mihomo and sing-box do); needs a rule-matching measurement.
 tun::stack::driver::DNS_CONCURRENCY 256  # In-flight hijacked DNS queries. Concord's own value with no reference or measurement behind it; sing-tun has no DNS in-flight cap.

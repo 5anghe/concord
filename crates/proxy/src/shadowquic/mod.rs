@@ -38,7 +38,6 @@ use crate::util::parse_bps;
 const DEFAULT_FRAME: u64 = 1400;
 const DEFAULT_STREAMS: u64 = 1024;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
-const BRUTAL_MTU: u16 = 1200;
 
 struct SqConn {
     shared: SharedConn<Shared>,
@@ -118,11 +117,9 @@ async fn negotiate(
         return;
     };
     if !auto && rate > 0 {
-        switch.replace(Box::new(Brutal::new(rate, BRUTAL_MTU, Instant::now())));
+        switch.replace_brutal(Brutal::shadowquic(rate, conn.rtt(), Instant::now()));
     } else {
-        switch.replace(
-            bbr_factory(settings.profile, settings.bbr_window).build(Instant::now(), BRUTAL_MTU),
-        );
+        switch.rebuild(bbr_factory(settings.profile, settings.bbr_window));
     }
 }
 
@@ -176,22 +173,18 @@ impl ShadowQuic {
         command: u8,
         target: &Address,
     ) -> io::Result<(Arc<SqConn>, QuicStream)> {
-        let mut last = None;
-        for _ in 0..2 {
-            let conn = self.offer(cx).await?;
-            match conn.shared.quic.conn.open_bi().await {
-                Ok((send, recv)) => {
-                    let mut stream = QuicStream::new(send, recv, Box::new(conn.clone()));
-                    stream.write_all(&request(command, target)?).await?;
-                    return Ok((conn, stream));
-                }
-                Err(err) => {
-                    self.forget(&conn);
-                    last = Some(io_error(err));
-                }
+        let conn = self.offer(cx).await?;
+        match conn.shared.quic.conn.open_bi().await {
+            Ok((send, recv)) => {
+                let mut stream = QuicStream::new(send, recv, Box::new(conn.clone()));
+                stream.write_all(&request(command, target)?).await?;
+                Ok((conn, stream))
+            }
+            Err(err) => {
+                self.forget(&conn);
+                Err(io_error(err))
             }
         }
-        Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotConnected)))
     }
 }
 
