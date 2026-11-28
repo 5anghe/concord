@@ -278,7 +278,7 @@ impl Routes {
             proxies: members,
             url: query(request.uri(), "url"),
             timeout: Some(timeout),
-            concurrency: None,
+            concurrency: Some(GROUP_DELAY_CONCURRENCY),
             expected,
             watch: Default::default(),
         };
@@ -624,6 +624,7 @@ impl Routes {
 const GEO_KINDS: [&str; 3] = ["MMDB", "ASN", "GEOSITE"];
 /// `groupbase.go:259`.
 const ALL_TIMED_OUT: &str = "get delay: all proxies timeout";
+const GROUP_DELAY_CONCURRENCY: u32 = 10;
 
 fn method_not_allowed() -> Response<Body> {
     empty(StatusCode::METHOD_NOT_ALLOWED)

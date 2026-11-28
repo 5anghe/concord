@@ -4,8 +4,9 @@
 )]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use concord_api::{Control, ControlOptions, ControlService, Delivery, EventBus, LogBridge};
 use concord_common::sync::lock;
@@ -1211,5 +1212,217 @@ async fn connections_rest_and_ws_emit_matching_wire_bytes() {
     assert_eq!(parsed["connections"].as_array().unwrap().len(), 3);
 
     drop((socket, watch_with, watch_without, clients, peers));
+    rig.control.shutdown().await;
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> bool {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read_exact(&mut byte).await.is_err() {
+            return false;
+        }
+        head.push(byte[0]);
+    }
+    true
+}
+
+async fn serve_http_connect_204(mut stream: TcpStream) {
+    if !read_http_head(&mut stream).await {
+        return;
+    }
+    if stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    while read_http_head(&mut stream).await {
+        if stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn group_delay_profile(nodes: &[(String, u16)]) -> String {
+    let mut profile = String::from("mixed-port: 0\nproxies:\n");
+    for (name, port) in nodes {
+        profile.push_str(&format!(
+            "  - {{name: {name}, type: http, server: 127.0.0.1, port: {port}}}\n"
+        ));
+    }
+    profile.push_str("proxy-groups:\n  - {name: G, type: select, proxies: [");
+    for (idx, (name, _)) in nodes.iter().enumerate() {
+        if idx > 0 {
+            profile.push_str(", ");
+        }
+        profile.push_str(name);
+    }
+    profile.push_str("]}\nrules:\n  - MATCH,DIRECT\n");
+    profile
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_delay_caps_concurrent_probes() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let (arrived_tx, mut arrived_rx) = tokio::sync::watch::channel(0usize);
+    let (release_wave1_tx, release_wave1_rx) = tokio::sync::watch::channel(false);
+    let (release_wave2_tx, release_wave2_rx) = tokio::sync::watch::channel(false);
+
+    let accept_task = {
+        let arrived = arrived.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = arrived.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = arrived_tx.send(seen);
+                let mut wave1 = release_wave1_rx.clone();
+                let mut wave2 = release_wave2_rx.clone();
+                tokio::spawn(async move {
+                    if seen <= 10 {
+                        let _ = wave1.wait_for(|&go| go).await;
+                    } else if seen <= 20 {
+                        let _ = wave2.wait_for(|&go| go).await;
+                    }
+                    serve_http_connect_204(stream).await;
+                });
+            }
+        })
+    };
+
+    let nodes: Vec<(String, u16)> = (0..25)
+        .map(|idx| (format!("n{idx:02}"), proxy_port))
+        .collect();
+    let rig = Rig::with_profile(false, &group_delay_profile(&nodes)).await;
+    let port = rig.port;
+    let secret = rig.secret;
+    let request = tokio::spawn(async move {
+        let auth = format!("Bearer {secret}");
+        raw(
+            port,
+            "GET",
+            "/group/G/delay?url=http://127.0.0.1:80/generate_204&timeout=5000",
+            &[("Authorization", &auth)],
+            None,
+        )
+        .await
+    });
+
+    timeout(PATIENCE, arrived_rx.wait_for(|&count| count >= 10))
+        .await
+        .expect("first wave of 10 probes did not arrive")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        arrived.load(Ordering::SeqCst),
+        10,
+        "an 11th probe started while the first wave of 10 was still in flight"
+    );
+
+    let _ = release_wave1_tx.send(true);
+    timeout(PATIENCE, arrived_rx.wait_for(|&count| count >= 20))
+        .await
+        .expect("second wave of 10 probes did not arrive")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        arrived.load(Ordering::SeqCst),
+        20,
+        "a 21st probe started while the second wave of 10 was still in flight"
+    );
+
+    let _ = release_wave2_tx.send(true);
+    let reply = timeout(PATIENCE, request)
+        .await
+        .expect("group delay did not complete")
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let body = reply.json();
+    let delays = body.as_object().unwrap();
+    assert_eq!(delays.len(), nodes.len(), "{body}");
+    for (name, _) in &nodes {
+        assert!(delays[name].as_i64().unwrap() > 0, "{name}: {body}");
+    }
+    assert_eq!(arrived.load(Ordering::SeqCst), nodes.len());
+
+    accept_task.abort();
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_delay_timeout_applies_per_probe_after_queueing() {
+    let blackhole = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let blackhole_port = blackhole.local_addr().unwrap().port();
+    let blackhole_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = blackhole.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while matches!(stream.read(&mut buf).await, Ok(1..)) {}
+            });
+        }
+    });
+
+    let fast = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let fast_port = fast.local_addr().unwrap().port();
+    let first_fast_at = Arc::new(Mutex::new(None::<Instant>));
+    let fast_task = {
+        let first_fast_at = first_fast_at.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = fast.accept().await {
+                let mut recorded = lock(&first_fast_at);
+                if recorded.is_none() {
+                    *recorded = Some(Instant::now());
+                }
+                drop(recorded);
+                tokio::spawn(serve_http_connect_204(stream));
+            }
+        })
+    };
+
+    let mut nodes = Vec::with_capacity(15);
+    for idx in 0..10 {
+        nodes.push((format!("slow{idx:02}"), blackhole_port));
+    }
+    for idx in 0..5 {
+        nodes.push((format!("fast{idx:02}"), fast_port));
+    }
+    let rig = Rig::with_profile(false, &group_delay_profile(&nodes)).await;
+
+    let started = Instant::now();
+    let reply = rig
+        .call(
+            "GET",
+            "/group/G/delay?url=http://127.0.0.1:80/generate_204&timeout=400",
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+
+    let first_fast = lock(&first_fast_at).expect("queued fast probes never ran");
+    let queued_for = first_fast.saturating_duration_since(started);
+    assert!(
+        queued_for >= Duration::from_millis(300),
+        "fast probes started after only {queued_for:?} instead of queueing behind 10 slow probes"
+    );
+
+    let body = reply.json();
+    let delays = body.as_object().unwrap();
+    assert_eq!(delays.len(), 5, "{body}");
+    for idx in 0..5 {
+        let name = format!("fast{idx:02}");
+        assert!(delays[&name].as_i64().unwrap() > 0, "{name}: {body}");
+    }
+    for idx in 0..10 {
+        assert!(!delays.contains_key(&format!("slow{idx:02}")), "{body}");
+    }
+
+    blackhole_task.abort();
+    fast_task.abort();
     rig.control.shutdown().await;
 }

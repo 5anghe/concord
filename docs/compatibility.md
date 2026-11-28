@@ -163,6 +163,17 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   zero values, and mihomo's defaults for the TUN addresses are not reported.
 - An empty list is `[]` where mihomo writes `null` (`authentication`, `skip-auth-prefixes`, `lan-disallowed-ips`,
   `dns-hijack`, and `connections` with none open).
+- `GET /group/:name/delay` runs at most 10 member probes at a time per request (as sing-box does) where mihomo tests
+  every member at once, and applies `timeout` per probe rather than to the whole request (unlike both mihomo and
+  sing-box). When a member is covered by a configured health check with the same `url`, Concord also uses that health
+  check's configured `timeout` (taking the longest if several match) instead of the request's `timeout`, whereas mihomo
+  uses only the request's `timeout`. Live members queued behind 10 timing-out members are therefore still tested
+  instead of timing out in the queue, while large groups with many timing-out members take longer than `timeout` —
+  roughly `timeouts / 10 × timeout` (for example, in a macOS loopback test with a 2 s timeout, 100 timing-out members
+  in a 500-node group took about 24.5 s where unbounded Concord took 2.0 s and mihomo stops at the 2 s deadline).
+  Bounding per-request concurrency keeps peak memory from scaling with group size (concurrent requests for several
+  groups still add up); in a macOS loopback test with 6 concurrent 50-node groups, peak footprint delta fell from
+  +25.19 MiB to +6.05 MiB and all 240 healthy probes succeeded with the cap versus 204 without it.
 
 ## Not Supported
 
