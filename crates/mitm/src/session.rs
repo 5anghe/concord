@@ -678,6 +678,7 @@ mod tests {
         activity.inflight.fetch_add(1, Ordering::AcqRel);
         let guard = ActivityGuard(activity.clone());
         let watch = tokio::spawn(idle_watch(activity));
+        tokio::task::yield_now().await;
 
         tokio::time::advance(IDLE_TIMEOUT * 2).await;
         tokio::task::yield_now().await;
@@ -695,6 +696,29 @@ mod tests {
         );
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        watch.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), watch)
+            .await
+            .expect("expires at IDLE_TIMEOUT")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_watch_expires_a_session_that_never_received_a_request() {
+        let activity = Arc::new(Activity::default());
+        let watch = tokio::spawn(idle_watch(activity));
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "zero-request session must stay alive until IDLE_TIMEOUT"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), watch)
+            .await
+            .expect("expires at IDLE_TIMEOUT")
+            .unwrap();
     }
 }

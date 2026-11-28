@@ -137,7 +137,8 @@
   `reference-choices.md` "Tunables" with its value, basis and citation, or a line under "Wire And Format
   Constants" there with its spec. B, C and O need a `file:line`. A row's value must equal the code's, so a changed
   value updates its row and basis in the same commit. `xtask/tunables.txt` lists the tunables still without a basis;
-  it only shrinks, and a new tunable without a basis fails at once. A literal inside an expression is not gated; the
+  it only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the
+  same change), and a new tunable without a basis fails at once. A literal inside an expression is not gated; the
   rule covers it and review enforces it.
 
 ## Vendored Crates

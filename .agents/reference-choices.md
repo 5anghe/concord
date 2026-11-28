@@ -134,7 +134,7 @@ Concord already takes these from the references; keep them unless the reference 
   CONNECTION_CLOSE (`protocol/tuic/outbound.go:164-171`) and SSH closes the TCP connection without
   SSH_MSG_DISCONNECT (`protocol/ssh/outbound.go:263-270`). mihomo Alpha `3c0d10a5` closes no outbound on shutdown
   (`hub/executor/executor.go:532-538`). Concord's engine stop cancels every teardown that only tells a peer
-  goodbye (an SSH disconnect, a sing-mux close, a queued control frame) and keeps only a QUIC connection's
+  goodbye (a sing-mux close, a queued control frame) and keeps only a QUIC connection's
   CONNECTION_CLOSE and its drain; `proxy::quic::tests::a_stop_sends_connection_close_and_the_drivers_end_with_the_connection`
   holds it.
 
@@ -555,8 +555,9 @@ one); C, a derivation from a runtime mechanism; O, a derivation from a cited req
 has. An item is the constant's path: its crate's directory name, its module, then any
 inline module, `impl` type or function around it. Values are written as numbers, optionally with a unit (B, KiB,
 MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` variants of one item are joined by
-` / ` in source order. A tunable not listed here is in `xtask/tunables.txt`, which only shrinks. xtask's
-`tunables` test holds each row's value to the code.
+` / ` in source order. A tunable not listed here is in `xtask/tunables.txt`, which only shrinks except when retracting
+an unsupported basis (values unchanged, naming the retracted items in the same change). xtask's `tunables` test holds
+each row's value to the code.
 
 | Item | Value | Basis | Citation or derivation |
 |---|---|---|---|
@@ -567,7 +568,7 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
 | `api::control::mitm::TEXT_LIMIT` | 417792 | C | The longest URL the capture holds is a request head hyper 1.12.0 accepts, at most DEFAULT_MAX_BUFFER_SIZE (`src/proto/h1/io.rs:23`); a longer `text` or filter value can match no field. |
 | `api::watch::DEFAULT_INTERVAL_MS` | 1000 | B | Default traffic sample period 1000 ms equals mihomo's /traffic ticker `time.NewTicker(time.Second)` (`hub/route/server.go:386`) and /connections default interval 1000 (`hub/route/connections.go:37`). |
 | `api::watch::PROXY_DEBOUNCE` | 250 ms | B | sing-box pushes the group table to its GUI host at most every urlTestPushMinInterval = 250 ms (`daemon/started_service.go:40`, applied after each change at `:558-563`). |
-| `common::backoff::GEO_RETRY_CAP` | 24 h | B | Analogue: mihomo downloads a missing GEO file once while parsing and fails the profile when that fails (`component/geodata/init.go:168-192`); Concord retries in the background with provider back-off capped at mihomo's default geo-update-interval = 24 h (`config/config.go:492`). |
+| `common::backoff::GEO_RETRY_CAP` | 24 h | B | Analogue: mihomo downloads a missing GEO file once while parsing and fails the profile when that fails (GeoSite `component/geodata/init.go:90-115`, GeoIP `:117-166`, ASN `:168-193`); Concord retries in the background with provider back-off capped at mihomo's default geo-update-interval = 24 h (`config/config.go:492`). |
 | `common::backoff::MIN_BACKOFF` | 10 s | B | mihomo resource fetcher backs off from min(10 s, interval), doubling up to the interval: `component/resource/fetcher.go:254` minBackoff = 10 * time.Second, Factor 2 at `:268`; same value. |
 | `common::dns_relay::RELAY_TIMEOUT` | 5 s | B | mihomo DefaultDnsRelayTimeout = time.Second * 5 (`component/resolver/relay.go:16`), used by its TUN DNS hijack (`listener/sing_tun/dns.go:107`) and its `dns` outbound (`component/resolver/relay.go:55`, `adapter/outbound/dns.go:107`); same value. |
 | `common::packet::PacketBuf::CAPACITY` | `u16::MAX as usize + Self::DEFAULT_HEADROOM` | A | RFC 768: the UDP length field is 16 bits, so a payload is under 65535 bytes; capacity is that plus DEFAULT_HEADROOM. |
@@ -637,7 +638,7 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
 | `group::smart::EJECT_BASE` | 30 s | A | gRFC A50 outlier detection (`https://github.com/grpc/proposal/blob/master/A50-xds-outlier-detection.md`) and Envoy `api/envoy/config/cluster/v3/outlier_detection.proto` `base_ejection_time`: a node is ejected for this long times the number of ejections so far. |
 | `group::smart::EJECT_DECAY` | 10 s | A | gRFC A50 outlier detection (`https://github.com/grpc/proposal/blob/master/A50-xds-outlier-detection.md`): while a node is not ejected its ejection multiplier falls by one each interval, 10 s by default as in Envoy `outlier_detection.proto` `interval`. |
 | `group::smart::EJECT_MAX` | 300 s | A | Envoy `api/envoy/config/cluster/v3/outlier_detection.proto` `max_ejection_time`, and the cap on the ejection time in gRFC A50 outlier detection (`https://github.com/grpc/proposal/blob/master/A50-xds-outlier-detection.md`). |
-| `group::smart::ESCALATION_SITES` | 2 | C | Minimum distinct failing sites on one node before blaming the node (`crates/group/src/smart/node.rs:222-225`, `NodeState::site_failure`): a single failing site may be unreachable on its own, so 2 is the smallest count greater than one that separates a per-site fault from a node-level fault. |
+| `group::smart::ESCALATION_SITES` | 2 | B | Analogue: vernesong/mihomo Alpha `6a80483` enforces the dual threshold `hostFailLimit = max(proxyCount / 3, 2)` (at least 2 failing nodes before blaming a host, `adapter/outboundgroup/smart.go:1045-1053`); Concord uses the same minimum of 2 distinct failing sites on one node before blaming the node (`crates/group/src/smart/node.rs:222-225`); mihomo and sing-box have no smart group. |
 | `group::smart::NO_RESPONSE` | 3 s | A | Surge manual, Smart Group section (`https://manual.nssurge.com/policy-groups/smart.html`): a connection with no response 3 seconds after the request counts as failed. |
 | `group::smart::RTO_FLOOR` | 1 s | A | RFC 6298 §2.4: a computed RTO below 1 second SHOULD be rounded up to 1 second; applied to the RTO of a node's connect time, which bounds one redial attempt. |
 | `group::smart::RTT_ALPHA` | 0.125 | A | RFC 6298 §2: SRTT gain alpha = 1/8, applied to the time from a flow's first upload to its first download. |

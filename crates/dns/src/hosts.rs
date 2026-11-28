@@ -341,4 +341,32 @@ mod tests {
         cyclic.insert_alias("b.example", "a.example").unwrap();
         assert_eq!(cyclic.lookup_ips("a.example"), None);
     }
+
+    #[test]
+    fn alias_search_stops_before_a_script_entry() {
+        let config = HostsConfig {
+            entries: vec![
+                concord_config::hosts::HostEntry {
+                    domain: "alias.example".into(),
+                    value: ConfigValue::Domain("scripted.example".into()),
+                },
+                concord_config::hosts::HostEntry {
+                    domain: "scripted.example".into(),
+                    value: ConfigValue::Script("custom-dns".into()),
+                },
+            ],
+        };
+        let hosts = Hosts::from_config(&config, false).unwrap();
+        let (value, shaped) = hosts.search("alias.example", false);
+        assert!(!shaped);
+        let value = value.expect("alias entry should be returned unshaped");
+        assert!(value.is_domain);
+        assert_eq!(value.domain, "scripted.example");
+        assert!(value.script.is_none());
+        assert_eq!(hosts.lookup_ips("alias.example"), None);
+        assert_eq!(
+            hosts.script_for("scripted.example").as_deref(),
+            Some("custom-dns")
+        );
+    }
 }

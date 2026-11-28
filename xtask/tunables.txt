@@ -1,5 +1,5 @@
 # Tunables without a basis yet (`.agents/rules.md`, "Tunables"): `<item> <value>`, then a note.
-# The list only shrinks: give an item its basis in `.agents/reference-choices.md` "Tunables" and delete its line.
+# The list only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the same change): give an item its basis in `.agents/reference-choices.md` "Tunables" and delete its line.
 api::bus::CONN_CAPACITY 8192  # sing-box queues 64 opens/closes per subscriber (`common/trafficcontrol/manager.go:60`); taking it would resync the host inside one 250 ms batch window and drop short connections from its list. Needs a host-side measurement of that loss.
 api::control::mitm::PAGE_LIMIT 64  # equals the FlClash host's `mitmQueryPageLimit` (FlClash rs `lib/features/connection/http_requests.dart:22`); equality is a coupling, and `proto::MAX_MESSAGE` has no basis yet. Needs an agreed page size or a framed upper bound.
 desktop::EXIT_CLEANUP_TIMEOUT 3 s  # sing-box bounds cleanup at FatalStopTimeout 10 s (`constant/timeout.go:18`), but the host also waits 10 s for the exit and then reports it unconfirmed. Needs a margin the host and core agree on.

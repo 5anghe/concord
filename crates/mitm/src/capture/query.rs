@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use concord_common::exchange_query::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
@@ -105,6 +105,50 @@ fn unix_millis(at: OffsetDateTime) -> i64 {
     i64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
 }
 
+struct CompiledFilter {
+    statuses: HashSet<StatusClass>,
+    methods: HashSet<String>,
+    kinds: HashSet<ContentKind>,
+    hosts: HashSet<String>,
+    apps: HashSet<String>,
+    rewritten: Option<bool>,
+    slow_ms: Option<i64>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    needle: Option<Needle>,
+}
+
+impl CompiledFilter {
+    fn new(filter: &ExchangeFilter) -> Self {
+        let fold = |items: &[String]| -> HashSet<String> {
+            items.iter().map(|item| item.to_ascii_lowercase()).collect()
+        };
+        CompiledFilter {
+            statuses: filter.statuses.iter().copied().collect(),
+            methods: fold(&filter.methods),
+            kinds: filter.kinds.iter().copied().collect(),
+            hosts: fold(&filter.hosts),
+            apps: fold(&filter.apps),
+            rewritten: filter.rewritten,
+            slow_ms: filter.slow_ms,
+            from_ms: filter.from_ms,
+            to_ms: filter.to_ms,
+            needle: filter.text.as_deref().and_then(Needle::new),
+        }
+    }
+}
+
+fn matches_ci(set: &HashSet<String>, value: &str) -> bool {
+    if set.is_empty() {
+        return true;
+    }
+    if value.bytes().any(|b| b.is_ascii_uppercase()) {
+        set.contains(&value.to_ascii_lowercase())
+    } else {
+        set.contains(value)
+    }
+}
+
 /// Which parts of the filter one exchange passes: the four that have counts apart from the rest.
 struct Passes {
     status: bool,
@@ -115,20 +159,17 @@ struct Passes {
 }
 
 impl Passes {
-    fn of(filter: &ExchangeFilter, needle: Option<&Needle>, view: &View<'_>) -> Self {
+    fn of(filter: &CompiledFilter, view: &View<'_>) -> Self {
         let summary = &view.exchange.summary;
-        let any = |list: &[String], value: &str| {
-            list.is_empty() || list.iter().any(|item| item.eq_ignore_ascii_case(value))
-        };
         let start = view.start_ms();
-        let rest = any(&filter.hosts, &summary.host)
+        let rest = matches_ci(&filter.hosts, &summary.host)
             && filter
                 .rewritten
                 .is_none_or(|wanted| wanted == view.exchange.rewritten())
             && filter.slow_ms.is_none_or(|slow| view.duration >= slow)
             && filter.from_ms.is_none_or(|from| start >= from)
             && filter.to_ms.is_none_or(|to| start < to)
-            && needle.is_none_or(|needle| {
+            && filter.needle.as_ref().is_none_or(|needle| {
                 [
                     summary.url.as_str(),
                     summary.method.as_str(),
@@ -141,9 +182,9 @@ impl Passes {
             });
         Passes {
             status: filter.statuses.is_empty() || filter.statuses.contains(&view.status()),
-            method: any(&filter.methods, &summary.method),
+            method: matches_ci(&filter.methods, &summary.method),
             kind: filter.kinds.is_empty() || filter.kinds.contains(&view.kind()),
-            app: any(&filter.apps, view.app()),
+            app: matches_ci(&filter.apps, view.app()),
             rest,
         }
     }
@@ -210,9 +251,9 @@ fn bump(counts: &mut BTreeMap<String, usize>, key: &str) {
 
 impl CaptureStore {
     pub fn query(&self, query: &ExchangeQuery) -> QueryAnswer {
+        let compiled = CompiledFilter::new(&query.filter);
         let inner = lock(&self.inner);
         let capturing = self.is_on();
-        let needle = query.filter.text.as_deref().and_then(Needle::new);
         let mut answer = QueryAnswer {
             capturing,
             since: capturing.then_some(inner.since),
@@ -236,7 +277,7 @@ impl CaptureStore {
         let mut durations = Vec::new();
         for capture in inner.records.iter().rev() {
             capture.view(|view| {
-                let passes = Passes::of(&query.filter, needle.as_ref(), view);
+                let passes = Passes::of(&compiled, view);
                 if let Some(facets) = &mut answer.facets {
                     facets.count(view, &passes);
                 }
@@ -931,6 +972,44 @@ mod tests {
             }),
         );
         assert_eq!(urls(&answer), ["/1"]);
+    }
+
+    #[test]
+    fn large_filter_lists_match_case_insensitively_through_hash_sets() {
+        let store = store();
+        exchange(
+            &store,
+            "POST",
+            "https://Target.Example.Test/hit",
+            201,
+            "application/json",
+        )
+        .attach(Some(&app(1, "Safari")));
+        exchange(
+            &store,
+            "GET",
+            "https://other.example.test/miss",
+            200,
+            "text/html",
+        )
+        .attach(Some(&app(2, "Curl")));
+        let mut hosts: Vec<String> = (0..500).map(|i| format!("h{i}.example.test")).collect();
+        hosts.push("TARGET.example.test".into());
+        hosts.push("target.example.test".into());
+        let mut methods: Vec<String> = (0..100).map(|i| format!("X-M{i}")).collect();
+        methods.push("post".into());
+        let mut apps: Vec<String> = (0..200).map(|i| format!("App{i}")).collect();
+        apps.push("SAFARI".into());
+        let answer = query(
+            &store,
+            filtered(ExchangeFilter {
+                hosts,
+                methods,
+                apps,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(urls(&answer), ["/hit"]);
     }
 
     /// How long one query holds the store's lock over a full default capture:

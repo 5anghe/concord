@@ -2,9 +2,10 @@
 //! `bins/` to the tunables rule in `.agents/rules.md`. Each item is registered once: as a tunable
 //! with its basis in the "Tunables" table of `.agents/reference-choices.md`, as a wire or format
 //! constant under "Wire And Format Constants" there, or in `xtask/tunables.txt`, the ratchet of
-//! tunables still without a basis, which only shrinks. A table row or ratchet line also records
-//! the value, so a change of value fails until its row is updated. Whether a citation supports
-//! the value is the reviewer's to open.
+//! tunables still without a basis, which only shrinks except when retracting an unsupported basis
+//! (values unchanged, naming the retracted items in the same change). A table row or ratchet line
+//! also records the value, so a change of value fails until its row is updated. Whether a citation
+//! supports the value is the reviewer's to open.
 
 mod scan;
 mod value;
@@ -21,7 +22,8 @@ const TUNABLES: &str = "## Tunables";
 const WIRE: &str = "## Wire And Format Constants";
 const TUNABLE_COLUMNS: &[&str] = &["Item", "Value", "Basis", "Citation or derivation"];
 const WIRE_COLUMNS: &[&str] = &["Item or module", "Spec"];
-/// Entries in `xtask/tunables.txt`. It only comes down: lower it with the file.
+/// Entries in `xtask/tunables.txt`. Only shrinks, except when retracting an unsupported basis
+/// (values unchanged, naming the retracted items in the same change).
 /// unchanged at 78: removed `proxy::shadowquic::BRUTAL_MTU` (aligned ShadowQUIC Brutal),
 /// added `quic::congestion::HYSTERIA_BURST_INTERVAL` (named from an existing 4 ms literal without a derived basis yet).
 const RATCHET_CEILING: usize = 78;
@@ -335,8 +337,10 @@ fn ratchet_problems(
 ) {
     if ratcheted.len() > ceiling {
         problems.push(format!(
-            "{RATCHET}: {} entries, above the ceiling of {ceiling}; the ratchet only shrinks: give \
-             a new tunable its basis in {DOC} `{TUNABLES}`",
+            "{RATCHET}: {} entries, above the ceiling of {ceiling}; the ratchet only shrinks \
+             (raise it only when retracting an unsupported basis with values unchanged, naming \
+             the retracted items in the same change): give a new tunable its basis in {DOC} \
+             `{TUNABLES}`",
             ratcheted.len()
         ));
     } else if ratcheted.len() < ceiling {

@@ -136,13 +136,28 @@ async fn serve_tcp(
     resolver: Arc<ArcSwap<Resolver>>,
     tasks: Tasks,
 ) {
-    concord_inbound::accept_loop(listener, stop, |stream, _| {
-        let resolver = resolver.clone();
-        tasks.spawn(async move {
-            let _ = serve_stream(stream, &resolver).await;
-        });
-    })
+    serve_tcp_with(
+        || listener.accept(),
+        stop,
+        |stream| {
+            let resolver = resolver.clone();
+            tasks.spawn(async move {
+                let _ = serve_stream(stream, &resolver).await;
+            });
+        },
+    )
     .await;
+}
+
+async fn serve_tcp_with<F, Fut>(
+    accept: F,
+    stop: CancellationToken,
+    mut on_stream: impl FnMut(TcpStream),
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<(TcpStream, SocketAddr)>>,
+{
+    concord_inbound::accept_loop_with(accept, stop, |stream, _| on_stream(stream)).await;
 }
 
 async fn serve_stream(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> io::Result<()> {
@@ -197,5 +212,87 @@ mod tests {
             Ok(socket) => assert_eq!(socket.mark().unwrap(), 0x1234),
             Err(err) => assert_eq!(err.kind(), io::ErrorKind::PermissionDenied),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_tcp_accept_errors_log_warn_once_and_back_off_without_fixed_50ms_sleep() {
+        use std::collections::VecDeque;
+        use std::fmt;
+        use std::sync::Mutex;
+
+        use concord_common::sync::lock;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Level, Subscriber};
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+
+        #[derive(Default)]
+        struct MessageVisitor(String);
+
+        impl Visit for MessageVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        struct EventCapture(Arc<Mutex<Vec<(Level, String)>>>);
+
+        impl<S: Subscriber> Layer<S> for EventCapture {
+            fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+                let mut visitor = MessageVisitor::default();
+                event.record(&mut visitor);
+                lock(&self.0).push((*event.metadata().level(), visitor.0));
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(EventCapture(events.clone())),
+        );
+
+        let mut steps: VecDeque<io::Result<(TcpStream, SocketAddr)>> = VecDeque::from([
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            Err(io::Error::other("first dns accept error")),
+            Err(io::Error::other("second dns accept error")),
+        ]);
+        let start = tokio::time::Instant::now();
+        let mut elapsed_ms = Vec::new();
+        let stop = CancellationToken::new();
+        let stop_on_end = stop.clone();
+
+        serve_tcp_with(
+            || {
+                elapsed_ms.push(start.elapsed().as_millis());
+                let next = steps.pop_front();
+                let stop = stop_on_end.clone();
+                async move {
+                    match next {
+                        Some(step) => step,
+                        None => {
+                            stop.cancel();
+                            std::future::pending().await
+                        }
+                    }
+                }
+            },
+            stop,
+            |_| unreachable!("no stream accepted"),
+        )
+        .await;
+
+        assert_eq!(
+            elapsed_ms,
+            [0, 0, 5, 15],
+            "lost connections skip backoff; errors double from 5 ms rather than sleeping 50 ms"
+        );
+        let captured = lock(&events);
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert_eq!(captured[0].0, Level::WARN);
+        assert!(
+            captured[0].1.contains("first dns accept error"),
+            "{captured:?}"
+        );
     }
 }
