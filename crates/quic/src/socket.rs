@@ -634,8 +634,8 @@ impl AsyncUdpSocket for WrappedSocket {
     reason = "the tests talk to loopback sockets directly"
 )]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::atomic::AtomicUsize;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicU16, AtomicUsize};
 
     use quinn::{Runtime, TokioRuntime};
     use tokio::sync::oneshot::{self, error::TryRecvError};
@@ -643,14 +643,156 @@ mod tests {
     use super::*;
     use crate::obfs::Salamander;
 
-    fn bind_loopback() -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        std_sock.set_nonblocking(true)?;
-        TokioRuntime.wrap_udp_socket(std_sock)
+    const PAUSED_RECV_LIMIT: Duration = Duration::from_secs(1);
+    const REAL_RECV_LIMIT: Duration = Duration::from_secs(5);
+
+    #[derive(Default, Debug)]
+    struct NetInbox {
+        packets: VecDeque<(SocketAddr, Vec<u8>)>,
+        waker: Option<Waker>,
     }
 
-    fn held_loopback() -> io::Result<(Arc<dyn AsyncUdpSocket>, oneshot::Receiver<()>)> {
-        Ok(crate::release::hold(bind_loopback()?))
+    #[derive(Debug)]
+    struct TestNet {
+        next_port: AtomicU16,
+        endpoints: Mutex<HashMap<u16, Weak<Mutex<NetInbox>>>>,
+    }
+
+    impl TestNet {
+        fn new() -> Arc<Self> {
+            Arc::new(TestNet {
+                next_port: AtomicU16::new(41_000),
+                endpoints: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn bind_socket(self: &Arc<Self>) -> Arc<dyn AsyncUdpSocket> {
+            let port = self.next_port.fetch_add(1, Ordering::Relaxed);
+            let inbox = Arc::new(Mutex::new(NetInbox::default()));
+            lock(&self.endpoints).insert(port, Arc::downgrade(&inbox));
+            Arc::new(NetSocket {
+                addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                inbox,
+                net: self.clone(),
+            })
+        }
+
+        fn bind_held(self: &Arc<Self>) -> (Arc<dyn AsyncUdpSocket>, oneshot::Receiver<()>) {
+            crate::release::hold(self.bind_socket())
+        }
+
+        fn bind_peer(self: &Arc<Self>) -> NetPeer {
+            let port = self.next_port.fetch_add(1, Ordering::Relaxed);
+            let inbox = Arc::new(Mutex::new(NetInbox::default()));
+            lock(&self.endpoints).insert(port, Arc::downgrade(&inbox));
+            NetPeer {
+                addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                inbox,
+                net: self.clone(),
+            }
+        }
+
+        fn opener(self: &Arc<Self>) -> SocketOpener {
+            let net = self.clone();
+            Arc::new(move || Ok(net.bind_socket()))
+        }
+
+        fn deliver(&self, from: SocketAddr, to: SocketAddr, data: &[u8]) {
+            let target = lock(&self.endpoints)
+                .get(&to.port())
+                .and_then(Weak::upgrade);
+            if let Some(inbox) = target {
+                let waker = {
+                    let mut guard = lock(&inbox);
+                    guard.packets.push_back((from, data.to_vec()));
+                    guard.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct NetSocket {
+        addr: SocketAddr,
+        inbox: Arc<Mutex<NetInbox>>,
+        net: Arc<TestNet>,
+    }
+
+    impl AsyncUdpSocket for NetSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(ReadyPoller)
+        }
+
+        fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+            self.net
+                .deliver(self.addr, transmit.destination, transmit.contents);
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            let mut guard = lock(&self.inbox);
+            let Some((from, packet)) = guard.packets.pop_front() else {
+                guard.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            };
+            drop(guard);
+            let (Some(buf), Some(slot)) = (bufs.first_mut(), meta.first_mut()) else {
+                return Poll::Ready(Ok(0));
+            };
+            let len = packet.len().min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..len), packet.get(..len)) {
+                dst.copy_from_slice(src);
+            }
+            *slot = RecvMeta {
+                addr: from,
+                len,
+                stride: len,
+                ecn: None,
+                dst_ip: None,
+            };
+            Poll::Ready(Ok(1))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.addr)
+        }
+    }
+
+    struct NetPeer {
+        addr: SocketAddr,
+        inbox: Arc<Mutex<NetInbox>>,
+        net: Arc<TestNet>,
+    }
+
+    impl NetPeer {
+        fn send_to(&self, data: &[u8], to: SocketAddr) {
+            self.net.deliver(self.addr, to, data);
+        }
+
+        async fn recv_from(&self, limit: Duration) -> (Vec<u8>, SocketAddr) {
+            tokio::time::timeout(
+                limit,
+                std::future::poll_fn(|cx| {
+                    let mut guard = lock(&self.inbox);
+                    if let Some((from, data)) = guard.packets.pop_front() {
+                        Poll::Ready((data, from))
+                    } else {
+                        guard.waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("test peer receive timed out")
+        }
     }
 
     fn wrap(
@@ -672,9 +814,13 @@ mod tests {
 
     async fn send(socket: &Arc<WrappedSocket>, to: SocketAddr, data: &[u8]) {
         let mut poller = socket.clone().create_io_poller();
-        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            PAUSED_RECV_LIMIT,
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)),
+        )
+        .await
+        .expect("socket writable poll timed out")
+        .unwrap();
         socket
             .try_send(&Transmit {
                 destination: to,
@@ -686,7 +832,7 @@ mod tests {
             .unwrap();
     }
 
-    async fn receive(socket: &Arc<WrappedSocket>) -> (Vec<u8>, SocketAddr) {
+    async fn try_receive(socket: &Arc<WrappedSocket>) -> (Vec<u8>, SocketAddr) {
         std::future::poll_fn(|cx| {
             let mut buf = vec![0u8; 2048];
             let mut meta = [RecvMeta::default()];
@@ -703,13 +849,24 @@ mod tests {
         .unwrap()
     }
 
+    async fn receive_within(socket: &Arc<WrappedSocket>, limit: Duration) -> (Vec<u8>, SocketAddr) {
+        tokio::time::timeout(limit, try_receive(socket))
+            .await
+            .expect("wrapped socket receive timed out")
+    }
+
+    async fn receive(socket: &Arc<WrappedSocket>) -> (Vec<u8>, SocketAddr) {
+        receive_within(socket, PAUSED_RECV_LIMIT).await
+    }
+
     #[tokio::test(start_paused = true)]
     async fn datagrams_follow_the_hop_schedule_but_replies_keep_the_base_port() {
-        let (client, mut gone0) = held_loopback().unwrap();
-        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let base = first.local_addr().unwrap();
-        let other = second.local_addr().unwrap();
+        let net = TestNet::new();
+        let (client, mut gone0) = net.bind_held();
+        let first = net.bind_peer();
+        let second = net.bind_peer();
+        let base = first.addr;
+        let other = second.addr;
         let period = Duration::from_secs(5);
         let hop = Hop {
             ports: vec![other.port()],
@@ -719,18 +876,17 @@ mod tests {
         let socket = WrappedSocket::new(
             client,
             Obfs::None,
-            Some((base.port(), hop, Some(Arc::new(bind_loopback)))),
+            Some((base.port(), hop, Some(net.opener()))),
             &Default::default(),
         );
         send(&socket, base, b"one").await;
-        let mut buf = [0u8; 16];
-        let (len, from0) = first.recv_from(&mut buf).await.unwrap();
-        assert_eq!(buf.get(..len), Some(&b"one"[..]));
+        let (data, from0) = first.recv_from(PAUSED_RECV_LIMIT).await;
+        assert_eq!(data, b"one");
 
         advance_hop(period).await;
         send(&socket, base, b"two").await;
-        let (len, from1) = second.recv_from(&mut buf).await.unwrap();
-        assert_eq!(buf.get(..len), Some(&b"two"[..]));
+        let (data, from1) = second.recv_from(PAUSED_RECV_LIMIT).await;
+        assert_eq!(data, b"two");
         assert_ne!(
             from1.port(),
             from0.port(),
@@ -740,12 +896,12 @@ mod tests {
 
         // Even after a reply arrives on the new socket, a delayed reply to the previous
         // source port still reaches the connection until the next hop.
-        second.send_to(b"fresh", from1).await.unwrap();
+        second.send_to(b"fresh", from1);
         let (data, source) = receive(&socket).await;
         assert_eq!(data, b"fresh");
         assert_eq!(source.port(), base.port());
 
-        first.send_to(b"delayed", from0).await.unwrap();
+        first.send_to(b"delayed", from0);
         let (data, source) = receive(&socket).await;
         assert_eq!(data, b"delayed");
         assert_eq!(source.port(), base.port());
@@ -757,11 +913,11 @@ mod tests {
             "the earlier previous socket should close on the next hop"
         );
         send(&socket, base, b"three").await;
-        let (len, from2) = second.recv_from(&mut buf).await.unwrap();
-        assert_eq!(buf.get(..len), Some(&b"three"[..]));
+        let (data, from2) = second.recv_from(PAUSED_RECV_LIMIT).await;
+        assert_eq!(data, b"three");
         assert_ne!(from2.port(), from1.port());
 
-        second.send_to(b"prev-reply", from1).await.unwrap();
+        second.send_to(b"prev-reply", from1);
         let (data, source) = receive(&socket).await;
         assert_eq!(data, b"prev-reply");
         assert_eq!(source.port(), base.port());
@@ -769,20 +925,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn hop_skips_when_socket_opener_fails() {
-        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let base = first.local_addr().unwrap();
-        let other = second.local_addr().unwrap();
+        let net = TestNet::new();
+        let client = net.bind_socket();
+        let first = net.bind_peer();
+        let second = net.bind_peer();
+        let base = first.addr;
+        let other = second.addr;
         let period = Duration::from_secs(5);
         let attempts = Arc::new(AtomicUsize::new(0));
         let opener: SocketOpener = Arc::new({
             let attempts = attempts.clone();
+            let net = net.clone();
             move || {
                 if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Err(io::Error::other("simulated bind failure"));
                 }
-                bind_loopback()
+                Ok(net.bind_socket())
             }
         });
         let hop = Hop {
@@ -790,25 +948,29 @@ mod tests {
             min: period,
             max: period,
         };
-        let socket = wrap(client, Obfs::None, Some((base.port(), hop, Some(opener))));
+        let socket = WrappedSocket::new(
+            client,
+            Obfs::None,
+            Some((base.port(), hop, Some(opener))),
+            &Default::default(),
+        );
 
         send(&socket, base, b"one").await;
-        let mut buf = [0u8; 16];
-        let (len, from0) = first.recv_from(&mut buf).await.unwrap();
-        assert_eq!(buf.get(..len), Some(&b"one"[..]));
+        let (data, from0) = first.recv_from(PAUSED_RECV_LIMIT).await;
+        assert_eq!(data, b"one");
 
         advance_hop(period).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         send(&socket, base, b"still-first").await;
-        let (len, still_from0) = first.recv_from(&mut buf).await.unwrap();
-        assert_eq!(buf.get(..len), Some(&b"still-first"[..]));
+        let (data, still_from0) = first.recv_from(PAUSED_RECV_LIMIT).await;
+        assert_eq!(data, b"still-first");
         assert_eq!(still_from0, from0);
 
         advance_hop(period).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         send(&socket, base, b"now-second").await;
-        let (len, from1) = second.recv_from(&mut buf).await.unwrap();
-        assert_eq!(buf.get(..len), Some(&b"now-second"[..]));
+        let (data, from1) = second.recv_from(PAUSED_RECV_LIMIT).await;
+        assert_eq!(data, b"now-second");
         assert_ne!(from1.port(), from0.port());
     }
 
@@ -967,7 +1129,7 @@ mod tests {
 
         prev.push_error(io::ErrorKind::ConnectionReset);
         prev.push(b"after-reset");
-        let Ok((data, src)) = tokio::time::timeout(Duration::from_secs(1), receive(&socket)).await
+        let Ok((data, src)) = tokio::time::timeout(PAUSED_RECV_LIMIT, try_receive(&socket)).await
         else {
             panic!("prev should keep receiving after ConnectionReset");
         };
@@ -978,7 +1140,7 @@ mod tests {
         prev.push_error(io::ErrorKind::BrokenPipe);
         prev.push(b"after-broken-pipe");
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), receive(&socket))
+            tokio::time::timeout(PAUSED_RECV_LIMIT, try_receive(&socket))
                 .await
                 .is_err(),
             "non-ConnectionReset error should drop prev without delivering later packets"
@@ -990,7 +1152,7 @@ mod tests {
         );
 
         curr.push(b"from-curr");
-        let Ok((data, src)) = tokio::time::timeout(Duration::from_secs(1), receive(&socket)).await
+        let Ok((data, src)) = tokio::time::timeout(PAUSED_RECV_LIMIT, try_receive(&socket)).await
         else {
             panic!("current should still receive after prev drops");
         };
@@ -1029,9 +1191,13 @@ mod tests {
             &Default::default(),
         );
         let mut poller = socket.clone().create_io_poller();
-        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            PAUSED_RECV_LIMIT,
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)),
+        )
+        .await
+        .expect("initial poll_writable timed out")
+        .unwrap();
         assert_eq!(sock0.poller_creates(), 1);
         assert_eq!(sock1.poller_creates(), 0);
         assert_eq!(sock2.poller_creates(), 0);
@@ -1048,9 +1214,13 @@ mod tests {
         assert_eq!(gone1.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(sock2.poller_creates(), 0);
 
-        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            PAUSED_RECV_LIMIT,
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)),
+        )
+        .await
+        .expect("post-hop poll_writable timed out")
+        .unwrap();
         assert_eq!(sock0.poller_creates(), 1);
         assert_eq!(sock1.poller_creates(), 0);
         assert_eq!(
@@ -1068,7 +1238,10 @@ mod tests {
         let socket = wrap(near, Obfs::Seal(Box::new(Salamander::new(b"pw"))), None);
         send(&socket, far_addr, b"hello salamander").await;
         let mut buf = [0u8; 64];
-        let (len, from) = far.recv_from(&mut buf).await.unwrap();
+        let (len, from) = tokio::time::timeout(REAL_RECV_LIMIT, far.recv_from(&mut buf))
+            .await
+            .expect("salamander peer receive timed out")
+            .unwrap();
         assert_eq!(len, b"hello salamander".len() + 8);
         assert_ne!(buf.get(8..len), Some(&b"hello salamander"[..]));
         let mut sealed = buf.get(..len).unwrap_or_default().to_vec();
@@ -1078,7 +1251,7 @@ mod tests {
         let mut sealed = Vec::new();
         Salamander::new(b"pw").seal(b"reply", &mut sealed);
         far.send_to(&sealed, from).await.unwrap();
-        let (data, _) = receive(&socket).await;
+        let (data, _) = receive_within(&socket, REAL_RECV_LIMIT).await;
         assert_eq!(data, b"reply");
     }
 }

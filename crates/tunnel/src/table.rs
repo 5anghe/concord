@@ -310,8 +310,7 @@ impl ConnTable {
         let record = record();
         record.set_end(ConnEnd::new(EndReason::Failed));
         record.close();
-        self.events.publish(CoreEvent::Request(record.clone()));
-        self.events.closed(&record);
+        self.events.failed(record);
     }
 
     pub fn is_open(&self, id: &str) -> bool {
@@ -752,6 +751,50 @@ mod tests {
 
         let unheard = ConnTable::new(Arc::new(NullSink), Default::default());
         unheard.failed(|| panic!("nothing is built while no one listens"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_delivers_open_and_close_before_a_watcher_can_poll() {
+        #[derive(Default)]
+        struct AtomicSink {
+            failed_calls: StdMutex<Vec<(u64, bool, Option<EndReason>)>>,
+            separate_requests: AtomicUsize,
+        }
+
+        impl EventSink for AtomicSink {
+            fn enabled(&self) -> bool {
+                true
+            }
+
+            fn publish(&self, event: CoreEvent) {
+                if matches!(event, CoreEvent::Request(_)) {
+                    self.separate_requests.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            fn failed(&self, record: Arc<ConnRecord>) {
+                lock(&self.failed_calls).push((
+                    record.seq,
+                    record.is_closed(),
+                    record.end().map(|end| end.reason),
+                ));
+            }
+        }
+
+        let sink = Arc::new(AtomicSink::default());
+        let table = ConnTable::new(sink.clone(), Default::default());
+        let record = record(false);
+        let seq = record.seq;
+        table.failed(|| record.clone());
+        assert_eq!(
+            sink.separate_requests.load(Ordering::Relaxed),
+            0,
+            "table.failed must use the atomic EventSink::failed entry"
+        );
+        assert_eq!(
+            *lock(&sink.failed_calls),
+            [(seq, true, Some(EndReason::Failed))]
+        );
     }
 
     #[tokio::test]

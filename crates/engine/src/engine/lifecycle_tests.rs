@@ -246,3 +246,32 @@ async fn engine_stop_leaves_an_established_connection_relaying() {
     assert_eq!(&echoed, b"ping");
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
+
+#[tokio::test]
+async fn stop_listeners_releases_dns_udp_and_tcp_ports_before_returning() {
+    let port = port_to_bind_later();
+    let home = tempfile::tempdir().unwrap();
+    let config = format!(
+        "dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  nameserver:\n    - 127.0.0.1:1\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(home.path().join("config.yaml"), config).unwrap();
+    let engine = bare_engine();
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    apply(&engine).await;
+    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+    assert!(
+        engine.faults.list().is_empty(),
+        "{:?}",
+        engine.faults.list()
+    );
+
+    timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
+    let addr = (Ipv4Addr::LOCALHOST, port);
+    let tcp = std::net::TcpListener::bind(addr)
+        .expect("DNS TCP port must be free when stop_listeners returns");
+    let udp = std::net::UdpSocket::bind(addr)
+        .expect("DNS UDP port must be free when stop_listeners returns");
+    drop((tcp, udp));
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}

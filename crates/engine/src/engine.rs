@@ -688,7 +688,9 @@ impl Engine {
             let mut slot = self.tun.lock().await;
             self.close_tun(&mut slot).await;
         }
-        *self.dns_server.lock().await = None;
+        if let Some(stopped) = self.dns_server.lock().await.take() {
+            stopped.stop().await;
+        }
         self.shared.geo.close();
         self.shared.rule_providers.store(None);
         if let Some(applied) = state.take() {

@@ -204,6 +204,24 @@ impl ConnSub {
         });
     }
 
+    fn failed(&self, record: Arc<ConnRecord>, totals: (u64, u64), end: &ConnEnd) {
+        self.change(|pending| {
+            let seq = record.seq;
+            if self.counters {
+                pending.opened_ids.insert(seq);
+                pending.counters.remove(&seq);
+            }
+            pending.opened.push(record);
+            pending.closed.insert(
+                seq,
+                Closed {
+                    totals,
+                    end: end.clone(),
+                },
+            );
+        });
+    }
+
     fn counters(&self, deltas: &[TrafficDelta]) {
         if !self.counters || deltas.is_empty() {
             return;
@@ -547,6 +565,18 @@ impl EventSink for EventBus {
             );
             let end = record.settle_end();
             self.conn.each(|sub| sub.closed(record.seq, totals, end));
+        }
+    }
+
+    fn failed(&self, record: Arc<ConnRecord>) {
+        if self.conn.active() {
+            let totals = (
+                record.upload.load(Ordering::Relaxed),
+                record.download.load(Ordering::Relaxed),
+            );
+            let end = record.settle_end();
+            self.conn
+                .each(|sub| sub.failed(record.clone(), totals, end));
         }
     }
 }
@@ -1134,5 +1164,68 @@ mod tests {
         }
         assert!(matches!(pull(&mut single_burst), Some(Delivery::Resync)));
         assert!(pull(&mut single_burst).is_none());
+    }
+
+    #[test]
+    fn failed_connection_delivers_open_and_close_on_the_first_wake() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll, Wake};
+
+        struct PollOnWake {
+            sub: Arc<ConnSub>,
+            wakes: AtomicUsize,
+            first_delta: Mutex<Option<ConnectionDelta>>,
+        }
+
+        impl Wake for PollOnWake {
+            fn wake(self: Arc<Self>) {
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+                let noop = std::task::Waker::noop();
+                let mut cx = Context::from_waker(noop);
+                if let Poll::Ready(Some(Delivery::Event { data, .. })) =
+                    self.sub.poll_delta(&mut cx)
+                {
+                    let mut slot = lock(&self.first_delta);
+                    if slot.is_none() {
+                        *slot = Some(data);
+                    }
+                }
+            }
+        }
+
+        let bus = EventBus::new();
+        let stream = bus.watch_connections(true);
+        let watcher = Arc::new(PollOnWake {
+            sub: stream.sub.clone(),
+            wakes: AtomicUsize::new(0),
+            first_delta: Mutex::new(None),
+        });
+        let waker = std::task::Waker::from(watcher.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(stream.sub.poll_delta(&mut cx), Poll::Pending));
+
+        let failed = record();
+        failed.set_end(concord_common::ConnEnd::new(
+            concord_common::EndReason::Failed,
+        ));
+        failed.close();
+        bus.failed(failed.clone());
+
+        assert_eq!(watcher.wakes.load(Ordering::SeqCst), 1);
+        let delta = lock(&watcher.first_delta)
+            .take()
+            .expect("first wake should deliver the failed connection delta");
+        assert_eq!(delta.opened.len(), 1);
+        assert_eq!(delta.opened[0].id, failed.seq);
+        assert_eq!(
+            delta.closed,
+            [failed.seq],
+            "failed open and close must arrive in the same delta"
+        );
+        assert_eq!(delta.ended.len(), 1);
+        assert_eq!(delta.ended[0].reason, ConnectionEndReason::Failed);
+        assert_eq!(totals(&delta), [(failed.seq, 0, 0)]);
+        let mut stream = stream;
+        assert!(pull(&mut stream).is_none());
     }
 }

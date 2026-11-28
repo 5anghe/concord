@@ -1,7 +1,8 @@
 //! Regression tests for the vendored tokio multi-thread scheduler fixes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 use tokio::runtime::Builder;
@@ -12,18 +13,29 @@ use tokio::runtime::Builder;
     reason = "loopback UDP sockets in scheduler regression test"
 )]
 fn driver_batch_wake_does_not_self_notify_extra_park() {
+    let before_parks = Arc::new(AtomicU64::new(0));
+    let on_park = before_parks.clone();
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
+        .on_thread_park(move || {
+            on_park.fetch_add(1, Ordering::Release);
+        })
         .build()
         .unwrap();
 
-    let (sock1, sock2, addr1, addr2) = rt.block_on(async {
-        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let a1 = s1.local_addr().unwrap();
-        let a2 = s2.local_addr().unwrap();
-        (s1, s2, a1, a2)
+    let (sock1, sock2, probe1, probe2, addr1, addr2) = rt.block_on(async {
+        let std1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let std2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        std1.set_nonblocking(true).unwrap();
+        std2.set_nonblocking(true).unwrap();
+        let p1 = std1.try_clone().unwrap();
+        let p2 = std2.try_clone().unwrap();
+        let a1 = std1.local_addr().unwrap();
+        let a2 = std2.local_addr().unwrap();
+        let s1 = UdpSocket::from_std(std1).unwrap();
+        let s2 = UdpSocket::from_std(std2).unwrap();
+        (s1, s2, p1, p2, a1, a2)
     });
     let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 
@@ -33,18 +45,20 @@ fn driver_batch_wake_does_not_self_notify_extra_park() {
         tokio::sync::mpsc::unbounded_channel::<(mpsc::Sender<()>, mpsc::Receiver<()>)>();
 
     const ROUNDS: u64 = 20;
+    let bp1 = before_parks.clone();
     let h1 = rt.spawn(async move {
         let mut buf = [0u8; 8];
         for _ in 0..ROUNDS {
             sock1.recv(&mut buf).await.unwrap();
-            tx1.send(()).unwrap();
+            tx1.send(bp1.load(Ordering::Acquire)).unwrap();
         }
     });
+    let bp2 = before_parks.clone();
     let h2 = rt.spawn(async move {
         let mut buf = [0u8; 8];
         for _ in 0..ROUNDS {
             sock2.recv(&mut buf).await.unwrap();
-            tx2.send(()).unwrap();
+            tx2.send(bp2.load(Ordering::Acquire)).unwrap();
         }
     });
     let h_gate = rt.spawn(async move {
@@ -64,6 +78,9 @@ fn driver_batch_wake_does_not_self_notify_extra_park() {
     }
 
     let parks_before = metrics.worker_park_count(0);
+    let before_parks_start = before_parks.load(Ordering::Acquire);
+    let mut batch_rounds = 0u64;
+    let mut peek = [0u8; 1];
     for _ in 0..ROUNDS {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (go_tx, go_rx) = mpsc::channel();
@@ -72,10 +89,21 @@ fn driver_batch_wake_does_not_self_notify_extra_park() {
 
         sender.send_to(b"1", addr1).unwrap();
         sender.send_to(b"2", addr2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while probe1.peek(&mut peek).is_err() || probe2.peek(&mut peek).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "loopback UDP datagrams did not reach socket buffers"
+            );
+            std::thread::yield_now();
+        }
         go_tx.send(()).unwrap();
 
-        rx1.recv_timeout(Duration::from_secs(2)).unwrap();
-        rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+        let p1 = rx1.recv_timeout(Duration::from_secs(2)).unwrap();
+        let p2 = rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+        if p1 == p2 {
+            batch_rounds += 1;
+        }
 
         for _ in 0..200 {
             if metrics.worker_park_unpark_count(0) % 2 == 1 {
@@ -86,6 +114,8 @@ fn driver_batch_wake_does_not_self_notify_extra_park() {
     }
 
     let parks_delta = metrics.worker_park_count(0) - parks_before;
+    let before_parks_delta = before_parks.load(Ordering::Acquire) - before_parks_start;
+    let noop_parks = parks_delta.saturating_sub(before_parks_delta);
 
     drop(gate_tx);
     rt.block_on(async {
@@ -94,12 +124,18 @@ fn driver_batch_wake_does_not_self_notify_extra_park() {
         h_gate.await.unwrap();
     });
 
-    // Without the fix, each driver batch wake self-notifies and leaves the worker's
-    // parker `NOTIFIED`, adding 1-2 spurious parks per round (~60-80 parks over 20 rounds
-    // vs ~40 parks with the fix).
     assert!(
-        parks_delta <= ROUNDS * 2 + 6,
-        "driver batch wake caused extra noop parks: parks_delta={parks_delta} over {ROUNDS} rounds"
+        batch_rounds > 0,
+        "no round woke both UDP tasks in the same driver park"
+    );
+    // `on_thread_park` runs once per `Context::park()` entry whereas `worker_park_count`
+    // increments on every inner park loop iteration, so a self-notify `NOTIFIED` noop park
+    // shows up strictly in `parks_delta - before_parks_delta`.
+    assert_eq!(
+        noop_parks, 0,
+        "driver batch wake caused extra noop parks: noop_parks={noop_parks}, \
+         parks_delta={parks_delta}, before_parks_delta={before_parks_delta}, \
+         batch_rounds={batch_rounds} over {ROUNDS} rounds"
     );
 }
 

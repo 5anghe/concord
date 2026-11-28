@@ -1627,18 +1627,17 @@ async fn many_flows_leave_nothing_behind() {
     rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
     rig.engine.start_listeners().await;
 
-    // macOS caps a listen backlog at kern.ipc.somaxconn, 128 by default; 200 simultaneous
-    // connects can overflow the mixed listener's accept queue before it drains it.
-    let handshakes = Arc::new(tokio::sync::Semaphore::new(128));
+    // macOS caps a listen backlog at kern.ipc.somaxconn (128) and shares loopback mbufs across
+    // concurrent test binaries; holding permits for the whole flow keeps in-flight sockets bounded.
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(32));
     let mut tasks = Vec::new();
     for _ in 0..200 {
         let mixed = rig.mixed;
-        let handshakes = handshakes.clone();
+        let in_flight = in_flight.clone();
         tasks.push(tokio::spawn(async move {
+            let _permit = in_flight.acquire().await.expect("semaphore open");
             timeout(PATIENCE, async {
-                let permit = handshakes.acquire().await.expect("semaphore open");
                 let mut stream = socks_connect(mixed, echo).await.expect("SOCKS connect");
-                drop(permit);
                 let payload = vec![7u8; 64 * 1024];
                 let (mut read, mut write) = stream.split();
                 let send = async {

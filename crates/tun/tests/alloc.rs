@@ -27,13 +27,73 @@ static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    static HANDOFF_COUNTING: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ARMED: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static THREAD_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Thread,
+    Process,
+}
+
+impl Scope {
+    fn reset(self) {
+        match self {
+            Scope::Thread => {
+                THREAD_ARMED.with(|armed| armed.set(false));
+                THREAD_ALLOCS.with(|count| count.set(0));
+                THREAD_BYTES.with(|bytes| bytes.set(0));
+            }
+            Scope::Process => {
+                ARMED.store(false, Ordering::SeqCst);
+                ALLOCS.store(0, Ordering::SeqCst);
+                BYTES.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn set_armed(self, armed: bool) {
+        match self {
+            Scope::Thread => THREAD_ARMED.with(|flag| flag.set(armed)),
+            Scope::Process => ARMED.store(armed, Ordering::SeqCst),
+        }
+    }
+
+    fn read(self) -> (usize, usize) {
+        match self {
+            Scope::Thread => (THREAD_ALLOCS.with(Cell::get), THREAD_BYTES.with(Cell::get)),
+            Scope::Process => (ALLOCS.load(Ordering::SeqCst), BYTES.load(Ordering::SeqCst)),
+        }
+    }
+
+    fn quiet<R>(self, work: impl FnOnce() -> R) -> R {
+        match self {
+            Scope::Thread => {
+                let was = THREAD_ARMED.with(|flag| flag.replace(false));
+                let result = work();
+                THREAD_ARMED.with(|flag| flag.set(was));
+                result
+            }
+            Scope::Process => {
+                let was = ARMED.swap(false, Ordering::SeqCst);
+                let result = work();
+                ARMED.store(was, Ordering::SeqCst);
+                result
+            }
+        }
+    }
 }
 
 fn note(size: usize) {
-    if ARMED.load(Ordering::Relaxed) || HANDOFF_COUNTING.try_with(Cell::get).unwrap_or(false) {
+    if ARMED.load(Ordering::Relaxed) {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+    if THREAD_ARMED.try_with(Cell::get).unwrap_or(false) {
+        let _ = THREAD_ALLOCS.try_with(|count| count.set(count.get() + 1));
+        let _ = THREAD_BYTES.try_with(|bytes| bytes.set(bytes.get() + size));
     }
 }
 
@@ -78,35 +138,24 @@ async fn owned_stream_buffer_handoffs_do_not_allocate() {
     source.advance(7).unwrap();
     let pointer = source.as_slice().as_ptr();
     assert!(!ARMED.load(Ordering::SeqCst));
-    ALLOCS.store(0, Ordering::SeqCst);
-    BYTES.store(0, Ordering::SeqCst);
-    HANDOFF_COUNTING.with(|armed| armed.set(true));
+    Scope::Thread.reset();
+    Scope::Thread.set_armed(true);
     let canary = std::hint::black_box(Box::new(7u8));
-    HANDOFF_COUNTING.with(|armed| armed.set(false));
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 1);
-    assert_eq!(BYTES.load(Ordering::SeqCst), 1);
+    Scope::Thread.set_armed(false);
+    assert_eq!(Scope::Thread.read(), (1, 1));
     drop(canary);
-    ALLOCS.store(0, Ordering::SeqCst);
-    BYTES.store(0, Ordering::SeqCst);
-    HANDOFF_COUNTING.with(|armed| armed.set(true));
+    Scope::Thread.reset();
+    Scope::Thread.set_armed(true);
     for _ in 0..10_000 {
         let mut owned = source.take_owned();
         std::hint::black_box(&mut owned);
         source = owned.take_owned();
         std::hint::black_box(&mut source);
     }
-    HANDOFF_COUNTING.with(|armed| armed.set(false));
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0);
-    assert_eq!(BYTES.load(Ordering::SeqCst), 0);
+    Scope::Thread.set_armed(false);
+    assert_eq!(Scope::Thread.read(), (0, 0));
     assert_eq!(source.as_slice().as_ptr(), pointer);
     assert_eq!(source.as_slice(), b"payload");
-}
-
-fn quiet<R>(work: impl FnOnce() -> R) -> R {
-    let was = ARMED.swap(false, Ordering::SeqCst);
-    let result = work();
-    ARMED.store(was, Ordering::SeqCst);
-    result
 }
 
 struct Counter(AtomicUsize);
@@ -175,6 +224,7 @@ async fn upload_batches(
 }
 
 async fn acknowledge_window(
+    scope: Scope,
     net: &FakeNet,
     peer: &mut TcpPeer,
     consumed: &AtomicUsize,
@@ -182,7 +232,7 @@ async fn acknowledge_window(
 ) {
     let before = consumed.load(Ordering::SeqCst);
     // The marker's ACK is processed before its payload reaches the stream.
-    let marker = quiet(|| peer.data(&[0]));
+    let marker = scope.quiet(|| peer.data(&[0]));
     assert!(net.inject(&marker), "ACK barrier input ring full");
     while consumed.load(Ordering::SeqCst) == before {
         read.notified().await;
@@ -196,7 +246,7 @@ async fn acknowledge_window(
 
 /// Returns the datagrams handled, the allocations and bytes while armed, and the most owners
 /// a reply handle had while the sink held it.
-async fn udp_path() -> (usize, usize, usize, usize) {
+async fn udp_path(scope: Scope) -> (usize, usize, usize, usize) {
     let (device, net) = fake_device(256, 2048);
     let packets = Arc::new(Counter(AtomicUsize::new(0)));
     let owners = Arc::new(Counter(AtomicUsize::new(0)));
@@ -214,24 +264,18 @@ async fn udp_path() -> (usize, usize, usize, usize) {
     let mut out = vec![0u8; 2048];
     pump_udp(&net, &datagram, &mut out, 2048).await;
     let before = packets.0.load(Ordering::Relaxed);
-    ARMED.store(false, Ordering::SeqCst);
-    ALLOCS.store(0, Ordering::SeqCst);
-    BYTES.store(0, Ordering::SeqCst);
-    ARMED.store(true, Ordering::SeqCst);
+    scope.reset();
+    scope.set_armed(true);
     pump_udp(&net, &datagram, &mut out, 8192).await;
-    ARMED.store(false, Ordering::SeqCst);
+    scope.set_armed(false);
+    let (allocs, bytes) = scope.read();
     let handled = packets.0.load(Ordering::Relaxed) - before;
     stop.cancel();
     task.await.unwrap().unwrap();
-    (
-        handled,
-        ALLOCS.load(Ordering::SeqCst),
-        BYTES.load(Ordering::SeqCst),
-        owners.0.load(Ordering::Relaxed),
-    )
+    (handled, allocs, bytes, owners.0.load(Ordering::Relaxed))
 }
 
-async fn tcp_path() -> ((usize, usize), (usize, usize)) {
+async fn tcp_path(scope: Scope) -> ((usize, usize), (usize, usize)) {
     let (device, net) = fake_device(512, 2048);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let stop = CancellationToken::new();
@@ -269,21 +313,18 @@ async fn tcp_path() -> ((usize, usize), (usize, usize)) {
     });
 
     upload_batches(&net, &consumed, &upload[..400], 0, &mut out).await;
-    ARMED.store(false, Ordering::SeqCst);
-    ALLOCS.store(0, Ordering::SeqCst);
-    BYTES.store(0, Ordering::SeqCst);
-    ARMED.store(true, Ordering::SeqCst);
+    scope.reset();
+    scope.set_armed(true);
     upload_batches(&net, &consumed, &upload[400..4400], 400_000, &mut out).await;
-    ARMED.store(false, Ordering::SeqCst);
-    let upload_result = (ALLOCS.load(Ordering::SeqCst), BYTES.load(Ordering::SeqCst));
+    scope.set_armed(false);
+    let upload_result = scope.read();
 
     let chunk = vec![9u8; 4000];
     let mut total = (0usize, 0usize);
     for phase in 0..24 {
         if phase >= 4 {
-            ALLOCS.store(0, Ordering::SeqCst);
-            BYTES.store(0, Ordering::SeqCst);
-            ARMED.store(true, Ordering::SeqCst);
+            scope.reset();
+            scope.set_armed(true);
         }
         for _ in 0..12 {
             writer.write_all(&chunk).await.unwrap();
@@ -296,7 +337,9 @@ async fn tcp_path() -> ((usize, usize), (usize, usize)) {
                 if tcp_payload_len(raw) == 0 {
                     continue;
                 }
-                let seg = quiet(|| peer.parse(raw)).expect("TCP payload segment");
+                let seg = scope
+                    .quiet(|| peer.parse(raw))
+                    .expect("TCP payload segment");
                 assert!(
                     seg.seq.wrapping_sub(peer.ack) as i32 <= 0,
                     "out-of-order segment"
@@ -304,17 +347,18 @@ async fn tcp_path() -> ((usize, usize), (usize, usize)) {
                 if seg.next_seq().wrapping_sub(peer.ack) as i32 > 0 {
                     peer.ack = seg.next_seq();
                 }
-                let ack = quiet(|| peer.ack());
+                let ack = scope.quiet(|| peer.ack());
                 assert!(net.inject(&ack), "ACK input ring full in phase {phase}");
             }
-            acknowledge_window(&net, &mut peer, &consumed, &read).await;
+            acknowledge_window(scope, &net, &mut peer, &consumed, &read).await;
             peer.ack.wrapping_sub(first)
         })
         .await;
-        ARMED.store(false, Ordering::SeqCst);
+        scope.set_armed(false);
         if phase >= 4 {
-            total.0 += ALLOCS.load(Ordering::SeqCst);
-            total.1 += BYTES.load(Ordering::SeqCst);
+            let (allocs, bytes) = scope.read();
+            total.0 += allocs;
+            total.1 += bytes;
         }
         assert_eq!(delivered, Ok(48_000), "phase {phase}");
     }
@@ -330,7 +374,7 @@ async fn tcp_path() -> ((usize, usize), (usize, usize)) {
 #[tokio::test(flavor = "current_thread")]
 async fn udp_path_current_thread_does_not_allocate() {
     let _guard = SERIAL.lock().await;
-    let (handled, allocs, bytes, owners) = udp_path().await;
+    let (handled, allocs, bytes, owners) = udp_path(Scope::Thread).await;
     eprintln!("udp current_thread: {handled} datagrams, {allocs} allocations, {bytes} bytes");
     assert_eq!(handled, 8192);
     assert_eq!(allocs, 0);
@@ -343,7 +387,7 @@ async fn udp_path_current_thread_does_not_allocate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_path_multi_thread_report() {
     let _guard = SERIAL.lock().await;
-    let (handled, allocs, bytes, _) = udp_path().await;
+    let (handled, allocs, bytes, _) = udp_path(Scope::Process).await;
     eprintln!("udp multi_thread: {handled} datagrams, {allocs} allocations, {bytes} bytes");
     assert_eq!(handled, 8192);
     assert!(allocs < handled / 100);
@@ -352,7 +396,7 @@ async fn udp_path_multi_thread_report() {
 #[tokio::test(flavor = "current_thread")]
 async fn established_tcp_current_thread_does_not_allocate() {
     let _guard = SERIAL.lock().await;
-    let (upload, download) = tcp_path().await;
+    let (upload, download) = tcp_path(Scope::Thread).await;
     eprintln!(
         "tcp current_thread: upload 4000 segments {upload:?}, download 20 windows {download:?}"
     );
@@ -363,7 +407,7 @@ async fn established_tcp_current_thread_does_not_allocate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn established_tcp_multi_thread_report() {
     let _guard = SERIAL.lock().await;
-    let (upload, download) = tcp_path().await;
+    let (upload, download) = tcp_path(Scope::Process).await;
     eprintln!(
         "tcp multi_thread: upload 4000 segments {upload:?}, download 20 windows {download:?}"
     );

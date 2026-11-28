@@ -87,27 +87,36 @@ pub struct Running {
 const FRESH_PORT_ATTEMPTS: usize = 8;
 
 /// `reconcile`, binding again on a fresh port while a port 0 listener's UDP side collides.
-pub async fn open(
+pub async fn open_with_tasks(
     listeners: &Listeners,
     spec: &ListenSpec,
     handler: Arc<dyn FlowHandler>,
+    tasks: Tasks,
 ) -> Vec<ListenError> {
     let collided = |error: &ListenError| {
         error.kind().and_then(|kind| spec.port(kind)) == Some(0)
             && error.source.kind() == io::ErrorKind::AddrInUse
     };
     let mut errors = listeners
-        .reconcile(spec, handler.clone(), Tasks::default())
+        .reconcile(spec, handler.clone(), tasks.clone())
         .await;
     for _ in 1..FRESH_PORT_ATTEMPTS {
         if !errors.iter().any(collided) {
             break;
         }
         errors = listeners
-            .reconcile(spec, handler.clone(), Tasks::default())
+            .reconcile(spec, handler.clone(), tasks.clone())
             .await;
     }
     errors
+}
+
+pub async fn open(
+    listeners: &Listeners,
+    spec: &ListenSpec,
+    handler: Arc<dyn FlowHandler>,
+) -> Vec<ListenError> {
+    open_with_tasks(listeners, spec, handler, Tasks::default()).await
 }
 
 pub async fn start(spec: ListenSpec, fake: Arc<Fake>) -> Running {

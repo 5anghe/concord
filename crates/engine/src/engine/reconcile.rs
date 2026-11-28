@@ -18,7 +18,9 @@ impl Engine {
             .filter(|_| self.running.load(Ordering::SeqCst))
             .map(|runtime| runtime.dns.clone());
         let Some(resolver) = resolver else {
-            *server = None;
+            if let Some(stopped) = server.take() {
+                stopped.stop().await;
+            }
             self.faults.set_dns(None);
             return;
         };
@@ -28,7 +30,9 @@ impl Engine {
                 running.set_resolver(resolver);
                 return;
             }
-            *server = None;
+            if let Some(stopped) = server.take() {
+                stopped.stop().await;
+            }
         }
         self.faults.set_dns(None);
         if address.is_empty() {
@@ -104,7 +108,9 @@ impl Engine {
         self.set_running(false);
         self.listeners.stop_all().await;
         self.faults.set_listeners(Vec::new());
-        *self.dns_server.lock().await = None;
+        if let Some(stopped) = self.dns_server.lock().await.take() {
+            stopped.stop().await;
+        }
         self.faults.set_dns(None);
         if !self.shared.android {
             let mut slot = self.tun.lock().await;

@@ -1,6 +1,6 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -9,6 +9,7 @@ use concord_dns::{Admission, Resolver, admit};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const STREAM_IDLE: Duration = Duration::from_secs(8);
@@ -20,6 +21,7 @@ pub(crate) struct DnsServer {
     mark: u32,
     resolver: Arc<ArcSwap<Resolver>>,
     stop: CancellationToken,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl Drop for DnsServer {
@@ -76,8 +78,8 @@ impl DnsServer {
         let resolver = Arc::new(ArcSwap::new(resolver));
         let stop = CancellationToken::new();
         let tasks = tasks.with_stop(stop.clone());
-        tasks.spawn(serve_udp(Arc::new(udp), resolver.clone(), tasks.clone()));
-        tasks.spawn(serve_tcp(
+        let udp_handle = tasks.spawn(serve_udp(Arc::new(udp), resolver.clone(), tasks.clone()));
+        let tcp_handle = tasks.spawn(serve_tcp(
             tcp,
             stop.clone(),
             resolver.clone(),
@@ -88,7 +90,15 @@ impl DnsServer {
             mark,
             resolver,
             stop,
+            handles: vec![udp_handle, tcp_handle],
         })
+    }
+
+    pub async fn stop(mut self) {
+        self.stop.cancel();
+        for handle in self.handles.drain(..) {
+            let _ = handle.await;
+        }
     }
 
     pub fn address(&self) -> &str {
@@ -116,14 +126,14 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
             continue;
         };
         let resolver = resolver.load_full();
-        let socket = socket.clone();
+        let socket: Weak<UdpSocket> = Arc::downgrade(&socket);
         tasks.spawn(async move {
             let answer = match admit(&query) {
                 Admission::Ignore => return,
                 Admission::Reply(reply) => Some(reply),
                 Admission::Accept => resolver.handle_query_udp(&query, Initiator::App).await,
             };
-            if let Some(answer) = answer {
+            if let (Some(answer), Some(socket)) = (answer, socket.upgrade()) {
                 let _ = socket.send_to(&answer, peer).await;
             }
         });

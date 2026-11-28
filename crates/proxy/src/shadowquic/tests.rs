@@ -31,7 +31,39 @@ use crate::node::Egress;
 use crate::quic::{Crypto, QuicLink};
 use crate::testing::{HeldLookup, quic_server, quic_server_tuned, test_env};
 
-type Routes = Arc<Mutex<HashMap<u16, (Arc<UdpSocket>, SocketAddr)>>>;
+struct RouteTable {
+    map: Mutex<HashMap<u16, (Arc<UdpSocket>, SocketAddr)>>,
+    changed: tokio::sync::watch::Sender<usize>,
+}
+
+impl Default for RouteTable {
+    fn default() -> Self {
+        let (changed, _) = tokio::sync::watch::channel(0);
+        RouteTable {
+            map: Mutex::new(HashMap::new()),
+            changed,
+        }
+    }
+}
+
+impl RouteTable {
+    fn insert(&self, id: u16, socket: Arc<UdpSocket>, to: SocketAddr) {
+        lock(&self.map).insert(id, (socket, to));
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    async fn resolve(&self, id: u16) -> Option<(Arc<UdpSocket>, SocketAddr)> {
+        let mut rx = self.changed.subscribe();
+        loop {
+            if let Some(route) = lock(&self.map).get(&id).cloned() {
+                return Some(route);
+            }
+            rx.changed().await.ok()?;
+        }
+    }
+}
+
+type Routes = Arc<RouteTable>;
 
 #[derive(Default)]
 struct Seen {
@@ -75,13 +107,10 @@ async fn relay_datagrams(conn: quinn::Connection, routes: Routes) {
         let Some((id, payload)) = split_datagram(&message) else {
             continue;
         };
-        for _ in 0..40 {
-            let route = lock(&routes).get(&id).cloned();
-            if let Some((socket, to)) = route {
-                socket.send_to(payload, to).await.unwrap();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        if let Ok(Some((socket, to))) =
+            tokio::time::timeout(Duration::from_secs(5), routes.resolve(id)).await
+        {
+            socket.send_to(payload, to).await.unwrap();
         }
     }
 }
@@ -97,8 +126,9 @@ async fn relay_streams(conn: quinn::Connection, routes: Routes) {
                 };
                 let mut payload = vec![0u8; usize::from(len)];
                 stream.read_exact(&mut payload).await.unwrap();
-                let route = lock(&routes).get(&id).cloned();
-                if let Some((socket, to)) = route {
+                if let Ok(Some((socket, to))) =
+                    tokio::time::timeout(Duration::from_secs(5), routes.resolve(id)).await
+                {
                     socket.send_to(&payload, to).await.unwrap();
                 }
             }
@@ -221,7 +251,7 @@ async fn associate(
         let Address::Socket(to) = addr else {
             continue;
         };
-        lock(&routes).insert(id, (socket.clone(), to));
+        routes.insert(id, socket.clone(), to);
     }
     replies.abort();
 }
