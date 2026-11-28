@@ -237,6 +237,23 @@ impl Link {
         cx.mark(ConnStep::Tls);
         Ok(secured)
     }
+
+    /// Like [`Self::open_tls`], for a caller that keeps the TLS connection as its data path
+    /// (such as an HTTP/2 client) and reads freely past record boundaries.
+    pub(crate) async fn open_tls_whole(&self, cx: &DialCx<'_>) -> io::Result<TlsConn> {
+        let tls = self
+            .tls
+            .as_ref()
+            .ok_or_else(|| io::Error::other("this node has no TLS"))?;
+        if let Some(slot) = &self.env_slot {
+            slot.store(Some(Arc::new(cx.env.clone())));
+        }
+        let secured = self
+            .secure(tls, || self.egress.dial(cx, &self.server))
+            .await?;
+        cx.mark(ConnStep::Tls);
+        Ok(secured)
+    }
 }
 
 #[cfg(test)]
@@ -310,5 +327,76 @@ mod tests {
     #[tokio::test]
     async fn a_fingerprinted_node_keeps_boringssl_for_its_tls() {
         assert!(matches!(secured("chrome").await, TlsConn::Buffered(_)));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, reason = "test")]
+    async fn open_tls_whole_reads_across_record_boundaries_unlike_open_tls() {
+        use concord_common::{DialCx, Initiator, Stream};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn open_pair(whole: bool) -> (TlsConn, tokio::task::JoinHandle<()>) {
+            let (server_cfg, _) = concord_test_support::localhost_tls(rustls::DEFAULT_VERSIONS);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let node = json!({"name": "n", "type": "http", "server": "127.0.0.1", "port": port});
+            let Ok(ProxyParse::Ok(def)) =
+                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
+            else {
+                panic!("the node does not parse");
+            };
+            let options = TlsOpts {
+                enabled: true,
+                skip_cert_verify: true,
+                client_fingerprint: "chrome".to_string(),
+                ..TlsOpts::default()
+            };
+            let spec = TlsSpec {
+                sni: "localhost".to_string(),
+                alpn: Vec::new(),
+            };
+            let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+            let tls = connector(&options, spec, &ctx, None).unwrap();
+            let link = Link {
+                tls: Some(tls),
+                sni_fallback: "localhost".to_string(),
+                ..Link::plain(&def, "127.0.0.1", port, &ctx.tasks)
+            };
+            let server = tokio::spawn(async move {
+                let (io, _) = listener.accept().await.unwrap();
+                let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg))
+                    .accept(io)
+                    .await
+                    .unwrap();
+                tls.write_all(b"first").await.unwrap();
+                tls.flush().await.unwrap();
+                tls.write_all(b"second").await.unwrap();
+                tls.flush().await.unwrap();
+                let _ = tls.shutdown().await;
+            });
+            let env = crate::testing::test_env();
+            let cx = DialCx::new(&env, Initiator::Direct, None);
+            let conn = if whole {
+                link.open_tls_whole(&cx).await.unwrap()
+            } else {
+                link.open_tls(&cx).await.unwrap()
+            };
+            (conn, server)
+        }
+
+        let (aligned, srv_a) = open_pair(false).await;
+        assert!(matches!(aligned, TlsConn::Record(_)));
+        let (mut rd_a, _wr_a) = Box::new(aligned).into_split();
+        srv_a.await.unwrap();
+        let mut buf = [0u8; 64];
+        let n_a = rd_a.read(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..n_a), Some(b"first".as_slice()));
+
+        let (whole, srv_w) = open_pair(true).await;
+        assert!(matches!(whole, TlsConn::Buffered(_)));
+        let (mut rd_w, _wr_w) = Box::new(whole).into_split();
+        srv_w.await.unwrap();
+        let n_w = rd_w.read(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..n_w), Some(b"firstsecond".as_slice()));
     }
 }

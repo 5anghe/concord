@@ -615,3 +615,54 @@ async fn reset_sessions_closes_underlying_connection_while_old_tunnel_is_held() 
     assert!(old.write_all(b"after reset").await.is_err());
     drop(old);
 }
+
+#[tokio::test]
+async fn naive_h2_opens_whole_read_tls() {
+    use concord_common::Stream;
+
+    let (mut tls_cfg, _) = concord_test_support::localhost_tls(rustls::DEFAULT_VERSIONS);
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        tls.write_all(b"first").await.unwrap();
+        tls.flush().await.unwrap();
+        tls.write_all(b"second").await.unwrap();
+        tls.flush().await.unwrap();
+        let _ = tls.shutdown().await;
+    });
+
+    let raw = json!({
+        "name": "naive-test",
+        "type": "naive",
+        "server": addr.ip().to_string(),
+        "port": addr.port(),
+        "skip-cert-verify": true,
+        "sni": "localhost",
+    });
+    let Ok(ProxyParse::Ok(def)) = parse_proxy(raw.as_object().unwrap(), &Capabilities::full())
+    else {
+        panic!("naive config did not parse");
+    };
+    let concord_config::ProxyKind::Naive(opts) = &def.kind else {
+        panic!("expected naive kind");
+    };
+    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let outbound = naive(&def, opts, &ctx).unwrap();
+    let Dialer::H2 { link, .. } = &outbound.dialer else {
+        panic!("expected h2 dialer");
+    };
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let tls = h2::Session::connect_tls(link, &cx).await.unwrap();
+    assert!(matches!(tls, concord_tls::TlsConn::Buffered(_)));
+
+    let (mut rd, _wr) = Box::new(tls).into_split();
+    server.await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = rd.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"firstsecond");
+}
