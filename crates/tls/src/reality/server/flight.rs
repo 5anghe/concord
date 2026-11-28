@@ -104,6 +104,18 @@ impl ServerFlight {
 }
 
 impl AwaitingFinished {
+    /// The key Go writes with once its Finished is out (`handshake_server_tls13.go:941-942`).
+    pub(crate) fn server_application_key(&self) -> io::Result<RecordKey> {
+        let ServerFlight {
+            suite,
+            hash,
+            secrets,
+            transcript,
+        } = &self.0;
+        let (_, server) = application_secrets(*hash, &secrets.master, transcript);
+        RecordKey::new(*suite, &server)
+    }
+
     pub(crate) fn client_finished(self, message: &[u8]) -> io::Result<TrafficSecrets> {
         let ServerFlight {
             hash,

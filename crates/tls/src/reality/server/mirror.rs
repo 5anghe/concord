@@ -16,7 +16,7 @@ const FIRST_IMPOSSIBLE_VERSION: u16 = 0x1000;
 /// Go's `maxUselessRecords` (`common.go:71`).
 pub(super) const MAX_USELESS: usize = 32;
 const WARNING: u8 = 1;
-const CLOSE_NOTIFY: u8 = 0;
+pub(super) const CLOSE_NOTIFY: u8 = 0;
 
 pub(crate) struct MirroredHello {
     pub(crate) message: Vec<u8>,
@@ -26,7 +26,9 @@ pub(crate) struct MirroredHello {
 
 /// Every byte read goes on to `dest`, as in `realityMirrorConn.Read` (`reality.go:38-50`);
 /// `None` when what came is not a ClientHello, all of which `dest` has had. Joined with the
-/// read of `dest`, never cancelled: a read not yet written on would be lost.
+/// read of `dest`, never cancelled: a read not yet written on would be lost. `Err` is the
+/// client ending or failing, where Go closes `dest` whole (`:46-48`, `:461-466`): the caller
+/// closes both ends whole and reads `dest` no more.
 pub(crate) async fn mirror_client_hello<C, D>(
     client: &mut C,
     dest: &mut D,
@@ -68,9 +70,17 @@ where
                 Some(_) => {}
             }
         }
-        let read = client.read(&mut buf).await?;
-        let Some(chunk) = buf.get(..read).filter(|chunk| !chunk.is_empty()) else {
-            return Ok(None);
+        let read = client.read(&mut buf).await;
+        let Some(chunk) = read
+            .as_ref()
+            .ok()
+            .and_then(|n| buf.get(..*n))
+            .filter(|c| !c.is_empty())
+        else {
+            let _ = dest.shutdown().await;
+            return Err(read
+                .err()
+                .unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into()));
         };
         let _ = dest.write_all(chunk).await;
         raw.extend_from_slice(chunk);
@@ -125,20 +135,39 @@ mod tests {
     use super::*;
     use crate::reality::schedule::CT_CHANGE_CIPHER_SPEC;
 
-    async fn mirrored(wire: &[u8], close: bool) -> (Option<MirroredHello>, Vec<u8>) {
+    async fn mirrored_in(
+        parts: &[&[u8]],
+        close: bool,
+    ) -> (io::Result<Option<MirroredHello>>, Vec<u8>) {
+        let wait = std::time::Duration::from_secs(5);
         let (mut sender, mut client) = duplex(1 << 18);
         let (mut dest, mut dest_far) = duplex(1 << 18);
-        sender.write_all(wire).await.unwrap();
+        let mut read = Box::pin(mirror_client_hello(&mut client, &mut dest));
+        for (sent, part) in parts.iter().enumerate() {
+            if sent > 0 {
+                let early = tokio::time::timeout(wait, &mut read).await;
+                assert!(early.is_err(), "stopped before part {sent}");
+            }
+            sender.write_all(part).await.unwrap();
+        }
         let _open = (!close).then_some(sender);
-        let read = mirror_client_hello(&mut client, &mut dest);
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        let got = tokio::time::timeout(wait, read)
             .await
-            .expect("still reading")
-            .unwrap();
-        drop(dest);
+            .expect("still reading");
+        if got.is_ok() {
+            drop(dest);
+        }
         let mut forwarded = Vec::new();
-        dest_far.read_to_end(&mut forwarded).await.unwrap();
+        tokio::time::timeout(wait, dest_far.read_to_end(&mut forwarded))
+            .await
+            .expect("dest left open")
+            .unwrap();
         (got, forwarded)
+    }
+
+    async fn mirrored(wire: &[u8], close: bool) -> (Option<MirroredHello>, Vec<u8>) {
+        let (got, forwarded) = mirrored_in(&[wire], close).await;
+        (got.unwrap(), forwarded)
     }
 
     #[tokio::test]
@@ -171,7 +200,6 @@ mod tests {
             (record(23, &message)[..10].to_vec(), false),
             (record(CT_HANDSHAKE, &[]), false),
             (vec![CT_HANDSHAKE, 3, 3, 0x48, 0x01], false),
-            (record(CT_HANDSHAKE, &message[..30]), true),
         ];
         for (wire, close) in refused {
             let (got, forwarded) = mirrored(&wire, close).await;
@@ -191,24 +219,6 @@ mod tests {
         assert_eq!(forwarded, wire);
         wire[1..3].copy_from_slice(&[0x0f, 0xff]);
         assert_eq!(mirrored(&wire, false).await.0.unwrap().message, message);
-    }
-
-    async fn mirrored_once_whole(wire: &[u8], at: usize) -> (Option<MirroredHello>, Vec<u8>) {
-        let (mut sender, mut client) = duplex(1 << 18);
-        let (mut dest, mut dest_far) = duplex(1 << 18);
-        sender.write_all(&wire[..at]).await.unwrap();
-        let mut read = Box::pin(mirror_client_hello(&mut client, &mut dest));
-        let early = tokio::time::timeout(std::time::Duration::from_secs(5), &mut read).await;
-        assert!(early.is_err(), "stopped after {at} bytes");
-        sender.write_all(&wire[at..]).await.unwrap();
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), read)
-            .await
-            .expect("still reading")
-            .unwrap();
-        drop(dest);
-        let mut forwarded = Vec::new();
-        dest_far.read_to_end(&mut forwarded).await.unwrap();
-        (got, forwarded)
     }
 
     #[tokio::test(start_paused = true)]
@@ -231,7 +241,8 @@ mod tests {
             ),
         ];
         for (wire, at) in refused {
-            let (got, forwarded) = mirrored_once_whole(&wire, at).await;
+            let (got, forwarded) = mirrored_in(&[&wire[..at], &wire[at..]], false).await;
+            let got = got.unwrap();
             assert!(got.is_none(), "{:?}", &wire[..HEADER]);
             assert_eq!(forwarded, wire);
         }
@@ -287,23 +298,15 @@ mod tests {
 
     #[tokio::test]
     async fn other_alerts_send_the_client_to_dest() {
-        let message = hello([7; 32], None);
         let refused = [
-            (record(CT_ALERT, &[WARNING, CLOSE_NOTIFY]), false),
-            (record(CT_ALERT, &[2, 40]), false),
-            (record(CT_ALERT, &[3, 90]), false),
-            (record(CT_ALERT, &[WARNING]), false),
-            (
-                [
-                    record(CT_ALERT, &[WARNING, 90]),
-                    record(CT_HANDSHAKE, &message[..30]),
-                ]
-                .concat(),
-                true,
-            ),
+            record(CT_ALERT, &[WARNING, CLOSE_NOTIFY]),
+            record(CT_ALERT, &[2, CLOSE_NOTIFY]),
+            record(CT_ALERT, &[2, 40]),
+            record(CT_ALERT, &[3, 90]),
+            record(CT_ALERT, &[WARNING]),
         ];
-        for (wire, close) in refused {
-            let (got, forwarded) = mirrored(&wire, close).await;
+        for wire in refused {
+            let (got, forwarded) = mirrored(&wire, false).await;
             assert!(got.is_none(), "{wire:?}");
             assert_eq!(forwarded, wire);
         }
@@ -321,5 +324,37 @@ mod tests {
             .unwrap();
         let got = mirror_client_hello(&mut client, &mut dest).await.unwrap();
         assert_eq!(got.unwrap().message, message);
+    }
+
+    #[tokio::test]
+    async fn a_record_as_long_as_gos_plaintext_limit_is_taken() {
+        let whole_hello = [&[CLIENT_HELLO, 0, 0x3f, 0xfc][..], &[0; 16380]].concat();
+        let wire = record(CT_HANDSHAKE, &whole_hello);
+        assert_eq!(mirrored(&wire, false).await.0.unwrap().message, whole_hello);
+    }
+
+    /// `reality.go:46-48`: Go closes `dest` the moment the client does.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_closes_while_its_hello_is_read_has_dest_shut() {
+        let message = hello([7; 32], None);
+        let long = record(
+            CT_HANDSHAKE,
+            &[&[CLIENT_HELLO, 0, 0x3f, 0xfd][..], &[0; 16381]].concat(),
+        );
+        let cut = [
+            record(CT_HANDSHAKE, &message[..30]),
+            [
+                record(CT_ALERT, &[WARNING, 90]),
+                record(CT_HANDSHAKE, &message[..30]),
+            ]
+            .concat(),
+            record(CT_HANDSHAKE, &message)[..40].to_vec(),
+            long[..100].to_vec(),
+        ];
+        for wire in cut {
+            let (got, forwarded) = mirrored_in(&[&wire], true).await;
+            assert_eq!(got.err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(forwarded, wire);
+        }
     }
 }

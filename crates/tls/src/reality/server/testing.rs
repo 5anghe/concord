@@ -2,6 +2,7 @@ use aws_lc_rs::agreement::{self, X25519};
 
 use super::super::handshake::seal_reality;
 use super::super::hello::{SESSION_ID_LEN, SESSION_ID_OFFSET};
+use super::cert::RealityCert;
 use super::hello::{CLIENT_HELLO, KEY_SHARE, SERVER_NAME, SUPPORTED_VERSIONS, TLS13};
 use crate::RealityOptions;
 use crate::fingerprints::GROUP_X25519;
@@ -141,4 +142,11 @@ pub(super) fn server_hello_with(cipher: u16, extensions: Option<&[u8]>) -> Vec<u
     crate::reality::put_u24(&mut message, body.len());
     message.extend_from_slice(&body);
     message
+}
+
+pub(crate) fn reality_cert() -> RealityCert {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let params = rcgen::CertificateParams::new(vec!["reality.test".into()]).unwrap();
+    let der = params.self_signed(&key).unwrap().der().to_vec();
+    RealityCert::new(der, &key.serialize_der()).unwrap()
 }

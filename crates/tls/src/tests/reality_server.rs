@@ -10,6 +10,7 @@ use aws_lc_rs::rand::fill;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
+use crate::reality::server::testing::reality_cert;
 use crate::reality::server::{
     ClientHello, RealityAuth, RealityCert, ServerFlight, mirror_client_hello, server_share,
 };
@@ -67,13 +68,6 @@ impl MockReality {
             fragmented: false,
         }
     }
-}
-
-fn reality_cert() -> RealityCert {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
-    let params = rcgen::CertificateParams::new(vec!["reality.test".into()]).unwrap();
-    let der = params.self_signed(&key).unwrap().der().to_vec();
-    RealityCert::new(der, &key.serialize_der()).unwrap()
 }
 
 async fn read_record<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<([u8; 5], Vec<u8>)> {

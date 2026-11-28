@@ -90,6 +90,14 @@ impl<'a> ClientHello<'a> {
         self.tls13 && named
     }
 
+    pub(crate) fn message(&self) -> &'a [u8] {
+        self.message
+    }
+
+    pub(crate) fn names_a_server(&self) -> bool {
+        self.server_name.is_some()
+    }
+
     pub(crate) fn random(&self) -> [u8; 32] {
         self.random
     }

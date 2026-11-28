@@ -102,6 +102,11 @@ impl DestReader {
         self.lengths
     }
 
+    /// Whether `dest` sent its flight in one record of more than 512 bytes (`reality.go:504-507`).
+    pub(crate) fn coalesced(&self) -> bool {
+        self.lengths[3] == 0
+    }
+
     /// What is left of the record the reading stopped in, which `reality.go:540-542`
     /// reads off `dest` before it goes on.
     pub(crate) fn owed(&self) -> usize {

@@ -38,7 +38,7 @@ pub(super) const HS_FINISHED: u8 = 20;
 const HS_COMPRESSED_CERTIFICATE: u8 = 25;
 pub(super) const SCHEME_ED25519: u16 = 0x0807;
 pub(super) const MAX_HANDSHAKE: usize = 65_536;
-const MAX_CERTIFICATE_MESSAGE: usize = 262_144;
+pub(super) const MAX_CERTIFICATE_MESSAGE: usize = 262_144;
 const MAX_DECOMPRESSED: usize = (1 << 24) - 1;
 const HELLO_RETRY_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
