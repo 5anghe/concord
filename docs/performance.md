@@ -1,8 +1,9 @@
 # Performance
 
-Concord is measured against upstream mihomo, both acting as the client in front of the same proxy server, on five
-representative cases: `direct` (no proxy protocol), `ss-aes128` (Shadowsocks AES-128-GCM), `trojan-tls`,
-`vmess-grpc-tls` and `hysteria2`. Every figure is Concord relative to mihomo, as a percentage.
+Concord is measured against upstream mihomo (and against `sing-box` or SFA on TUN paths), both acting as the client in
+front of the same proxy server, starting with five representative cases: `direct` (no proxy protocol), `ss-aes128`
+(Shadowsocks AES-128-GCM), `trojan-tls`, `vmess-grpc-tls` and `hysteria2`. Every figure is Concord relative to that
+section's reference core (mihomo unless noted), as a percentage.
 
 ## How It Is Measured
 
@@ -36,8 +37,10 @@ sends, receives and echoes.
 ## Setup
 
 - Concord: a pre-release build of 0.1.0. The Linux and macOS builds differ on the measured paths only in zeroing
-  cipher keys when they are freed. Changes to the data path made after these runs are not measured on this page.
+  cipher keys when they are freed. Changes to the data path made after these runs are not measured on this page. Later
+  sections note where a newer pre-release build of 0.1.0 was measured.
 - mihomo: `v1.19.33`, built from upstream with `CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ldflags '-s -w'`.
+- `sing-box` (Linux TUN): `v1.15.0-alpha.13`, built from upstream with `CGO_ENABLED=0 go build -trimpath -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=1.15.0-alpha.13' -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -buildid=" -tags "with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale,with_ccm,with_ocm,with_cloudflared,with_naive_outbound,with_usbip,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0,with_purego" ./cmd/sing-box`.
 - Linux: an Ubuntu 26.04 arm64 VM with 8 vCPUs, 7.2 GiB and kernel 7.0, on an Apple M4 Pro.
 - macOS: a macOS 27.2 arm64 VM with 4 vCPUs and 6 GiB, on the same machine.
 
@@ -96,6 +99,58 @@ server's limit; where Concord still leads there, the server spends less CPU per 
 | UDP, CPU per GB | -53.0% | -33.4% |
 | UDP, round-trip p99 | -53.7% | -45.0% |
 | Peak memory during download | -55% | -51.8% |
+
+### WireGuard
+
+The `wireguard` case is measured on the same 8-vCPU Linux arm64 VM with a later pre-release build of 0.1.0 against
+mihomo `v1.19.33`, over a veth link to a Linux kernel `wg0` peer at MTU 1408. Each workload runs five fresh rounds of
+5 s after 1 s of warm-up with alternating order, judged as above (ratio of medians with a 95% bootstrap interval and
+Mann-Whitney p < 0.05). There are no drops at the peer; at the 212 KiB limit both cores' receive sockets drop a few
+hundred datagrams per round, and none at 7 MiB. The table shows both the Linux default socket buffer limit (212 KiB)
+and a 7 MiB limit.
+
+| Workload and metric | 212 KiB socket buffer | 7 MiB socket buffer |
+|---|---|---|
+| Single-flow echo, Gbit/s | +27.5% [+13.1%, +39.7%] | +54.3% [+40.5%, +60.5%] |
+| Single-flow echo, core CPU per GB | -36.6% [-38.1%, -34.2%] | -32.9% [-35.5%, -29.6%] |
+| Four-flow echo, Gbit/s | | +54.0% [+29.3%, +74.6%] |
+| Four-flow echo, core CPU per GB | | -33.6% [-40.4%, -26.4%] |
+| Four-flow echo, Jain fairness | | 0.999 against 0.650 (+53.5%) |
+| Four-flow echo, slowest flow | | +285.4% [+94.6%, +457.7%] |
+| 64-byte request/response, transactions/s | +8.9% [+6.5%, +10.0%] | +7.6% [+5.4%, +25.3%] |
+| 64-byte request/response, core CPU per transaction | -48.2% [-49.4%, -45.9%] | -47.7% [-50.5%, -43.6%] |
+| 64-byte request/response, p50 latency | -7.8% [-8.9%, -6.3%] | -6.9% [-22.2%, -4.7%] |
+| 64-byte request/response, p99 latency | -7.6% [-10.6%, -1.3%] | -10.5% [-19.9%, -2.6%] |
+
+### TUN
+
+Linux TUN is measured on the same VM with a later pre-release build of 0.1.0 against `sing-box` `v1.15.0-alpha.13` on
+its default Go TUN stack (`sing-tun`), using native multi-queue TUN with offload at MTU 1500 over an unshaped veth link
+(`--tun --tun-mtu 1500 --link ts=usec`), with 2 CPUs for the core, 3 for the server, 1 for the origin and 2 for the
+client. Each `direct` workload runs six fresh rounds of 3 s after 1 s of warm-up with alternating order, judged as
+above. Positive figures on CPU or latency rows mean Concord is slower or uses more CPU than `sing-box`.
+
+| Metric | `direct` over TUN |
+|---|---|
+| Download, Gbit/s | +52.2% [+35.1%, +68.4%] |
+| Download, core CPU per GB | -35.7% [-41.9%, -27.5%] |
+| Upload, Gbit/s | +24.3% [+9.5%, +40.2%] |
+| Upload, core CPU per GB | -20.0% [-29.1%, -9.2%] |
+| Eight flows, Gbit/s | +166.7% [+136.9%, +212.5%] |
+| Eight flows, core CPU per GB | -26.3% [-37.0%, -17.0%] |
+| Eight flows, Jain fairness | 1.000 in both |
+| Request/response, transactions/s | tie (-0.4%) |
+| Request/response, core CPU per transaction | +7.0% [+0.8%, +15.4%] (trails) |
+| Request/response, p50 latency | tie (+1.6%) |
+| Request/response, p99 latency | tie (-17.2%) |
+| UDP, Mbit/s | tie (+3.4%) |
+| UDP, core CPU per GB | tie (-3.3%) |
+| UDP, round-trip p99 | tie (+4.8%) |
+| UDP request/response, rate | tie (-6.1%) |
+| UDP request/response, core CPU per GB | +19.4% [+10.9%, +28.2%] (trails) |
+| UDP request/response, round-trip p50 | +6.7% [+3.0%, +11.6%] (trails) |
+| UDP request/response, round-trip p99 | tie (+5.6%) |
+| Peak memory across workloads | -63.6% to -67.0% |
 
 ## macOS
 
@@ -156,6 +211,30 @@ a 95% bootstrap interval, judged as on Linux. "Four flows" is four parallel down
 For the cold start both apps were force-stopped and started by their start action with no UI, so neither had the
 Flutter engine loaded; PSS is read from `smaps_rollup`, in two passes of opposite order.
 
+**Proxied traffic on the phone.** On the same Xiaomi Mi 11 over a Wi-Fi hotspot (about 120 Mbit/s, so rates remain
+link-bound), a later pre-release build of 0.1.0 inside the host app was compared against the same app on its Go
+(mihomo) core and against SFA (`sing-box` `v1.15.0-alpha.13`) on `hysteria2`, `tuic` (mihomo `v1.19.33` server) and
+`wireguard` (`sing-box` `v1.15.0-alpha.13` peer at MTU 1408). Each app ran eight rounds of 5 s in four rotating
+sessions, screen off, on charge and with no thermal throttling, judged as on Linux.
+
+| Metric (Concord against the Go-core app) | `hysteria2` | `tuic` | `wireguard` |
+|---|---|---|---|
+| Download, CPU per GB | tie (-18.7% [-32%, +0%]) | -24.1% [-33%, -3%] | -30.2% [-35%, -23%] |
+| Upload, CPU per GB | -47.2% [-62%, -40%] | -47.3% [-54%, -42%] | -40.4% [-58%, -33%] |
+| Four flows, CPU per GB | -21.5% [-38%, -9%] | -28.5% [-33%, -11%] | -25.5% [-30%, -13%] |
+| UDP, CPU per GB | -35.7% [-39%, -33%] | -38.2% [-46%, -35%] | -26.0% [-29%, -18%] |
+| Request/response, CPU per transaction | -23.9% [-28%, -23%] | -24.2% [-30%, -21%] | -26.9% [-29%, -25%] |
+| Request/response, p50 / p99 latency | tie (-1.4%) / tie (+6.1%) | tie (-0.7%) / tie (+4.3%) | tie (-5.3%) / tie (-3.3%) |
+| Peak memory across workloads | -49.0% to -56.2% | -49.2% to -55.9% | -48.7% to -55.0% |
+| Rates | link-bound: all TCP and UDP rates tie; 0% UDP loss in Concord | | |
+
+On `hysteria2` download, CPU cycles per byte are -39.9% [-42%, -35%] even though CPU time per GB crosses zero. In the
+same sessions against SFA (`sing-box` `v1.15.0-alpha.13`), Concord used less CPU per GB on every workload across all
+three protocols: `hysteria2` -61.4% download, -68.8% upload, -60.3% four flows, -44.2% UDP and -46.4% request/response
+CPU per transaction; `tuic` -25.0% download, -45.8% upload, -26.8% four flows, -29.7% UDP and -46.8% per transaction;
+`wireguard` -45.0% download, -11.2% upload, -36.5% four flows, -20.8% UDP and -40.1% per transaction. Peak memory
+against SFA was -45.1% to -54.7% across the three protocols.
+
 **A link that loads the core.** The Android emulator (arm64, API 34, 4 vCPUs, 4 GiB, on an Apple M4 Pro) runs the
 origin and a SOCKS5 relay (the sing-box command-line client) inside itself, so no traffic leaves it and the apps,
 not a link, set the rate. The host app on Concord is compared with SFA, the sing-box app, on its default TUN stack
@@ -180,11 +259,11 @@ each segment, Concord's upload at MTU 1500 was 17% below SFA's at 29% more CPU p
 ## Not Covered Yet
 
 - Windows.
-- TUN on Linux and macOS: their results are through the SOCKS5 port; only Android's go through a TUN.
-- The other protocols and workloads (several flows at once, idle connections, large profiles), and links with added
-  delay or loss.
-- On Android: proxy protocols and new connections, and a link that loads the core on a phone rather than in the
-  emulator.
+- TUN on macOS: macOS results are through the SOCKS5 port; Linux TUN covers `direct` only.
+- The other protocols and workloads (several flows at once on the SOCKS5 set, idle connections, large profiles), and
+  links with added delay or loss.
+- On Android: proxy protocols other than `hysteria2`, `tuic` and `wireguard`, new connections, and a link that loads
+  the core on a phone rather than in the emulator.
 - MITM, which mihomo does not have: the bench's MITM cases compare Concord's own tiers (off, passed through,
   decrypted, with rules, scripts or modules) with one another, and no Go reference runs them.
 
@@ -197,6 +276,19 @@ cargo xtask bench --quick --no-baseline --mihomo /path/to/mihomo \
   --rounds 6 --fresh-cores --cpus core=0-1,server=2-3,origin=4,client=5-7
 ```
 
-Leave out `--cpus` on macOS. `xtask bench` builds Concord and the bench tool in release and writes the run to
-`target/bench/runs/<time>/`: `report.md` gives each metric's median and Concord's ratio to mihomo with its interval,
-and `results.json` holds every trial. Run nothing else on the machine while it measures.
+Leave out `--cpus` on macOS. For Linux TUN against `sing-box`, run as root:
+
+```sh
+cargo xtask bench --full --no-baseline --cases direct \
+  --core singbox=singbox:/path/to/sing-box \
+  --workloads udp-stream,udp-rr,tcp-rr,tcp-down,tcp-up,tcp-multi \
+  --rounds 6 --duration 3 --warmup 1 --fresh-cores \
+  --tun --tun-mtu 1500 --link ts=usec \
+  --cpus core=0-1,server=2-4,origin=5,client=6-7
+```
+
+If `--mihomo` (or `MIHOMO` / `CONCORD_BENCH_MIHOMO`) is also set on a `--tun` run, add `--tun-mihomo` so the mihomo
+arm runs as a diagnostic arm while `sing-box` remains the reference. `xtask bench` builds Concord and the bench tool in
+release and writes the run to `target/bench/runs/<time>/`: `report.md` gives each metric's median and Concord's ratio
+to the reference with its interval, and `results.json` holds every trial. Run nothing else on the machine while it
+measures.
