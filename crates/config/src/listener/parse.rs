@@ -235,6 +235,7 @@ fn global_ss(cipher: String, password: String) -> ListenerKind {
         password,
         users: IndexMap::new(),
         udp: true,
+        simple_obfs: None,
         shadow_tls: None,
         mux: MuxServer::default(),
     })
@@ -590,9 +591,23 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
         return Err(ConfigError::new("shadowsocks: missing password").into());
     }
     let udp = f.opt_bool("udp")?.unwrap_or(true);
-    if asks_for(f, "simple-obfs") {
-        return skip("option 'simple-obfs' is not served yet");
-    }
+    let simple_obfs = match f.sub("simple-obfs")? {
+        Some(mut obfs) => {
+            let enable = obfs.boolean("enable")?;
+            let mode = obfs.string("mode")?;
+            obfs.finish()?;
+            if enable {
+                match mode.as_str() {
+                    "http" => Some(SimpleObfsMode::Http),
+                    "tls" => Some(SimpleObfsMode::Tls),
+                    other => return skip(format!("unsupported simple obfs mode: {other}")),
+                }
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     let shadow_tls = security(f, &None)?;
     let mux = mux_option(f)?;
     Ok(SsServer {
@@ -600,6 +615,7 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
         password,
         users,
         udp,
+        simple_obfs,
         shadow_tls,
         mux,
     })

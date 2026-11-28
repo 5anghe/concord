@@ -56,6 +56,7 @@ fn server(offset: Duration) -> Protocol {
         password: PASSWORD.into(),
         users: Default::default(),
         udp: true,
+        simple_obfs: None,
         shadow_tls: None,
         mux: Default::default(),
     });

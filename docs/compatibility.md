@@ -47,6 +47,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | The `Content-Type` of a file under a `hysteria2` `masquerade` directory | From the extension, by Go's built-in table and the system's `mime.types`, else sniffed by `http.DetectContentType` | From the extension by Go 1.27.3's built-in table only, else sniffed for HTML, XML, PDF, PNG, JPEG, GIF, WebP, gzip and zip, then plain text or `application/octet-stream` |
 | A client of a v2 or v3 `shadow-tls` listener that sends no ClientHello | Waited for | Closed 15 s after it connected, the bound every listener puts on a handshake. Once the hello is in, a client stays with the handshake server as long as it likes, as in mihomo |
 | A `shadow-tls` handshake that comes back to the same server | Relayed on, one hop after another, since the handshake flow has no source for the loopback check | Refused at the second hop: the handshake flow carries the client's address, so `SRC-IP` rules match it too |
+| `simple-obfs` server HTTP body, `Date`, and long TLS SNI | Buffers `req.Body` with `io.ReadAll` (accepting `Transfer-Encoding: chunked`), formats `Date` in the host's local timezone, and skips TLS SNI with a fixed 256-byte buffer (misaligning on SNI over 256 bytes) | Streams bytes past the HTTP head directly without allocating for `Content-Length`, rejects `Transfer-Encoding: chunked` (which `simple-obfs` clients do not send), formats `Date` in UTC `GMT` per RFC 9110 §5.6.7, and stream-skips TLS SNI values longer than 256 bytes |
 | UDP carried over a TCP server connection (`vmess`, `vless`, `trojan`, `anytls`, and `shadowsocks` over UoT or mux) routed `DIRECT` | Checked against the `DIRECT` UDP loopback port table by the client's TCP source port, so a local client whose TCP port equals an active `DIRECT` UDP port is rejected | Checked against the TCP loopback table instead; only true TCP loops are rejected |
 | A server name that is an IP literal under `wildcard-sni` | Dialed on port 443 | The default `handshake`, as for a name the wildcard does not take; RFC 6066 §3 keeps literals out of server names |
 | A `hysteria2` `masquerade` reverse proxy's connections | Kept idle and reused, up to 100 for 90 s | A new connection for each request |
@@ -218,7 +219,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
   that asks for something not served (`reality-config`, `res-tls`, `jls`, `tlsmirror-config`,
   `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`, VLESS `decryption`, Trojan `ss-option`,
-  Shadowsocks `simple-obfs`, TLS on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
+  TLS on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
   the rest of the profile loads. `shadow-tls` in front of `shadowsocks`, `vmess`, `vless`, `trojan` and `anytls`
   is served in v1, v2 and v3 as in mihomo, with `handshake-for-server-name`, `strict-mode` and `wildcard-sni` (`all` lets anyone have the server relay them to port 443 of any host, as in mihomo, so `authed` is the one to use); on
   `shadowsocks` the v3 user names the flow unless the listener's own `users` name it, and the listener's UDP has no
@@ -237,7 +238,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   so a client with `alterId`
   above 0 cannot connect; mihomo also takes the legacy header. A Trojan request with an unknown key is closed, with no
   fallback, and one with the trojan-go mux command (`0x7f`) is closed too. A Shadowsocks server takes the ciphers its
-  node does: `aes-192-gcm`, which mihomo's server also takes, is not served. A `hysteria2` listener serves
+  node does (`aes-192-gcm`, which mihomo's server also takes, is not served) and serves TCP `simple-obfs` (`http` and
+  `tls` modes). A `hysteria2` listener serves
   Salamander but not Gecko obfuscation nor `realm-opts`, which skip it. A request other than a client's authentication
   gets the `masquerade`, as in mihomo: a 404 without one, the files under the directory of a `file://` URL inside the
   home directory, or a reverse proxy to an `http://` or `https://` URL, dialled through the rules as mihomo's inner

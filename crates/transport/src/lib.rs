@@ -12,6 +12,7 @@ mod outgoing;
 pub mod server;
 mod shadowtls;
 mod simple_obfs;
+mod simple_obfs_server;
 mod singmux;
 mod v2ray_plugin;
 pub mod ws;
@@ -34,6 +35,7 @@ pub use shadowtls::{
     ShadowTlsVersion, WS_ALPN, WildcardSni,
 };
 pub use simple_obfs::{ObfsMode, ObfsOptions};
+pub use simple_obfs_server::wrap_simple_obfs_server;
 pub use singmux::{
     Brutal, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions,
     serve_session as serve_mux_session,

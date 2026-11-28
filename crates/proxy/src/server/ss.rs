@@ -17,7 +17,8 @@ use concord_common::serve::{
 use concord_common::{
     Address, BoxStream, ClockOffset, InboundKind, PacketBuf, PeekedStream, Stream,
 };
-use concord_config::listener::SsServer;
+use concord_config::listener::{SimpleObfsMode, SsServer};
+use concord_transport::{ObfsMode, wrap_simple_obfs_server};
 use shadowsocks::config::{ServerType, ServerUser, ServerUserManager};
 use shadowsocks::context::{Context as SsContext, SharedContext};
 use shadowsocks::crypto::{CipherCategory, CipherKind};
@@ -61,6 +62,7 @@ pub(super) struct Ss {
     context: SharedContext,
     sealer: Sealer,
     keys: Keys,
+    simple_obfs: Option<ObfsMode>,
     kept: Arc<Kept>,
     mux: Arc<MuxServe>,
 }
@@ -138,6 +140,10 @@ pub(super) fn build(
         }
     };
     let context = kept.context.clone();
+    let simple_obfs = server.simple_obfs.map(|mode| match mode {
+        SimpleObfsMode::Http => ObfsMode::Http,
+        SimpleObfsMode::Tls => ObfsMode::Tls,
+    });
     Ok(Arc::new(Ss {
         kind,
         sealer: Sealer {
@@ -146,6 +152,7 @@ pub(super) fn build(
         },
         context,
         keys,
+        simple_obfs,
         kept: kept.clone(),
         mux: MuxServe::new(&server.mux),
     }))
@@ -241,6 +248,10 @@ impl Ss {
         cx: Arc<InboundCx>,
         mux: Mux,
     ) {
+        let stream = match self.simple_obfs {
+            Some(mode) => wrap_simple_obfs_server(stream, mode),
+            None => stream,
+        };
         let Some((stream, dst, named)) = bounded(self.handshake(stream)).await else {
             return;
         };
@@ -580,6 +591,7 @@ mod tests {
             password: password.into(),
             users: Default::default(),
             udp: true,
+            simple_obfs: None,
             shadow_tls: None,
             mux: Default::default(),
         };

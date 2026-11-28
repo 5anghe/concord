@@ -74,6 +74,18 @@ fn cases() -> Vec<Case> {
             None,
         ),
         case(
+            "ss-simple-obfs-http",
+            "type: shadowsocks, cipher: aes-128-gcm, password: secret, simple-obfs: {enable: true, mode: http}",
+            "type: ss, cipher: aes-128-gcm, password: secret, udp: true, plugin: obfs, plugin-opts: {mode: http, host: example.com}",
+            None,
+        ),
+        case(
+            "ss-simple-obfs-tls",
+            "type: shadowsocks, cipher: aes-128-gcm, password: secret, simple-obfs: {enable: true, mode: tls}",
+            "type: ss, cipher: aes-128-gcm, password: secret, udp: true, plugin: obfs, plugin-opts: {mode: tls, host: example.com}",
+            None,
+        ),
+        case(
             "ss-aead-users",
             "type: shadowsocks, cipher: aes-256-gcm, password: '', users: {alice: one, bob: two}",
             "type: ss, cipher: aes-256-gcm, password: two, udp: true",

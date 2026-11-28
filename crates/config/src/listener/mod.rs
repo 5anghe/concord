@@ -191,6 +191,12 @@ pub enum WildcardSni {
     All,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimpleObfsMode {
+    Http,
+    Tls,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SsServer {
     pub cipher: String,
@@ -198,6 +204,7 @@ pub struct SsServer {
     /// By user name, the password (AEAD) or the user PSK (2022).
     pub users: IndexMap<String, String>,
     pub udp: bool,
+    pub simple_obfs: Option<SimpleObfsMode>,
     pub shadow_tls: Option<ShadowTlsServer>,
     pub mux: MuxServer,
 }

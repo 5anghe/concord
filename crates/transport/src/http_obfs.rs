@@ -31,19 +31,11 @@ pub(crate) fn wrap(io: BoxStream, opts: &HttpOptions, host: &str) -> BoxStream {
 }
 
 pub(crate) fn wrap_with(io: BoxStream, build: RequestBuilder) -> BoxStream {
-    let read = ResponseHead {
-        head: Some(HeadReader::default()),
-        rest: Vec::new(),
-        rest_off: 0,
-    };
-    let write = FirstRequest {
-        build,
-        written: false,
-        out: Vec::new(),
-        out_off: 0,
-        inflight: None,
-    };
-    Box::new(Layered::new(io, read, write))
+    Box::new(Layered::new(
+        io,
+        HeadStrip::drop_head(),
+        FirstRequest::new(build),
+    ))
 }
 
 fn request_for(opts: &HttpOptions, host_default: &str, body: &[u8]) -> Vec<u8> {
@@ -90,14 +82,38 @@ fn request_for(opts: &HttpOptions, host_default: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The response head in front of the first read is dropped; everything after is raw.
-struct ResponseHead {
+pub(crate) type HeadCheck = fn(&[u8]) -> io::Result<()>;
+
+/// The HTTP head in front of the first read is stripped (and optionally validated); everything
+/// after is raw.
+pub(crate) struct HeadStrip {
     head: Option<HeadReader>,
+    validate: Option<HeadCheck>,
     rest: Vec<u8>,
     rest_off: usize,
 }
 
-impl ReadLayer for ResponseHead {
+impl HeadStrip {
+    pub(crate) fn drop_head() -> Self {
+        HeadStrip {
+            head: Some(HeadReader::default()),
+            validate: None,
+            rest: Vec::new(),
+            rest_off: 0,
+        }
+    }
+
+    pub(crate) fn validated(reader: HeadReader, validate: HeadCheck) -> Self {
+        HeadStrip {
+            head: Some(reader),
+            validate: Some(validate),
+            rest: Vec::new(),
+            rest_off: 0,
+        }
+    }
+}
+
+impl ReadLayer for HeadStrip {
     fn poll_read<R: AsyncRead + Unpin + ?Sized>(
         &mut self,
         io: &mut R,
@@ -105,7 +121,10 @@ impl ReadLayer for ResponseHead {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if let Some(reader) = self.head.as_mut() {
-            ready!(reader.poll_head(cx, io))?;
+            let head = ready!(reader.poll_head(cx, io))?;
+            if let Some(check) = self.validate {
+                check(&head)?;
+            }
             self.rest = self
                 .head
                 .take()
@@ -124,13 +143,25 @@ impl ReadLayer for ResponseHead {
     }
 }
 
-/// The first write goes out as the body of an HTTP/1.1 request; everything after is raw.
-struct FirstRequest {
+/// The first write goes out through `build`; everything after is raw.
+pub(crate) struct FirstRequest {
     build: RequestBuilder,
     written: bool,
     out: Vec<u8>,
     out_off: usize,
     inflight: Option<usize>,
+}
+
+impl FirstRequest {
+    pub(crate) fn new(build: RequestBuilder) -> Self {
+        FirstRequest {
+            build,
+            written: false,
+            out: Vec::new(),
+            out_off: 0,
+            inflight: None,
+        }
+    }
 }
 
 impl WriteLayer for FirstRequest {

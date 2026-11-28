@@ -86,6 +86,17 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
     let mut cases = Vec::new();
     let (listener, client) = ss("aes-128-gcm", "secret", "", "secret");
     cases.push((listener, client, None));
+    for mode in ["http", "tls"] {
+        cases.push((
+            format!(
+                "{{name: in, type: shadowsocks, listen: 127.0.0.1, port: {port}, cipher: aes-128-gcm, password: secret, simple-obfs: {{enable: true, mode: {mode}}}}}"
+            ),
+            format!(
+                "{{name: out, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-128-gcm, password: secret, udp: true, plugin: obfs, plugin-opts: {{mode: {mode}, host: example.com}}}}"
+            ),
+            None,
+        ));
+    }
     let (listener, client) = ss("aes-256-gcm", "", ", users: {alice: one, bob: two}", "two");
     cases.push((listener, client, Some("bob")));
     let (listener, client) = ss("2022-blake3-aes-128-gcm", key, "", key);

@@ -41,7 +41,7 @@ const CONN_WINDOW: u32 = 1 << 20;
 const STREAM_WINDOW: u32 = 1 << 20;
 /// metacubex/http `v0.1.8`'s `DefaultMaxHeaderBytes` and the 4096 bytes past it its
 /// `http.Server` reads before refusing a request head (`server.go:896`, `:905-906`).
-const MAX_REQUEST_HEAD: usize = (1 << 20) + 4096;
+pub(crate) const MAX_REQUEST_HEAD: usize = (1 << 20) + 4096;
 /// Go's `goAwayTimeout` (`server.go:1345`): how long a connection told to go away lingers.
 pub(crate) const GOAWAY_GRACE: Duration = Duration::from_secs(1);
 

@@ -722,3 +722,36 @@ fn a_hysteria2_masquerade_takes_a_file_path_or_an_http_url_and_nothing_else() {
     assert!(refused("https://").contains("parse masquerade URL"));
     assert!(refused("file:site").contains("names no directory"));
 }
+
+#[test]
+fn a_shadowsocks_listener_reads_simple_obfs_and_skips_unknown_modes() {
+    let parse = |obfs: Value| {
+        let def = one(json!({
+            "name": "ss", "type": "shadowsocks", "cipher": "aes-128-gcm", "password": "pw",
+            "simple-obfs": obfs,
+        }));
+        let ListenerKind::Shadowsocks(server) = def.kind else {
+            panic!("shadowsocks")
+        };
+        server.simple_obfs
+    };
+    assert_eq!(
+        parse(json!({"enable": true, "mode": "http"})),
+        Some(SimpleObfsMode::Http)
+    );
+    assert_eq!(
+        parse(json!({"enable": true, "mode": "tls"})),
+        Some(SimpleObfsMode::Tls)
+    );
+    assert_eq!(parse(json!({"enable": false, "mode": "bogus"})), None);
+    for mode in ["", "quic"] {
+        let msg = skipped(json!({
+            "name": "ss", "type": "shadowsocks", "cipher": "aes-128-gcm", "password": "pw",
+            "simple-obfs": {"enable": true, "mode": mode},
+        }));
+        assert!(
+            msg.contains("unsupported simple obfs mode"),
+            "{mode}: {msg}"
+        );
+    }
+}
