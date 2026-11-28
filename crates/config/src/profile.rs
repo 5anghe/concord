@@ -31,6 +31,7 @@ use rules::{RuleContext, checked_rules};
 
 const RESERVED_PROVIDER: &str = "default";
 const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+const DEFAULT_GROUP_INTERVAL: u32 = 300;
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
@@ -408,7 +409,7 @@ fn resolve_groups(
                 .unwrap_or_else(|| DEFAULT_TEST_URL.to_string());
         }
         if group.kind != GroupKind::Select && had_proxies && group.interval == 0 {
-            group.interval = 300;
+            group.interval = DEFAULT_GROUP_INTERVAL;
         }
     }
     Ok((groups, refused))

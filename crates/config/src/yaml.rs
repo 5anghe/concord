@@ -9,6 +9,8 @@ use crate::rule::RuleLines;
 
 /// go-yaml's alias guard, which mihomo decodes profiles with: past 100 aliased and 1000 decoded
 /// nodes, the aliased share may not exceed 99% up to the low count, 10% from the high one.
+const ALIAS_MIN_ALIASED: usize = 100;
+const ALIAS_MIN_DECODED: usize = 1000;
 const ALIAS_RATIO_LOW: usize = 400_000;
 const ALIAS_RATIO_HIGH: usize = 4_000_000;
 
@@ -357,8 +359,8 @@ impl Builder {
     fn charge(&mut self, nodes: usize, line: usize) -> Result<()> {
         self.decoded = self.decoded.saturating_add(nodes);
         self.aliased = self.aliased.saturating_add(nodes);
-        if self.aliased > 100
-            && self.decoded > 1000
+        if self.aliased > ALIAS_MIN_ALIASED
+            && self.decoded > ALIAS_MIN_DECODED
             && self.aliased as f64 / self.decoded as f64 > allowed_alias_ratio(self.decoded)
         {
             return Err(error_at("document contains excessive aliasing", line));

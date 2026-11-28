@@ -8,7 +8,7 @@ use crate::transparent::Transparent;
 
 /// The kernel lowers it to its own limit (Linux and macOS `somaxconn`; Windows `SOMAXCONN`
 /// asks the provider for its maximum), the limit Go reads for every listener.
-const LISTEN_BACKLOG: i32 = i32::MAX;
+pub const LISTEN_BACKLOG: i32 = i32::MAX;
 
 /// Where a listener is asked to bind, before the port is resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

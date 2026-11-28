@@ -23,6 +23,8 @@ use crate::http::{
 use crate::shapes::{self, Catalog};
 use crate::stream;
 
+const DEFAULT_CONNECTIONS_INTERVAL_MS: u64 = 1000;
+
 pub struct Routes {
     pub control: Arc<Control>,
     pub sessions: Tasks,
@@ -316,7 +318,7 @@ impl Routes {
         match (method, rest) {
             (&Method::GET, []) if crate::http::is_websocket(request.headers()) => {
                 let period = match query(request.uri(), "interval") {
-                    None => 1000,
+                    None => DEFAULT_CONNECTIONS_INTERVAL_MS,
                     Some(text) => match text.parse::<u64>() {
                         Ok(millis) if millis > 0 => millis,
                         _ => return bad_request(),

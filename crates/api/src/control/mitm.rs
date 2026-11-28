@@ -167,8 +167,6 @@ impl Control {
 const PAGE_LIMIT: u32 = 64;
 /// Longer than any URL the capture can hold, so a longer `text` would match nothing.
 const TEXT_LIMIT: usize = 8192 + 4096 * 100;
-/// Values one filter list may name.
-const LIST_LIMIT: usize = 64;
 
 fn exchange_query(params: MitmQueryParams) -> Result<ExchangeQuery, ApiError> {
     let filter = params.filter;
@@ -201,9 +199,9 @@ fn exchange_query(params: MitmQueryParams) -> Result<ExchangeQuery, ApiError> {
         ("hosts", &filter.hosts),
         ("apps", &filter.apps),
     ] {
-        if list.len() > LIST_LIMIT || list.iter().any(|value| value.len() > TEXT_LIMIT) {
+        if list.iter().any(|value| value.len() > TEXT_LIMIT) {
             return Err(ApiError::invalid_params(format!(
-                "{name} holds at most {LIST_LIMIT} values of at most {TEXT_LIMIT} bytes"
+                "{name} values hold at most {TEXT_LIMIT} bytes"
             )));
         }
     }
@@ -361,10 +359,6 @@ mod tests {
                 ..MitmFilter::default()
             },
             MitmFilter {
-                hosts: vec!["a.test".into(); LIST_LIMIT + 1],
-                ..MitmFilter::default()
-            },
-            MitmFilter {
                 apps: vec!["a".repeat(TEXT_LIMIT + 1)],
                 ..MitmFilter::default()
             },
@@ -375,6 +369,13 @@ mod tests {
         ] {
             refused(with_filter(filter));
         }
+        assert!(
+            exchange_query(with_filter(MitmFilter {
+                hosts: vec!["a.test".into(); 100],
+                ..MitmFilter::default()
+            }))
+            .is_ok()
+        );
         assert!(
             exchange_query(with_filter(MitmFilter {
                 from: Some(9),

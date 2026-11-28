@@ -16,6 +16,8 @@ mod udp;
 
 use std::io;
 
+pub use accept::accept_loop;
+pub use bind::LISTEN_BACKLOG;
 pub use concord_common::serve::Protocol;
 pub use listener::{ListenerId, NamedListener, ProxyAuth, Service};
 pub use listeners::{Bound, Listeners};

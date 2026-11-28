@@ -3,10 +3,8 @@ mod rsa_key;
 mod tests;
 
 use std::borrow::Cow;
-use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -86,30 +84,14 @@ fn auth_error(err: russh::Error) -> io::Error {
     io::Error::other(format!("ssh: {err}"))
 }
 
-/// mihomo dials a node, SSH's session included, under the tunnel's DefaultTCPTimeout; a
-/// DISCONNECT that cannot be queued in that time is dropped with the session.
-const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-async fn bounded(teardown: impl Future<Output = ()>) {
-    let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, teardown).await;
-}
-
 impl Ssh {
-    fn disconnect_later(&self, handle: Arc<Handle<HostKeys>>) {
-        self.tasks.spawn_detached(bounded(async move {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "")
-                .await;
-        }));
-    }
-
     async fn handle(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
         self.session
             .offer(
                 &self.connecting,
                 |handle| !handle.is_closed(),
                 || self.establish(cx),
-                |handle| self.disconnect_later(handle),
+                drop,
             )
             .await
     }

@@ -31,7 +31,7 @@ pub const AUTHORITY_DIR: &str = "mitm";
 
 const CA_VALIDITY: Duration = Duration::days(10 * 365);
 const LEAF_VALIDITY: Duration = Duration::hours(1);
-const LEAF_RENEWAL: Duration = Duration::minutes(20);
+const LEAF_RENEWAL: Duration = Duration::minutes(40);
 const BACKDATE: Duration = Duration::hours(1);
 const MAX_COMMON_NAME: usize = 64;
 
@@ -941,5 +941,24 @@ mod tests {
         let got = follower.await.unwrap().unwrap();
         verifies_leaf(&ca, "cancel.example.test", &got.der);
         assert!(lock(&ca.inflight).is_empty());
+    }
+
+    #[test]
+    fn a_cached_leaf_renews_when_remaining_lifetime_falls_below_renewal_window() {
+        let (_dir, home) = home();
+        let ca = generate_ca(&home).unwrap();
+        let base = OffsetDateTime::now_utc();
+        let issued = Arc::new(ca.issue("renew-boundary.test", base).unwrap());
+        let mut cache = LeafCache::default();
+        cache.insert("renew-boundary.test".into(), issued.clone(), 4);
+
+        let before_window = issued.expires - Duration::minutes(41);
+        assert!(cache.get("renew-boundary.test", before_window).is_some());
+
+        let at_boundary = issued.expires - Duration::minutes(40);
+        assert!(cache.get("renew-boundary.test", at_boundary).is_some());
+
+        let inside_window = issued.expires - Duration::minutes(39);
+        assert!(cache.get("renew-boundary.test", inside_window).is_none());
     }
 }

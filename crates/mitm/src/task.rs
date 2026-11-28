@@ -266,7 +266,7 @@ async fn schedule(core: Arc<Core>, tasks: Arc<Tasks>, crons: Vec<usize>, stop: C
         }
         tokio::select! {
             () = stop.cancelled() => return,
-            () = tokio::time::sleep(wait.max(Duration::from_millis(100))) => {}
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }

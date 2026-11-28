@@ -70,14 +70,19 @@ impl DnsServer {
         let udp =
             UdpSocket::from_std(bound_socket(addr, Type::DGRAM, Protocol::UDP, mark)?.into())?;
         let stream = bound_socket(addr, Type::STREAM, Protocol::TCP, mark)?;
-        stream.listen(128)?;
+        stream.listen(concord_inbound::LISTEN_BACKLOG)?;
         let tcp = TcpListener::from_std(stream.into())?;
 
         let resolver = Arc::new(ArcSwap::new(resolver));
         let stop = CancellationToken::new();
         let tasks = tasks.with_stop(stop.clone());
         tasks.spawn(serve_udp(Arc::new(udp), resolver.clone(), tasks.clone()));
-        tasks.spawn(serve_tcp(tcp, resolver.clone(), tasks.clone()));
+        tasks.spawn(serve_tcp(
+            tcp,
+            stop.clone(),
+            resolver.clone(),
+            tasks.clone(),
+        ));
         Ok(DnsServer {
             address: address.to_string(),
             mark,
@@ -125,21 +130,19 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
     }
 }
 
-async fn serve_tcp(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>, tasks: Tasks) {
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                let resolver = resolver.clone();
-                tasks.spawn(async move {
-                    let _ = serve_stream(stream, &resolver).await;
-                });
-            }
-            Err(err) => {
-                tracing::debug!("[DNS] accept: {err}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-    }
+async fn serve_tcp(
+    listener: TcpListener,
+    stop: CancellationToken,
+    resolver: Arc<ArcSwap<Resolver>>,
+    tasks: Tasks,
+) {
+    concord_inbound::accept_loop(listener, stop, |stream, _| {
+        let resolver = resolver.clone();
+        tasks.spawn(async move {
+            let _ = serve_stream(stream, &resolver).await;
+        });
+    })
+    .await;
 }
 
 async fn serve_stream(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> io::Result<()> {

@@ -15,8 +15,8 @@ use crate::runtime::{Inner, Runtime};
 use crate::table::Tracked;
 use crate::tcp::{DIAL_TIMEOUT, FailedDial, dial_once};
 
-/// The first attempt plus at most two more.
-const MAX_ATTEMPTS: usize = 3;
+/// The first attempt plus at most four more.
+const MAX_ATTEMPTS: usize = 5;
 const TLS_RECORD: u8 = 0x16;
 
 pub(crate) struct SmartMeter<'a> {

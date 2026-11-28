@@ -7,7 +7,7 @@ use indexmap::map::Entry;
 use super::flow::{FlowEnd, FlowRef};
 use super::node::NodeState;
 use super::site::SiteBook;
-use super::{Actions, Arbitrate, CandidateView, NO_RESPONSE, PENDING_LIMIT, Settings, Stamp};
+use super::{Actions, Arbitrate, CandidateView, NO_RESPONSE, SITE_LIMIT, Settings, Stamp};
 
 #[cfg(test)]
 std::thread_local! {
@@ -203,7 +203,7 @@ impl Book {
     /// Adds one held failure. The count stops at `max-failed-times`, which already ejects; when the book is
     /// full the oldest entry goes.
     fn hold(&mut self, failure: Failure, elapsed: Duration, settings: &Settings) {
-        if !self.pending.contains_key(&failure) && self.pending.len() >= PENDING_LIMIT {
+        if !self.pending.contains_key(&failure) && self.pending.len() >= SITE_LIMIT {
             self.pending.shift_remove_index(0);
         }
         let held = self.pending.entry(failure).or_insert(Held {

@@ -20,6 +20,21 @@ use concord_common::{Network, ProcessInfo};
 /// (`rules/common/uid.go::NewUid`).
 pub const READS_UID: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
+/// Next buffer capacity for a kernel-sized table read: starts at `needed`, then at least
+/// doubles on retry, returning `None` once the capacity cannot strictly grow within `max`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn next_capacity(prev: usize, needed: usize, max: usize) -> Option<usize> {
+    let next = needed.max(prev.saturating_mul(2)).min(max);
+    (next > prev).then_some(next)
+}
+
+/// Next byte size for a Windows IP Helper table read: requires strict growth over the
+/// previous allocation so a non-advancing `ERROR_INSUFFICIENT_BUFFER` terminates immediately.
+#[cfg(any(windows, test))]
+pub(super) fn next_table_size(prev: u32, needed: u32) -> Option<u32> {
+    (needed > prev).then_some(needed)
+}
+
 /// Blocking table scan, and `None` on Android where only the embedding app can answer.
 pub fn find_owner_blocking(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
     #[cfg(target_os = "macos")]
@@ -32,5 +47,29 @@ pub fn find_owner_blocking(network: Network, src: SocketAddr) -> Option<ProcessI
     {
         let _ = (network, src);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_capacity_grows_monotonically_and_stops_at_max() {
+        assert_eq!(next_capacity(0, 10, 100), Some(10));
+        assert_eq!(next_capacity(10, 12, 100), Some(20));
+        assert_eq!(next_capacity(20, 60, 100), Some(60));
+        assert_eq!(next_capacity(60, 70, 100), Some(100));
+        assert_eq!(next_capacity(100, 120, 100), None);
+        assert_eq!(next_capacity(0, 0, 100), None);
+    }
+
+    #[test]
+    fn next_table_size_requires_strict_growth() {
+        assert_eq!(next_table_size(0, 0), None);
+        assert_eq!(next_table_size(0, 64), Some(64));
+        assert_eq!(next_table_size(64, 64), None);
+        assert_eq!(next_table_size(64, 32), None);
+        assert_eq!(next_table_size(64, 128), Some(128));
     }
 }

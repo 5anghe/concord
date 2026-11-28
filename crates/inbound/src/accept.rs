@@ -19,7 +19,7 @@ pub(crate) fn is_fd_exhaustion(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(23 | 24 | 10024))
 }
 
-pub(crate) async fn accept_loop(
+pub async fn accept_loop(
     listener: TcpListener,
     cancel: CancellationToken,
     mut on_accept: impl FnMut(TcpStream, SocketAddr),

@@ -1,7 +1,7 @@
 //! `GeoSite.dat`: a v2ray protobuf list, read one category at a time.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use aho_corasick::AhoCorasick;
@@ -38,15 +38,25 @@ const KIND_PLAIN: i32 = 0;
 const KIND_REGEX: i32 = 1;
 const KIND_DOMAIN: i32 = 2;
 const KIND_FULL: i32 = 3;
+const READ_BUFFER: usize = 16 * 1024;
 
 /// Finds the entry whose country code equals `code` ignoring case and returns
 /// its message bytes.
 pub(crate) fn find_entry(path: &Path, code: &str) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|err| format!("failed to open file: {err}"))?;
-    find_entry_in(BufReader::with_capacity(16 * 1024, file), code)
+    find_entry_in(BufReader::with_capacity(READ_BUFFER, file), code)
 }
 
 pub(crate) fn find_entry_in<R: Read + Seek>(mut reader: R, code: &str) -> Result<Vec<u8>, String> {
+    let start = reader
+        .stream_position()
+        .map_err(|_| "failed to read bytes".to_string())?;
+    let end = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|_| "failed to read bytes".to_string())?;
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|_| "failed to read bytes".to_string())?;
     loop {
         let mut tag = [0u8; 1];
         match reader.read(&mut tag) {
@@ -58,6 +68,12 @@ pub(crate) fn find_entry_in<R: Read + Seek>(mut reader: R, code: &str) -> Result
             return Err("invalid geodata file".to_string());
         }
         let length = read_varint(&mut reader)?;
+        let entry_pos = reader
+            .stream_position()
+            .map_err(|_| "failed to read bytes".to_string())?;
+        if length > end.saturating_sub(entry_pos) {
+            return Err("invalid geodata file".to_string());
+        }
         let mut inner_tag = [0u8; 1];
         reader
             .read_exact(&mut inner_tag)
@@ -66,28 +82,31 @@ pub(crate) fn find_entry_in<R: Read + Seek>(mut reader: R, code: &str) -> Result
             return Err("invalid geodata file".to_string());
         }
         let (code_len, code_len_bytes) = read_varint_counted(&mut reader)?;
-        if code_len > length || code_len > 4096 {
-            return Err("invalid geodata file".to_string());
-        }
-        let mut name = vec![0u8; code_len as usize];
-        reader
-            .read_exact(&mut name)
-            .map_err(|_| "failed to read expected length of bytes".to_string())?;
-        let prefix = 1 + code_len_bytes as u64 + code_len;
-        let wanted = String::from_utf8_lossy(&name).to_lowercase() == code.to_lowercase();
+        let prefix = 1u64
+            .checked_add(code_len_bytes as u64)
+            .and_then(|n| n.checked_add(code_len))
+            .ok_or_else(|| "invalid geodata file".to_string())?;
         let rest = length
             .checked_sub(prefix)
             .ok_or_else(|| "invalid geodata file".to_string())?;
+        let code_len_usize =
+            usize::try_from(code_len).map_err(|_| "invalid geodata file".to_string())?;
+        let mut name = vec![0u8; code_len_usize];
+        reader
+            .read_exact(&mut name)
+            .map_err(|_| "failed to read expected length of bytes".to_string())?;
+        let wanted = String::from_utf8_lossy(&name).to_lowercase() == code.to_lowercase();
         if wanted {
-            if rest > (1 << 30) {
-                return Err("invalid geodata file".to_string());
-            }
-            let mut message = Vec::with_capacity(length as usize);
+            let length_usize =
+                usize::try_from(length).map_err(|_| "invalid geodata file".to_string())?;
+            let rest_usize =
+                usize::try_from(rest).map_err(|_| "invalid geodata file".to_string())?;
+            let mut message = Vec::with_capacity(length_usize);
             message.push(10);
             write_varint(&mut message, code_len);
             message.extend_from_slice(&name);
             let start = message.len();
-            message.resize(start + rest as usize, 0);
+            message.resize(start + rest_usize, 0);
             reader
                 .read_exact(message.get_mut(start..).unwrap_or_default())
                 .map_err(|_| "failed to read expected length of bytes".to_string())?;
@@ -297,5 +316,24 @@ mod tests {
             SiteMatcher::from_entry(entry, &["ads".to_string(), "cn".to_string()], false).unwrap();
         assert!(matcher.matches("c.com") && !matcher.matches("a.com") && !matcher.matches("b.com"));
         assert_eq!(matcher.count(), 1);
+    }
+
+    #[test]
+    fn find_entry_rejects_lengths_past_stream_end() {
+        let mut oversized_entry = vec![10];
+        write_varint(&mut oversized_entry, 1 << 40);
+        oversized_entry.extend_from_slice(&[10, 2, b'c', b'n']);
+        assert_eq!(
+            find_entry_in(std::io::Cursor::new(oversized_entry), "cn").unwrap_err(),
+            "invalid geodata file"
+        );
+
+        let mut oversized_code = vec![10, 4, 10];
+        write_varint(&mut oversized_code, 999);
+        oversized_code.extend_from_slice(b"cn");
+        assert_eq!(
+            find_entry_in(std::io::Cursor::new(oversized_code), "cn").unwrap_err(),
+            "invalid geodata file"
+        );
     }
 }

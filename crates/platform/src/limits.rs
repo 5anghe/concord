@@ -1,4 +1,11 @@
 #[cfg(unix)]
+const PRESSURE_NUMERATOR: u64 = 3;
+#[cfg(unix)]
+const PRESSURE_DENOMINATOR: u64 = 4;
+#[cfg(target_os = "macos")]
+const DARWIN_OPEN_MAX: u64 = 10_240;
+
+#[cfg(unix)]
 pub use unix::{FdPressure, fd_limit, open_fd_count, raise_fd_limit};
 #[cfg(windows)]
 pub use windows::{FdPressure, fd_limit, open_fd_count, raise_fd_limit};
@@ -46,7 +53,7 @@ mod unix {
         if rc == 0 && value > 0 {
             value as u64
         } else {
-            10_240
+            super::DARWIN_OPEN_MAX
         }
     }
 
@@ -89,31 +96,38 @@ mod unix {
     pub fn open_fd_count() -> Option<usize> {
         let pid = std::process::id() as libc::c_int;
         let item = std::mem::size_of::<libc::proc_fdinfo>();
-        // SAFETY: a null buffer asks only for the size the table needs.
-        let size =
-            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if size <= 0 {
-            return None;
-        }
-        let capacity = size as usize / item + 16;
-        let mut entries = vec![
-            libc::proc_fdinfo {
-                proc_fd: 0,
-                proc_fdtype: 0
+        let max_cap = libc::c_int::MAX as usize / item;
+        let mut cap = 0usize;
+        loop {
+            // SAFETY: a null buffer asks only for the size the table needs.
+            let size = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
             };
-            capacity
-        ];
-        // SAFETY: `entries` is writable for `capacity * item` bytes, the size passed.
-        let written = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDLISTFDS,
-                0,
-                entries.as_mut_ptr().cast(),
-                (capacity * item) as libc::c_int,
-            )
-        };
-        (written > 0).then(|| written as usize / item)
+            let needed = usize::try_from(size).ok().filter(|n| *n > 0)? / item;
+            let next_cap = crate::owner::next_capacity(cap, needed.saturating_add(1), max_cap)?;
+            cap = next_cap;
+            let mut entries = vec![
+                libc::proc_fdinfo {
+                    proc_fd: 0,
+                    proc_fdtype: 0
+                };
+                cap
+            ];
+            // SAFETY: `entries` is writable for `cap * item` bytes, the size passed.
+            let written = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    entries.as_mut_ptr().cast(),
+                    (cap * item) as libc::c_int,
+                )
+            };
+            let count = usize::try_from(written).ok().filter(|n| *n > 0)? / item;
+            if count < cap || cap == max_cap {
+                return Some(count);
+            }
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
@@ -183,7 +197,7 @@ mod unix {
 
         fn refresh_ceiling(&self) -> u64 {
             let limit = (self.limit)().unwrap_or(u64::MAX);
-            let ceiling = limit / 4 * 3;
+            let ceiling = limit / super::PRESSURE_DENOMINATOR * super::PRESSURE_NUMERATOR;
             self.ceiling.store(ceiling, Ordering::Relaxed);
             ceiling
         }

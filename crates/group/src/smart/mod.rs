@@ -54,7 +54,6 @@ const RTT_BETA: f64 = 1.0 / 4.0;
 const T_FAIL_GAIN: f64 = 1.0 / 8.0;
 const SITE_PROBLEM_NODES: usize = 3;
 const ESCALATION_SITES: usize = 2;
-const PENDING_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Settings {

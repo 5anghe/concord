@@ -485,7 +485,7 @@ async fn serve_reporting() -> (u16, mpsc::UnboundedReceiver<Result<(), russh::Er
 }
 
 #[tokio::test]
-async fn a_session_a_reset_overtook_is_disconnected() {
+async fn a_session_a_reset_overtook_closes_without_disconnect() {
     let (port, mut ended) = serve_reporting().await;
     let target = echo_server().await;
     let outbound = client(port, json!({"server": "localhost", "password": "hunter2"})).unwrap();
@@ -505,7 +505,10 @@ async fn a_session_a_reset_overtook_is_disconnected() {
     held.release();
     assert!(crate::testing::settled(straddling).await.is_err());
     let overtaken = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
-    assert!(overtaken.unwrap().unwrap().is_ok(), "no DISCONNECT arrived");
+    assert!(
+        overtaken.unwrap().unwrap().is_err(),
+        "an overtaken session closes its TCP connection directly without DISCONNECT"
+    );
     echo_through(&*outbound, target, 5).await.unwrap();
     drop(outbound);
     let dropped = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
@@ -513,13 +516,6 @@ async fn a_session_a_reset_overtook_is_disconnected() {
         dropped.unwrap().unwrap().is_err(),
         "a session ended without DISCONNECT reads as one that sent it"
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_disconnect_the_session_never_takes_ends_at_its_bound() {
-    let started = tokio::time::Instant::now();
-    super::bounded(std::future::pending()).await;
-    assert_eq!(started.elapsed(), super::DISCONNECT_TIMEOUT);
 }
 
 #[test]
@@ -544,16 +540,6 @@ async fn a_session_s_task_ends_when_its_outbound_is_dropped() {
     assert!(tracked.running() > 0, "the session is not tracked");
     drop(outbound);
     assert!(tracked.ended_within(Duration::from_secs(5)).await);
-}
-
-#[tokio::test]
-async fn a_disconnect_still_pending_ends_at_a_stop() {
-    let tracked = crate::testing::Tracked::new();
-    tracked
-        .tasks
-        .spawn_detached(super::bounded(std::future::pending()));
-    tracked.stop();
-    assert!(tracked.ended_within(Duration::from_secs(1)).await);
 }
 
 #[tokio::test]

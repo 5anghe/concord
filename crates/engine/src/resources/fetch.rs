@@ -379,7 +379,7 @@ pub(crate) fn file_digest(path: &Path) -> Option<[u8; 32]> {
 
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
-    let mut piece = vec![0; 32 << 10];
+    let mut piece = vec![0; concord_common::stream_buffer::COPY_BUFFER_SIZE];
     loop {
         match file.read(&mut piece) {
             Ok(0) => return Some(hasher.finalize().into()),

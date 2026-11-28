@@ -125,7 +125,8 @@ fn read_pcblist(network: Network) -> Option<Vec<u8>> {
         Network::Tcp => c"net.inet.tcp.pcblist_n",
         Network::Udp => c"net.inet.udp.pcblist_n",
     };
-    for _ in 0..4 {
+    let mut cap = 0usize;
+    loop {
         let mut len = 0usize;
         // SAFETY: a null buffer only asks for the size.
         let rc = unsafe {
@@ -137,10 +138,11 @@ fn read_pcblist(network: Network) -> Option<Vec<u8>> {
                 0,
             )
         };
-        if rc != 0 {
+        if rc != 0 || len == 0 {
             return None;
         }
-        let mut buf = vec![0u8; len + len / 4 + 8192];
+        cap = super::next_capacity(cap, len, isize::MAX as usize)?;
+        let mut buf = vec![0u8; cap];
         let mut size = buf.len();
         // SAFETY: `buf` is writable for `size` bytes, which the call updates to the bytes written.
         let rc = unsafe {
@@ -160,7 +162,6 @@ fn read_pcblist(network: Network) -> Option<Vec<u8>> {
             return None;
         }
     }
-    None
 }
 
 fn path_of(pid: u32) -> Option<String> {
@@ -285,22 +286,29 @@ fn socket(info: &mut [u8], network: Network, pid: i32, fd: i32) -> Option<(Socke
 }
 
 fn all_pids() -> Vec<i32> {
+    let max_cap = libc::c_int::MAX as usize / size_of::<i32>();
     // SAFETY: a null buffer only asks for the count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let mut pids = vec![0i32; usize::try_from(count).unwrap_or(0)];
-    for _ in 0..4 {
-        pids.resize(pids.len() + pids.len() / 4 + 64, 0);
-        let bytes =
-            libc::c_int::try_from(pids.len() * size_of::<i32>()).unwrap_or(libc::c_int::MAX);
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    let mut cap = 0usize;
+    let mut needed = count.saturating_add(1);
+    while let Some(next_cap) = super::next_capacity(cap, needed, max_cap) {
+        cap = next_cap;
+        pids.resize(cap, 0);
+        let bytes = (cap * size_of::<i32>()) as libc::c_int;
         // SAFETY: `pids` is writable for the `bytes` passed.
         let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
         let Ok(listed) = usize::try_from(listed) else {
             return Vec::new();
         };
-        if listed < pids.len() {
+        if listed < cap || cap == max_cap {
             pids.truncate(listed);
             return pids;
         }
+        needed = cap.saturating_add(1);
     }
     pids
 }
@@ -312,27 +320,40 @@ fn list_fds(pid: i32, fds: &mut Vec<libc::proc_fdinfo>) {
         proc_fdtype: 0,
     };
     let entry = size_of::<libc::proc_fdinfo>();
-    // SAFETY: a null buffer only asks for the size.
-    let needed =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    let Ok(needed) = usize::try_from(needed) else {
+    let max_cap = libc::c_int::MAX as usize / entry;
+    let mut cap = 0usize;
+    loop {
+        // SAFETY: a null buffer only asks for the size.
+        let needed =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        let Ok(needed) = usize::try_from(needed) else {
+            fds.clear();
+            return;
+        };
+        let want = (needed / entry).saturating_add(1);
+        let Some(next_cap) = super::next_capacity(cap, want, max_cap) else {
+            return;
+        };
+        cap = next_cap;
         fds.clear();
-        return;
-    };
-    fds.clear();
-    fds.resize(needed / entry + 16, EMPTY);
-    let bytes = libc::c_int::try_from(fds.len() * entry).unwrap_or(libc::c_int::MAX);
-    // SAFETY: `fds` is writable for the `bytes` passed.
-    let written = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            fds.as_mut_ptr().cast(),
-            bytes,
-        )
-    };
-    fds.truncate(usize::try_from(written).map_or(0, |written| written / entry));
+        fds.resize(cap, EMPTY);
+        let bytes = (cap * entry) as libc::c_int;
+        // SAFETY: `fds` is writable for the `bytes` passed.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        let count = usize::try_from(written).map_or(0, |written| written / entry);
+        if count < cap || cap == max_cap {
+            fds.truncate(count);
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

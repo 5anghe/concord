@@ -4,7 +4,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::HttpFacts;
@@ -19,7 +19,9 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -117,16 +119,19 @@ struct Ready {
 struct Activity {
     inflight: AtomicUsize,
     last: Mutex<Option<Instant>>,
+    done: Notify,
 }
 
 pub(crate) struct ActivityGuard(Arc<Activity>);
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::Relaxed);
         {
             let mut last = lock(&self.0.last);
             *last = Some(Instant::now());
+        }
+        if self.0.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.done.notify_one();
         }
     }
 }
@@ -601,13 +606,27 @@ fn log_end(result: Result<(), hyper::Error>) {
 }
 
 async fn idle_watch(activity: Arc<Activity>) {
+    let mut started = None;
     loop {
-        let since = lock(&activity.last).unwrap_or_else(Instant::now);
-        let wait = (since + IDLE_TIMEOUT).saturating_duration_since(Instant::now());
-        if wait.is_zero() && activity.inflight.load(Ordering::Relaxed) == 0 {
-            return;
+        if activity.inflight.load(Ordering::Acquire) > 0 {
+            let notified = activity.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if activity.inflight.load(Ordering::Acquire) > 0 {
+                notified.await;
+            }
+            continue;
         }
-        tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
+        let now = Instant::now();
+        let since = lock(&activity.last).unwrap_or_else(|| *started.get_or_insert(now));
+        let deadline = since + IDLE_TIMEOUT;
+        if now >= deadline {
+            if activity.inflight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            continue;
+        }
+        tokio::time::sleep_until(deadline).await;
     }
 }
 
@@ -651,5 +670,31 @@ mod tests {
         drop(guard);
         assert_eq!(activity.inflight.load(Ordering::Relaxed), 0);
         assert!(lock(&activity.last).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_watch_waits_for_long_inflight_requests_then_expires_at_idle_timeout() {
+        let activity = Arc::new(Activity::default());
+        activity.inflight.fetch_add(1, Ordering::AcqRel);
+        let guard = ActivityGuard(activity.clone());
+        let watch = tokio::spawn(idle_watch(activity));
+
+        tokio::time::advance(IDLE_TIMEOUT * 2).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "inflight request must keep session alive"
+        );
+
+        drop(guard);
+        tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "must wait full IDLE_TIMEOUT after request ends"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        watch.await.unwrap();
     }
 }

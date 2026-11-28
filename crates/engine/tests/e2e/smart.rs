@@ -218,3 +218,44 @@ async fn a_slow_member_is_not_cut_short_for_an_ejected_one() {
     );
     rig.engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smart_group_redials_up_to_five_members() {
+    let echo = tcp_echo().await;
+    let (up, seen) = upstream_socks().await;
+    let dead = closed_port();
+    let proxies = format!(
+        "proxies:\n{}{}{}{}{}{}{}",
+        socks("d1", dead),
+        socks("d2", dead),
+        socks("d3", dead),
+        socks("d4", dead),
+        socks("d5", dead),
+        socks("up", up),
+        smart_group("d1, d2, d3, d4, up")
+    );
+    let rig = Rig::new();
+    rig.apply(&proxies).await.unwrap();
+    rig.engine.start_listeners().await;
+    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
+    round_trip(&mut stream).await;
+    assert_eq!(carried(&seen, echo), 1);
+    rig.engine.shutdown().await;
+
+    let proxies = format!(
+        "proxies:\n{}{}{}{}{}{}{}",
+        socks("d1", dead),
+        socks("d2", dead),
+        socks("d3", dead),
+        socks("d4", dead),
+        socks("d5", dead),
+        socks("up", up),
+        smart_group("d1, d2, d3, d4, d5, up")
+    );
+    let rig = Rig::new();
+    rig.apply(&proxies).await.unwrap();
+    rig.engine.start_listeners().await;
+    assert!(refused(rig.mixed, echo).await);
+    assert_eq!(carried(&seen, echo), 1, "the sixth member is not tried");
+    rig.engine.shutdown().await;
+}

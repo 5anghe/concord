@@ -1,6 +1,7 @@
 # Tunables without a basis yet (`.agents/rules.md`, "Tunables"): `<item> <value>`, then a note.
 # The list only shrinks: give an item its basis in `.agents/reference-choices.md` "Tunables" and delete its line.
 api::bus::CONN_CAPACITY 8192  # sing-box queues 64 opens/closes per subscriber (`common/trafficcontrol/manager.go:60`); taking it would resync the host inside one 250 ms batch window and drop short connections from its list. Needs a host-side measurement of that loss.
+api::control::mitm::PAGE_LIMIT 64  # equals the FlClash host's `mitmQueryPageLimit` (FlClash rs `lib/features/connection/http_requests.dart:22`); equality is a coupling, and `proto::MAX_MESSAGE` has no basis yet. Needs an agreed page size or a framed upper bound.
 desktop::EXIT_CLEANUP_TIMEOUT 3 s  # sing-box bounds cleanup at FatalStopTimeout 10 s (`constant/timeout.go:18`), but the host also waits 10 s for the exit and then reports it unconfirmed. Needs a margin the host and core agree on.
 dns::fakeip::STORED_SIZE 65536  # Listed under Deviations To Resolve (reference-choices.md, "Stored fake-ip pool size"): mihomo bounds a stored pool only by its range because bbolt keeps it on disk; Concord keeps it in memory and writes it whole. No value follows; needs a memory budget.
 engine::ops::PARSE_STACK_BYTES 33554432  # Analogue Go maxstacksize 1 GB / 250 MB (`runtime/proc.go:160-167`) risks a failed spawn under strict overcommit or on 32-bit. Needs the deepest document a parse must survive.
@@ -29,6 +30,7 @@ mitm::limits::DEFAULT_SCRIPT_CONCURRENCY 4  # equals the FlClash host's desktop 
 mitm::limits::DEFAULT_SCRIPT_MEMORY 268435456  # equals the FlClash host's desktop `script-memory` (FlClash rs `lib/models/clash_config.dart:2239`), used only before the host sends its limits; neither side derives the value.
 mitm::limits::PRESSURE_HOLD 60 s  # Exists because the Android host drops the NONE pressure level; removable once the host reports every level.
 mitm::quickjs::store::MAX_SIZE 8388608  # The Surge manual caps one value only; removing the total lets the store and its file grow with what scripts keep. Needs a storage budget.
+mitm::rules::index::MOST 32  # Chosen against regex-syntax's `limit_total = 250` to keep the MITM rule index's build time and memory down; aho-corasick's Teddy threshold does not apply to this automaton. Needs a rule-index memory/build budget.
 mitm::script::MAX_SCRIPT_TIMEOUT 60 s  # The Surge manual states no maximum; removing the clamp lets a profile hold a response and a script slot that long. Needs a requirement.
 mitm::script::MAX_TASK_TIMEOUT 3600 s  # The Surge manual states no maximum; removing the clamp lets a task hold one of the two task slots that long. Needs a requirement.
 mitm::session::IDLE_TIMEOUT 300 s  # Keep-alive wait of a decrypted client session; the references set none, and without it idle sessions would hold Android's 256 MITM session slots. Needs a requirement for how long a slot may idle.
@@ -75,3 +77,4 @@ tun::stack::driver::TX_POOL_BYTES 1048576  # TX buffer pool bound, 1 MiB. Concor
 tun::stack::queues::INBOX_LIMIT 256  # Cross-queue hand-off inbox bound. Concord's own value with no reference or measurement behind it; sing-tun has no cross-queue hand-off.
 tun::stack::udp::TABLE_LIMIT 65536  # TUN UDP reply table cap, 65536; sing-tun bounds flows at goFlowCapacity = 16384 split per engine (`stack_go_profile_default.go:12`, `stack_go_engine.go:220`).
 tun::vnet::SEGMENT_LIMIT 61440  # TCP payload per GSO frame, 61440. Concord's own margin under the 65535-byte IP length that sing-tun enforces (`stack_go_io_linux.go:543`).
+tunnel::udp::sweep::TICK 1 s  # Coarse clock tick and table sweep period for UDP NAT idle expiry; mihomo uses per-session 60 s read deadlines with no sweep. Resolves when replaced by an expiry heap/wheel or a derived sweep bound.

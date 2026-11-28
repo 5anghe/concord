@@ -142,7 +142,8 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
             }
             let cycle =
                 || ConfigError::new(format!("{domain}, there is a cycle in domain name mapping"));
-            let mut hops = 0;
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(target.to_ascii_lowercase());
             let mut current = config.lookup(target);
             while let Some(entry) = current {
                 let HostValue::Domain(next) = &entry.value else {
@@ -151,8 +152,7 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
                 if next.eq_ignore_ascii_case(domain) {
                     return Err(cycle());
                 }
-                hops += 1;
-                if hops > 1024 {
+                if !visited.insert(next.to_ascii_lowercase()) {
                     break;
                 }
                 current = config.lookup(next);
@@ -239,5 +239,25 @@ mod tests {
     fn lan_stands_for_the_hosts_own_addresses() {
         let hosts = parse(json!({"router.lan": "lan"})).unwrap();
         assert_eq!(hosts.lookup("router.lan").unwrap().value, HostValue::Lan);
+    }
+
+    #[test]
+    fn long_alias_chains_and_distant_cycles_are_checked_without_a_hop_cap() {
+        let mut map = serde_json::Map::new();
+        map.insert("h0.example".into(), json!("1.2.3.4"));
+        for i in 1..=1100 {
+            map.insert(
+                format!("h{i}.example"),
+                json!(format!("h{}.example", i - 1)),
+            );
+        }
+        assert!(parse(serde_json::Value::Object(map.clone())).is_ok());
+
+        map.insert("h0.example".into(), json!("h1100.example"));
+        let err = parse(serde_json::Value::Object(map)).unwrap_err();
+        assert!(
+            err.message.contains("cycle in domain name mapping"),
+            "{err}"
+        );
     }
 }
