@@ -22,6 +22,7 @@ use crate::tlsmap::{TlsSpec, tls_options};
 use concord_net::dial_each;
 
 use crate::node::{Egress, resolve_server};
+use crate::session_slot::SessionSlot;
 
 /// quic-go's `HandshakeIdleTimeout`; quinn has no separate handshake timer, so a dial
 /// without its own deadline gets this as a whole-handshake bound.
@@ -287,6 +288,38 @@ impl QuicLink {
         close_on_stop(&self.tasks, conn.clone());
         Ok(QuicConn::new(conn, endpoint, self.tasks.clone()))
     }
+}
+
+/// Opens a bidirectional QUIC stream on the session `offer` returns, forgetting that session and
+/// retrying once within `cx`'s deadline when `open_bi` fails on a closed connection.
+pub(crate) async fn open_bi<T, F>(
+    slot: &SessionSlot<T>,
+    cx: &DialCx<'_>,
+    mut offer: impl FnMut() -> F,
+    quic: impl Fn(&T) -> &quinn::Connection,
+) -> io::Result<(Arc<T>, quinn::SendStream, quinn::RecvStream)>
+where
+    F: Future<Output = io::Result<Arc<T>>>,
+{
+    for retried in [false, true] {
+        let conn = offer().await?;
+        let opened = match cx.remaining() {
+            Some(left) => tokio::time::timeout(left, quic(&conn).open_bi())
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
+            None => quic(&conn).open_bi().await,
+        };
+        match opened {
+            Ok((send, recv)) => return Ok((conn, send, recv)),
+            Err(err) => {
+                slot.forget(&conn);
+                if retried || cx.remaining().is_some_and(|left| left.is_zero()) {
+                    return Err(io_error(err));
+                }
+            }
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::NotConnected))
 }
 
 #[cfg(test)]

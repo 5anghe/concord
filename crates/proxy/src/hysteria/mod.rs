@@ -21,7 +21,7 @@ use concord_quic::{
     SwitchFactory, Transport, io_error,
 };
 use quinn::congestion::ControllerFactory;
-use quinn::{SendStream, TransportConfig, VarInt};
+use quinn::{TransportConfig, VarInt};
 use tokio::io::AsyncWriteExt;
 
 use self::stream::FastOpen;
@@ -127,30 +127,6 @@ impl Hysteria {
             .await
     }
 
-    fn forget(&self, conn: &Arc<Hy1Conn>) {
-        self.current.forget(conn);
-    }
-
-    /// A connection that fails to open a stream is replaced once, as the
-    /// reference client does for a permanent error.
-    async fn open_stream(
-        &self,
-        cx: &DialCx<'_>,
-    ) -> io::Result<(Arc<Hy1Conn>, SendStream, quinn::RecvStream)> {
-        let mut last = None;
-        for _ in 0..2 {
-            let conn = self.offer(cx).await?;
-            match conn.shared.quic.conn.open_bi().await {
-                Ok((send, recv)) => return Ok((conn, send, recv)),
-                Err(err) => {
-                    self.forget(&conn);
-                    last = Some(io_error(err));
-                }
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotConnected)))
-    }
-
     async fn request(
         &self,
         cx: &DialCx<'_>,
@@ -158,7 +134,13 @@ impl Hysteria {
         host: &str,
         port: u16,
     ) -> io::Result<(Arc<Hy1Conn>, QuicStream)> {
-        let (conn, send, recv) = self.open_stream(cx).await?;
+        let (conn, send, recv) = crate::quic::open_bi(
+            &self.current,
+            cx,
+            || self.offer(cx),
+            |conn| &conn.shared.quic.conn,
+        )
+        .await?;
         let mut stream = QuicStream::new(send, recv, Box::new(conn.clone()));
         stream.write_all(&client_request(udp, host, port)?).await?;
         Ok((conn, stream))
