@@ -100,7 +100,7 @@ See [docs/performance.md](docs/performance.md) for every metric, how to reproduc
 ## Build And Run
 
 ```sh
-git clone https://github.com/Vialibrex/concord
+git clone https://github.com/concord-net/concord
 cd concord
 cargo build --release -p concord-desktop
 target/release/concord run -c config.yaml
