@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -361,6 +362,11 @@ func TestPushReportsOversizedGSOFrame(t *testing.T) {
 	if len(reported) != 3 {
 		t.Fatalf("reported logs = %v, want 3 (rate-limited at 1, 2, 4)", reported)
 	}
+	for i, want := range []string{"total=1", "total=2", "total=4"} {
+		if !strings.Contains(reported[i], want) {
+			t.Fatalf("reported[%d] = %q, want %q", i, reported[i], want)
+		}
+	}
 	pt.Close()
 	select {
 	case res := <-done:
@@ -369,6 +375,53 @@ func TestPushReportsOversizedGSOFrame(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Read deadlocked after out == 0 push and Close")
+	}
+}
+
+func TestPushReportsMalformedGSOErrorsRateLimited(t *testing.T) {
+	var reported []string
+	pt := newTun(func() {})
+	pt.onLog = func(msg string) {
+		reported = append(reported, msg)
+	}
+	badIPv4IHL := make([]byte, 40)
+	badIPv4IHL[0] = 0x41 // IHL = 4 < 20
+	badIPv6Short := make([]byte, 50)
+	badIPv6Short[0] = 0x60 // 40 + 20 > 50
+	badTCPDataOff := make([]byte, 40)
+	badTCPDataOff[0] = 0x45
+	badTCPDataOff[20+12] = 0x30 // TCP data offset 12 < 20
+	badVer := make([]byte, 40)
+	badVer[0] = 0x30
+
+	bad := [][]byte{
+		{0x45}, // short IP packet
+		badIPv4IHL,
+		badIPv6Short,
+		badTCPDataOff,
+		badVer,
+	}
+	bufs := [][]byte{make([]byte, 2048)}
+	sizes := make([]int, 1)
+	done := readingCount(pt, bufs, sizes, 0)
+	waitReader(t, pt)
+	if took := pt.push(bad, []uint16{100, 100, 100, 100, 100}); took != len(bad) {
+		t.Fatalf("took %d, want %d", took, len(bad))
+	}
+	if pt.gsoErrors.Load() != 5 {
+		t.Fatalf("gsoErrors = %d, want 5", pt.gsoErrors.Load())
+	}
+	if len(reported) != 3 {
+		t.Fatalf("reported logs = %v, want 3 (rate-limited at 1, 2, 4)", reported)
+	}
+	for i, want := range []string{"total=1", "total=2", "total=4"} {
+		if !strings.Contains(reported[i], want) {
+			t.Fatalf("reported[%d] = %q, want %q", i, reported[i], want)
+		}
+	}
+	pt.Close()
+	if res := <-done; !errors.Is(res.err, os.ErrClosed) {
+		t.Fatalf("Read after malformed GSO + Close = (%d, %v), want os.ErrClosed", res.n, res.err)
 	}
 }
 

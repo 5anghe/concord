@@ -24,8 +24,8 @@ pub(crate) struct Outbound {
 }
 
 impl Outbound {
-    /// MTU-sized buffer units held by this frame: 1 for a plain MTU packet, or
-    /// `ceil(buf_capacity / mtu)` for a GSO buffer (~52 for a 64 KiB buffer at MTU 1280).
+    /// Queue units held by this frame: 1 for a plain `PacketBufPool` packet (4 KiB backing
+    /// buffer), or `ceil(buf_capacity / mtu)` for a GSO buffer (~52 for a 64 KiB buffer at MTU 1280).
     pub(super) fn units(&self) -> usize {
         usize::from(self.units)
     }

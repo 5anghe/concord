@@ -175,7 +175,7 @@ func tcpGSOOptions(pkt []byte, gsoSize uint16) (tun.GSOOptions, error) {
 
 func (t *packetTun) reportLog(counter *atomic.Uint64, msg func(uint64) string) {
 	n := counter.Add(1)
-	if t.onLog != nil && (n == 1 || n&(n-1) == 0) {
+	if t.onLog != nil && n&(n-1) == 0 {
 		t.onLog(msg(n))
 	}
 }
