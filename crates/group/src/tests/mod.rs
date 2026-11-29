@@ -208,10 +208,12 @@ impl NodeFactory for FakeFactory {
     }
 }
 
+type PublishHook = Box<dyn Fn(&CoreEvent) + Send>;
+
 #[derive(Default)]
 pub struct Events {
     pub seen: Mutex<Vec<CoreEvent>>,
-    on_publish: Mutex<Option<Box<dyn Fn(&CoreEvent) + Send>>>,
+    on_publish: Mutex<Option<PublishHook>>,
 }
 
 impl EventSink for Events {

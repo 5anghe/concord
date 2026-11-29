@@ -1,8 +1,15 @@
 use super::*;
 
-/// A SOCKS5 server that holds its answer to the n-th CONNECT for `target` for `delays[n]` (the last one for every
-/// later connection), then relays like `upstream_socks`. Other targets, such as the group's tests, are not held.
-async fn slow_socks(target: SocketAddr, delays: Vec<Duration>) -> (u16, Arc<Mutex<Vec<String>>>) {
+#[derive(Clone)]
+enum Hold {
+    Delay(Duration),
+    Until(tokio::sync::watch::Receiver<bool>),
+}
+
+/// A SOCKS5 server that holds its answer to the n-th CONNECT for `target` according to `holds[n]`
+/// (the last one for every later connection), then relays like `upstream_socks`. Other targets,
+/// such as the group's tests, are not held.
+async fn held_socks(target: SocketAddr, holds: Vec<Hold>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -11,7 +18,7 @@ async fn slow_socks(target: SocketAddr, delays: Vec<Duration>) -> (u16, Arc<Mute
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
             let log = log.clone();
-            let delays = delays.clone();
+            let holds = holds.clone();
             let wanted = wanted.clone();
             tokio::spawn(async move {
                 let mut greeting = [0u8; 2];
@@ -27,8 +34,13 @@ async fn slow_socks(target: SocketAddr, delays: Vec<Duration>) -> (u16, Arc<Mute
                     earlier
                 };
                 if target == wanted {
-                    let delay = delays.get(earlier).or(delays.last()).copied();
-                    tokio::time::sleep(delay.unwrap_or_default()).await;
+                    match holds.get(earlier).or(holds.last()).cloned() {
+                        Some(Hold::Delay(delay)) => tokio::time::sleep(delay).await,
+                        Some(Hold::Until(mut open)) => {
+                            let _ = open.wait_for(|&released| released).await;
+                        }
+                        None => {}
+                    }
                 }
                 let mut remote = TcpStream::connect(&target).await.ok()?;
                 client
@@ -42,6 +54,10 @@ async fn slow_socks(target: SocketAddr, delays: Vec<Duration>) -> (u16, Arc<Mute
         }
     });
     (port, seen)
+}
+
+async fn slow_socks(target: SocketAddr, delays: Vec<Duration>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    held_socks(target, delays.into_iter().map(Hold::Delay).collect()).await
 }
 
 /// A port nothing listens on: a dial to it is refused at once.
@@ -124,8 +140,12 @@ async fn the_last_member_left_gets_the_whole_dial_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_slower_than_its_budget_gives_way_to_the_next() {
     let echo = tcp_echo().await;
-    let (slow, slow_seen) =
-        slow_socks(echo, vec![Duration::ZERO, Duration::from_millis(2500)]).await;
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (slow, slow_seen) = held_socks(
+        echo,
+        vec![Hold::Delay(Duration::ZERO), Hold::Until(release_rx)],
+    )
+    .await;
     let (up, up_seen) = upstream_socks().await;
     let rig = Rig::new();
     let config = format!(
@@ -140,15 +160,14 @@ async fn a_member_slower_than_its_budget_gives_way_to_the_next() {
     round_trip(&mut first).await;
     drop(first);
     assert_eq!(carried(&slow_seen, echo), 1);
-    let started = std::time::Instant::now();
     let mut second = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut second).await;
-    assert_eq!(carried(&up_seen, echo), 1);
-    assert!(
-        started.elapsed() < Duration::from_millis(2500),
-        "the redial waited for the slow member: {:?}",
-        started.elapsed()
+    assert_eq!(
+        carried(&up_seen, echo),
+        1,
+        "the redial must reach the next member while the slow member is still held"
     );
+    release_tx.send_replace(true);
     rig.engine.shutdown().await;
 }
 

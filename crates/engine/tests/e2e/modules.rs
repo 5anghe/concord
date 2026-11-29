@@ -114,15 +114,22 @@ async fn module(rig: &Rig) -> ModuleStatus {
 
 /// Waits until the module's file reaches `state`.
 async fn until(rig: &Rig, state: ResourceState) -> ModuleStatus {
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let status = module(rig).await;
-        if status.resources[0].state == state {
-            return status;
-        }
-        assert!(Instant::now() < deadline, "never {state:?}: {status:?}");
-        sleep(Duration::from_millis(20)).await;
-    }
+    let ok = rig
+        .events
+        .wait_for(PATIENCE, || {
+            rig.engine
+                .mitm()
+                .module_status()
+                .unwrap()
+                .remove(0)
+                .resources[0]
+                .state
+                == state
+        })
+        .await;
+    let status = module(rig).await;
+    assert!(ok, "never {state:?}: {status:?}");
+    status
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -396,20 +403,21 @@ async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
 
     rig.apply(&modules_config(&texts, a_port)).await.unwrap();
     rig.engine.start_listeners().await;
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let status = rig.engine.mitm().module_status().unwrap();
-        let fetched = status
-            .iter()
-            .flat_map(|module| &module.resources)
-            .all(|resource| resource.state == ResourceState::Ok);
-        if fetched {
-            assert_eq!(status[0].resources.len(), 7, "{status:?}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "never fetched: {status:?}");
-        sleep(Duration::from_millis(20)).await;
-    }
+    let fetched = rig
+        .events
+        .wait_for(PATIENCE, || {
+            rig.engine
+                .mitm()
+                .module_status()
+                .unwrap()
+                .iter()
+                .flat_map(|module| &module.resources)
+                .all(|resource| resource.state == ResourceState::Ok)
+        })
+        .await;
+    let status = rig.engine.mitm().module_status().unwrap();
+    assert!(fetched, "never fetched: {status:?}");
+    assert_eq!(status[0].resources.len(), 7, "{status:?}");
     for (text, scripts) in texts.iter().zip([7, 1]) {
         let view = rig
             .engine
@@ -465,17 +473,13 @@ async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() 
             .collect()
     };
 
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        if phases_of("m0").len() >= 2 && phases_of("m1").len() >= 2 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "initial failed batch did not finish"
-        );
-        sleep(Duration::from_millis(20)).await;
-    }
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 2
+                && phases_of("m1").len() >= 2)
+            .await,
+        "initial failed batch did not finish"
+    );
     assert_eq!(files.asked.load(Ordering::SeqCst), 1);
     for name in ["m0", "m1"] {
         let phases = phases_of(name);
@@ -490,14 +494,13 @@ async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() 
 
     files.status.store(200, Ordering::SeqCst);
     rig.engine.mitm().fetch_module(None).unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        if phases_of("m0").len() >= 4 && phases_of("m1").len() >= 4 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "retry batch did not finish");
-        sleep(Duration::from_millis(20)).await;
-    }
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 4
+                && phases_of("m1").len() >= 4)
+            .await,
+        "retry batch did not finish"
+    );
     assert_eq!(files.asked.load(Ordering::SeqCst), 2);
     for name in ["m0", "m1"] {
         let phases = phases_of(name);
@@ -509,14 +512,13 @@ async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() 
     }
 
     rig.engine.mitm().fetch_module(None).unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        if phases_of("m0").len() >= 6 && phases_of("m1").len() >= 6 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "unchanged batch did not finish");
-        sleep(Duration::from_millis(20)).await;
-    }
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 6
+                && phases_of("m1").len() >= 6)
+            .await,
+        "unchanged batch did not finish"
+    );
     assert_eq!(files.asked.load(Ordering::SeqCst), 3);
     for name in ["m0", "m1"] {
         let phases = phases_of(name);

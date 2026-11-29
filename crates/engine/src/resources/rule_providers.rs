@@ -591,11 +591,8 @@ mod tests {
             phases: Mutex::new(Vec::new()),
         });
         let route = Arc::new(RouteCounters::new(events.clone()));
-        let geo = GeoUpdater::new(
-            Arc::new(GeoStore::new(dir.path())),
-            events.clone(),
-            route.clone(),
-        );
+        let geo_store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(geo_store.clone(), events.clone(), route.clone());
         let store = Arc::new(RuleSetStore::default());
         let defs = vec![RuleProviderDef {
             name: "local".to_string(),
@@ -633,7 +630,9 @@ mod tests {
             seen.contains(&ResourcePhase::Updated),
             "file written during initial failure report was missed: {seen:?}"
         );
-        assert_eq!(providers.get("local").unwrap().handle.load().count(), 1);
+        let set = providers.get("local").unwrap().handle.load();
+        assert!(set.match_ip(std::net::Ipv4Addr::new(10, 0, 0, 1).into(), &geo_store));
+        assert!(!set.match_ip(std::net::Ipv4Addr::LOCALHOST.into(), &geo_store));
         stop.cancel();
         tasks.close();
         tasks.wait().await;

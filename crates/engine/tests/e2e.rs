@@ -15,7 +15,7 @@ use concord_engine::{
     Engine, EngineConfig, Failure, ProxyView, RouteHit, SetupRequest, UpdateRequest,
 };
 use concord_platform::{NativePlatform, Platform};
-use concord_test_support::{eventually, port_to_bind_later, tcp_echo, udp_echo};
+use concord_test_support::{eventually, notified_until, port_to_bind_later, tcp_echo, udp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -60,6 +60,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Events {
     seen: Mutex<Vec<CoreEvent>>,
+    changed: tokio::sync::Notify,
 }
 
 impl EventSink for Events {
@@ -69,6 +70,7 @@ impl EventSink for Events {
 
     fn publish(&self, event: CoreEvent) {
         lock(&self.seen).push(event);
+        self.changed.notify_waiters();
     }
 }
 
@@ -97,6 +99,17 @@ impl Events {
                 _ => None,
             })
             .collect()
+    }
+
+    fn loaded_count(&self, wanted: &str) -> usize {
+        self.loaded()
+            .iter()
+            .filter(|name| name.as_str() == wanted)
+            .count()
+    }
+
+    async fn wait_for(&self, limit: Duration, ready: impl FnMut() -> bool) -> bool {
+        notified_until(&self.changed, limit, ready).await
     }
 }
 
@@ -724,13 +737,11 @@ async fn flaky_server(body: String) -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 async fn wait_loaded(rig: &Rig, name: &str) -> bool {
-    for _ in 0..60 {
-        if rig.events.loaded().iter().any(|loaded| loaded == name) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    false
+    rig.events
+        .wait_for(Duration::from_secs(15), || {
+            rig.events.loaded_count(name) > 0
+        })
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -782,7 +793,11 @@ async fn a_side_load_replaces_a_rule_set_without_a_reapply() {
     );
     rig.apply(&config).await.unwrap();
     rig.engine.start_listeners().await;
-    assert!(eventually(|| rig.events.loaded().iter().any(|name| name == "local")).await);
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || rig.events.loaded_count("local") > 0)
+            .await
+    );
 
     let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut stream).await;
@@ -829,7 +844,11 @@ async fn a_file_rule_provider_reloads_when_the_file_is_rewritten() {
          rules:\n  - RULE-SET,local,REJECT\n  - MATCH,DIRECT\n";
     rig.apply(config).await.unwrap();
     rig.engine.start_listeners().await;
-    assert!(eventually(|| rig.events.loaded().iter().any(|name| name == "local")).await);
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || rig.events.loaded_count("local") >= 1)
+            .await
+    );
 
     let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut stream).await;
@@ -839,15 +858,13 @@ async fn a_file_rule_provider_reloads_when_the_file_is_rewritten() {
         format!("{}/32\n10.0.0.0/8\n", echo.ip()),
     )
     .unwrap();
-    let mut rejected = false;
-    for _ in 0..100 {
-        if refused(rig.mixed, echo).await {
-            rejected = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(rejected, "the rewritten file was never reloaded");
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || rig.events.loaded_count("local") >= 2)
+            .await,
+        "the rewritten file was never reloaded"
+    );
+    assert!(refused(rig.mixed, echo).await);
     rig.engine.shutdown().await;
 }
 
@@ -862,18 +879,27 @@ async fn a_file_rule_provider_serves_its_payload_until_the_file_loads() {
     );
     rig.apply(&config).await.unwrap();
     rig.engine.start_listeners().await;
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || {
+                rig.events
+                    .phases("local")
+                    .iter()
+                    .any(|phase| matches!(phase, ResourcePhase::Failed(_)))
+            })
+            .await,
+        "initial missing-file load never reported failure"
+    );
     assert!(refused(rig.mixed, echo).await);
 
     std::fs::write(rig.home.path().join("r.txt"), "10.0.0.0/8\n").unwrap();
-    let mut open = false;
-    for _ in 0..100 {
-        if !refused(rig.mixed, echo).await {
-            open = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(open, "the loaded file never replaced the payload");
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || rig.events.loaded_count("local") >= 1)
+            .await,
+        "the loaded file never replaced the payload"
+    );
+    assert!(!refused(rig.mixed, echo).await);
     rig.engine.shutdown().await;
 }
 
@@ -1708,11 +1734,13 @@ fn ntp_reply(request: &[u8], skew_secs: u64) -> Vec<u8> {
 async fn the_ntp_section_runs_a_service_that_a_config_without_it_stops() {
     let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = server.local_addr().unwrap().port();
+    let (replied_tx, mut replied_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let mut buf = [0u8; 128];
         while let Ok((len, peer)) = server.recv_from(&mut buf).await {
             if len >= 48 {
                 let _ = server.send_to(&ntp_reply(&buf[..len], 7200), peer).await;
+                replied_tx.send_replace(true);
             }
         }
     });
@@ -1722,26 +1750,19 @@ async fn the_ntp_section_runs_a_service_that_a_config_without_it_stops() {
     ))
     .await
     .unwrap();
-    let mut offset = 0;
-    for _ in 0..100 {
-        offset = rig.engine.clock_offset_nanos();
-        if offset != 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    timeout(PATIENCE, replied_rx.wait_for(|&sent| sent))
+        .await
+        .expect("mock NTP server never answered a request")
+        .unwrap();
+    assert!(eventually(|| rig.engine.clock_offset_nanos() != 0).await);
+    let offset = rig.engine.clock_offset_nanos();
     assert!(
         (offset - 7_200_000_000_000).abs() < 3_000_000_000,
         "offset {offset}"
     );
 
     rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
-    for _ in 0..100 {
-        if rig.engine.clock_offset_nanos() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert!(eventually(|| rig.engine.clock_offset_nanos() == 0).await);
     assert_eq!(rig.engine.clock_offset_nanos(), 0);
     rig.engine.shutdown().await;
 }

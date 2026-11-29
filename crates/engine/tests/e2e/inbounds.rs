@@ -912,7 +912,7 @@ async fn hysteria2_realm_opts_and_gecko_round_trip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_inflight_punch() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::Notify;
+    use tokio::sync::watch;
 
     const COOKIE: u32 = 0x2112_A442;
     let stun_sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
@@ -921,10 +921,13 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
     // the in-flight punch blocks in STUN discovery while the realm hangs on DELETE/POST.
     let stun_blackhole = Arc::new(AtomicBool::new(false));
     let stun_flag = stun_blackhole.clone();
+    let (punch_in_flight_tx, mut punch_in_flight_rx) = watch::channel(false);
+    let punch_in_stun_tx = punch_in_flight_tx.clone();
     let stun_task = tokio::spawn(async move {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = stun_sock.recv_from(&mut buf).await {
             if stun_flag.load(Ordering::SeqCst) {
+                punch_in_stun_tx.send_replace(true);
                 continue;
             }
             if n < 20 || buf.get(0..2) != Some(&[0x00, 0x01]) {
@@ -955,8 +958,7 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
         .await
         .unwrap();
     let realm_port = realm_listener.local_addr().unwrap().port();
-    let punch_sent = Arc::new(Notify::new());
-    let punch_sent_srv = punch_sent.clone();
+    let (punch_sent_tx, mut punch_sent_rx) = watch::channel(false);
     let stun_flag_srv = stun_blackhole.clone();
     let realm_task = tokio::spawn(async move {
         let mut held = Vec::new();
@@ -984,9 +986,12 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
                     "\n\n"
                 );
                 let _ = conn.write_all(event.as_bytes()).await;
-                punch_sent_srv.notify_waiters();
+                punch_sent_tx.send_replace(true);
                 held.push(conn);
             } else {
+                if req.starts_with("POST /v1/reload-realm/connects/") {
+                    punch_in_flight_tx.send_replace(true);
+                }
                 // Hang connects / DELETE requests to simulate an unreachable/stalled realm.
                 held.push(conn);
             }
@@ -1018,11 +1023,17 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
     );
     rig.apply(&first_yaml).await.unwrap();
     rig.engine.start_listeners().await;
-    timeout(Duration::from_secs(5), punch_sent.notified())
+    timeout(Duration::from_secs(5), punch_sent_rx.wait_for(|&sent| sent))
         .await
-        .expect("mock realm did not receive SSE and push punch event");
-    // Give handle_punch a moment to enter STUN/POST.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+        .expect("mock realm did not receive SSE and push punch event")
+        .unwrap();
+    timeout(
+        Duration::from_secs(5),
+        punch_in_flight_rx.wait_for(|&seen| seen),
+    )
+    .await
+    .expect("handle_punch did not enter STUN/POST")
+    .unwrap();
 
     // Reload changing obfs to gecko (changes socket_key -> forces rebind on same port)
     // while realm is hung on deregister & connects and STUN is blackholed.

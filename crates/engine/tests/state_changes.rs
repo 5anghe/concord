@@ -14,11 +14,15 @@ use concord_common::{
 };
 use concord_engine::{Engine, EngineConfig, SetupRequest, TunPatch, UpdateRequest};
 use concord_platform::NativePlatform;
+use concord_test_support::notified_until;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[derive(Default)]
-struct Changes(Mutex<Vec<StateChange>>);
+struct Changes {
+    seen: Mutex<Vec<StateChange>>,
+    changed: tokio::sync::Notify,
+}
 
 impl EventSink for Changes {
     fn enabled(&self) -> bool {
@@ -27,7 +31,8 @@ impl EventSink for Changes {
 
     fn publish(&self, event: CoreEvent) {
         if let CoreEvent::State(change) = event {
-            lock(&self.0).push(change);
+            lock(&self.seen).push(change);
+            self.changed.notify_waiters();
         }
     }
 }
@@ -65,7 +70,15 @@ impl Rig {
     }
 
     fn taken(&self) -> Vec<StateChange> {
-        std::mem::take(&mut *lock(&self.changes.0))
+        std::mem::take(&mut *lock(&self.changes.seen))
+    }
+
+    async fn wait_taken(&self, wanted: usize) -> Vec<StateChange> {
+        let _ = notified_until(&self.changes.changed, Duration::from_secs(10), || {
+            lock(&self.changes.seen).len() >= wanted
+        })
+        .await;
+        self.taken()
     }
 }
 
@@ -158,11 +171,17 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
 }
 
 /// An HTTP proxy that drops its first client, so a test through it fails and
-/// marks the node dead, then answers each later one after `pause`, so a probe
-/// through it takes that long and brings the node back.
-async fn slow_proxy(pause: Duration) -> u16 {
+/// marks the node dead, then signals `probing` on the next client and holds the
+/// reply until `release` opens.
+async fn gated_proxy() -> (
+    u16,
+    tokio::sync::watch::Receiver<bool>,
+    tokio::sync::watch::Sender<bool>,
+) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (probing_tx, probing_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let mut first = true;
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -170,13 +189,18 @@ async fn slow_proxy(pause: Duration) -> u16 {
                 drop(stream);
                 continue;
             }
+            let probing_tx = probing_tx.clone();
+            let mut release_rx = release_rx.clone();
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut byte = [0u8; 1];
-                for reply in [
+                for (step, reply) in [
                     "HTTP/1.1 200 Connection established\r\n\r\n",
                     "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     head.clear();
                     while !head.ends_with(b"\r\n\r\n") {
                         if stream.read_exact(&mut byte).await.is_err() {
@@ -184,7 +208,12 @@ async fn slow_proxy(pause: Duration) -> u16 {
                         }
                         head.push(byte[0]);
                     }
-                    tokio::time::sleep(pause).await;
+                    if step == 0 {
+                        probing_tx.send_replace(true);
+                        if release_rx.wait_for(|&open| open).await.is_err() {
+                            return;
+                        }
+                    }
                     if stream.write_all(reply.as_bytes()).await.is_err() {
                         return;
                     }
@@ -192,12 +221,12 @@ async fn slow_proxy(pause: Duration) -> u16 {
             });
         }
     });
-    port
+    (port, probing_rx, release_tx)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_select_publishes_its_pick_before_it_probes_and_holds_back_no_other_change() {
-    let port = slow_proxy(Duration::from_millis(400)).await;
+    let (port, mut probing, release) = gated_proxy().await;
     let rig = Rig::new(&format!(
         "mixed-port: 0
 proxies:
@@ -219,10 +248,13 @@ rules:
     let engine = rig.engine.clone();
     let select =
         tokio::spawn(async move { engine.select_as(Origin::Controller, "F", "slow").await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(5), probing.wait_for(|&seen| seen))
+        .await
+        .expect("probe never reached gated proxy")
+        .unwrap();
     assert!(!select.is_finished(), "the probe should still be running");
     assert_eq!(
-        rig.taken(),
+        rig.wait_taken(1).await,
         [StateChange {
             seq: picked_seq(&rig).await,
             origin: Origin::Controller,
@@ -235,16 +267,17 @@ rules:
     );
 
     let moved = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         rig.engine.update_as(Origin::Host, mode("direct")),
     )
     .await
     .expect("an update must not wait for another origin's probe")
     .unwrap();
 
+    release.send_replace(true);
     let picked = select.await.unwrap().unwrap();
     assert!(picked.seq < moved);
-    let changes = rig.taken();
+    let changes = rig.wait_taken(1).await;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].origin, Origin::Host);
     assert_eq!(
@@ -284,14 +317,7 @@ rules:
         .select_as(Origin::Host, "F", "gone")
         .await
         .unwrap();
-    let mut changes = Vec::new();
-    for _ in 0..100 {
-        changes.extend(rig.taken());
-        if changes.len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let changes = rig.wait_taken(2).await;
     assert_eq!(
         changes,
         [

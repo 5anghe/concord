@@ -15,7 +15,7 @@ doctest = false
 tls = ["dep:rcgen", "dep:rustls"]
 
 [dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 rcgen = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 

@@ -158,6 +158,27 @@ pub async fn eventually(mut check: impl FnMut() -> bool) -> bool {
     check()
 }
 
+/// Waits until `ready` holds or `limit` elapses, waking on `notify` without missing notifications
+/// raised after a check returns `false`.
+pub async fn notified_until(
+    notify: &tokio::sync::Notify,
+    limit: Duration,
+    mut ready: impl FnMut() -> bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if ready() {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return ready();
+        }
+    }
+}
+
 /// A rustls server for `localhost` on a fresh self-signed certificate, and a client that trusts
 /// that certificate alone, both on `versions`: `rustls::DEFAULT_VERSIONS`, or TLS 1.3 for QUIC.
 #[cfg(feature = "tls")]
