@@ -10,9 +10,10 @@
 pub fn local_utc_offset(unix: i64) -> i32 {
     #[allow(
         irrefutable_let_patterns,
+        clippy::useless_conversion,
         reason = "time_t is 32 bits on armv7 Android and 64 bits elsewhere"
     )]
-    let Ok(time) = libc::time_t::try_from(unix) else {
+    let Ok(time) = unix.try_into() else {
         return 0;
     };
     // SAFETY: `tm` is plain data that localtime_r fills in, and both pointers outlive the call.
@@ -54,9 +55,11 @@ pub fn set_system_time(time: std::time::SystemTime) -> std::io::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let value = libc::timeval {
-        tv_sec: libc::time_t::try_from(since.as_secs())
+        tv_sec: since
+            .as_secs()
+            .try_into()
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
-        tv_usec: since.subsec_micros() as libc::suseconds_t,
+        tv_usec: since.subsec_micros() as _,
     };
     // SAFETY: the timeval outlives the call, and a null zone is the documented way to leave it alone.
     if unsafe { libc::settimeofday(&raw const value, std::ptr::null()) } == 0 {
