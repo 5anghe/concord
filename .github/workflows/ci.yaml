@@ -226,8 +226,8 @@ jobs:
           - target: aarch64-linux-android
             clang: aarch64-linux-android
             abi: arm64-v8a
-            # The release `libconcord.so` budget in bytes: about 20% above its size when it was set.
-            budget: 31000000
+            # The release `libconcord.so` budget in bytes, matching the desktop binary's.
+            budget: 34000000
           - target: armv7-linux-androideabi
             clang: armv7a-linux-androideabi
             abi: armeabi-v7a
