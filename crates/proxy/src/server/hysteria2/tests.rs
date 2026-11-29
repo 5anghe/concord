@@ -1,8 +1,11 @@
+use concord_common::{ClockOffset, Tasks};
+use concord_platform::HomeDir;
 use indexmap::IndexMap;
 
 use super::super::quic_testing::{Running, close_and_drain, tls_setup, unnamed_tls};
 use super::*;
 use crate::hysteria2::wire::{UdpHeader, put_udp_header, put_varint, read_varint, tcp_request};
+use crate::server::{Carried, Keep};
 
 mod masquerade;
 
@@ -11,13 +14,30 @@ fn home() -> Arc<HomeDir> {
     Arc::new(HomeDir::new(std::env::temp_dir()))
 }
 
+fn new_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Hysteria2 {
+    let tasks = Tasks::default();
+    let keep = Keep::Named("hy2-test".into());
+    let carried = Carried::default();
+    let clock = Arc::new(ClockOffset::default());
+    let env = ServerEnv {
+        home,
+        tasks: &tasks,
+        keep: &keep,
+        carried: &carried,
+        clock: &clock,
+        resolver: None,
+        trust: None,
+    };
+    Hysteria2::new(cfg, tls_setup(), &env).unwrap()
+}
+
 fn config(users: &[(&str, &str)]) -> Hysteria2Server {
     Hysteria2Server {
         users: users
             .iter()
             .map(|(name, password)| ((*name).to_owned(), (*password).to_owned()))
             .collect::<IndexMap<_, _>>(),
-        salamander: None,
+        obfs: Hysteria2Obfs::None,
         up: String::new(),
         down: String::new(),
         ignore_client_bandwidth: false,
@@ -32,11 +52,12 @@ fn config(users: &[(&str, &str)]) -> Hysteria2Server {
         max_conn_window: 0,
         mux: Default::default(),
         masquerade: None,
+        realm: None,
     }
 }
 
 fn server(users: &[(&str, &str)]) -> Arc<Hysteria2> {
-    Arc::new(Hysteria2::new(&config(users), tls_setup(), &home()).unwrap())
+    Arc::new(new_server(&config(users), &home()))
 }
 
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -193,7 +214,7 @@ fn the_client_rate_picks_brutal_or_bbr_as_sing_quic_does() {
         config.up = up.into();
         config.down = down.into();
         config.ignore_client_bandwidth = ignore;
-        let server = Hysteria2::new(&config, tls_setup(), &home()).unwrap();
+        let server = new_server(&config, &home());
         assert_eq!(
             server.pace(rx),
             pace,
@@ -783,5 +804,66 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
         endpoint.close(VarInt::from_u32(0), b"");
         accept_task.abort();
         echo_task.abort();
+    }
+}
+
+#[test]
+fn socket_key_changes_with_gecko_and_realm_opts() {
+    let base = new_server(&config(&[("alice", "secret")]), &home());
+
+    let mut gecko_cfg = config(&[("alice", "secret")]);
+    gecko_cfg.obfs = Hysteria2Obfs::Gecko {
+        password: "gpw".into(),
+        min_packet_size: 600,
+        max_packet_size: 1100,
+    };
+    let gecko = new_server(&gecko_cfg, &home());
+    assert_ne!(base.socket_key(), gecko.socket_key());
+
+    let mut realm_cfg = gecko_cfg.clone();
+    realm_cfg.realm = Some(Box::new(concord_config::listener::Hysteria2ServerRealm {
+        realm: concord_config::proxy::Hysteria2Realm {
+            enable: true,
+            server_url: "https://127.0.0.1:8443".into(),
+            token: "tok".into(),
+            realm_id: "edge1".into(),
+            stun_servers: vec!["127.0.0.1:3478".into()],
+            skip_cert_verify: true,
+            ..Default::default()
+        },
+        proxy: String::new(),
+    }));
+    let with_realm = new_server(&realm_cfg, &home());
+    assert_ne!(gecko.socket_key(), with_realm.socket_key());
+}
+
+#[test]
+fn gecko_rejects_invalid_packet_size_range() {
+    for (min, max) in [(1400, 1000), (0, 4096)] {
+        let mut cfg = config(&[("alice", "secret")]);
+        cfg.obfs = Hysteria2Obfs::Gecko {
+            password: "gpw".into(),
+            min_packet_size: min,
+            max_packet_size: max,
+        };
+        let home = home();
+        let kept = Carried::default();
+        let keep = Keep::Named(Arc::from("test"));
+        let tasks = Tasks::default();
+        let clock = Arc::new(concord_common::ClockOffset::default());
+        let env = ServerEnv {
+            home: &home,
+            tasks: &tasks,
+            keep: &keep,
+            carried: &kept,
+            clock: &clock,
+            trust: None,
+            resolver: None,
+        };
+        let tls = tls_setup();
+        let err = Hysteria2::new(&cfg, tls, &env)
+            .err()
+            .expect("invalid gecko range must fail");
+        assert!(err.to_string().contains("gecko"), "{err}");
     }
 }

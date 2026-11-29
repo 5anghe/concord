@@ -66,6 +66,8 @@ fn server(offset: Duration) -> Protocol {
         keep: &Keep::Named("ss".into()),
         carried: &Carried::default(),
         clock: &clock,
+        resolver: None,
+        trust: None,
     };
     build(&def, &env).unwrap().unwrap()
 }

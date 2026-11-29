@@ -45,6 +45,8 @@ async fn start_realm(
         keep: &keep,
         carried: &carried,
         clock: &clock,
+        resolver: None,
+        trust: None,
     };
     let kept = Kept::default();
     let realm = Realm::new(&cfg, &kept, &env).unwrap();
@@ -493,6 +495,8 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
         keep: &keep,
         carried: &carried,
         clock: &clock,
+        resolver: None,
+        trust: None,
     };
     let kept = Kept::default();
     let cfg = base_cfg("tok-1");

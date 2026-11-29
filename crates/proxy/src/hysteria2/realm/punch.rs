@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout_at};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
-const INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const INTERVAL: Duration = Duration::from_millis(100);
 const SALT: usize = 8;
 const MAGIC: [u8; 8] = *b"HYRLMv1\0";
 const NONCE: usize = 16;
@@ -20,7 +20,7 @@ const SYMMETRIC_EXTRA: u32 = 4;
 const SYMMETRIC_PER_HOST: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Hello = 1,
     Ack = 2,
 }
@@ -28,9 +28,9 @@ pub(super) enum Kind {
 /// What both ends of a punch attempt share: the nonce names the attempt and
 /// the key hides the packets from anyone who has not seen the control exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Metadata {
-    pub(super) nonce: [u8; NONCE],
-    pub(super) key: [u8; 32],
+pub(crate) struct Metadata {
+    pub(crate) nonce: [u8; NONCE],
+    pub(crate) key: [u8; 32],
 }
 
 impl Metadata {
@@ -53,7 +53,7 @@ fn xor(metadata: &Metadata, salt: &[u8], body: &mut [u8]) {
     }
 }
 
-pub(super) fn encode(kind: Kind, metadata: &Metadata) -> Vec<u8> {
+pub(crate) fn encode(kind: Kind, metadata: &Metadata) -> Vec<u8> {
     let mut rng = rand::rng();
     let padding = rng.random_range(0..=MAX_PADDING);
     let mut packet = vec![0u8; SALT + BODY + padding];
@@ -72,7 +72,7 @@ pub(super) fn encode(kind: Kind, metadata: &Metadata) -> Vec<u8> {
     packet
 }
 
-pub(super) fn decode(data: &[u8], metadata: &Metadata) -> Option<Kind> {
+pub(crate) fn decode(data: &[u8], metadata: &Metadata) -> Option<Kind> {
     if !(SALT + BODY..=SALT + BODY + MAX_PADDING).contains(&data.len()) {
         return None;
     }
@@ -96,7 +96,7 @@ pub(super) fn decode(data: &[u8], metadata: &Metadata) -> Option<Kind> {
 
 /// The addresses to punch toward: the peer's own, plus a few ports around
 /// them when its NAT hands out consecutive ports per destination.
-pub(super) fn candidates(peers: &[SocketAddr]) -> Vec<SocketAddr> {
+pub(crate) fn candidates(peers: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for peer in peers {

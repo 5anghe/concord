@@ -175,8 +175,24 @@ pub fn server_endpoint(
     obfs: &ObfsSpec,
     tasks: &Tasks,
 ) -> io::Result<(Endpoint, Released)> {
+    server_endpoint_wrapped(socket, config, obfs, tasks, |raw| raw)
+}
+
+/// Like [`server_endpoint`], inserting a raw-socket wrapper below `obfs` (for example, to
+/// demux un-obfuscated STUN and hole-punching packets on a Hysteria2 realm listener).
+pub fn server_endpoint_wrapped<F>(
+    socket: std::net::UdpSocket,
+    config: quinn::ServerConfig,
+    obfs: &ObfsSpec,
+    tasks: &Tasks,
+    wrap_raw: F,
+) -> io::Result<(Endpoint, Released)>
+where
+    F: FnOnce(Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket>,
+{
     use quinn::Runtime;
     let (raw, gone) = release::hold(quinn::TokioRuntime.wrap_udp_socket(socket)?);
+    let raw = wrap_raw(raw);
     let wrapped = wrap_socket(raw, obfs, None, tasks);
     let endpoint = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),

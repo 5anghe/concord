@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::serve::{Current, EndpointService, InboundCx, Peer, ServeFuture};
+use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
 use concord_common::{Address, InboundKind, PacketBuf, PacketSession};
 use concord_config::listener::TuicServer;
 use concord_quic::{
@@ -146,7 +146,7 @@ impl Tuic {
     }
 }
 
-impl EndpointService for Tuic {
+impl QuicService for Tuic {
     fn run(
         self: Arc<Self>,
         socket: std::net::UdpSocket,

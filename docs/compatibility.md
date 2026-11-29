@@ -264,7 +264,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   node does (`aes-192-gcm`, which mihomo's server also takes, is not served) and serves TCP `simple-obfs` (`http` and
   `tls` modes). A `snell` listener serves v1 through v6 (including v6 `mode`: `default`, `unshaped`, `unsafe-raw`),
   TCP connection reuse, UDP when enabled, `obfs-opts` (`http` and `tls` on v1–v5), and `shadow-tls`. A `hysteria2` listener serves
-  Salamander but not Gecko obfuscation nor `realm-opts`, which skip it; a standalone `hysteria2-realm` listener serves
+  Salamander and Gecko obfuscation (`obfs-min-packet-size` / `obfs-max-packet-size`) as well as `realm-opts` NAT hole-punching
+  (including `proxy` dialling for the control server); a standalone `hysteria2-realm` listener serves
   the HTTP/1.1 rendezvous API over plain TCP or TLS (`token`, `max-realms`, `max-realms-per-ip`,
   `trusted-proxy-header`, `realm-name-pattern`, TLS; `alpn` is parsed for parity and not advertised,
   matching mihomo). A request other than a client's authentication

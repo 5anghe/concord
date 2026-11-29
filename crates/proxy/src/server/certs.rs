@@ -218,6 +218,8 @@ mod tests {
                 keep: &Keep::Named("in".into()),
                 carried: &Carried::default(),
                 clock: &Arc::new(ClockOffset::default()),
+                resolver: None,
+                trust: None,
             };
             load(certificate, key, made, &env)
         }

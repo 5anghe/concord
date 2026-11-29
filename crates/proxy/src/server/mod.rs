@@ -27,9 +27,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
-use concord_common::{BoxStream, ClockOffset, InboundKind, Tasks};
+use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
 use concord_config::listener::{ClientAuth, ListenerKind, Security, ServerTls, SimpleObfsMode};
 use concord_platform::HomeDir;
+use concord_tls::TrustStore;
 use concord_tls::server::{
     ClientAuth as TlsClientAuth, RealityReplays, ServerOptions, ServerTlsError, TlsServer,
 };
@@ -72,6 +73,8 @@ pub struct ServerEnv<'a> {
     pub carried: &'a Carried,
     /// The engine's clock, NTP corrected, as mihomo hands `ntp.Now` to its services.
     pub clock: &'a Arc<ClockOffset>,
+    pub resolver: Option<&'a Arc<dyn HostResolver>>,
+    pub trust: Option<&'a Arc<TrustStore>>,
 }
 
 /// What a listener is kept under across reloads: its name, or the top-level key of a
@@ -196,7 +199,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         ListenerKind::Hysteria2(server) => {
             let kept = env.carried.of(env.keep);
             let tls = TlsSetup::new(&server.tls, Some(&kept.self_signed), env)?;
-            let service = hysteria2::Hysteria2::new(server, tls, env.home)?;
+            let service = hysteria2::Hysteria2::new(server, tls, env)?;
             return Ok(Some(Protocol {
                 kind: InboundKind::Hysteria2,
                 stream: None,

@@ -1,4 +1,4 @@
-mod realm;
+pub(crate) mod realm;
 mod stream;
 pub(crate) mod udp;
 pub(crate) mod wire;

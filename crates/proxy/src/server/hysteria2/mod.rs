@@ -4,6 +4,7 @@
 
 mod dispatch;
 mod masquerade;
+mod realm;
 #[cfg(test)]
 mod tests;
 
@@ -17,26 +18,27 @@ use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use concord_common::serve::{Current, EndpointService, InboundCx, Peer, ServeFuture};
+use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
 use concord_common::{Address, InboundKind, PacketBuf, PacketSession};
-use concord_config::listener::Hysteria2Server;
-use concord_platform::HomeDir;
+use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
 use concord_quic::{
     BbrProfile, Brutal, CappedFrame, Inbox, ObfsSpec, QuicStream, Sessions, SwitchFactory,
     bbr_factory, bbr_window,
 };
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{Incoming, VarInt};
+use quinn::{AsyncUdpSocket, Incoming, VarInt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Sleep;
+use tokio_util::sync::CancellationToken;
 
 use self::dispatch::{Dispatched, ForH3, Route, route};
 use self::masquerade::{H3Stream, Masquerade};
+use self::realm::RealmConfig;
 use super::certs::ServerCerts;
 use super::mux::{Mux, MuxServe};
 use super::quic::{self, QuicServer};
-use super::{ServerError, TlsSetup, bounded, flows, packets};
+use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets};
 use crate::hysteria2::udp::{HEADROOM, Sender};
 use crate::hysteria2::wire::{UdpMessage, padding, parse_udp, read_tcp_request, tcp_response};
 use crate::hysteria2::{
@@ -66,6 +68,7 @@ pub(super) struct Hysteria2 {
     stream_window: u64,
     conn_window: u64,
     obfs: ObfsSpec,
+    realm: Option<Arc<RealmConfig>>,
     socket_key: u64,
     mux: Arc<MuxServe>,
     masquerade: Masquerade,
@@ -76,11 +79,34 @@ impl Hysteria2 {
     pub(super) fn new(
         server: &Hysteria2Server,
         tls: TlsSetup,
-        home: &Arc<HomeDir>,
+        env: &ServerEnv<'_>,
     ) -> Result<Self, ServerError> {
         let crypto = quic::crypto(&tls, &server.alpn, false)?;
+        let obfs = match &server.obfs {
+            Hysteria2Obfs::None => ObfsSpec::None,
+            Hysteria2Obfs::Salamander(password) => {
+                ObfsSpec::Salamander(password.as_bytes().to_vec())
+            }
+            Hysteria2Obfs::Gecko {
+                password,
+                min_packet_size,
+                max_packet_size,
+            } => ObfsSpec::Gecko {
+                password: password.as_bytes().to_vec(),
+                min: *min_packet_size,
+                max: *max_packet_size,
+            },
+        };
+        obfs.check()
+            .map_err(|err| ServerError::Invalid(err.to_string()))?;
+        let realm = server
+            .realm
+            .as_deref()
+            .map(|cfg| RealmConfig::new(cfg, env))
+            .transpose()?;
         let mut key = DefaultHasher::new();
-        server.salamander.hash(&mut key);
+        server.obfs.hash(&mut key);
+        server.realm.hash(&mut key);
         Ok(Hysteria2 {
             users: server
                 .users
@@ -109,13 +135,11 @@ impl Hysteria2 {
                 server.max_conn_window,
                 DEFAULT_CONN_WINDOW,
             ),
-            obfs: match &server.salamander {
-                Some(password) => ObfsSpec::Salamander(password.as_bytes().to_vec()),
-                None => ObfsSpec::None,
-            },
+            obfs,
+            realm,
             socket_key: key.finish(),
             mux: MuxServe::new(&server.mux),
-            masquerade: Masquerade::new(server.masquerade.as_ref(), home)?,
+            masquerade: Masquerade::new(server.masquerade.as_ref(), env.home)?,
             _certs: tls.certs,
         })
     }
@@ -166,7 +190,7 @@ impl Hysteria2 {
     }
 }
 
-impl EndpointService for Hysteria2 {
+impl QuicService for Hysteria2 {
     fn run(
         self: Arc<Self>,
         socket: std::net::UdpSocket,
@@ -187,6 +211,18 @@ impl QuicServer for Hysteria2 {
 
     fn obfs(&self) -> &ObfsSpec {
         &self.obfs
+    }
+
+    fn wrap_raw(
+        &self,
+        raw: Arc<dyn AsyncUdpSocket>,
+        cx: &Arc<InboundCx>,
+        stop: CancellationToken,
+    ) -> Arc<dyn AsyncUdpSocket> {
+        match &self.realm {
+            Some(realm) => realm.start(raw, cx, stop),
+            None => raw,
+        }
     }
 
     fn connection(

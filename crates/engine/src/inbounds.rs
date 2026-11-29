@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use concord_common::{Address, ClockOffset, Special, Tasks};
+use concord_common::{Address, ClockOffset, HostResolver, Special, Tasks};
 use concord_config::listener::{
     InboundDefs, ListenerDef, ListenerKind as Def, ProxyServer, ProxyUsers, TunnelDef,
 };
 use concord_inbound::{ListenerId, NamedListener, Protocol, ProxyAuth, Service};
 use concord_platform::HomeDir;
+use concord_tls::TrustStore;
 
 #[cfg(feature = "server")]
 pub(crate) type Carried = concord_proxy::server::Carried;
@@ -17,22 +18,29 @@ pub(crate) type Carried = concord_proxy::server::Carried;
 #[derive(Default)]
 pub(crate) struct Carried;
 
+#[cfg_attr(
+    not(feature = "server"),
+    allow(dead_code, reason = "only used when the server feature is enabled")
+)]
+pub(crate) struct BuildEnv<'a> {
+    pub home: &'a Arc<HomeDir>,
+    pub carried: &'a Carried,
+    pub clock: &'a Arc<ClockOffset>,
+    pub tasks: &'a Tasks,
+    pub resolver: &'a Arc<dyn HostResolver>,
+    pub trust: &'a Arc<TrustStore>,
+}
+
 /// A listener that cannot be built is left closed and logged, as mihomo logs one that
 /// fails to start.
-pub(crate) fn build(
-    defs: &InboundDefs,
-    home: &Arc<HomeDir>,
-    carried: &Carried,
-    clock: &Arc<ClockOffset>,
-    tasks: &Tasks,
-) -> Vec<NamedListener> {
+pub(crate) fn build(defs: &InboundDefs, env: &BuildEnv<'_>) -> Vec<NamedListener> {
     let mut built = Vec::new();
     for def in &defs.listeners {
         let id = match def.default_of {
             Some(key) => ListenerId::Default(key),
             None => ListenerId::Named(Arc::from(def.name.as_str())),
         };
-        match service(def, &id, home, carried, clock, tasks) {
+        match service(def, &id, env) {
             Ok(service) => built.push(NamedListener {
                 id,
                 name: Arc::from(def.name.as_str()),
@@ -101,10 +109,7 @@ enum ListenerBuildError {
 fn service(
     def: &ListenerDef,
     id: &ListenerId,
-    home: &Arc<HomeDir>,
-    carried: &Carried,
-    clock: &Arc<ClockOffset>,
-    tasks: &Tasks,
+    env: &BuildEnv<'_>,
 ) -> Result<Service, ListenerBuildError> {
     Ok(match &def.kind {
         Def::Http(server) => Service::Http(plain(server)),
@@ -124,7 +129,7 @@ fn service(
             target: Address::parse(target)
                 .ok_or_else(|| ListenerBuildError::Target(target.clone()))?,
         },
-        other => match protocol(other, id, home, carried, clock, tasks)? {
+        other => match protocol(other, id, env)? {
             Some(protocol) => Service::Protocol(protocol),
             None => return Err(ListenerBuildError::NotServed(other.type_name())),
         },
@@ -147,32 +152,28 @@ pub(crate) fn keep_of(id: &ListenerId) -> Option<concord_proxy::server::Keep> {
 fn protocol(
     def: &Def,
     id: &ListenerId,
-    home: &Arc<HomeDir>,
-    carried: &Carried,
-    clock: &Arc<ClockOffset>,
-    tasks: &Tasks,
+    env: &BuildEnv<'_>,
 ) -> Result<Option<Protocol>, ListenerBuildError> {
     let Some(keep) = keep_of(id) else {
         return Ok(None);
     };
-    let env = concord_proxy::server::ServerEnv {
-        home,
-        tasks,
+    let server_env = concord_proxy::server::ServerEnv {
+        home: env.home,
+        tasks: env.tasks,
         keep: &keep,
-        carried,
-        clock,
+        carried: env.carried,
+        clock: env.clock,
+        resolver: Some(env.resolver),
+        trust: Some(env.trust),
     };
-    Ok(concord_proxy::server::build(def, &env)?)
+    Ok(concord_proxy::server::build(def, &server_env)?)
 }
 
 #[cfg(not(feature = "server"))]
 fn protocol(
     _: &Def,
     _: &ListenerId,
-    _: &Arc<HomeDir>,
-    _: &Carried,
-    _: &Arc<ClockOffset>,
-    _: &Tasks,
+    _: &BuildEnv<'_>,
 ) -> Result<Option<Protocol>, ListenerBuildError> {
     Ok(None)
 }

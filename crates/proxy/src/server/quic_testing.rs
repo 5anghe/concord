@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::packet::UdpPayload;
-use concord_common::serve::{Current, EndpointService, InboundCx};
+use concord_common::serve::{Current, InboundCx, QuicService};
 use concord_common::{
     Address, BoxStream, ClockOffset, FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpReply,
 };
@@ -43,6 +43,8 @@ pub(super) fn tls_setup() -> TlsSetup {
         keep: &Keep::Named("in".into()),
         carried: &Carried::default(),
         clock: &Arc::new(ClockOffset::default()),
+        resolver: None,
+        trust: None,
     };
     TlsSetup::new(&unnamed_tls(), Some(&SelfSigned::default()), &env).unwrap()
 }
@@ -135,7 +137,7 @@ pub(super) struct Running {
 }
 
 impl Running {
-    pub(super) fn start(service: Arc<dyn EndpointService>) -> Running {
+    pub(super) fn start(service: Arc<dyn QuicService>) -> Running {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let flows = Arc::new(Flows::default());

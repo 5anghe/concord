@@ -23,15 +23,15 @@ pub(super) struct Control {
     tls: TlsConnector,
 }
 
-struct Target {
-    https: bool,
-    host: String,
-    port: u16,
-    authority: String,
-    prefix: String,
+pub(crate) struct Target {
+    pub(crate) https: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) authority: String,
+    pub(crate) prefix: String,
 }
 
-fn target(url: &str) -> io::Result<Target> {
+pub(crate) fn target(url: &str) -> io::Result<Target> {
     let url = url.trim_end_matches('/');
     let uri: http::Uri = url
         .parse()
@@ -65,7 +65,7 @@ fn target(url: &str) -> io::Result<Target> {
 }
 
 /// Go's `url.PathEscape`: what may stay in one path segment unescaped.
-fn path_escape(segment: &str) -> String {
+pub(crate) fn path_escape(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&byte) {
@@ -77,7 +77,7 @@ fn path_escape(segment: &str) -> String {
     out
 }
 
-fn status_error(status: u16, body: &[u8]) -> io::Error {
+pub(crate) fn status_error(status: u16, body: &[u8]) -> io::Error {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let text = |key: &str| {
         parsed
@@ -94,7 +94,7 @@ fn status_error(status: u16, body: &[u8]) -> io::Error {
     }
 }
 
-fn decode_hex<const N: usize>(text: &str, what: &str) -> io::Result<[u8; N]> {
+pub(crate) fn decode_hex<const N: usize>(text: &str, what: &str) -> io::Result<[u8; N]> {
     let bytes =
         hex::decode(text).map_err(|err| io::Error::other(format!("decode {what}: {err}")))?;
     let length = bytes.len();

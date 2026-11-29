@@ -782,3 +782,297 @@ async fn hysteria2_realm_listener_serves_register_and_deregister() {
     drop(sse);
     rig.engine.shutdown().await;
 }
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hysteria2_realm_opts_and_gecko_round_trip() {
+    const COOKIE: u32 = 0x2112_A442;
+    let stun_sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let stun_addr = stun_sock.local_addr().unwrap();
+    let stun_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = stun_sock.recv_from(&mut buf).await {
+            if n < 20 || buf.get(0..2) != Some(&[0x00, 0x01]) {
+                continue;
+            }
+            if buf.get(4..8) != Some(&COOKIE.to_be_bytes()) {
+                continue;
+            }
+            let std::net::SocketAddr::V4(v4) = from else {
+                continue;
+            };
+            let mut reply = Vec::with_capacity(32);
+            reply.extend_from_slice(&[0x01, 0x01]);
+            reply.extend_from_slice(&12u16.to_be_bytes());
+            reply.extend_from_slice(&COOKIE.to_be_bytes());
+            reply.extend_from_slice(buf.get(8..20).unwrap_or(&[0u8; 12]));
+            reply.extend_from_slice(&0x0020u16.to_be_bytes());
+            reply.extend_from_slice(&8u16.to_be_bytes());
+            reply.extend_from_slice(&[0x00, 0x01]);
+            let xport = v4.port() ^ (COOKIE >> 16) as u16;
+            reply.extend_from_slice(&xport.to_be_bytes());
+            let xip = u32::from_be_bytes(v4.ip().octets()) ^ COOKIE;
+            reply.extend_from_slice(&xip.to_be_bytes());
+            let _ = stun_sock.send_to(&reply, from).await;
+        }
+    });
+
+    let tcp = tcp_echo().await;
+    let realm_port = port_to_bind_later();
+    let hy2_port = port_to_bind_later();
+    let rig = Rig::new();
+    let yaml = format!(
+        "proxies:\n\
+         \x20 - name: hy2-out\n\
+         \x20   type: hysteria2\n\
+         \x20   server: 127.0.0.1\n\
+         \x20   port: 1\n\
+         \x20   password: secret\n\
+         \x20   sni: localhost\n\
+         \x20   skip-cert-verify: true\n\
+         \x20   obfs: gecko\n\
+         \x20   obfs-password: gecko-pw\n\
+         \x20   obfs-min-packet-size: 600\n\
+         \x20   obfs-max-packet-size: 1100\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: http://127.0.0.1:{realm_port}\n\
+         \x20     token: realm-tok\n\
+         \x20     realm-id: e2e-realm\n\
+         \x20     stun-servers: [\"{stun_addr}\"]\n\
+         listeners:\n\
+         \x20 - name: rm\n\
+         \x20   type: hysteria2-realm\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {realm_port}\n\
+         \x20   token: realm-tok\n\
+         \x20 - name: hy2-in\n\
+         \x20   type: hysteria2\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {hy2_port}\n\
+         \x20   users:\n\
+         \x20     alice: secret\n\
+         \x20   obfs: gecko\n\
+         \x20   obfs-password: gecko-pw\n\
+         \x20   obfs-min-packet-size: 600\n\
+         \x20   obfs-max-packet-size: 1100\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: http://127.0.0.1:{realm_port}\n\
+         \x20     token: realm-tok\n\
+         \x20     realm-id: e2e-realm\n\
+         \x20     stun-servers: [\"{stun_addr}\"]\n\
+         \x20     proxy: DIRECT\n\
+         rules:\n\
+         \x20 - IN-NAME,hy2-in,DIRECT\n\
+         \x20 - MATCH,hy2-out\n"
+    );
+    rig.apply(&yaml).await.unwrap();
+    rig.engine.start_listeners().await;
+    // Wait until hy2-in has registered and opened its SSE stream on rm.
+    let probe_body = concat!(
+        r#"{"addresses":["198.51.100.9:1"],"#,
+        r#""nonce":"0123456789abcdef0123456789abcdef","#,
+        r#""obfs":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#
+    );
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, _) = realm_http(
+            realm_port,
+            "POST",
+            "/v1/e2e-realm/connect",
+            "realm-tok",
+            probe_body.as_bytes(),
+        )
+        .await;
+        if status == 200 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "hy2-in did not register and open SSE on realm (last status {status})"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut stream = socks_connect(rig.mixed, tcp).await.unwrap();
+    stream.write_all(b"realm-gecko-ok").await.unwrap();
+    let mut got = [0u8; 14];
+    timeout(Duration::from_secs(10), stream.read_exact(&mut got))
+        .await
+        .expect("realm+gecko TCP echo timed out")
+        .unwrap();
+    assert_eq!(&got, b"realm-gecko-ok");
+    drop(stream);
+    stun_task.abort();
+    rig.engine.shutdown().await;
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_inflight_punch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    const COOKIE: u32 = 0x2112_A442;
+    let stun_sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let stun_addr = stun_sock.local_addr().unwrap();
+    // Answer the first STUN probe so registration succeeds, then blackhole STUN so
+    // the in-flight punch blocks in STUN discovery while the realm hangs on DELETE/POST.
+    let stun_blackhole = Arc::new(AtomicBool::new(false));
+    let stun_flag = stun_blackhole.clone();
+    let stun_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = stun_sock.recv_from(&mut buf).await {
+            if stun_flag.load(Ordering::SeqCst) {
+                continue;
+            }
+            if n < 20 || buf.get(0..2) != Some(&[0x00, 0x01]) {
+                continue;
+            }
+            let std::net::SocketAddr::V4(v4) = from else {
+                continue;
+            };
+            let mut reply = Vec::with_capacity(32);
+            reply.extend_from_slice(&[0x01, 0x01]);
+            reply.extend_from_slice(&12u16.to_be_bytes());
+            reply.extend_from_slice(&COOKIE.to_be_bytes());
+            reply.extend_from_slice(buf.get(8..20).unwrap_or(&[0u8; 12]));
+            reply.extend_from_slice(&0x0020u16.to_be_bytes());
+            reply.extend_from_slice(&8u16.to_be_bytes());
+            reply.extend_from_slice(&[0x00, 0x01]);
+            let xport = v4.port() ^ (COOKIE >> 16) as u16;
+            reply.extend_from_slice(&xport.to_be_bytes());
+            let xip = u32::from_be_bytes(v4.ip().octets()) ^ COOKIE;
+            reply.extend_from_slice(&xip.to_be_bytes());
+            let _ = stun_sock.send_to(&reply, from).await;
+        }
+    });
+
+    // Mock realm server: lets register + SSE succeed, pushes a punch event immediately,
+    // then blackholes all subsequent HTTP requests (connects & DELETE deregister).
+    let realm_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let realm_port = realm_listener.local_addr().unwrap().port();
+    let punch_sent = Arc::new(Notify::new());
+    let punch_sent_srv = punch_sent.clone();
+    let stun_flag_srv = stun_blackhole.clone();
+    let realm_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut conn, _)) = realm_listener.accept().await {
+            let mut req_buf = vec![0u8; 2048];
+            let Ok(Ok(n)) = timeout(Duration::from_secs(2), conn.read(&mut req_buf)).await else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            if req.starts_with("POST /v1/reload-realm HTTP/") {
+                let body = r#"{"session_id":"sid-reload","ttl":60}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+                let _ = conn.shutdown().await;
+            } else if req.starts_with("GET /v1/reload-realm/events HTTP/") {
+                // Switch STUN to blackhole before triggering punch so handle_punch blocks in STUN/POST.
+                stun_flag_srv.store(true, Ordering::SeqCst);
+                let event = concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n",
+                    "event: punch\n",
+                    r#"data: {"addresses":["198.51.100.77:9999"],"nonce":"0123456789abcdef0123456789abcdef","obfs":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+                    "\n\n"
+                );
+                let _ = conn.write_all(event.as_bytes()).await;
+                punch_sent_srv.notify_waiters();
+                held.push(conn);
+            } else {
+                // Hang connects / DELETE requests to simulate an unreachable/stalled realm.
+                held.push(conn);
+            }
+        }
+    });
+
+    let tcp = tcp_echo().await;
+    let hy2_port = port_to_bind_later();
+    let rig = Rig::new();
+    let first_yaml = format!(
+        "listeners:\n\
+         \x20 - name: hy2-in\n\
+         \x20   type: hysteria2\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {hy2_port}\n\
+         \x20   users:\n\
+         \x20     alice: secret\n\
+         \x20   obfs: salamander\n\
+         \x20   obfs-password: old-pw\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: http://127.0.0.1:{realm_port}\n\
+         \x20     token: tok\n\
+         \x20     realm-id: reload-realm\n\
+         \x20     stun-servers: [\"{stun_addr}\"]\n\
+         \x20     proxy: DIRECT\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n"
+    );
+    rig.apply(&first_yaml).await.unwrap();
+    rig.engine.start_listeners().await;
+    timeout(Duration::from_secs(5), punch_sent.notified())
+        .await
+        .expect("mock realm did not receive SSE and push punch event");
+    // Give handle_punch a moment to enter STUN/POST.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Reload changing obfs to gecko (changes socket_key -> forces rebind on same port)
+    // while realm is hung on deregister & connects and STUN is blackholed.
+    let second_yaml = format!(
+        "proxies:\n\
+         \x20 - name: hy2-out\n\
+         \x20   type: hysteria2\n\
+         \x20   server: 127.0.0.1\n\
+         \x20   port: {hy2_port}\n\
+         \x20   password: secret\n\
+         \x20   sni: localhost\n\
+         \x20   skip-cert-verify: true\n\
+         \x20   obfs: gecko\n\
+         \x20   obfs-password: new-gecko-pw\n\
+         listeners:\n\
+         \x20 - name: hy2-in\n\
+         \x20   type: hysteria2\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {hy2_port}\n\
+         \x20   users:\n\
+         \x20     alice: secret\n\
+         \x20   obfs: gecko\n\
+         \x20   obfs-password: new-gecko-pw\n\
+         rules:\n\
+         \x20 - IN-NAME,hy2-in,DIRECT\n\
+         \x20 - MATCH,hy2-out\n"
+    );
+    let reload_start = std::time::Instant::now();
+    timeout(Duration::from_secs(5), rig.apply(&second_yaml))
+        .await
+        .expect("reload must release and rebind port within 5 s")
+        .unwrap();
+    assert!(
+        reload_start.elapsed() < Duration::from_secs(5),
+        "reload took {:?}",
+        reload_start.elapsed()
+    );
+    assert_eq!(rig.engine.faults(), []);
+
+    let mut stream = socks_connect(rig.mixed, tcp).await.unwrap();
+    stream.write_all(b"rebound-ok").await.unwrap();
+    let mut got = [0u8; 10];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut got))
+        .await
+        .expect("reloaded hy2 listener did not serve traffic on same port")
+        .unwrap();
+    assert_eq!(&got, b"rebound-ok");
+
+    drop(stream);
+    realm_task.abort();
+    stun_task.abort();
+    rig.engine.shutdown().await;
+}

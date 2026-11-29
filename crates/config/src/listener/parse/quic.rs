@@ -1,8 +1,12 @@
 use super::masquerade::masquerade;
-use super::{R, asks_for, client_auth, mux_option, server_tls, skip};
+use super::{R, client_auth, mux_option, server_tls, skip};
 use crate::error::Result;
 use crate::lenient::Fields;
-use crate::listener::{Hysteria2RealmServer, Hysteria2Server, MuxServer, ServerTls, TuicServer};
+use crate::listener::{
+    Hysteria2Obfs, Hysteria2RealmServer, Hysteria2Server, Hysteria2ServerRealm, MuxServer,
+    ServerTls, TuicServer,
+};
+use crate::proxy::Hysteria2Realm;
 
 const DEFAULT_MAX_REALMS: usize = 65_536;
 const DEFAULT_MAX_REALMS_PER_IP: usize = 4;
@@ -43,30 +47,74 @@ pub(super) fn tuic_server(
     })
 }
 
-/// `realm-opts` and the Gecko obfuscation wait for a later batch, and `max-idle-time`, which
-/// mihomo reads but never applies, is not read.
+/// `max-idle-time`, which mihomo reads but never applies, is not read.
 pub(super) fn hysteria2_server(f: &mut Fields<'_>) -> R<Hysteria2Server> {
-    if asks_for(f, "realm-opts") {
-        return skip("option 'realm-opts' is not served yet");
-    }
-    let salamander = match f.string("obfs")?.as_str() {
-        "" => None,
+    let obfs = match f.string("obfs")?.as_str() {
+        "" => Hysteria2Obfs::None,
         "salamander" => {
             let password = f.string("obfs-password")?;
             if password.is_empty() {
                 return skip("missing obfs password");
             }
-            Some(password)
+            Hysteria2Obfs::Salamander(password)
         }
-        "gecko" => return skip("obfs 'gecko' is not served yet"),
+        "gecko" => {
+            let password = f.string("obfs-password")?;
+            if password.is_empty() {
+                return skip("missing obfs password");
+            }
+            Hysteria2Obfs::Gecko {
+                password,
+                min_packet_size: f.loose("obfs-min-packet-size", 0)?,
+                max_packet_size: f.loose("obfs-max-packet-size", 0)?,
+            }
+        }
         other => return skip(format!("unknown obfs type: {other}")),
+    };
+    let realm = match f.sub("realm-opts")? {
+        Some(mut r) => {
+            if !r.boolean("enable")? {
+                None
+            } else {
+                let server_url = r.string("server-url")?;
+                let realm_id = r.string("realm-id")?;
+                let stun_servers = r.strings("stun-servers")?;
+                if server_url.is_empty() {
+                    return skip("realm-opts: server-url is required");
+                }
+                if realm_id.is_empty() {
+                    return skip("realm-opts: realm-id is required");
+                }
+                if stun_servers.is_empty() {
+                    return skip("realm-opts: at least one stun-server is required");
+                }
+                Some(Box::new(Hysteria2ServerRealm {
+                    realm: Hysteria2Realm {
+                        enable: true,
+                        server_url,
+                        token: r.string("token")?,
+                        realm_id,
+                        stun_servers,
+                        sni: r.string("sni")?,
+                        skip_cert_verify: r.boolean("skip-cert-verify")?,
+                        name_cert_verify: r.string("name-cert-verify")?,
+                        fingerprint: r.string("fingerprint")?,
+                        certificate: r.string("certificate")?,
+                        private_key: r.string("private-key")?,
+                        alpn: r.strings("alpn")?,
+                    },
+                    proxy: r.string("proxy")?,
+                }))
+            }
+        }
+        None => None,
     };
     let masquerade = masquerade(&f.string("masquerade")?)?;
     let tls = quic_tls(f)?;
     let mux = mux_option(f)?;
     Ok(Hysteria2Server {
         users: f.string_map("users")?,
-        salamander,
+        obfs,
         up: f.string("up")?,
         down: f.string("down")?,
         ignore_client_bandwidth: f.boolean("ignore-client-bandwidth")?,
@@ -81,6 +129,7 @@ pub(super) fn hysteria2_server(f: &mut Fields<'_>) -> R<Hysteria2Server> {
         max_conn_window: f.u64("max-connection-receive-window")?,
         masquerade,
         mux,
+        realm,
     })
 }
 

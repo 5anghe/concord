@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use concord_common::serve::{EndpointService, OnUdp, Protocol};
+use concord_common::serve::{OnUdp, Protocol, QuicService};
 use concord_common::{Address, InboundKind, Special};
 
 use crate::ListenerKind;
@@ -124,7 +124,7 @@ impl Service {
         Sockets { tcp, udp }
     }
 
-    pub(crate) fn endpoint(&self) -> Option<&Arc<dyn EndpointService>> {
+    pub(crate) fn endpoint(&self) -> Option<&Arc<dyn QuicService>> {
         match self {
             Service::Protocol(Protocol {
                 udp: Some(OnUdp::Endpoint(service)),

@@ -11,21 +11,21 @@ const COOKIE: u32 = 0x2112_A442;
 const HEADER: usize = 20;
 const BINDING_REQUEST: u16 = 0x0001;
 const XOR_MAPPED_ADDRESS: u16 = 0x0020;
-const ATTEMPTS: [Duration; 3] = [
+pub(crate) const ATTEMPTS: [Duration; 3] = [
     Duration::from_millis(500),
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
 
-type TransactionId = [u8; 12];
+pub(crate) type TransactionId = [u8; 12];
 
-struct Probe {
-    server: SocketAddr,
-    raw: [u8; HEADER],
-    id: TransactionId,
+pub(crate) struct Probe {
+    pub(crate) server: SocketAddr,
+    pub(crate) raw: [u8; HEADER],
+    pub(crate) id: TransactionId,
 }
 
-fn probe(server: SocketAddr) -> Probe {
+pub(crate) fn probe(server: SocketAddr) -> Probe {
     let id: TransactionId = rand::rng().random();
     let mut raw = [0u8; HEADER];
     let (kind, rest) = raw.split_at_mut(2);
@@ -37,11 +37,11 @@ fn probe(server: SocketAddr) -> Probe {
     Probe { server, raw, id }
 }
 
-pub(super) fn is_message(data: &[u8]) -> bool {
+pub(crate) fn is_message(data: &[u8]) -> bool {
     data.len() >= HEADER && data.get(4..8) == Some(&COOKIE.to_be_bytes())
 }
 
-fn transaction_id(data: &[u8]) -> Option<TransactionId> {
+pub(crate) fn transaction_id(data: &[u8]) -> Option<TransactionId> {
     if !is_message(data) {
         return None;
     }
@@ -53,7 +53,7 @@ fn transaction_id(data: &[u8]) -> Option<TransactionId> {
 }
 
 /// The first XOR-MAPPED-ADDRESS in a binding response.
-fn mapped_address(data: &[u8], id: &TransactionId) -> Option<SocketAddr> {
+pub(crate) fn mapped_address(data: &[u8], id: &TransactionId) -> Option<SocketAddr> {
     let length = usize::from(u16::from_be_bytes(data.get(2..4)?.try_into().ok()?));
     let mut body = data.get(HEADER..HEADER + length)?;
     let mut key = [0u8; 16];

@@ -623,19 +623,25 @@ pub(crate) async fn build(
     let runtime = Arc::new(Runtime::new(
         program,
         outbounds.clone(),
-        dns,
+        dns.clone(),
         sniffer,
         shared.geo.store.clone(),
         shared.platform.clone(),
         shared.scripts.clone(),
     ));
+    let resolver: Arc<dyn concord_common::HostResolver> = dns;
+    let proxy_tasks = shared.proxy_tasks.tasks();
     let applied = Applied {
         inbounds: crate::inbounds::build(
             &profile.inbounds,
-            home,
-            &shared.carried,
-            &shared.clock,
-            &shared.proxy_tasks.tasks(),
+            &crate::inbounds::BuildEnv {
+                home,
+                carried: &shared.carried,
+                clock: &shared.clock,
+                tasks: &proxy_tasks,
+                resolver: &resolver,
+                trust: &trust,
+            },
         ),
         tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
         dns_listen: if profile.dns.enable {

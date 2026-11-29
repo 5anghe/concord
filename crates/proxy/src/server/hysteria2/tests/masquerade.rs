@@ -8,7 +8,7 @@ fn masqueraded(
 ) -> Arc<Hysteria2> {
     let mut config = config(&[("alice", "secret")]);
     config.masquerade = Some(masquerade);
-    Arc::new(Hysteria2::new(&config, tls_setup(), home).unwrap())
+    Arc::new(new_server(&config, home))
 }
 
 fn proxied(target: &str) -> Arc<Hysteria2> {

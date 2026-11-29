@@ -181,6 +181,8 @@ mod tests {
             keep: &keep,
             carried: &carried,
             clock: &Arc::new(ClockOffset::default()),
+            resolver: None,
+            trust: None,
         };
         let kind = ListenerKind::Vless(VlessServer {
             users: vec![VlessUser {

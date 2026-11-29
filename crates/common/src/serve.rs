@@ -38,7 +38,7 @@ pub enum OnUdp {
     /// Each datagram on its own, through the listener's socket.
     Datagram(Arc<dyn DatagramService>),
     /// The socket whole.
-    Endpoint(Arc<dyn EndpointService>),
+    Endpoint(Arc<dyn QuicService>),
 }
 
 impl Protocol {
@@ -102,7 +102,7 @@ pub trait DatagramService: Send + Sync + 'static {
 
 /// A protocol that takes the listener's UDP socket whole, as a QUIC server does: it reads
 /// and writes the socket itself and keeps the connections on it.
-pub trait EndpointService: Any + Send + Sync {
+pub trait QuicService: Any + Send + Sync {
     /// Opens the endpoint on `socket` and returns what serves it. A reload that keeps the
     /// port leaves it running and sends the service built in this one's place through
     /// `current`, which is of the same type: connections opened from then on take it, open
@@ -124,7 +124,7 @@ pub trait EndpointService: Any + Send + Sync {
 /// What a running endpoint serves now.
 #[derive(Clone)]
 pub struct Current {
-    pub service: Arc<dyn EndpointService>,
+    pub service: Arc<dyn QuicService>,
     pub cx: Arc<InboundCx>,
 }
 

@@ -356,14 +356,34 @@ pub struct TuicServer {
     pub mux: MuxServer,
 }
 
+/// How a Hysteria 2 listener obfuscates its UDP datagrams.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Hysteria2Obfs {
+    #[default]
+    None,
+    Salamander(String),
+    Gecko {
+        password: String,
+        min_packet_size: usize,
+        max_packet_size: usize,
+    },
+}
+
+/// mihomo's `listener/inbound/hysteria2.go` `Hysteria2RealmOption`: NAT hole-punching
+/// registration with a `hysteria2-realm` control server.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Hysteria2ServerRealm {
+    pub realm: crate::proxy::Hysteria2Realm,
+    pub proxy: String,
+}
+
 /// mihomo's `listener/inbound/hysteria2.go`. Rates and windows are as written, empty or 0
 /// where absent; the server applies sing-quic's defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hysteria2Server {
     /// By name, the password.
     pub users: IndexMap<String, String>,
-    /// The Salamander password, when the listener obfuscates.
-    pub salamander: Option<String>,
+    pub obfs: Hysteria2Obfs,
     pub up: String,
     pub down: String,
     pub ignore_client_bandwidth: bool,
@@ -379,6 +399,7 @@ pub struct Hysteria2Server {
     pub max_conn_window: u64,
     pub masquerade: Option<Masquerade>,
     pub mux: MuxServer,
+    pub realm: Option<Box<Hysteria2ServerRealm>>,
 }
 
 /// What a hysteria2 listener answers a request that is not a client's authentication

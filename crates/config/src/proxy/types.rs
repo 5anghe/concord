@@ -356,7 +356,7 @@ pub struct TrojanOpts {
     pub ss: Option<TrojanSsOpts>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Hysteria2Realm {
     pub enable: bool,
     pub server_url: String,

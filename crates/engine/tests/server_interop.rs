@@ -275,6 +275,12 @@ fn cases() -> Vec<Case> {
             "type: hysteria2, password: pw, sni: localhost, skip-cert-verify: true, obfs: salamander, obfs-password: salt",
             Some("alice"),
         ),
+        case(
+            "hysteria2-gecko",
+            "type: hysteria2, users: {alice: pw}, obfs: gecko, obfs-password: salt, obfs-min-packet-size: 600, obfs-max-packet-size: 1100",
+            "type: hysteria2, password: pw, sni: localhost, skip-cert-verify: true, obfs: gecko, obfs-password: salt, obfs-min-packet-size: 600, obfs-max-packet-size: 1100",
+            Some("alice"),
+        ),
         Case {
             udp: false,
             ..case(
@@ -317,6 +323,14 @@ fn cases() -> Vec<Case> {
             "type: snell, psk: secret, version: 4, udp: true, obfs-opts: {mode: tls, host: example.com}",
             None,
         ),
+        // Note: mihomo's snell client downgrades `version: 5` to v4 on the wire
+        // (`adapter/outbound/snell.go:253-255`), so this case proves v4 wire format under `version: 5`.
+        case(
+            "snell-v5",
+            "type: snell, psk: secret, version: 5, udp: true",
+            "type: snell, psk: secret, version: 5, udp: true",
+            None,
+        ),
         case(
             "snell-v6",
             "type: snell, psk: 0123456789abcdef, version: 6, udp: true",
@@ -327,6 +341,12 @@ fn cases() -> Vec<Case> {
             "snell-v6-unshaped",
             "type: snell, psk: 0123456789abcdef, version: 6, mode: unshaped, udp: true",
             "type: snell, psk: 0123456789abcdef, version: 6, mode: unshaped, udp: true",
+            None,
+        ),
+        case(
+            "snell-v6-unsafe-raw",
+            "type: snell, psk: 0123456789abcdef, version: 6, mode: unsafe-raw, udp: true",
+            "type: snell, psk: 0123456789abcdef, version: 6, mode: unsafe-raw, udp: true",
             None,
         ),
     ];
@@ -1428,6 +1448,357 @@ async fn mihomo_hysteria2_uses_concord_realm_server() {
     assert!(
         matches!(udp_res, Ok(Ok(()))),
         "realm UDP failed: {udp_res:?}\n--- mihomo ---\n{}",
+        mihomo.log()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn mihomo_client_reaches_concord_hysteria2_via_realm() {
+    let binary = concord_test_support::peer("CONCORD_MIHOMO");
+    let home = tempfile::tempdir().unwrap();
+    let client_dir = tempfile::tempdir().unwrap();
+    write_certificate(home.path());
+    let realm_port = port_to_bind_later();
+    let hy2_port = port_to_bind_later();
+    let mixed_port = port_to_bind_later();
+    let stun = stun_echo().await;
+
+    let concord_cfg = format!(
+        "mixed-port: {}\n\
+         listeners:\n\
+         \x20 - name: hy2-realm\n\
+         \x20   type: hysteria2-realm\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {realm_port}\n\
+         \x20   token: realm-secret\n\
+         \x20   certificate: server.crt\n\
+         \x20   private-key: server.key\n\
+         \x20 - name: hy2-in\n\
+         \x20   type: hysteria2\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {hy2_port}\n\
+         \x20   users:\n\
+         \x20     alice: secret\n\
+         \x20   certificate: server.crt\n\
+         \x20   private-key: server.key\n\
+         \x20   obfs: gecko\n\
+         \x20   obfs-password: gsalt\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: https://127.0.0.1:{realm_port}\n\
+         \x20     token: realm-secret\n\
+         \x20     realm-id: concord-edge\n\
+         \x20     skip-cert-verify: true\n\
+         \x20     stun-servers: [\"{stun}\"]\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n",
+        port_to_bind_later()
+    );
+    std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
+    let engine = Engine::without_loopback_guard(EngineConfig {
+        sink: Arc::new(Quiet),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+    engine.start_listeners().await;
+    assert_eq!(engine.faults(), []);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mihomo_cfg = format!(
+        "log-level: {}\n\
+         ipv6: false\n\
+         proxies:\n\
+         \x20 - name: hy2-out\n\
+         \x20   type: hysteria2\n\
+         \x20   server: 127.0.0.1\n\
+         \x20   port: 1\n\
+         \x20   password: secret\n\
+         \x20   sni: localhost\n\
+         \x20   skip-cert-verify: true\n\
+         \x20   udp: true\n\
+         \x20   obfs: gecko\n\
+         \x20   obfs-password: gsalt\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: https://127.0.0.1:{realm_port}\n\
+         \x20     token: realm-secret\n\
+         \x20     realm-id: concord-edge\n\
+         \x20     skip-cert-verify: true\n\
+         \x20     stun-servers: [\"{stun}\"]\n\
+         listeners:\n\
+         \x20 - name: mixed-in\n\
+         \x20   type: mixed\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {mixed_port}\n\
+         \x20   udp: true\n\
+         \x20   proxy: hy2-out\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n",
+        std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned()),
+    );
+    std::fs::write(client_dir.path().join("config.yaml"), mihomo_cfg).unwrap();
+    let log = client_dir.path().join("mihomo.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let child = Command::new(&binary)
+        .env("DISABLE_LOOPBACK_DETECTOR", "true")
+        .arg("-d")
+        .arg(client_dir.path())
+        .arg("-f")
+        .arg(client_dir.path().join("config.yaml"))
+        .stdout(Stdio::from(out.try_clone().unwrap()))
+        .stderr(Stdio::from(out))
+        .spawn()
+        .unwrap();
+    let mut mihomo = Mihomo { child, log };
+    wait_listening(&mut mihomo, [mixed_port].into_iter()).await;
+
+    let tcp = tcp_echo().await;
+    let udp = udp_echo().await;
+    let tcp_res = timeout(PATIENCE, socks_tcp(mixed_port, tcp, 64 * 1024)).await;
+    let udp_res = timeout(PATIENCE, socks_udp(mixed_port, udp)).await;
+    engine.shutdown().await;
+    assert!(
+        matches!(tcp_res, Ok(Ok(_))),
+        "Concord hy2 realm+gecko TCP failed: {tcp_res:?}\n--- mihomo ---\n{}",
+        mihomo.log()
+    );
+    assert!(
+        matches!(udp_res, Ok(Ok(()))),
+        "Concord hy2 realm+gecko UDP failed: {udp_res:?}\n--- mihomo ---\n{}",
+        mihomo.log()
+    );
+}
+
+async fn realm_plain_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &[u8],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut raw = Vec::new();
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, b)| b)
+        .to_owned();
+    (status, body)
+}
+
+/// Concord's `hysteria2` server registers with a real mihomo `hysteria2-realm` listener,
+/// hits HTTP 409 `realm_taken` while the realm id is occupied, recovers after deregister,
+/// and serves a client (TCP + UDP) punched through mihomo's realm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
+    let binary = concord_test_support::peer("CONCORD_MIHOMO");
+    let mihomo_dir = tempfile::tempdir().unwrap();
+    let concord_dir = tempfile::tempdir().unwrap();
+    let realm_port = port_to_bind_later();
+    let hy2_port = port_to_bind_later();
+    let mixed_port = port_to_bind_later();
+    let stun = stun_echo().await;
+
+    // 1. Start real mihomo running `type: hysteria2-realm`.
+    let mihomo_cfg = format!(
+        "log-level: {}\n\
+         ipv6: false\n\
+         listeners:\n\
+         \x20 - name: mihomo-realm\n\
+         \x20   type: hysteria2-realm\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {realm_port}\n\
+         \x20   token: realm-secret\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n",
+        std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned()),
+    );
+    std::fs::write(mihomo_dir.path().join("config.yaml"), mihomo_cfg).unwrap();
+    let log = mihomo_dir.path().join("mihomo.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let child = Command::new(&binary)
+        .env("DISABLE_LOOPBACK_DETECTOR", "true")
+        .arg("-d")
+        .arg(mihomo_dir.path())
+        .arg("-f")
+        .arg(mihomo_dir.path().join("config.yaml"))
+        .stdout(Stdio::from(out.try_clone().unwrap()))
+        .stderr(Stdio::from(out))
+        .spawn()
+        .unwrap();
+    let mut mihomo = Mihomo { child, log };
+    wait_listening(&mut mihomo, [realm_port].into_iter()).await;
+
+    // 2. Pre-register `edge-409` on mihomo's realm so Concord hits real HTTP 409 `realm_taken`.
+    let (pre_status, pre_body) = realm_plain_http(
+        realm_port,
+        "POST",
+        "/v1/edge-409",
+        "realm-secret",
+        br#"{"addresses":["198.51.100.20:4433"]}"#,
+    )
+    .await;
+    assert_eq!(pre_status, 200, "pre-register failed: {pre_body}");
+    let pre_json: serde_json::Value = serde_json::from_str(&pre_body).unwrap();
+    let pre_sid = pre_json["session_id"].as_str().unwrap().to_owned();
+
+    // Verify mihomo returns 409 on duplicate registration.
+    let (dup_status, dup_body) = realm_plain_http(
+        realm_port,
+        "POST",
+        "/v1/edge-409",
+        "realm-secret",
+        br#"{"addresses":["198.51.100.21:4433"]}"#,
+    )
+    .await;
+    assert_eq!(dup_status, 409, "expected 409 realm_taken: {dup_body}");
+
+    // 3. Start Concord with a hysteria2 listener targeting `edge-409` + a hysteria2 outbound
+    //    that dials `edge-409` through mihomo's realm.
+    let concord_cfg = format!(
+        "mixed-port: {mixed_port}\n\
+         proxies:\n\
+         \x20 - name: hy2-out\n\
+         \x20   type: hysteria2\n\
+         \x20   server: 127.0.0.1\n\
+         \x20   port: 1\n\
+         \x20   password: secret\n\
+         \x20   sni: localhost\n\
+         \x20   skip-cert-verify: true\n\
+         \x20   udp: true\n\
+         \x20   obfs: gecko\n\
+         \x20   obfs-password: gsalt\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: http://127.0.0.1:{realm_port}\n\
+         \x20     token: realm-secret\n\
+         \x20     realm-id: edge-409\n\
+         \x20     stun-servers: [\"{stun}\"]\n\
+         listeners:\n\
+         \x20 - name: hy2-in\n\
+         \x20   type: hysteria2\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {hy2_port}\n\
+         \x20   users:\n\
+         \x20     alice: secret\n\
+         \x20   obfs: gecko\n\
+         \x20   obfs-password: gsalt\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: http://127.0.0.1:{realm_port}\n\
+         \x20     token: realm-secret\n\
+         \x20     realm-id: edge-409\n\
+         \x20     stun-servers: [\"{stun}\"]\n\
+         \x20     proxy: DIRECT\n\
+         rules:\n\
+         \x20 - IN-NAME,hy2-in,DIRECT\n\
+         \x20 - MATCH,hy2-out\n",
+    );
+    std::fs::write(concord_dir.path().join("config.yaml"), concord_cfg).unwrap();
+    let engine = Engine::without_loopback_guard(EngineConfig {
+        sink: Arc::new(Quiet),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine
+        .init(concord_dir.path().to_str().unwrap(), 0)
+        .unwrap();
+    engine
+        .setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+    engine.start_listeners().await;
+    assert_eq!(engine.faults(), []);
+
+    // Let Concord hit 409 on initial registration, then release the pre-registered session.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (del_status, del_body) =
+        realm_plain_http(realm_port, "DELETE", "/v1/edge-409", &pre_sid, b"").await;
+    assert_eq!(del_status, 204, "deregister failed: {del_body}");
+
+    // Wait for Concord's backoff retry to register and open SSE on mihomo's realm.
+    let probe_body = concat!(
+        r#"{"addresses":["198.51.100.9:1"],"#,
+        r#""nonce":"abcdef0123456789abcdef0123456789","#,
+        r#""obfs":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}"#
+    );
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let (status, _) = realm_plain_http(
+            realm_port,
+            "POST",
+            "/v1/edge-409/connect",
+            "realm-secret",
+            probe_body.as_bytes(),
+        )
+        .await;
+        if status == 200 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "Concord hy2 did not recover from 409 on mihomo realm (last status {status})\n--- mihomo ---\n{}",
+            mihomo.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Confirm a second register attempt now gets 409 (Concord holds the realm on mihomo).
+    let (taken_status, _) = realm_plain_http(
+        realm_port,
+        "POST",
+        "/v1/edge-409",
+        "realm-secret",
+        br#"{"addresses":["198.51.100.22:4433"]}"#,
+    )
+    .await;
+    assert_eq!(taken_status, 409);
+
+    // Verify TCP + UDP echo through mihomo's hysteria2-realm to Concord's hysteria2 server.
+    let tcp = tcp_echo().await;
+    let udp = udp_echo().await;
+    let tcp_res = timeout(PATIENCE, socks_tcp(mixed_port, tcp, 64 * 1024)).await;
+    let udp_res = timeout(PATIENCE, socks_udp(mixed_port, udp)).await;
+    engine.shutdown().await;
+    assert!(
+        matches!(tcp_res, Ok(Ok(_))),
+        "Concord hy2 via mihomo realm TCP failed: {tcp_res:?}\n--- mihomo ---\n{}",
+        mihomo.log()
+    );
+    assert!(
+        matches!(udp_res, Ok(Ok(()))),
+        "Concord hy2 via mihomo realm UDP failed: {udp_res:?}\n--- mihomo ---\n{}",
         mihomo.log()
     );
 }

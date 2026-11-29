@@ -516,7 +516,7 @@ fn a_hysteria2_listener_reads_users_rates_obfs_and_windows() {
         ("30 Mbps", "100")
     );
     assert!(server.ignore_client_bandwidth);
-    assert_eq!(server.salamander.as_deref(), Some("salt"));
+    assert_eq!(server.obfs, Hysteria2Obfs::Salamander("salt".into()));
     assert_eq!((server.udp_mtu, server.cwnd), (1400, 16));
     assert_eq!(
         (server.initial_stream_window, server.max_stream_window),
@@ -537,15 +537,23 @@ fn a_hysteria2_listener_reads_users_rates_obfs_and_windows() {
 }
 
 #[test]
-fn a_hysteria2_listener_this_batch_cannot_serve_is_skipped() {
+fn a_hysteria2_listener_reads_gecko_and_realm_opts_and_skips_invalid() {
     for (listener, reason) in [
-        (json!({"obfs": "gecko", "obfs-password": "p"}), "gecko"),
         (json!({"obfs": "salamander"}), "missing obfs password"),
+        (json!({"obfs": "gecko"}), "missing obfs password"),
         (
             json!({"obfs": "other", "obfs-password": "p"}),
             "unknown obfs type",
         ),
-        (json!({"realm-opts": {"enable": true}}), "realm-opts"),
+        (json!({"realm-opts": {"enable": true}}), "server-url"),
+        (
+            json!({"realm-opts": {"enable": true, "server-url": "https://r.test"}}),
+            "realm-id",
+        ),
+        (
+            json!({"realm-opts": {"enable": true, "server-url": "https://r.test", "realm-id": "r1"}}),
+            "stun-server",
+        ),
     ] {
         let mut listener = listener;
         let fields = listener.as_object_mut().unwrap();
@@ -556,9 +564,44 @@ fn a_hysteria2_listener_this_batch_cannot_serve_is_skipped() {
         assert!(message.contains(reason), "{message}");
     }
     let def = one(json!({
+        "name": "in", "type": "hysteria2", "port": 443,
+        "obfs": "gecko", "obfs-password": "gpw",
+        "obfs-min-packet-size": 600, "obfs-max-packet-size": 1100,
+        "realm-opts": {
+            "enable": true,
+            "server-url": "https://realm.test:8443",
+            "token": "tok",
+            "realm-id": "edge-1",
+            "stun-servers": ["stun.test:3478"],
+            "skip-cert-verify": true,
+            "proxy": "DIRECT",
+        },
+    }));
+    let ListenerKind::Hysteria2(server) = def.kind else {
+        panic!("hysteria2");
+    };
+    assert_eq!(
+        server.obfs,
+        Hysteria2Obfs::Gecko {
+            password: "gpw".into(),
+            min_packet_size: 600,
+            max_packet_size: 1100,
+        }
+    );
+    let realm = server.realm.expect("realm-opts");
+    assert_eq!(realm.realm.server_url, "https://realm.test:8443");
+    assert_eq!(realm.realm.realm_id, "edge-1");
+    assert_eq!(realm.realm.stun_servers, ["stun.test:3478"]);
+    assert!(realm.realm.skip_cert_verify);
+    assert_eq!(realm.proxy, "DIRECT");
+
+    let disabled = one(json!({
         "name": "in", "type": "hysteria2", "port": 443, "realm-opts": {"enable": false},
     }));
-    assert!(matches!(def.kind, ListenerKind::Hysteria2(_)));
+    let ListenerKind::Hysteria2(server) = disabled.kind else {
+        panic!("hysteria2 disabled");
+    };
+    assert!(server.realm.is_none());
 }
 
 fn general(tuic: Value) -> (InboundDefs, LoadReport) {

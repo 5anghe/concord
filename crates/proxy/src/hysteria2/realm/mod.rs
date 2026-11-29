@@ -1,6 +1,6 @@
-mod control;
-mod punch;
-mod stun;
+pub(crate) mod control;
+pub(crate) mod punch;
+pub(crate) mod stun;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -17,7 +17,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::tlsmap::{TlsSpec, tls_options};
 
-const DEFAULT_STUN_PORT: u16 = 3478;
+pub(crate) const DEFAULT_STUN_PORT: u16 = 3478;
 
 /// How a hysteria2 node finds a server that sits behind a NAT: the control
 /// server introduces both ends and each side punches a hole toward the other.
