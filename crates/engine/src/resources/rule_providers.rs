@@ -433,6 +433,12 @@ impl RuleProviders {
         loading: &AtomicUsize,
         stop: &CancellationToken,
     ) {
+        let watch = match (&provider.def.source, &provider.path) {
+            (RuleSource::File { .. }, Some(path)) => {
+                Some(concord_platform::FileWatch::new(path.clone()))
+            }
+            _ => None,
+        };
         let report = |phase| self.report(provider, phase);
         let (fetch, initial) = {
             let load = self.initial(provider);
@@ -475,8 +481,7 @@ impl RuleProviders {
         if loading.fetch_sub(1, Ordering::AcqRel) == 1 {
             tokio::task::spawn_blocking(concord_platform::release_free_memory);
         }
-        if let (RuleSource::File { .. }, Some(path)) = (&provider.def.source, &provider.path) {
-            let mut watch = concord_platform::FileWatch::new(path.clone());
+        if let Some(mut watch) = watch {
             loop {
                 watch.changed().await;
                 self.pull_with_log(provider).await;
@@ -515,7 +520,54 @@ impl RuleProviders {
 
 #[cfg(test)]
 mod tests {
-    use super::default_cache_path;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use concord_common::sync::lock;
+    use concord_common::{CoreEvent, EventSink, ResourcePhase};
+    use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
+    use concord_group::{FetchError, FetchErrorKind, FetchRequest, FetchResponse, Fetcher};
+    use concord_platform::HomeDir;
+    use concord_rules::RuleSetStore;
+    use concord_rules::geo::GeoStore;
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+
+    use super::{RuleProviders, default_cache_path};
+    use crate::resources::geo::GeoUpdater;
+    use crate::route::RouteCounters;
+
+    struct NoFetch;
+
+    #[async_trait]
+    impl Fetcher for NoFetch {
+        async fn get(&self, _: FetchRequest) -> Result<FetchResponse, FetchError> {
+            Err(FetchError::new(FetchErrorKind::Connection, "unused"))
+        }
+    }
+
+    struct WriteOnFailure {
+        path: PathBuf,
+        body: &'static str,
+        phases: Mutex<Vec<ResourcePhase>>,
+    }
+
+    impl EventSink for WriteOnFailure {
+        fn enabled(&self) -> bool {
+            true
+        }
+
+        fn publish(&self, event: CoreEvent) {
+            if let CoreEvent::Resource(update) = event {
+                if matches!(update.phase, ResourcePhase::Failed(_)) {
+                    let _ = std::fs::write(&self.path, self.body);
+                }
+                lock(&self.phases).push(update.phase);
+            }
+        }
+    }
 
     #[test]
     fn default_cache_path_uses_lowercase_md5_hex() {
@@ -527,5 +579,63 @@ mod tests {
             default_cache_path("abc"),
             "rules/900150983cd24fb0d6963f7d28e17f72"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_written_as_initial_load_reports_failure_is_still_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let events = Arc::new(WriteOnFailure {
+            path: dir.path().join("r.txt"),
+            body: "10.0.0.0/8\n",
+            phases: Mutex::new(Vec::new()),
+        });
+        let route = Arc::new(RouteCounters::new(events.clone()));
+        let geo = GeoUpdater::new(
+            Arc::new(GeoStore::new(dir.path())),
+            events.clone(),
+            route.clone(),
+        );
+        let store = Arc::new(RuleSetStore::default());
+        let defs = vec![RuleProviderDef {
+            name: "local".to_string(),
+            behavior: RuleBehavior::IpCidr,
+            format: RuleFormat::Text,
+            interval: 0,
+            source: RuleSource::File {
+                path: "r.txt".to_string(),
+            },
+            fallback: vec!["127.0.0.1/32".to_string()],
+            path_in_bundle: String::new(),
+            raw: Default::default(),
+        }];
+        let providers = Arc::new(
+            RuleProviders::new(
+                &defs,
+                &store,
+                &geo,
+                home,
+                Arc::new(NoFetch),
+                events.clone(),
+                route,
+            )
+            .unwrap(),
+        );
+        let stop = CancellationToken::new();
+        let answered = CancellationToken::new();
+        answered.cancel();
+        let tasks = TaskTracker::new();
+        providers.start(stop.clone(), answered, &tasks);
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let seen = lock(&events.phases).clone();
+        assert!(
+            seen.contains(&ResourcePhase::Updated),
+            "file written during initial failure report was missed: {seen:?}"
+        );
+        assert_eq!(providers.get("local").unwrap().handle.load().count(), 1);
+        stop.cancel();
+        tasks.close();
+        tasks.wait().await;
     }
 }

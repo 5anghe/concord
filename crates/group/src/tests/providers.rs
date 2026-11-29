@@ -449,3 +449,28 @@ async fn a_provider_s_task_ends_when_the_engine_stops() {
     engine_stop.cancel();
     assert!(ended_within(&tracker, Duration::from_secs(1)).await);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_file_written_as_initial_load_reports_failure_is_still_noticed() {
+    let rig = Rig::new(FILE_PROVIDER);
+    let path = rig.out.provider("p").unwrap().path();
+    let content = list(&["n1"]);
+    rig.events.on_publish(move |event| {
+        if matches!(
+            event,
+            CoreEvent::Resource(update) if matches!(update.phase, ResourcePhase::Failed(_))
+        ) {
+            let _ = std::fs::write(&path, &content);
+        }
+    });
+    let stop = CancellationToken::new();
+    rig.out.start_background(stop.clone(), answered());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(names(&rig, "g"), ["n1"]);
+    assert!(
+        phases(&rig).contains(&ResourcePhase::Updated),
+        "phases: {:?}",
+        phases(&rig)
+    );
+    stop.cancel();
+}

@@ -663,6 +663,10 @@ pub(crate) async fn run(
         let Some(strong) = provider.upgrade() else {
             return;
         };
+        let watch = match &strong.vehicle {
+            Vehicle::File { path } => Some(concord_platform::FileWatch::new(path.clone())),
+            _ => None,
+        };
         let loaded = {
             let report = |phase| strong.report(phase);
             let load = strong.initial();
@@ -697,8 +701,7 @@ pub(crate) async fn run(
             }
             loaded
         };
-        if let Vehicle::File { path } = &strong.vehicle {
-            let watch = concord_platform::FileWatch::new(path.clone());
+        if let Some(watch) = watch {
             drop(strong);
             watch_file(provider, watch, stop).await;
             return;

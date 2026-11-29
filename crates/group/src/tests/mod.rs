@@ -209,7 +209,10 @@ impl NodeFactory for FakeFactory {
 }
 
 #[derive(Default)]
-pub struct Events(pub Mutex<Vec<CoreEvent>>);
+pub struct Events {
+    pub seen: Mutex<Vec<CoreEvent>>,
+    on_publish: Mutex<Option<Box<dyn Fn(&CoreEvent) + Send>>>,
+}
 
 impl EventSink for Events {
     fn enabled(&self) -> bool {
@@ -217,13 +220,20 @@ impl EventSink for Events {
     }
 
     fn publish(&self, event: CoreEvent) {
-        lock(&self.0).push(event);
+        if let Some(hook) = lock(&self.on_publish).as_ref() {
+            hook(&event);
+        }
+        lock(&self.seen).push(event);
     }
 }
 
 impl Events {
+    pub fn on_publish(&self, hook: impl Fn(&CoreEvent) + Send + 'static) {
+        *lock(&self.on_publish) = Some(Box::new(hook));
+    }
+
     pub fn delays(&self) -> Vec<(String, String, i32)> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::Delay(d) => Some((d.name.clone(), d.url.clone(), d.value)),
@@ -233,7 +243,7 @@ impl Events {
     }
 
     pub fn resources(&self) -> Vec<(String, ResourcePhase)> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::Resource(update) => {
@@ -245,7 +255,7 @@ impl Events {
     }
 
     pub fn loops(&self) -> Vec<String> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::DialerLoop(name) => Some(name.to_string()),
