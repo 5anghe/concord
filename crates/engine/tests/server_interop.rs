@@ -269,6 +269,60 @@ fn cases() -> Vec<Case> {
             "type: hysteria2, password: pw, sni: localhost, skip-cert-verify: true, obfs: salamander, obfs-password: salt",
             Some("alice"),
         ),
+        Case {
+            udp: false,
+            ..case(
+                "snell-v1",
+                "type: snell, psk: secret, version: 1, udp: false",
+                "type: snell, psk: secret, version: 1",
+                None,
+            )
+        },
+        Case {
+            udp: false,
+            ..case(
+                "snell-v2",
+                "type: snell, psk: secret, version: 2, udp: false",
+                "type: snell, psk: secret, version: 2",
+                None,
+            )
+        },
+        case(
+            "snell-v3",
+            "type: snell, psk: secret, version: 3, udp: true",
+            "type: snell, psk: secret, version: 3, udp: true",
+            None,
+        ),
+        case(
+            "snell-v4",
+            "type: snell, psk: secret, version: 4, udp: true",
+            "type: snell, psk: secret, version: 4, udp: true",
+            None,
+        ),
+        case(
+            "snell-v4-obfs-http",
+            "type: snell, psk: secret, version: 4, udp: true, obfs-opts: {mode: http}",
+            "type: snell, psk: secret, version: 4, udp: true, obfs-opts: {mode: http, host: example.com}",
+            None,
+        ),
+        case(
+            "snell-v4-obfs-tls",
+            "type: snell, psk: secret, version: 4, udp: true, obfs-opts: {mode: tls}",
+            "type: snell, psk: secret, version: 4, udp: true, obfs-opts: {mode: tls, host: example.com}",
+            None,
+        ),
+        case(
+            "snell-v6",
+            "type: snell, psk: 0123456789abcdef, version: 6, udp: true",
+            "type: snell, psk: 0123456789abcdef, version: 6, udp: true",
+            None,
+        ),
+        case(
+            "snell-v6-unshaped",
+            "type: snell, psk: 0123456789abcdef, version: 6, mode: unshaped, udp: true",
+            "type: snell, psk: 0123456789abcdef, version: 6, mode: unshaped, udp: true",
+            None,
+        ),
     ];
     all.extend(mux_cases());
     all.extend(shadow_tls_cases());
@@ -345,6 +399,12 @@ fn shadow_tls_cases() -> Vec<Case> {
                 None,
             )
         },
+        case(
+            "snell-v4-shadowtls-v3",
+            &format!("type: snell, psk: secret, version: 4, udp: true, {v3}"),
+            "type: snell, psk: secret, version: 4, udp: true, obfs-opts: {mode: shadow-tls, host: decoy.example, password: st, version: 3, skip-cert-verify: true}",
+            Some("sam"),
+        ),
     ]
 }
 
@@ -910,4 +970,143 @@ async fn mihomo_clients_reach_every_concord_server() {
         logged.text(),
         mihomo.log()
     );
+}
+
+async fn probe_random_first_packet(port: u16) -> std::io::Result<bool> {
+    let mut stream = loop {
+        match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+            Ok(s) => break s,
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    stream.write_all(&[0xA5u8; 600]).await?;
+    stream.flush().await?;
+    let mut buf = [0u8; 64];
+    match timeout(PATIENCE, stream.read(&mut buf)).await {
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(true),
+        Ok(Ok(0)) => Ok(false),
+        Ok(Ok(n)) => Err(std::io::Error::other(format!("unexpected {n} reply bytes"))),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "random probe hung",
+        )),
+    }
+}
+
+/// Sends a 600-byte random first packet to both Concord's and mihomo's Snell listeners and
+/// verifies both close with a TCP RST (leaving unread bytes in the kernel recv queue) rather
+/// than draining the buffer and sending FIN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn snell_random_probe_matches_mihomo() {
+    let binary = concord_test_support::peer("CONCORD_MIHOMO");
+    let home = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let v6 = std::env::var("CONCORD_SNELL_V6").is_ok_and(|v| v == "1");
+    let specs: Vec<(&str, &str)> = if v6 {
+        vec![
+            ("snell-v4", "type: snell, psk: 0123456789abcdef, version: 4"),
+            ("snell-v6", "type: snell, psk: 0123456789abcdef, version: 6"),
+            (
+                "snell-v6-unshaped",
+                "type: snell, psk: 0123456789abcdef, version: 6, mode: unshaped",
+            ),
+        ]
+    } else {
+        vec![
+            ("snell-v1", "type: snell, psk: secret, version: 1"),
+            ("snell-v2", "type: snell, psk: secret, version: 2"),
+            ("snell-v3", "type: snell, psk: secret, version: 3"),
+            ("snell-v4", "type: snell, psk: secret, version: 4"),
+        ]
+    };
+    let ports: Vec<(u16, u16)> = specs
+        .iter()
+        .map(|_| (port_to_bind_later(), port_to_bind_later()))
+        .collect();
+
+    let mut concord_cfg = format!("mixed-port: {}\nlisteners:\n", port_to_bind_later());
+    let mut mihomo_cfg = format!(
+        "log-level: {}\nipv6: false\nlisteners:\n",
+        std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned())
+    );
+    for ((name, body), (c_port, m_port)) in specs.iter().zip(&ports) {
+        let _ = writeln!(
+            concord_cfg,
+            "  - {{name: {name}, listen: 127.0.0.1, port: {c_port}, {body}}}"
+        );
+        let _ = writeln!(
+            mihomo_cfg,
+            "  - {{name: {name}, listen: 127.0.0.1, port: {m_port}, {body}}}"
+        );
+    }
+    let ready_port = port_to_bind_later();
+    let _ = writeln!(
+        mihomo_cfg,
+        "  - {{name: ready, type: mixed, listen: 127.0.0.1, port: {ready_port}}}"
+    );
+    concord_cfg.push_str("rules:\n  - MATCH,DIRECT\n");
+    mihomo_cfg.push_str("rules:\n  - MATCH,DIRECT\n");
+
+    std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
+    let engine = Engine::without_loopback_guard(EngineConfig {
+        sink: Arc::new(Quiet),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+    engine.start_listeners().await;
+    assert_eq!(engine.faults(), []);
+
+    std::fs::write(peer_dir.path().join("config.yaml"), mihomo_cfg).unwrap();
+    let log = peer_dir.path().join("mihomo.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let child = Command::new(&binary)
+        .env("DISABLE_LOOPBACK_DETECTOR", "true")
+        .arg("-d")
+        .arg(peer_dir.path())
+        .arg("-f")
+        .arg(peer_dir.path().join("config.yaml"))
+        .stdout(Stdio::from(out.try_clone().unwrap()))
+        .stderr(Stdio::from(out))
+        .spawn()
+        .unwrap();
+    let mut mihomo = Mihomo { child, log };
+    wait_listening(&mut mihomo, [ready_port].into_iter()).await;
+    // Give mihomo a moment to bind the snell listeners alongside `ready`.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    for ((name, _), (c_port, m_port)) in specs.iter().zip(&ports) {
+        let concord_rst = probe_random_first_packet(*c_port)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("{name} Concord probe error: {e}");
+            });
+        let mihomo_rst = probe_random_first_packet(*m_port)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("{name} mihomo probe error: {e}\n{}", mihomo.log());
+            });
+        assert!(
+            concord_rst,
+            "{name}: Concord drained random probe and sent FIN instead of RST"
+        );
+        assert_eq!(
+            concord_rst, mihomo_rst,
+            "{name}: Concord (rst={concord_rst}) diverged from mihomo (rst={mihomo_rst})"
+        );
+    }
+    engine.shutdown().await;
 }

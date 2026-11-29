@@ -8,7 +8,7 @@ use concord_common::stream_buffer::BufferRequirements;
 
 use crate::util::invalid_data;
 
-pub(super) const MAX_CHUNK: usize = 0x3FFF;
+pub(crate) const MAX_CHUNK: usize = 0x3FFF;
 const SALT: usize = 16;
 const TAG: usize = 16;
 const NONCE: usize = 12;
@@ -18,7 +18,7 @@ const V4_PADDING_MIN: usize = 0x100;
 const V4_PADDING_SPAN: usize = 0x100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Scheme {
+pub(crate) enum Scheme {
     Chacha,
     Aes,
     V4,
@@ -84,12 +84,12 @@ impl Aead {
     }
 }
 
-pub(super) enum Chunk {
+pub(crate) enum Chunk {
     Data,
     Zero,
 }
 
-pub(super) struct Sealer {
+pub(crate) struct Sealer {
     scheme: Scheme,
     psk: Vec<u8>,
     state: Option<Aead>,
@@ -123,7 +123,7 @@ impl Sealer {
         }
     }
 
-    pub(super) fn new(scheme: Scheme, psk: &[u8]) -> Self {
+    pub(crate) fn new(scheme: Scheme, psk: &[u8]) -> Self {
         let mut salt = [0u8; SALT];
         rand::fill(&mut salt[..]);
         Sealer {
@@ -294,10 +294,12 @@ fn v4_padding(sealed: &[u8], length: usize) -> Vec<u8> {
     pad
 }
 
-pub(super) struct Opener {
+pub(crate) struct Opener {
     scheme: Scheme,
     psk: Vec<u8>,
     state: Option<Aead>,
+    #[cfg(feature = "server")]
+    salt: Option<[u8; SALT]>,
     pending: Option<V4Header>,
 }
 
@@ -307,20 +309,41 @@ struct V4Header {
 }
 
 impl Opener {
-    pub(super) fn new(scheme: Scheme, psk: &[u8]) -> Self {
+    pub(crate) fn new(scheme: Scheme, psk: &[u8]) -> Self {
         Opener {
             scheme,
             psk: psk.to_vec(),
             state: None,
+            #[cfg(feature = "server")]
+            salt: None,
             pending: None,
         }
     }
 
-    pub(super) fn at_chunk_boundary(&self) -> bool {
+    #[cfg(feature = "server")]
+    pub(crate) fn salt(&self) -> Option<[u8; SALT]> {
+        self.salt
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn wanted(&self, buffered: usize) -> usize {
+        let need = if self.state.is_none() {
+            SALT
+        } else if let Some(head) = &self.pending {
+            head.padding + head.payload + TAG
+        } else if self.scheme == Scheme::V4 {
+            V4_HEADER + TAG
+        } else {
+            2 + TAG
+        };
+        need.saturating_sub(buffered).max(1)
+    }
+
+    pub(crate) fn at_chunk_boundary(&self) -> bool {
         self.pending.is_none()
     }
 
-    pub(super) fn open(
+    pub(crate) fn open(
         &mut self,
         input: &mut BytesMut,
         plain: &mut BytesMut,
@@ -330,6 +353,10 @@ impl Opener {
                 return Ok(None);
             }
             let salt = input.split_to(SALT);
+            #[cfg(feature = "server")]
+            {
+                self.salt = salt.first_chunk::<SALT>().copied();
+            }
             self.state = Some(Aead::new(self.scheme, &self.psk, &salt)?);
         }
         let Some(aead) = self.state.as_mut() else {

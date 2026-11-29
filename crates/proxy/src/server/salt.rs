@@ -53,16 +53,20 @@ impl SaltFilter {
         let Some(entry) = Entry::from_slice(salt) else {
             return true;
         };
+        if cap == 0 {
+            return true;
+        }
         let mut guard = lock(&self.0);
-        if !guard.set.insert(entry) {
+        if guard.set.contains(&entry) {
             return false;
         }
-        guard.order.push_back(entry);
-        while guard.order.len() > cap {
+        while guard.order.len() >= cap {
             if let Some(oldest) = guard.order.pop_front() {
                 guard.set.remove(&oldest);
             }
         }
+        guard.set.insert(entry);
+        guard.order.push_back(entry);
         true
     }
 }

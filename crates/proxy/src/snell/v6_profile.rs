@@ -195,7 +195,7 @@ fn bucket(buckets: &[usize; 8], prf: u32) -> usize {
 }
 
 #[derive(Clone)]
-pub(super) struct Profile {
+pub(crate) struct Profile {
     ns: Namespaces,
     generator: usize,
     pad_min: usize,
@@ -227,13 +227,13 @@ pub(super) struct Profile {
     write_jitter: usize,
     write_pct: usize,
     g: [usize; 6],
-    pub(super) salt_len: usize,
+    pub(crate) salt_len: usize,
     salt_stride: u8,
     salt_rounds: u32,
 }
 
 impl Profile {
-    pub(super) fn new(psk: &[u8]) -> Self {
+    pub(crate) fn new(psk: &[u8]) -> Self {
         let ns = Namespaces::new(psk);
         let value = |label, domain, lo, hi| pick(ns.fixed(label, domain), lo, hi);
         let pad_min = value(label::PAD_MIN, 0, 0x18, 0xa0);
@@ -303,7 +303,7 @@ impl Profile {
         }
     }
 
-    pub(super) fn prefix_len(&self, seq: u32) -> usize {
+    pub(crate) fn prefix_len(&self, seq: u32) -> usize {
         pick(
             self.ns.prf(label::RECORD_PREFIX, seq, 0),
             self.prefix_min,

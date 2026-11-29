@@ -17,7 +17,7 @@ use concord_common::serve::{
 use concord_common::{
     Address, BoxStream, ClockOffset, InboundKind, PacketBuf, PeekedStream, Stream,
 };
-use concord_config::listener::{SimpleObfsMode, SsServer};
+use concord_config::listener::SsServer;
 use concord_transport::{ObfsMode, wrap_simple_obfs_server};
 use shadowsocks::config::{ServerType, ServerUser, ServerUserManager};
 use shadowsocks::context::{Context as SsContext, SharedContext};
@@ -31,7 +31,7 @@ use tokio::net::TcpStream;
 
 use super::mux::{Mux, MuxServe};
 use super::shadowtls::ShadowFront;
-use super::{ServerError, bounded, flows, user};
+use super::{ServerError, bounded, flows, obfs_mode, user};
 use crate::ss::crypto::{SsKey, parse_method};
 use crate::ss::window::SlidingWindow;
 use crate::util::lock;
@@ -140,10 +140,7 @@ pub(super) fn build(
         }
     };
     let context = kept.context.clone();
-    let simple_obfs = server.simple_obfs.map(|mode| match mode {
-        SimpleObfsMode::Http => ObfsMode::Http,
-        SimpleObfsMode::Tls => ObfsMode::Tls,
-    });
+    let simple_obfs = server.simple_obfs.map(obfs_mode);
     Ok(Arc::new(Ss {
         kind,
         sealer: Sealer {

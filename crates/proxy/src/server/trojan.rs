@@ -5,7 +5,7 @@ use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_common::{Address, BoxStream, InboundKind, PeekedStream};
 use concord_config::listener::{TrojanSsServer, TrojanUser};
 use shadowsocks::config::ServerType;
-use shadowsocks::context::{Context as SsContext, SharedContext};
+use shadowsocks::context::Context as SsContext;
 use tokio::io::{AsyncReadExt, BufReader};
 
 use super::front::Conn;
@@ -15,21 +15,10 @@ use super::{ServerError, bounded, flows, packets, unread, user};
 use crate::addr_codec::SOCKS;
 use crate::trojan::{CMD_TCP, CMD_UDP, SsLayer, TrojanFrames, build_ss_layer, password_key};
 
-/// What a Trojan listener hands across reloads when `ss-option` is enabled: the server
-/// shadowsocks context and the bounded AEAD salt replay filter.
-pub(super) struct Kept {
-    context: SharedContext,
-    salts: Arc<SaltFilter>,
-}
-
-impl Default for Kept {
-    fn default() -> Self {
-        Kept {
-            context: SsContext::new_shared(ServerType::Server),
-            salts: Arc::default(),
-        }
-    }
-}
+/// What a Trojan listener hands across reloads when `ss-option` is enabled: the bounded
+/// AEAD salt replay filter.
+#[derive(Default)]
+pub(super) struct Kept(Arc<SaltFilter>);
 
 /// mihomo's trojan listener (`listener/trojan/server.go`): a key it does not know closes
 /// the connection.
@@ -59,9 +48,15 @@ impl Trojan {
         kept: &Kept,
     ) -> Result<Self, ServerError> {
         self.ss = ss
-            .map(|ss| build_ss_layer(&ss.method, &ss.password, kept.context.clone()))
+            .map(|ss| {
+                build_ss_layer(
+                    &ss.method,
+                    &ss.password,
+                    SsContext::new_shared(ServerType::Server),
+                )
+            })
             .transpose()?;
-        self.salts = self.ss.as_ref().map(|_| kept.salts.clone());
+        self.salts = self.ss.as_ref().map(|_| kept.0.clone());
         Ok(self)
     }
 
@@ -77,17 +72,19 @@ impl Trojan {
         &self,
         mut stream: BoxStream,
     ) -> Option<(Option<Arc<str>>, u8, Address, BoxStream)> {
-        let mut salt = None;
+        let mut salt: Option<([u8; 32], usize)> = None;
         let stream = match &self.ss {
             Some(ss) => {
                 let salt_len = ss.salt_len();
-                let stream = if salt_len > 0 {
+                let stream = if salt_len > 0 && salt_len <= 32 {
                     let mut buf = vec![0u8; salt_len];
                     stream.read_exact(&mut buf).await.ok()?;
                     if self.salts.as_ref().is_some_and(|filter| filter.seen(&buf)) {
                         return None;
                     }
-                    salt = Some(buf.clone());
+                    let mut copy = [0u8; 32];
+                    copy.get_mut(..salt_len)?.copy_from_slice(&buf);
+                    salt = Some((copy, salt_len));
                     Box::new(PeekedStream::new(buf, stream)) as BoxStream
                 } else {
                     stream
@@ -98,8 +95,8 @@ impl Trojan {
         };
         let mut buffered = BufReader::with_capacity(512, stream);
         let (user, command, dst) = self.request(&mut buffered).await?;
-        if let (Some(salt), Some(filter)) = (salt, &self.salts)
-            && !filter.record(&salt)
+        if let (Some((bytes, len)), Some(filter)) = (salt, &self.salts)
+            && !filter.record(bytes.get(..len)?)
         {
             return None;
         }
@@ -223,8 +220,9 @@ mod tests {
         }];
         for method in [
             "",
+            "AEAD_AES_128_GCM",
             "AES-256-GCM",
-            "CHACHA20-IETF-POLY1305",
+            "AEAD_CHACHA20_POLY1305",
             "CHACHA20",
             "XCHACHA20",
             "DUMMY",
@@ -265,8 +263,9 @@ mod tests {
         let mut client = wrong.wrap_client(Box::new(near)).unwrap();
         client.write_all(&request_wire("p1", b"hi")).await.unwrap();
         client.flush().await.unwrap();
-        drop(client);
+        // Keep `client` open to prove the AEAD tag failure rejects immediately without EOF.
         assert!(server.open_request(Box::new(far)).await.is_none());
+        drop(client);
     }
 
     #[tokio::test]

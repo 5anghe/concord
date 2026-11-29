@@ -786,3 +786,71 @@ fn a_trojan_listener_reads_ss_option_and_accepts_it_as_security_layer() {
     }));
     assert!(msg.contains("disallow using Trojan"), "{msg}");
 }
+
+#[test]
+fn a_snell_listener_reads_versions_obfs_and_validates_v6_options() {
+    let def = one(json!({
+        "name": "sn", "type": "snell", "psk": "secret",
+        "obfs-opts": {"mode": "http", "host": "example.com"},
+    }));
+    let ListenerKind::Snell(server) = def.kind else {
+        panic!("snell")
+    };
+    assert_eq!(server.version, 4);
+    assert!(server.udp);
+    assert_eq!(server.simple_obfs, Some(SimpleObfsMode::Http));
+    assert!(server.mode.is_empty());
+
+    let def = one(json!({
+        "name": "sn6", "type": "snell", "version": 6, "psk": "0123456789abcdef",
+        "mode": "unshaped", "udp": false,
+    }));
+    let ListenerKind::Snell(server) = def.kind else {
+        panic!("snell v6")
+    };
+    assert_eq!(server.version, 6);
+    assert_eq!(server.mode, "unshaped");
+    assert!(!server.udp);
+
+    assert!(error(json!([{"name": "s", "type": "snell"}])).contains("psk"));
+    assert!(
+        skipped(json!({"name": "s", "type": "snell", "psk": "pw", "version": 7}))
+            .contains("version 7")
+    );
+    assert!(
+        skipped(json!({"name": "s", "type": "snell", "psk": "pw", "mode": "unshaped"}))
+            .contains("only supported on version 6")
+    );
+    assert!(
+        skipped(json!({"name": "s", "type": "snell", "version": 6, "psk": "short"}))
+            .contains("between 12 and 255")
+    );
+    assert!(
+        skipped(json!({
+            "name": "s", "type": "snell", "version": 6, "psk": "0123456789abcdef",
+            "obfs-opts": {"mode": "tls"},
+        }))
+        .contains("does not support obfs")
+    );
+    assert!(
+        skipped(json!({
+            "name": "s", "type": "snell", "version": 6, "psk": "0123456789abcdef",
+            "mode": "bogus",
+        }))
+        .contains("unknown mode")
+    );
+    assert!(
+        skipped(json!({
+            "name": "s", "type": "snell", "psk": "pw",
+            "obfs-opts": {"mode": "ws"},
+        }))
+        .contains("obfs mode error")
+    );
+    assert!(
+        skipped(json!({
+            "name": "s", "type": "snell", "psk": "pw",
+            "jls-config": {"enable": true, "dest": "a.test:443"},
+        }))
+        .contains("jls-config")
+    );
+}

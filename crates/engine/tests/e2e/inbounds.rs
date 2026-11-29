@@ -172,7 +172,7 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
         format!("{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, flow: xtls-rprx-vision, tls: true, skip-cert-verify: true, udp: true}}"),
         Some("erin"),
     ));
-    for method in ["AES-256-GCM", "CHACHA20"] {
+    for method in ["AEAD_AES_128_GCM", "AES-256-GCM", "CHACHA20"] {
         cases.push((
             format!(
                 "{{name: in, type: trojan, listen: 127.0.0.1, port: {port}, certificate: {:?}, private-key: {:?}, users: [{{username: frank, password: secret}}], ss-option: {{enabled: true, method: {method}, password: ss-pw}}}}",
@@ -183,6 +183,33 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
                 "{{name: out, type: trojan, server: 127.0.0.1, port: {port}, password: secret, sni: localhost, skip-cert-verify: true, udp: true, ss-opts: {{enabled: true, method: {method}, password: ss-pw}}}}"
             ),
             Some("frank"),
+        ));
+    }
+    cases.push((
+        format!("{{name: in, type: snell, listen: 127.0.0.1, port: {port}, psk: secret, version: 4, udp: true}}"),
+        format!("{{name: out, type: snell, server: 127.0.0.1, port: {port}, psk: secret, version: 4, udp: true}}"),
+        None,
+    ));
+    for mode in ["http", "tls"] {
+        cases.push((
+            format!(
+                "{{name: in, type: snell, listen: 127.0.0.1, port: {port}, psk: secret, version: 4, udp: true, obfs-opts: {{mode: {mode}}}}}"
+            ),
+            format!(
+                "{{name: out, type: snell, server: 127.0.0.1, port: {port}, psk: secret, version: 4, udp: true, obfs-opts: {{mode: {mode}, host: example.com}}}}"
+            ),
+            None,
+        ));
+    }
+    for mode in ["default", "unshaped"] {
+        cases.push((
+            format!(
+                "{{name: in, type: snell, listen: 127.0.0.1, port: {port}, psk: 0123456789abcdef, version: 6, mode: {mode}, udp: true}}"
+            ),
+            format!(
+                "{{name: out, type: snell, server: 127.0.0.1, port: {port}, psk: 0123456789abcdef, version: 6, mode: {mode}, userkey: grace, udp: true}}"
+            ),
+            Some("grace"),
         ));
     }
     cases
@@ -482,5 +509,143 @@ async fn a_vision_listener_carries_an_inner_tls13_connection_both_ways() {
             .iter()
             .any(|record| record.meta.inbound.user.as_deref() == Some("erin"))
     );
+    rig.engine.shutdown().await;
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trojan_ss_option_runs_without_tls() {
+    use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use aws_lc_rs::hkdf::{HKDF_SHA1_FOR_LEGACY_USE_ONLY, KeyType, Salt};
+    use md5::Md5;
+    use sha2::{Digest, Sha224};
+
+    struct KeyLen(usize);
+    impl KeyType for KeyLen {
+        fn len(&self) -> usize {
+            self.0
+        }
+    }
+    fn ss_subkey(password: &[u8], salt: &[u8]) -> LessSafeKey {
+        // EVP_BytesToKey(MD5) for 16-byte AES-128-GCM master key = MD5(password).
+        let master = Md5::digest(password);
+        let prk = Salt::new(HKDF_SHA1_FOR_LEGACY_USE_ONLY, salt).extract(&master);
+        let mut sub = [0u8; 16];
+        prk.expand(&[b"ss-subkey"], KeyLen(16))
+            .unwrap()
+            .fill(&mut sub)
+            .unwrap();
+        LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &sub).unwrap())
+    }
+    fn seal_chunk(key: &LessSafeKey, counter: &mut u64, plain: &[u8]) -> Vec<u8> {
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[..8].copy_from_slice(&counter.to_le_bytes());
+        *counter += 1;
+        let mut buf = plain.to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut buf,
+        )
+        .unwrap();
+        buf
+    }
+    fn open_chunk(key: &LessSafeKey, counter: &mut u64, sealed: &mut [u8]) -> Vec<u8> {
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[..8].copy_from_slice(&counter.to_le_bytes());
+        *counter += 1;
+        key.open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            sealed,
+        )
+        .unwrap()
+        .to_vec()
+    }
+
+    let tcp = tcp_echo().await;
+    let port = port_to_bind_later();
+    let yaml = format!(
+        "listeners:\n  - {{name: in, type: trojan, listen: 127.0.0.1, port: {port}, users: [{{username: frank, password: secret}}], ss-option: {{enabled: true, method: AES-128-GCM, password: ss-pw}}}}\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let rig = Rig::new();
+    rig.apply(&yaml).await.unwrap();
+    rig.engine.start_listeners().await;
+
+    // 1) Plaintext / wrong-key probe must be rejected immediately while client stays open.
+    let mut bad = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    bad.write_all(&[0x55u8; 64]).await.unwrap();
+    let mut probe_resp = [0u8; 16];
+    let probe_res =
+        tokio::time::timeout(std::time::Duration::from_secs(5), bad.read(&mut probe_resp))
+            .await
+            .expect("wrong-key probe hung");
+    assert!(
+        matches!(probe_res, Ok(0))
+            || matches!(probe_res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+        "expected immediate rejection for bad AEAD probe, got {probe_res:?}"
+    );
+    drop(bad);
+
+    // 2) Real AES-128-GCM ss-option without TLS carries Trojan request and echo round-trip.
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let digest = Sha224::digest(b"secret");
+    let mut plain = Vec::new();
+    for byte in digest {
+        plain.extend_from_slice(format!("{byte:02x}").as_bytes());
+    }
+    plain.extend_from_slice(b"\r\n");
+    plain.push(1); // CMD_TCP
+    let std::net::IpAddr::V4(ip) = tcp.ip() else {
+        panic!("expected ipv4 echo address");
+    };
+    plain.push(1); // IPv4
+    plain.extend_from_slice(&ip.octets());
+    plain.extend_from_slice(&tcp.port().to_be_bytes());
+    plain.extend_from_slice(b"\r\naead-ss-option");
+
+    let client_salt = [0x42u8; 16];
+    let enc_key = ss_subkey(b"ss-pw", &client_salt);
+    let mut enc_n = 0u64;
+    let mut wire = client_salt.to_vec();
+    wire.extend_from_slice(&seal_chunk(
+        &enc_key,
+        &mut enc_n,
+        &(plain.len() as u16).to_be_bytes(),
+    ));
+    wire.extend_from_slice(&seal_chunk(&enc_key, &mut enc_n, &plain));
+    conn.write_all(&wire).await.unwrap();
+
+    let mut srv_salt = [0u8; 16];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        conn.read_exact(&mut srv_salt),
+    )
+    .await
+    .expect("no-TLS AEAD ss-option salt timed out")
+    .unwrap();
+    let dec_key = ss_subkey(b"ss-pw", &srv_salt);
+    let mut dec_n = 0u64;
+    let mut len_buf = [0u8; 18];
+    conn.read_exact(&mut len_buf).await.unwrap();
+    let len_plain = open_chunk(&dec_key, &mut dec_n, &mut len_buf);
+    let payload_len = usize::from(u16::from_be_bytes([len_plain[0], len_plain[1]]));
+    let mut body_buf = vec![0u8; payload_len + 16];
+    conn.read_exact(&mut body_buf).await.unwrap();
+    let got = open_chunk(&dec_key, &mut dec_n, &mut body_buf);
+    assert_eq!(got, b"aead-ss-option");
+
+    let served = rig
+        .engine
+        .connections()
+        .into_iter()
+        .filter(|record| &*record.meta.inbound.name == "in")
+        .collect::<Vec<_>>();
+    assert!(
+        served
+            .iter()
+            .any(|record| record.meta.inbound.user.as_deref() == Some("frank"))
+    );
+    drop(conn);
     rig.engine.shutdown().await;
 }

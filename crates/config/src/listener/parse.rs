@@ -7,9 +7,11 @@ use serde_json::Value;
 mod masquerade;
 mod quic;
 mod shadow_tls;
+mod snell;
 
 use self::quic::{hysteria2_server, quic_tls, tuic_server};
 use self::shadow_tls::shadow_tls;
+use self::snell::snell_server;
 use super::tunnel::{bind_addr, parse_networks, parse_tunnel};
 use super::*;
 use crate::Map;
@@ -328,6 +330,7 @@ fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<String>)> {
         },
         "tunnel" => tunnel_listener(&mut f)?,
         "shadowsocks" => ListenerKind::Shadowsocks(ss_server(&mut f)?),
+        "snell" => ListenerKind::Snell(snell_server(&mut f)?),
         "vmess" => ListenerKind::Vmess(vmess_server(&mut f)?),
         "vless" => ListenerKind::Vless(vless_server(&mut f)?),
         "trojan" => ListenerKind::Trojan(trojan_server(&mut f)?),

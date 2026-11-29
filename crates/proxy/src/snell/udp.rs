@@ -34,10 +34,11 @@ struct Reader<D> {
     reply: Reply,
 }
 
-pub(super) struct SnellPackets<E = Sealer, D = Opener> {
+pub(crate) struct SnellPackets<E = Sealer, D = Opener> {
     writer: Mutex<Writer<E>>,
     reader: Mutex<Reader<D>>,
     closed: AtomicBool,
+    server: bool,
 }
 
 fn closed() -> io::Error {
@@ -45,13 +46,35 @@ fn closed() -> io::Error {
 }
 
 impl SnellPackets {
-    pub(super) fn new(io: BoxStream, scheme: Scheme, psk: &[u8], sealer: Sealer) -> Self {
+    pub(crate) fn new(io: BoxStream, scheme: Scheme, psk: &[u8], sealer: Sealer) -> Self {
         Self::with_codecs(io, sealer, Opener::new(scheme, psk))
     }
 }
 
 impl<E: Encode, D: Decode> SnellPackets<E, D> {
     pub(super) fn with_codecs(io: BoxStream, sealer: E, opener: D) -> Self {
+        Self::build(io, sealer, opener, BytesMut::new(), BytesMut::new(), false)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn server(
+        io: BoxStream,
+        sealer: E,
+        opener: D,
+        input: BytesMut,
+        plain: BytesMut,
+    ) -> Self {
+        Self::build(io, sealer, opener, input, plain, true)
+    }
+
+    fn build(
+        io: BoxStream,
+        sealer: E,
+        opener: D,
+        input: BytesMut,
+        plain: BytesMut,
+        server: bool,
+    ) -> Self {
         let (read, write) = io.into_split();
         SnellPackets {
             writer: Mutex::new(Writer {
@@ -65,16 +88,17 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
             reader: Mutex::new(Reader {
                 io: read,
                 opener,
-                input: BytesMut::new(),
-                plain: BytesMut::new(),
-                reply: Reply::Start,
+                input,
+                plain,
+                reply: if server { Reply::Done } else { Reply::Start },
             }),
             closed: AtomicBool::new(false),
+            server,
         }
     }
 
     /// Reads the server's reply to the UDP request; v4 servers answer before any packet flows.
-    pub(super) async fn read_reply(&self) -> io::Result<()> {
+    pub(crate) async fn read_reply(&self) -> io::Result<()> {
         std::future::poll_fn(|cx| {
             let mut guard = lock(&self.reader);
             let reader = &mut *guard;
@@ -167,6 +191,83 @@ fn parse_source(packet: &[u8]) -> io::Result<(SocketAddr, &[u8])> {
     Ok((SocketAddr::new(ip, port), rest.get(2..).unwrap_or_default()))
 }
 
+fn put_udp_response(out: &mut Vec<u8>, from: &Address, payload: &[u8]) -> io::Result<()> {
+    let Address::Socket(addr) = from else {
+        return Err(invalid_data("snell UDP response address invalid"));
+    };
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => {
+            out.push(0x04);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(0x06);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&addr.port().to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn parse_udp_request(packet: &[u8]) -> io::Result<(Address, &[u8])> {
+    let Some(&[FORWARD, host_len, ..]) = packet.get(..2) else {
+        return Err(invalid_data("snell invalid UDP request"));
+    };
+    let host_len = usize::from(host_len);
+    if host_len != 0 {
+        let offset = 2 + host_len;
+        if packet.len() <= offset + 2 {
+            return Err(invalid_data("snell invalid UDP domain request"));
+        }
+        let host = std::str::from_utf8(packet.get(2..offset).unwrap_or_default())
+            .map_err(|_| invalid_data("snell invalid UDP domain"))?;
+        let port = u16::from_be_bytes(
+            packet
+                .get(offset..offset + 2)
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or_default(),
+        );
+        let dst = match host.parse::<IpAddr>() {
+            Ok(ip) => Address::Socket(SocketAddr::new(ip.to_canonical(), port)),
+            Err(_) => Address::new(host, port),
+        };
+        return Ok((dst, packet.get(offset + 2..).unwrap_or_default()));
+    }
+    let (ip, rest): (IpAddr, &[u8]) = match packet.get(2) {
+        Some(0x04) => {
+            let octets: [u8; 4] = packet
+                .get(3..7)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| invalid_data("snell invalid UDP IPv4 request"))?;
+            (
+                Ipv4Addr::from(octets).into(),
+                packet.get(7..).unwrap_or_default(),
+            )
+        }
+        Some(0x06) => {
+            let octets: [u8; 16] = packet
+                .get(3..19)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| invalid_data("snell invalid UDP IPv6 request"))?;
+            (
+                Ipv6Addr::from(octets).to_canonical(),
+                packet.get(19..).unwrap_or_default(),
+            )
+        }
+        _ => return Err(invalid_data("snell invalid UDP address type")),
+    };
+    let port = rest
+        .get(..2)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_be_bytes)
+        .ok_or_else(|| invalid_data("snell invalid UDP IP request"))?;
+    Ok((
+        Address::Socket(SocketAddr::new(ip, port)),
+        rest.get(2..).unwrap_or_default(),
+    ))
+}
+
 impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
     fn poll_send(
         &self,
@@ -181,11 +282,15 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
         let writer = &mut *guard;
         if !writer.inflight {
             writer.scratch.clear();
-            put_destination(&mut writer.scratch, dst)?;
-            if writer.scratch.len() + pkt.len() > MAX_CHUNK {
-                return Poll::Ready(Err(invalid_data("snell UDP payload too large")));
+            if self.server {
+                put_udp_response(&mut writer.scratch, dst, pkt.as_slice())?;
+            } else {
+                put_destination(&mut writer.scratch, dst)?;
+                if writer.scratch.len() + pkt.len() > MAX_CHUNK {
+                    return Poll::Ready(Err(invalid_data("snell UDP payload too large")));
+                }
+                writer.scratch.extend_from_slice(pkt.as_slice());
             }
-            writer.scratch.extend_from_slice(pkt.as_slice());
             writer.out.clear();
             writer.sent = 0;
             writer.sealer.seal_chunk(&mut writer.out, &writer.scratch)?;
@@ -226,6 +331,12 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
             }
             if reader.plain.is_empty() {
                 ready!(fill(reader, cx))?;
+            }
+            if self.server {
+                let (dst, payload) = parse_udp_request(&reader.plain)?;
+                out.extend_from_slice(payload);
+                reader.plain.clear();
+                return Poll::Ready(Ok(dst));
             }
             let (from, payload) = parse_source(&reader.plain)?;
             out.extend_from_slice(payload);

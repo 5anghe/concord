@@ -1098,6 +1098,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "concord-common",
  "concord-config",

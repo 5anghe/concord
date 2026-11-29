@@ -15,6 +15,7 @@ pub enum InboundKind {
     Tun,
     Inner,
     Shadowsocks,
+    Snell,
     Vmess,
     Vless,
     Trojan,
@@ -25,7 +26,7 @@ pub enum InboundKind {
 }
 
 impl InboundKind {
-    pub const ALL: [InboundKind; 16] = [
+    pub const ALL: [InboundKind; 17] = [
         InboundKind::Http,
         InboundKind::Https,
         InboundKind::Socks4,
@@ -35,6 +36,7 @@ impl InboundKind {
         InboundKind::Tun,
         InboundKind::Inner,
         InboundKind::Shadowsocks,
+        InboundKind::Snell,
         InboundKind::Vmess,
         InboundKind::Vless,
         InboundKind::Trojan,
@@ -56,6 +58,7 @@ impl InboundKind {
             InboundKind::Tun => "Tun",
             InboundKind::Inner => "Inner",
             InboundKind::Shadowsocks => "ShadowSocks",
+            InboundKind::Snell => "Snell",
             InboundKind::Vmess => "Vmess",
             InboundKind::Vless => "Vless",
             InboundKind::Trojan => "Trojan",
@@ -78,6 +81,7 @@ impl InboundKind {
             InboundKind::Tun => "TUN",
             InboundKind::Inner => "INNER",
             InboundKind::Shadowsocks => "SHADOWSOCKS",
+            InboundKind::Snell => "SNELL",
             InboundKind::Vmess => "VMESS",
             InboundKind::Vless => "VLESS",
             InboundKind::Trojan => "TROJAN",
@@ -188,6 +192,7 @@ impl FlowMeta {
             | InboundKind::Socks4
             | InboundKind::Socks5
             | InboundKind::Shadowsocks
+            | InboundKind::Snell
             | InboundKind::Vmess
             | InboundKind::Vless
             | InboundKind::Trojan

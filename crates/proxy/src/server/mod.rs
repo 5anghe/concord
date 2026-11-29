@@ -14,6 +14,7 @@ mod quic;
 mod quic_testing;
 mod salt;
 mod shadowtls;
+mod snell;
 mod ss;
 mod trojan;
 mod tuic;
@@ -25,9 +26,12 @@ use std::sync::{Arc, Mutex};
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
 use concord_common::{BoxStream, ClockOffset, InboundKind, Tasks};
-use concord_config::listener::{ClientAuth, ListenerKind, ServerTls, ShadowTlsServer};
+use concord_config::listener::{
+    ClientAuth, ListenerKind, ServerTls, ShadowTlsServer, SimpleObfsMode,
+};
 use concord_platform::HomeDir;
 use concord_tls::server::{ClientAuth as TlsClientAuth, ServerOptions, ServerTlsError, TlsServer};
+use concord_transport::ObfsMode;
 
 use self::certs::ServerCerts;
 use concord_transport::server::HttpCarriers;
@@ -84,6 +88,7 @@ pub struct Carried(Mutex<HashMap<Keep, Arc<Kept>>>);
 struct Kept {
     vmess: Arc<vmess::AuthIds>,
     ss: Arc<ss::Kept>,
+    snell: snell::Kept,
     trojan_ss: trojan::Kept,
     self_signed: certs::SelfSigned,
 }
@@ -165,6 +170,12 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
                 stream: Some(stream),
                 udp,
             }));
+        }
+        ListenerKind::Snell(server) => {
+            let kept = env.carried.of(env.keep);
+            let shadow = server.shadow_tls.as_ref().map(ShadowFront::new);
+            let service: Arc<dyn StreamService> = snell::build(server, &kept.snell, shadow)?;
+            (InboundKind::Snell, service)
         }
         ListenerKind::Tuic(server) => {
             let kept = env.carried.of(env.keep);
@@ -277,6 +288,13 @@ fn unread(buffered: BufReader<BoxStream>) -> BoxStream {
 /// A request's user as `IN-USER` matches it; a nameless one matches none.
 fn user(name: &str) -> Option<Arc<str>> {
     (!name.is_empty()).then(|| Arc::from(name))
+}
+
+fn obfs_mode(mode: SimpleObfsMode) -> ObfsMode {
+    match mode {
+        SimpleObfsMode::Http => ObfsMode::Http,
+        SimpleObfsMode::Tls => ObfsMode::Tls,
+    }
 }
 
 /// Bounds reading a request header, as the listener bounds the front.

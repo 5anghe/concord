@@ -68,6 +68,7 @@ pub enum ListenerKind {
     TProxy { udp: bool },
     Tunnel { networks: Networks, target: String },
     Shadowsocks(SsServer),
+    Snell(SnellServer),
     Vmess(VmessServer),
     Vless(VlessServer),
     Trojan(TrojanServer),
@@ -86,6 +87,7 @@ impl ListenerKind {
             ListenerKind::TProxy { .. } => "tproxy",
             ListenerKind::Tunnel { .. } => "tunnel",
             ListenerKind::Shadowsocks(_) => "shadowsocks",
+            ListenerKind::Snell(_) => "snell",
             ListenerKind::Vmess(_) => "vmess",
             ListenerKind::Vless(_) => "vless",
             ListenerKind::Trojan(_) => "trojan",
@@ -207,6 +209,16 @@ pub struct SsServer {
     pub simple_obfs: Option<SimpleObfsMode>,
     pub shadow_tls: Option<ShadowTlsServer>,
     pub mux: MuxServer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnellServer {
+    pub psk: String,
+    pub version: u8,
+    pub mode: String,
+    pub udp: bool,
+    pub simple_obfs: Option<SimpleObfsMode>,
+    pub shadow_tls: Option<ShadowTlsServer>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

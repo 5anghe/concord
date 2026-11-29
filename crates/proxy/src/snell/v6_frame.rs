@@ -17,14 +17,14 @@ const TAG: usize = 16;
 const SALT: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     Default,
     Unshaped,
     Raw,
 }
 
 impl Mode {
-    pub(super) fn parse(name: &str) -> io::Result<Self> {
+    pub(crate) fn parse(name: &str) -> io::Result<Self> {
         match name {
             "" | "default" => Ok(Self::Default),
             "unshaped" => Ok(Self::Unshaped),
@@ -80,7 +80,7 @@ impl Aead {
     }
 }
 
-pub(super) struct Sealer {
+pub(crate) struct Sealer {
     mode: Mode,
     profile: Option<Arc<Profile>>,
     aead: Option<Aead>,
@@ -92,7 +92,7 @@ pub(super) struct Sealer {
 }
 
 impl Sealer {
-    pub(super) fn new(mode: Mode, psk: &[u8], profile: Option<Arc<Profile>>) -> io::Result<Self> {
+    pub(crate) fn new(mode: Mode, psk: &[u8], profile: Option<Arc<Profile>>) -> io::Result<Self> {
         let mut salt = [0; SALT];
         rand::fill(&mut salt[..]);
         Ok(Self {
@@ -235,22 +235,26 @@ struct Header {
     seq: u32,
 }
 
-pub(super) struct Opener {
+pub(crate) struct Opener {
     mode: Mode,
     psk: Vec<u8>,
     profile: Option<Arc<Profile>>,
     aead: Option<Aead>,
+    #[cfg(feature = "server")]
+    salt: Option<[u8; SALT]>,
     pending: Option<Header>,
     seq: u32,
 }
 
 impl Opener {
-    pub(super) fn new(mode: Mode, psk: &[u8], profile: Option<Arc<Profile>>) -> Self {
+    pub(crate) fn new(mode: Mode, psk: &[u8], profile: Option<Arc<Profile>>) -> Self {
         Self {
             mode,
             psk: psk.to_vec(),
             profile,
             aead: None,
+            #[cfg(feature = "server")]
+            salt: None,
             pending: None,
             seq: 0,
         }
@@ -270,6 +274,10 @@ impl Opener {
         } else {
             block.first_chunk::<SALT>().copied().unwrap_or_default()
         };
+        #[cfg(feature = "server")]
+        {
+            self.salt = Some(salt);
+        }
         self.aead = Some(Aead::new(&self.psk, &salt)?);
         Ok(true)
     }
@@ -311,6 +319,28 @@ impl Opener {
 impl Decode for Opener {
     fn at_chunk_boundary(&self) -> bool {
         self.pending.is_none()
+    }
+    #[cfg(feature = "server")]
+    fn salt(&self) -> Option<[u8; SALT]> {
+        self.salt
+    }
+    #[cfg(feature = "server")]
+    fn wanted(&self, buffered: usize) -> usize {
+        let need = if self.mode != Mode::Raw && self.aead.is_none() {
+            self.profile.as_ref().map_or(SALT, |p| p.salt_len)
+        } else if let Some(head) = &self.pending {
+            head.padding
+                + head.payload
+                + if head.payload > 0 && self.mode != Mode::Raw {
+                    TAG
+                } else {
+                    0
+                }
+        } else {
+            let prefix_len = self.profile.as_ref().map_or(0, |p| p.prefix_len(self.seq));
+            prefix_len + HEADER + if self.mode == Mode::Raw { 0 } else { TAG }
+        };
+        need.saturating_sub(buffered).max(1)
     }
     fn open(&mut self, input: &mut BytesMut, plain: &mut BytesMut) -> io::Result<Option<Chunk>> {
         if !self.init(input)? {

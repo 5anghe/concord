@@ -22,17 +22,31 @@ use concord_config::proxy::{ProxyDef, SnellOpts};
 use concord_transport::{Layer, ObfsMode, ObfsOptions, TransportStack};
 use tokio::io::AsyncWriteExt;
 
-use self::frame::{Scheme, Sealer};
+#[cfg(feature = "server")]
+pub(crate) use self::codec::{Decode, Encode};
+#[cfg(feature = "server")]
+pub(crate) use self::frame::{Chunk, MAX_CHUNK, Opener};
+pub(crate) use self::frame::{Scheme, Sealer};
 use self::stream::SnellStream;
-use self::udp::SnellPackets;
+#[cfg(feature = "server")]
+pub(crate) use self::stream::{READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL};
+pub(crate) use self::udp::SnellPackets;
+#[cfg(feature = "server")]
+pub(crate) use self::v6_frame::{Mode as V6Mode, Opener as V6Opener, Sealer as V6Sealer};
+#[cfg(feature = "server")]
+pub(crate) use self::v6_profile::Profile as V6Profile;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::shadow_tls_layer;
 use crate::node::{Link, info_for};
 
-const PROTOCOL: u8 = 1;
-const CONNECT: u8 = 1;
-const CONNECT_V2: u8 = 5;
-const UDP: u8 = 6;
+pub(crate) const PROTOCOL: u8 = 1;
+#[cfg(feature = "server")]
+pub(crate) const PING: u8 = 0;
+#[cfg(feature = "server")]
+pub(crate) const PONG: u8 = 1;
+pub(crate) const CONNECT: u8 = 1;
+pub(crate) const CONNECT_V2: u8 = 5;
+pub(crate) const UDP: u8 = 6;
 
 struct Snell {
     info: OutboundInfo,

@@ -236,12 +236,12 @@ pub(crate) fn build_ss_layer(
     }
     let kind = match method.to_ascii_uppercase().as_str() {
         "DUMMY" => CipherKind::NONE,
-        "AES-128-GCM" => CipherKind::AES_128_GCM,
-        "AES-256-GCM" => CipherKind::AES_256_GCM,
-        "AES-128-CCM" => CipherKind::AES_128_CCM,
-        "AES-256-CCM" => CipherKind::AES_256_CCM,
-        "CHACHA20-IETF-POLY1305" => CipherKind::CHACHA20_POLY1305,
-        "XCHACHA20-IETF-POLY1305" => CipherKind::XCHACHA20_POLY1305,
+        "AES-128-GCM" | "AEAD_AES_128_GCM" => CipherKind::AES_128_GCM,
+        "AES-256-GCM" | "AEAD_AES_256_GCM" => CipherKind::AES_256_GCM,
+        "AES-128-CCM" | "AEAD_AES_128_CCM" => CipherKind::AES_128_CCM,
+        "AES-256-CCM" | "AEAD_AES_256_CCM" => CipherKind::AES_256_CCM,
+        "CHACHA20-IETF-POLY1305" | "AEAD_CHACHA20_POLY1305" => CipherKind::CHACHA20_POLY1305,
+        "XCHACHA20-IETF-POLY1305" | "AEAD_XCHACHA20_POLY1305" => CipherKind::XCHACHA20_POLY1305,
         "RC4-MD5" => CipherKind::SS_RC4_MD5,
         "AES-128-CTR" => CipherKind::AES_128_CTR,
         "AES-192-CTR" => CipherKind::AES_192_CTR,
