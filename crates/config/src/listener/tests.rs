@@ -1116,3 +1116,78 @@ fn vless_decryption_parses_and_satisfies_security_requirement() {
     assert_eq!(server.decryption.as_deref(), Some(dec));
     assert!(server.tls.is_some());
 }
+
+#[test]
+fn ech_key_is_read_on_tls_listeners_and_skipped_where_unsupported() {
+    for listener in [
+        json!({"name": "v", "type": "vmess", "users": [{"uuid": "u"}], "certificate": "c", "private-key": "k", "ech-key": "e.pem"}),
+        json!({"name": "l", "type": "vless", "users": [{"uuid": "u"}], "certificate": "c", "private-key": "k", "ech-key": "e.pem"}),
+        json!({"name": "t", "type": "trojan", "users": [{"password": "p"}], "certificate": "c", "private-key": "k", "ech-key": "e.pem"}),
+        json!({"name": "a", "type": "anytls", "users": {"u": "p"}, "certificate": "c", "private-key": "k", "ech-key": "e.pem"}),
+        json!({"name": "r", "type": "hysteria2-realm", "token": "tok", "certificate": "c", "private-key": "k", "ech-key": "e.pem"}),
+    ] {
+        let def = one(listener.clone());
+        let tls = match def.kind {
+            ListenerKind::Vmess(s) => s.tls,
+            ListenerKind::Vless(s) => s.tls,
+            ListenerKind::Trojan(s) => s.tls,
+            ListenerKind::AnyTls(s) => s.tls,
+            ListenerKind::Hysteria2Realm(s) => s.tls,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(tls.unwrap().ech_key, "e.pem", "{listener}");
+    }
+
+    // Without certificate/private-key, ech-key skips the listener rather than dropping ECH silently.
+    for listener in [
+        json!({"name": "v", "type": "vmess", "users": [{"uuid": "u"}], "ech-key": "e.pem"}),
+        json!({"name": "l", "type": "vless", "users": [{"uuid": "u"}], "allow-insecure": true, "ech-key": "e.pem"}),
+        json!({"name": "t", "type": "trojan", "users": [{"password": "p"}], "allow-insecure": true, "ech-key": "e.pem"}),
+        json!({"name": "a", "type": "anytls", "users": {"u": "p"}, "allow-insecure": true, "ech-key": "e.pem"}),
+        json!({"name": "r", "type": "hysteria2-realm", "token": "tok", "ech-key": "e.pem"}),
+        json!({"name": "m", "type": "mixed", "ech-key": "e.pem"}),
+    ] {
+        let msg = skipped(listener.clone());
+        assert!(
+            msg.contains("ech-key requires certificate"),
+            "{listener}: {msg}"
+        );
+    }
+
+    // Mutual exclusion with REALITY and ShadowTLS when TLS + ech-key are set.
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    assert!(
+        error(json!([{
+            "name": "v", "type": "vless", "users": [{"uuid": "u"}],
+            "certificate": "c", "private-key": "k", "ech-key": "e.pem",
+            "reality-config": {"private-key": key}
+        }]))
+        .contains("security modes are mutually exclusive: certificate, reality")
+    );
+    assert!(
+        error(json!([{
+            "name": "v", "type": "trojan", "users": [{"password": "p"}],
+            "certificate": "c", "private-key": "k", "ech-key": "e.pem",
+            "shadow-tls": {"enable": true}
+        }]))
+        .contains("security modes are mutually exclusive: certificate, shadow-tls")
+    );
+
+    // QUIC listeners (tuic, hysteria2, top-level tuic-server) skip ech-key.
+    for listener in [
+        json!({"name": "t", "type": "tuic", "port": 443, "ech-key": "e.pem"}),
+        json!({"name": "h", "type": "hysteria2", "port": 443, "ech-key": "e.pem"}),
+    ] {
+        let msg = skipped(listener.clone());
+        assert!(msg.contains("ech-key"), "{listener}: {msg}");
+    }
+    let (defs, report) = general(json!({"enable": true, "listen": ":10443", "ech-key": "e.pem"}));
+    assert!(defs.listeners.is_empty());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.code == "listener_skipped" && w.message.contains("ech-key")),
+        "{report:?}"
+    );
+}

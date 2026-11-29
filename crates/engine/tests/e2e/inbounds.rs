@@ -1353,3 +1353,113 @@ async fn vless_decryption_vision_direct_and_restart_ticket_recovery() {
     client.engine.shutdown().await;
     server2.engine.shutdown().await;
 }
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ech_listeners_serve_concord_clients_with_retry_vision_and_mtls() {
+    let tcp = tcp_echo().await;
+    let udp = udp_echo().await;
+    let port = port_to_bind_later();
+    let made = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_owned(),
+        "public.ech.test".to_owned(),
+    ])
+    .unwrap();
+    let cert_pem = made.cert.pem();
+    let key_pem = made.signing_key.serialize_pem();
+    let (ech_cfg, ech_pem) =
+        concord_tls::server::generate_ech_keypair_with_id(1, "public.ech.test").unwrap();
+    let (stale_cfg, _) =
+        concord_tls::server::generate_ech_keypair_with_id(2, "public.ech.test").unwrap();
+    let tls_fields =
+        format!("certificate: {cert_pem:?}, private-key: {key_pem:?}, ech-key: {ech_pem:?}");
+
+    let cases = [
+        (
+            format!(
+                "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, {tls_fields}, users: [{{username: erin, uuid: {UUID}}}]}}"
+            ),
+            format!(
+                "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, servername: localhost, skip-cert-verify: true, udp: true, ech-opts: {{enable: true, config: {ech_cfg:?}}}}}"
+            ),
+            [Some("erin"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, {tls_fields}, users: [{{username: erin, uuid: {UUID}, flow: xtls-rprx-vision}}]}}"
+            ),
+            format!(
+                "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, flow: xtls-rprx-vision, tls: true, servername: localhost, skip-cert-verify: true, udp: true, ech-opts: {{enable: true, config: {ech_cfg:?}}}}}"
+            ),
+            [Some("erin"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: trojan, listen: 127.0.0.1, port: {port}, {tls_fields}, users: [{{username: frank, password: secret}}]}}"
+            ),
+            format!(
+                "{{name: out, type: trojan, server: 127.0.0.1, port: {port}, password: secret, sni: localhost, skip-cert-verify: true, udp: true, ech-opts: {{enable: true, config: {stale_cfg:?}}}}}"
+            ),
+            [Some("frank"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: vmess, listen: 127.0.0.1, port: {port}, {tls_fields}, users: [{{username: dave, uuid: {UUID}, alterId: 0}}]}}"
+            ),
+            format!(
+                "{{name: out, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, tls: true, servername: localhost, skip-cert-verify: true, udp: true, ech-opts: {{enable: true, config: {ech_cfg:?}}}}}"
+            ),
+            [Some("dave"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: anytls, listen: 127.0.0.1, port: {port}, {tls_fields}, users: {{alice: secret}}}}"
+            ),
+            format!(
+                "{{name: out, type: anytls, server: 127.0.0.1, port: {port}, password: secret, sni: localhost, skip-cert-verify: true, udp: true, ech-opts: {{enable: true, config: {ech_cfg:?}}}}}"
+            ),
+            [Some("alice"); 2],
+        ),
+    ];
+    for (listener, client, users) in cases {
+        timeout(
+            Duration::from_secs(30),
+            serves_a_concord_client(&listener, &client, users, tcp, udp),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{listener}: timed out"));
+    }
+
+    // mTLS + ECH: trusted client cert succeeds; missing client cert is rejected.
+    let client_cert = rcgen::generate_simple_self_signed(vec!["client.test".to_owned()]).unwrap();
+    let client_cert_pem = client_cert.cert.pem();
+    let client_key_pem = client_cert.signing_key.serialize_pem();
+    let mtls_listener = format!(
+        "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, {tls_fields}, client-auth-cert: {client_cert_pem:?}, users: [{{username: erin, uuid: {UUID}}}]}}"
+    );
+    let mtls_client = format!(
+        "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, servername: localhost, skip-cert-verify: true, certificate: {client_cert_pem:?}, private-key: {client_key_pem:?}, udp: true, ech-opts: {{enable: true, config: {ech_cfg:?}}}}}"
+    );
+    timeout(
+        Duration::from_secs(30),
+        serves_a_concord_client(&mtls_listener, &mtls_client, [Some("erin"); 2], tcp, udp),
+    )
+    .await
+    .expect("mTLS+ECH timed out");
+
+    let rig = Rig::new();
+    let no_cert_client = format!(
+        "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, servername: localhost, skip-cert-verify: true, ech-opts: {{enable: true, config: {ech_cfg:?}}}}}"
+    );
+    rig.apply(&format!(
+        "proxies:\n  - {no_cert_client}\nlisteners:\n  - {mtls_listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    assert!(
+        refused(rig.mixed, tcp).await,
+        "mTLS+ECH listener must reject a client without a certificate"
+    );
+    rig.engine.shutdown().await;
+}

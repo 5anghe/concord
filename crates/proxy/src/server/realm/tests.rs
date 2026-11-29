@@ -425,6 +425,7 @@ async fn tls_http1_serves_register_without_alpn() {
         private_key: made.signing_key.serialize_pem(),
         client_auth: ClientAuth::None,
         client_auth_cert: String::new(),
+        ech_key: String::new(),
     });
     let (addr, realm, stop, _tasks) = start_realm(cfg).await;
 
@@ -475,6 +476,61 @@ async fn tls_http1_serves_register_without_alpn() {
     let mut del_resp = Vec::new();
     tls.read_to_end(&mut del_resp).await.unwrap();
     assert!(String::from_utf8_lossy(&del_resp).starts_with("HTTP/1.1 204 No Content\r\n"));
+
+    drop(realm);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn tls_ech_serves_register_without_alpn() {
+    use base64::Engine as _;
+    use concord_config::listener::{ClientAuth, ServerTls};
+
+    let made = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_owned(),
+        "public.ech.test".to_owned(),
+    ])
+    .unwrap();
+    let (ech_cfg, ech_pem) = concord_tls::server::generate_ech_keypair("public.ech.test").unwrap();
+    let ech_list = base64::engine::general_purpose::STANDARD
+        .decode(&ech_cfg)
+        .unwrap();
+    let mut cfg = base_cfg("tls-ech-tok");
+    cfg.tls = Some(ServerTls {
+        certificate: made.cert.pem(),
+        private_key: made.signing_key.serialize_pem(),
+        client_auth: ClientAuth::None,
+        client_auth_cert: String::new(),
+        ech_key: ech_pem,
+    });
+    let (addr, realm, stop, _tasks) = start_realm(cfg).await;
+
+    let tls_opts = concord_tls::TlsOptions {
+        server_name: Some("localhost".into()),
+        skip_cert_verify: true,
+        alpn: vec!["h2".into(), "http/1.1".into()],
+        ech_config_list: Some(ech_list),
+        ..Default::default()
+    };
+    let trust = concord_tls::TrustStore::from_parts(vec![], b"", vec![]);
+    let connector = concord_tls::TlsConnector::new(tls_opts, trust).unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = connector.connect(Box::new(tcp), "localhost").await.unwrap();
+    assert_eq!(tls.negotiated_alpn(), None);
+
+    let payload = br#"{"addresses":["203.0.113.9:443"]}"#;
+    let raw_req = format!(
+        "POST /v1/echrealm HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tls-ech-tok\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    tls.write_all(raw_req.as_bytes()).await.unwrap();
+    tls.write_all(payload).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut raw_resp = Vec::new();
+    tls.read_to_end(&mut raw_resp).await.unwrap();
+    let text = String::from_utf8(raw_resp).unwrap();
+    let (head, _) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head: {head}");
 
     drop(realm);
     stop.cancel();

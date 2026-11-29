@@ -71,7 +71,6 @@ const UNSUPPORTED_KEYS: &[&str] = &[
     "mkcp-config",
     "mekya-config",
     "kcp-tun",
-    "ech-key",
 ];
 
 /// Why a listener stays closed while the rest of the profile loads.
@@ -155,11 +154,18 @@ fn default_tuic(f: &mut Fields<'_>) -> Result<Option<ListenerDef>> {
         .split(',')
         .map(bind_addr)
         .collect::<Result<Vec<SocketAddr>>>()?;
+    let ech_key = f.string("ech-key")?;
+    if !ech_key.is_empty() {
+        return Err(ConfigError::new(
+            "option 'ech-key' is not supported on QUIC listeners yet",
+        ));
+    }
     let tls = ServerTls {
         certificate: f.string("certificate")?,
         private_key: f.string("private-key")?,
         client_auth: ClientAuth::None,
         client_auth_cert: String::new(),
+        ech_key,
     };
     let server = tuic_server(f, tls, String::new(), MuxServer::default())?;
     Ok(Some(ListenerDef {
@@ -462,9 +468,13 @@ fn server_tls(f: &mut Fields<'_>) -> R<Option<ServerTls>> {
     let certificate = f.string("certificate")?;
     let private_key = f.string("private-key")?;
     let (client_auth, client_auth_cert) = client_auth(f)?;
+    let ech_key = f.string("ech-key")?;
     if certificate.is_empty() || private_key.is_empty() {
         if client_auth != ClientAuth::None {
             return skip("client-auth requires certificate");
+        }
+        if !ech_key.is_empty() {
+            return skip("ech-key requires certificate");
         }
         if !certificate.is_empty() || !private_key.is_empty() {
             f.warn(
@@ -479,6 +489,7 @@ fn server_tls(f: &mut Fields<'_>) -> R<Option<ServerTls>> {
         private_key,
         client_auth,
         client_auth_cert,
+        ech_key,
     }))
 }
 

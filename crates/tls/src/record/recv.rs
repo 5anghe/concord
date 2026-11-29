@@ -17,7 +17,7 @@ use crate::record_io::{RECORD_HEADER_LEN, RecordIo, Socket};
 use super::keys::{Shared, invalid, tls_error};
 use super::{
     ALERT_CLOSE_NOTIFY, ALERT_LEVEL_WARNING, ALERT_USER_CANCELED, KEY_UPDATE_NOT_REQUESTED,
-    KEY_UPDATE_REQUESTED, MAX_CIPHERTEXT, MAX_HANDSHAKE_MESSAGE, MAX_PLAINTEXT,
+    KEY_UPDATE_REQUESTED, MAX_CIPHERTEXT, MAX_HANDSHAKE_MESSAGE, MAX_KEY_UPDATES, MAX_PLAINTEXT,
     MAX_USELESS_RECORDS, MAX_WIRE_RECORD,
 };
 
@@ -117,10 +117,13 @@ pub(super) struct Recv {
     pub(super) plain: Range<usize>,
     pub(super) handshake: Vec<u8>,
     pub(super) useless: u8,
+    pub(super) key_updates: u8,
     pub(super) closed: bool,
     pub(super) failed: Option<(io::ErrorKind, String)>,
     /// Only a server sends tickets after the handshake (RFC 8446 4.6.1).
     pub(super) peer_is_server: bool,
+    /// When set, transport EOF without a `close_notify` alert fails even at a record boundary.
+    pub(super) require_close_notify: bool,
 }
 
 impl Recv {
@@ -228,12 +231,18 @@ impl Recv {
         }
         let offset = (plain.payload.as_ptr() as usize).saturating_sub(base);
         let range = offset..offset + plain.payload.len();
+        if !self.handshake.is_empty() && plain.typ != ContentType::Handshake {
+            return Err(invalid(
+                "tls: record interleaved with incomplete handshake message",
+            ));
+        }
         match plain.typ {
             ContentType::ApplicationData => {
                 if range.is_empty() {
                     self.ignore()?;
                 } else {
                     self.useless = 0;
+                    self.key_updates = 0;
                 }
                 self.plain = range;
             }
@@ -250,11 +259,13 @@ impl Recv {
                 _ => return Err(invalid("tls: bad alert")),
             },
             ContentType::Handshake => {
-                if !plain.payload.is_empty() {
+                if plain.payload.is_empty() {
+                    self.ignore()?;
+                } else {
+                    self.handshake.extend_from_slice(plain.payload);
                     self.useless = 0;
+                    self.handle_handshake()?;
                 }
-                self.handshake.extend_from_slice(plain.payload);
-                self.handle_handshake()?;
             }
             _ => return Err(invalid("tls: unexpected record type")),
         }
@@ -284,6 +295,10 @@ impl Recv {
                 (HandshakeType::KeyUpdate, &[request]) if self.tls13 => {
                     if self.handshake.len() != 4 + len {
                         return Err(invalid("tls: KeyUpdate not at a record boundary"));
+                    }
+                    self.key_updates = self.key_updates.saturating_add(1);
+                    if self.key_updates > MAX_KEY_UPDATES {
+                        return Err(invalid("tls: too many consecutive KeyUpdates"));
                     }
                     if request == KEY_UPDATE_REQUESTED {
                         self.shared.answer_key_update.store(true, Ordering::Release);
@@ -368,15 +383,18 @@ impl Recv {
         if n == 0 {
             // Go's crypto/tls (conn.go readRecordOrCCS) accepts an EOF without close_notify
             // as a clean end only at a record boundary, because popular sites close that way;
-            // mihomo peers behave the same.
-            if self.end == 0 && self.handshake.is_empty() {
+            // mihomo peers behave the same. Ordinary server `accept` sets `require_close_notify`
+            // to match rustls's truncation detection.
+            if !self.require_close_notify && self.end == 0 && self.handshake.is_empty() {
                 self.closed = true;
                 return Poll::Ready(Ok(()));
             }
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "tls: transport closed inside a record or handshake message",
-            )));
+            let message = if self.end == 0 && self.handshake.is_empty() {
+                "tls: peer closed connection without sending TLS close_notify"
+            } else {
+                "tls: transport closed inside a record or handshake message"
+            };
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, message)));
         }
         Poll::Ready(Ok(()))
     }

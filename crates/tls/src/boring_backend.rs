@@ -85,7 +85,7 @@ fn copy_capped<R: Read, W: Write>(reader: R, output: &mut W) -> io::Result<()> {
     io::copy(&mut reader.take(MAX_DECOMPRESSED_CERTS), output).map(|_| ())
 }
 
-fn cipher_name(id: u16) -> Option<&'static str> {
+pub(crate) fn cipher_name(id: u16) -> Option<&'static str> {
     Some(match id {
         0xc02b => "ECDHE-ECDSA-AES128-GCM-SHA256",
         0xc02f => "ECDHE-RSA-AES128-GCM-SHA256",
@@ -133,7 +133,7 @@ fn sigalg_name(id: u16) -> Option<&'static str> {
     })
 }
 
-fn joined(names: impl Iterator<Item = Option<&'static str>>) -> String {
+pub(crate) fn joined(names: impl Iterator<Item = Option<&'static str>>) -> String {
     let mut seen: Vec<&'static str> = Vec::new();
     for name in names.flatten() {
         if !seen.contains(&name) {
@@ -153,6 +153,10 @@ static VERIFY_SLOT: LazyLock<Result<Index<Ssl, Arc<VerifyCx>>, ErrorStack>> =
     LazyLock::new(Ssl::new_ex_index);
 static LOG_SLOT: LazyLock<Result<Index<Ssl, LogSlot>, ErrorStack>> =
     LazyLock::new(Ssl::new_ex_index);
+
+pub(crate) fn log_slot() -> Result<Index<Ssl, LogSlot>, ErrorStack> {
+    LOG_SLOT.as_ref().copied().map_err(Clone::clone)
+}
 
 fn slot<U>(slot: &LazyLock<Result<Index<Ssl, U>, ErrorStack>>) -> Result<Index<Ssl, U>, TlsError> {
     slot.as_ref()
@@ -412,7 +416,7 @@ fn ech_rejected<S: fmt::Debug>(err: &tokio_boring::HandshakeError<S>) -> bool {
         })
 }
 
-fn record_secret(slot: &LogSlot, line: &str) {
+pub(crate) fn record_secret(slot: &LogSlot, line: &str) {
     let mut fields = line.split(' ');
     let (Some(label), Some(_), Some(secret)) = (fields.next(), fields.next(), fields.next()) else {
         return;
@@ -450,6 +454,14 @@ fn record_state(ssl: &SslRef, key_block: bool) -> RecordState {
 
 /// The record keys to carry on without BoringSSL; None keeps BoringSSL's stream.
 pub(crate) fn handoff(ssl: &SslRef, slot: &LogSlot) -> io::Result<Option<(Keys, Option<Vec<u8>>)>> {
+    handoff_for(ssl, slot, false)
+}
+
+pub(crate) fn handoff_for(
+    ssl: &SslRef,
+    slot: &LogSlot,
+    is_server: bool,
+) -> io::Result<Option<(Keys, Option<Vec<u8>>)>> {
     let Some(suite) = ssl.current_cipher().map(|cipher| cipher.protocol_id()) else {
         return Ok(None);
     };
@@ -470,12 +482,17 @@ pub(crate) fn handoff(ssl: &SslRef, slot: &LogSlot) -> io::Result<Option<(Keys, 
         let (Some(client), Some(server)) = (client, server) else {
             return Ok(None);
         };
-        ciphers::tls13_keys(suite, client, server, state.write_seq, state.read_seq)?
+        let (tx, rx) = if is_server {
+            (server, client)
+        } else {
+            (client, server)
+        };
+        ciphers::tls13_keys(suite, tx, rx, state.write_seq, state.read_seq)?
     } else if tls12 {
         let Some(block) = state.key_block else {
             return Ok(None);
         };
-        ciphers::tls12_keys(suite, &block, state.write_seq, state.read_seq)?
+        ciphers::tls12_keys(suite, &block, state.write_seq, state.read_seq, is_server)?
     } else {
         return Ok(None);
     };
@@ -483,14 +500,7 @@ pub(crate) fn handoff(ssl: &SslRef, slot: &LogSlot) -> io::Result<Option<(Keys, 
     Ok(Some((keys, alpn)))
 }
 
-fn verify(
-    policy: &CertPolicy,
-    index: boring::ex_data::Index<Ssl, Arc<VerifyCx>>,
-    ssl: &mut boring::ssl::SslRef,
-) -> Result<(), SslVerifyError> {
-    let Some(cx) = ssl.ex_data(index).cloned() else {
-        return Err(SslVerifyError::Invalid(SslAlert::INTERNAL_ERROR));
-    };
+pub(crate) fn peer_chain_der(ssl: &SslRef) -> Vec<Vec<u8>> {
     let mut ders: Vec<Vec<u8>> = Vec::new();
     if let Some(leaf) = ssl.peer_certificate().and_then(|cert| cert.to_der().ok()) {
         ders.push(leaf);
@@ -503,6 +513,18 @@ fn verify(
             }
         }
     }
+    ders
+}
+
+fn verify(
+    policy: &CertPolicy,
+    index: boring::ex_data::Index<Ssl, Arc<VerifyCx>>,
+    ssl: &mut boring::ssl::SslRef,
+) -> Result<(), SslVerifyError> {
+    let Some(cx) = ssl.ex_data(index).cloned() else {
+        return Err(SslVerifyError::Invalid(SslAlert::INTERNAL_ERROR));
+    };
+    let ders = peer_chain_der(ssl);
     let chain: Vec<CertificateDer<'_>> = ders
         .iter()
         .map(|d| CertificateDer::from(d.as_slice()))

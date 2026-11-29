@@ -2,6 +2,8 @@ mod backends;
 mod boring_handoff;
 mod decoy;
 mod ech_retry;
+mod ech_server;
+mod ech_server_records;
 mod hello;
 mod interop;
 mod jls;

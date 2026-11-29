@@ -75,6 +75,10 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | Hysteria2 port hopping | Changes only the destination port on the same local UDP socket (`metacubex/sing-quic` `hysteria2/client.go`) | Opens a new local UDP socket on each hop and keeps the previous socket readable until the next hop, matching the official Hysteria2 client and sing-box (and mihomo's Hysteria v1); if an idle connection stays silent across more than one hop before the 10 s keepalive fires, server packets sent to an already-closed port wait for the next client packet |
 | Hysteria v1 port hopping over `dialer-proxy` | Opens a new UDP association through `dialer-proxy` on each hop (`adapter/outbound/hysteria.go:73-79`, `:261`, `transport/hysteria/conns/udp/hop.go:144-181`) | Keeps the existing `dialer-proxy` UDP session and hops only the destination port; direct connections rotate the local UDP socket as mihomo does |
 | `type: smart` | Not a group type | Reads vernesong/mihomo's `smart` group without its model: a node's score is its probe delay plus the failures real flows met through it, decayed over the group's `interval`; `max-failed-times` failures in a row eject it for a while; each site (its registrable domain) keeps the node that served it for an hour and leaves it only when that node fails it. `policy-priority` (`pattern:factor` pairs separated by `;`, the first matching pair wins) divides a node's delay by its factor, so a factor above 1 prefers the node, the opposite direction to Surge's `policy-priority` |
+| Inbound TLS `ech-key` `retry_configs` | Leaves `SendAsRetry` false (`component/ech/key.go:91-108`) and sends no `retry_configs` on ECH rejection | Sends all configured ECH keys as `retry_configs` per RFC 9849 so clients that consume `retry_configs` (such as Concord and sing-box; mihomo does not) recover automatically from a stale ECH config |
+| Inbound TLS `ech-key` HPKE KEM | Accepts any HPKE KEM supported by `metacubex/hpke` (`GenECHConfig` generates X25519 `0x0020`) | Supports DHKEM(X25519, HKDF-SHA256) (`0x0020`) only; keys using other KEMs (such as P-256 `0x0010`) fail explicitly when loaded |
+| Listener `ech-key` without `certificate` and `private-key` | Silently ignores `ech-key` when no certificate is configured | Skips the listener with a `listener_skipped` warning (`ech-key requires certificate`), matching `client-auth` |
+| Inbound TLS `ech-key` session resumption | Issues TLS session tickets by default (Go `crypto/tls`) | Disables session tickets and session cache on BoringSSL ECH listeners so both ordinary and Vision handshakes hand off cleanly to Concord's native record engine; non-ECH rustls listeners keep session tickets |
 
 TCP JLS does not resume sessions. Its native Hello matches the AES-capable Go jls-tls default
 (the cipher order can differ from Go on CPUs without AES acceleration), including TLS 1.2 in the offer,
@@ -234,12 +238,17 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 - **Inbound servers** (`listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server`): the `http`, `socks`,
   `mixed`, `redir`, `tproxy`, `tunnel`, `shadowsocks`, `snell`, `vmess`, `vless`, `trojan`, `tuic`, `hysteria2`,
   `hysteria2-realm`, `anytls` and `mieru` types are served, with `users`, `rule`, `proxy`,
-  `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ws-path` and `grpc-service-name`.
+  `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ech-key`, `ws-path` and `grpc-service-name`.
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
   that asks for something not served (`res-tls`, QUIC `jls-config`, `tlsmirror-config`,
-  `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`,
-  TLS or `reality-config` on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
-  the rest of the profile loads. `shadow-tls` in front of `shadowsocks`, `snell`, `vmess`, `vless`, `trojan` and `anytls`
+  `mkcp-config`, `mekya-config`, `kcp-tun`, `xhttp-config`,
+  TLS or `reality-config` on `http`, `socks` or `mixed`, or `ech-key` on QUIC listeners `tuic`, `hysteria2` and `tuic-server`), stays closed with a `listener_skipped` warning while
+  the rest of the profile loads. `ech-key` on TCP TLS listeners (`vmess`, `vless` including `xtls-rprx-vision`, `trojan`,
+  `anytls`, `hysteria2-realm`) accepts inline `ECH KEYS` PEM or a path inside the home directory (hot-reloaded on file
+  change, supporting X25519 HPKE KEM `0x0020` and advertising configured keys as RFC 9849 `retry_configs`; `certificate`
+  must cover the ECH config's `public_name` so clients that consume `retry_configs` (such as Concord and sing-box;
+  mihomo does not) can verify the outer handshake and apply `retry_configs`); keys can
+  be generated with `mihomo generate ech-keypair`. `shadow-tls` in front of `shadowsocks`, `snell`, `vmess`, `vless`, `trojan` and `anytls`
   is served in v1, v2 and v3 as in mihomo, with `handshake-for-server-name`, `strict-mode` and `wildcard-sni` (`all` lets anyone have the server relay them to port 443 of any host, as in mihomo, so `authed` is the one to use); on
   `shadowsocks` the v3 user names the flow unless the listener's own `users` name it, and the listener's UDP has no
   ShadowTLS in front. TCP `jls-config` in front of `vless`, `vmess`, `trojan`, `anytls`, `snell` and `shadowsocks` is

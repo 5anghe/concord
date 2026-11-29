@@ -285,7 +285,10 @@ impl TlsSetup {
         self_signed: Option<&certs::SelfSigned>,
         env: &ServerEnv<'_>,
     ) -> Result<Self, ServerError> {
-        let certs = certs::load(&tls.certificate, &tls.private_key, self_signed, env)?;
+        let mut certs = certs::load(&tls.certificate, &tls.private_key, self_signed, env)?;
+        if !tls.ech_key.is_empty() {
+            certs = certs.with_ech(certs::load_ech(&tls.ech_key, env)?);
+        }
         let client_ca = (!tls.client_auth_cert.is_empty())
             .then(|| certs::read_pem(&tls.client_auth_cert, env.home))
             .transpose()?;
@@ -308,6 +311,7 @@ impl TlsSetup {
             client_auth: self.client_auth,
             client_ca_pem: self.client_ca.as_deref(),
             alpn,
+            ech_keys: self.certs.ech_keys.clone(),
         }
     }
 }

@@ -42,6 +42,7 @@ const REALITY_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
 const VLESS_MLKEM_SEED: &str =
     "6aaN3HzKy_py6HhMZIkuWHCyiegfTKOlu0i4P1yOg9w_L_GhB6V4TdsiJZxUe1wSjctVIYnY7SmZe6SyXZd8Iw";
 const VLESS_MLKEM_CLIENT: &str = "17SeDRB-xdzALZUSwFzLEsTI2ykn4tOsjXUAMLY4VJMmhIgqyYPNH-ZcDkxk7BZujypclwt8z7wQbdOQO3yLa0oay0KKz5GoR_MTzTTJyGMPwyRFzxQ-EQQVjAWrU7EJAzwsKOUA-tNkVaRcdWgUabiHRokLNNRNTAyZYzc6cxo9i1Rw9tOX_swegjDKSNYYVuE2BHASW-EyVjdGpkETknuvNVeUwaMRpzxzJwFuLxQDv3cpvuOH8XxxsxQU6rp7nCWXcAtbLxVQ6RxoF-xnChyU6yEuIviZLmkqkdSs9HmtegMhptZ1vdUMIsu2VypniXghtgW_WImUEPTOYSeUx2BVNXJDgvQnoIVTXzBvXBa2d9wkKvNFzNsAMKp2FByly3GvS8Ee3ZmB-Nof7UAJ5VzMu6OX2wOtAL0AEkC0zLQCzuh3NqIVyHV6WaUUvItFGlO9DiwNplOI_lCg9nS_y1k89ig-qaNTqVV1p9mIGAWHu0tk27Vl95bItyGt5QhsLVcmhXQqS9cI6YouX9o9DuklEsG8VReCKGbKU_V6jSK023An7hpJPHEIdzeRkxetl3fCrzOA3uKBTEqKEabL95vH5VpKXkSbOAsGGnc-CJcHKSIrJWqLNQMujARyooegeal4X-dCtAUB81EdxpRxBtFgwlN_nbm7OmkH8WfDAYtL3QBtBycx7KxhWrR5Wzq-mMIUaCmVZTMBbPUy-nt89qNS_oNeFcJxtOKCytpUIeVeQ-INoKeyKGofKXcoAaQBjHwEzAsRbMZ2hxkBCuJrnmkL-3YvOLg38gAbAvXKsTBoChGG0pBtZUejKOJgnXsFpCFmo-UDfEpveTpyYVEE8dNz-MUQ50m0HXYh-WJcZMZMnDpHEEG65IqipNoP-rRxhPyzO6PE8JMZxgSjbYZYF8PE0_F6XRkw-tNeWJoWXYLHxaIp8FMmkhu5fGuBAax5PRnPbErA_kBvf2M-IFw9XcdHB1ta_uqoxWAIkpNxKupWLLdPhPoOXJOfaaW3SCZuPmQDI4dK-dEupKQreUmVG0FYwKAoqmmjTjN9ngG-tiQjwgAKswBdtwSroec4dwpB_2Mr0dRSHzMpALdXiOZ8pKMv4hQ4KsK4MIVHImNeJNmv-mAr4hKtPXSypGOEtAYRvfygnpez4TADnQaccxEqLrtcfOgvLxITWaNTc1iX3bywt2BBbOlWkbQyfylRJndDj8EsfVFhRVQWbhPAjYxfLNtl_tGijusCNrVRpxykSDHCoWNpWFRWIGeqOmlv15U5sZUuckxKe6UcufgJfCKeSyMb6iaNaipVuJB2_9wRQRwO53PDCFAWfaSS2otKRfFj-2CGoxK8AixGoAVKkpWmqpp77cmnreRQjeVh7tBDtmwHeeKM_aBoGtgeJmgXNqcvxOIMx-tJ8VQqLudlnlmAFobJDIyxubW1jyRw9kjIwouAa0Vw3VYwXzOiOcKmZWw9BjE0Bko7EPLFocSTfrgy2_AxFrinJ9M91UYkO-Cfu6ueW8xV56hkLjGFsbRA_gJt2bsHMA6nx2n0fpsEzk_56G9ErgAcgB09IlvXyImrciY";
+const ECH_CONFIG: &str = "ECH_CONFIG_B64";
 
 struct Quiet;
 
@@ -383,6 +384,7 @@ fn cases() -> Vec<Case> {
     all.extend(reality_cases());
     all.extend(jls_cases());
     all.extend(vless_decryption_cases());
+    all.extend(ech_cases());
     all.push(Case {
         udp: false,
         ..case(
@@ -656,6 +658,60 @@ fn vless_decryption_cases() -> Vec<Case> {
     ]
 }
 
+fn ech_cases() -> Vec<Case> {
+    let tls = "certificate: server.crt, private-key: server.key, ech-key: ech.pem";
+    let ech = format!("ech-opts: {{enable: true, config: '{ECH_CONFIG}'}}");
+    let trust = "servername: localhost, sni: localhost, skip-cert-verify: true";
+    vec![
+        case(
+            "vmess-ech",
+            &format!("type: vmess, {tls}, users: [{{username: dave, uuid: {UUID}, alterId: 0}}]"),
+            &format!(
+                "type: vmess, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, {trust}, {ech}"
+            ),
+            Some("dave"),
+        ),
+        case(
+            "vless-ech",
+            &format!("type: vless, {tls}, users: [{{username: erin, uuid: {UUID}}}]"),
+            &format!("type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, {ech}"),
+            Some("erin"),
+        ),
+        case(
+            "vless-vision-ech",
+            &format!(
+                "type: vless, {tls}, users: [{{username: erin, uuid: {UUID}, flow: xtls-rprx-vision}}]"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, flow: xtls-rprx-vision, {ech}"
+            ),
+            Some("erin"),
+        ),
+        case(
+            "vless-mtls-ech",
+            &format!(
+                "type: vless, {tls}, client-auth-cert: client.crt, users: [{{username: erin, uuid: {UUID}}}]"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, certificate: client.crt, private-key: client.key, {ech}"
+            ),
+            Some("erin"),
+        ),
+        case(
+            "trojan-ech",
+            &format!("type: trojan, {tls}, users: [{{username: frank, password: pw}}]"),
+            &format!("type: trojan, password: pw, udp: true, {trust}, {ech}"),
+            Some("frank"),
+        ),
+        case(
+            "anytls-ech",
+            &format!("type: anytls, {tls}, users: {{alice: pw}}"),
+            &format!("type: anytls, password: pw, udp: true, {trust}, {ech}"),
+            Some("alice"),
+        ),
+    ]
+}
+
 /// sing-mux on the listeners that take `mux-option`: each protocol, with padding and
 /// without.
 fn mux_cases() -> Vec<Case> {
@@ -742,7 +798,13 @@ impl Mihomo {
     }
 }
 
-fn start_mihomo(binary: &str, dir: &Path, cases: &[Case], ports: &[(u16, u16)]) -> Mihomo {
+fn start_mihomo(
+    binary: &str,
+    dir: &Path,
+    cases: &[Case],
+    ports: &[(u16, u16)],
+    ech_config: &str,
+) -> Mihomo {
     let mut config = format!(
         "log-level: {}\nipv6: false\nproxies:\n",
         std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned())
@@ -751,7 +813,8 @@ fn start_mihomo(binary: &str, dir: &Path, cases: &[Case], ports: &[(u16, u16)]) 
         let _ = writeln!(
             config,
             "  - {{name: {}, server: 127.0.0.1, port: {server}, {}}}",
-            case.name, case.client
+            case.name,
+            case.client.replace(ECH_CONFIG, ech_config)
         );
     }
     config.push_str("listeners:\n");
@@ -838,9 +901,28 @@ impl Logged {
 }
 
 fn write_certificate(home: &Path) {
-    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_owned(),
+        "public.ech.test".to_owned(),
+    ])
+    .unwrap();
     std::fs::write(home.join("server.crt"), made.cert.pem()).unwrap();
     std::fs::write(home.join("server.key"), made.signing_key.serialize_pem()).unwrap();
+}
+
+fn write_ech_and_client_certs(home: &Path, client_dir: &Path) -> String {
+    write_certificate(home);
+    let client = rcgen::generate_simple_self_signed(vec!["client.test".to_owned()]).unwrap();
+    std::fs::write(home.join("client.crt"), client.cert.pem()).unwrap();
+    std::fs::write(client_dir.join("client.crt"), client.cert.pem()).unwrap();
+    std::fs::write(
+        client_dir.join("client.key"),
+        client.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    let (ech_cfg, ech_pem) = concord_tls::server::generate_ech_keypair("public.ech.test").unwrap();
+    std::fs::write(home.join("ech.pem"), ech_pem).unwrap();
+    ech_cfg
 }
 
 async fn start_concord(
@@ -1154,7 +1236,7 @@ async fn mihomo_clients_reach_every_concord_server() {
         .collect();
     let home = tempfile::tempdir().unwrap();
     let client_dir = tempfile::tempdir().unwrap();
-    write_certificate(home.path());
+    let ech_config = write_ech_and_client_certs(home.path(), client_dir.path());
     let logged = Logged::install();
     let (handshake, _, _) = tls13_echo().await;
     let (x25519, _, _) = tls13_echo_over(x25519_only()).await;
@@ -1176,7 +1258,7 @@ async fn mihomo_clients_reach_every_concord_server() {
             dials.push((*server, *client));
         }
     }
-    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &dials);
+    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &dials, &ech_config);
     wait_listening(&mut mihomo, ports.iter().map(|(_, client)| *client)).await;
     let (inner, trusted, echoed) = tls13_echo().await;
 
@@ -2265,7 +2347,7 @@ async fn vless_decryption_negative_and_restart_recovery() {
     ];
     let ports = vec![(server_port, good_port), (server_port, bad_port)];
     let client_dir = tempfile::tempdir().unwrap();
-    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports);
+    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "");
     wait_listening(&mut mihomo, [good_port, bad_port].into_iter()).await;
 
     // 1) Negative control: wrong key must fail.
@@ -2698,6 +2780,81 @@ async fn vless_decryption_failure_probe_matches_mihomo() {
         m_silent.0,
         VlessProbeClass::StillOpen,
         "mihomo silent probe changed behavior: {m_silent:?}"
+    );
+
+    engine.shutdown().await;
+}
+
+/// Loads an ECH key generated by `mihomo generate ech-keypair`, verifies a matching mihomo
+/// client succeeds, and verifies a mismatched ECH config fails (proving ECH is active).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn mihomo_generated_ech_keypair_and_negative_control() {
+    let binary = concord_test_support::peer("CONCORD_MIHOMO");
+    let out = Command::new(&binary)
+        .args(["generate", "ech-keypair", "public.ech.test"])
+        .output()
+        .expect("run mihomo generate ech-keypair");
+    assert!(out.status.success(), "generate ech-keypair failed");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let good_cfg = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Config: "))
+        .expect("Config line")
+        .trim()
+        .to_owned();
+    let key_pem = format!(
+        "{}\n",
+        text.split_once("Key: ").expect("Key block").1.trim()
+    );
+    let (wrong_cfg, _) =
+        concord_tls::server::generate_ech_keypair_with_id(9, "public.ech.test").unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let client_dir = tempfile::tempdir().unwrap();
+    write_certificate(home.path());
+    std::fs::write(home.path().join("ech.pem"), key_pem).unwrap();
+
+    let good_case = case(
+        "ech-good",
+        &format!(
+            "type: vless, certificate: server.crt, private-key: server.key, ech-key: ech.pem, users: [{{username: erin, uuid: {UUID}}}]"
+        ),
+        &format!(
+            "type: vless, uuid: {UUID}, udp: true, tls: true, servername: localhost, skip-cert-verify: true, ech-opts: {{enable: true, config: '{good_cfg}'}}"
+        ),
+        Some("erin"),
+    );
+    let bad_case = case(
+        "ech-wrong",
+        &format!(
+            "type: vless, certificate: server.crt, private-key: server.key, ech-key: ech.pem, users: [{{username: erin, uuid: {UUID}}}]"
+        ),
+        &format!(
+            "type: vless, uuid: {UUID}, udp: true, tls: true, servername: localhost, skip-cert-verify: true, ech-opts: {{enable: true, config: '{wrong_cfg}'}}"
+        ),
+        Some("erin"),
+    );
+    let cases = [good_case, bad_case];
+    let ports = [
+        (port_to_bind_later(), port_to_bind_later()),
+        (port_to_bind_later(), port_to_bind_later()),
+    ];
+    let (handshake, _, _) = tls13_echo().await;
+    let engine = start_concord(home.path(), &cases, &ports, [handshake, handshake]).await;
+    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "");
+    wait_listening(&mut mihomo, ports.iter().map(|(_, c)| *c)).await;
+    let tcp = tcp_echo().await;
+
+    timeout(PATIENCE, socks_tcp(ports[0].1, tcp, 16 * 1024))
+        .await
+        .expect("matching ech timed out")
+        .expect("matching ech must succeed");
+    assert!(
+        timeout(Duration::from_secs(5), socks_tcp(ports[1].1, tcp, 1024))
+            .await
+            .map_or(true, |res| res.is_err()),
+        "mismatched ech config must fail"
     );
 
     engine.shutdown().await;

@@ -31,6 +31,7 @@ pub(super) fn unnamed_tls() -> ServerTls {
         private_key: String::new(),
         client_auth: ClientAuth::None,
         client_auth_cert: String::new(),
+        ech_key: String::new(),
     }
 }
 

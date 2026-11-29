@@ -16,9 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::record_io::{RECORD_HEADER_LEN, RecordIo};
 
 pub use halves::{TlsRead, TlsWrite};
-#[cfg(test)]
-pub(crate) use keys::test_encrypter;
 pub(crate) use keys::{KeySchedule, Keys};
+#[cfg(test)]
+pub(crate) use keys::{test_decrypter, test_encrypter};
 #[cfg(test)]
 pub(crate) use recv::record_buffer_takes;
 
@@ -40,6 +40,9 @@ const ALERT_USER_CANCELED: u8 = 90;
 const ALERT_LEVEL_WARNING: u8 = 1;
 /// Go's `maxUselessRecords`: dropped alerts and empty records in a row before the read fails.
 const MAX_USELESS_RECORDS: u8 = 16;
+/// BoringSSL `kMaxKeyUpdates` / rustls `INITIAL_KEY_UPDATE_REQUESTS`: consecutive TLS 1.3
+/// KeyUpdates allowed without intervening non-empty application data.
+const MAX_KEY_UPDATES: u8 = 32;
 const KEY_UPDATE_NOT_REQUESTED: u8 = 0;
 const KEY_UPDATE_REQUESTED: u8 = 1;
 
@@ -89,9 +92,11 @@ impl RecordStream {
             plain: 0..0,
             handshake: Vec::new(),
             useless: 0,
+            key_updates: 0,
             closed: false,
             failed: None,
             peer_is_server: true,
+            require_close_notify: false,
         };
         let send = Send {
             shared,
@@ -115,6 +120,13 @@ impl RecordStream {
     /// Go's server sends an `unexpected_message` alert before it fails; this one sends none.
     pub(crate) fn serving(mut self) -> Self {
         self.recv.peer_is_server = false;
+        self
+    }
+
+    /// Rejects a transport EOF without a TLS `close_notify` alert even at a record boundary,
+    /// matching rustls's ordinary server `accept`.
+    pub(crate) fn strict_eof(mut self) -> Self {
+        self.recv.require_close_notify = true;
         self
     }
 

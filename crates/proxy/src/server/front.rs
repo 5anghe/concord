@@ -94,7 +94,9 @@ pub(super) trait Conn: Send + Sync + 'static {
 
     /// Whether the listener's TLS, when nothing is carried over it, comes to
     /// [`Conn::handle_tls`] with its own record layer, for a protocol that may take the
-    /// transport beneath (XTLS Vision). The others keep tokio-rustls.
+    /// transport beneath (XTLS Vision). The others use `TlsServer::accept` (tokio-rustls
+    /// without `ech-key`, or BoringSSL handed off to Concord's record layer — retaining
+    /// BoringSSL's own record layer when handoff is unavailable — with `ech-key`).
     fn takes_records(&self) -> bool {
         false
     }
@@ -290,6 +292,7 @@ mod tests {
             client_auth: ClientAuth::None,
             client_ca_pem: None,
             alpn: Vec::new(),
+            ech_keys: None,
         })
         .unwrap();
         let mut roots = rustls::RootCertStore::empty();

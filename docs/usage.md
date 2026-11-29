@@ -57,9 +57,15 @@ rules:
   - MATCH,DIRECT
 ```
 
-`listen` defaults to every address, as in mihomo, and `allow-lan` does not narrow a named listener. `certificate`
-and `private-key` take inline PEM or a path inside the home directory; a path that leaves it or goes through a
-symbolic link is refused, as provider paths are. Rules see each connection's listener as `IN-NAME` and its user as
+`listen` defaults to every address, as in mihomo, and `allow-lan` does not narrow a named listener. `certificate`,
+`private-key` and `ech-key` take inline PEM or a path inside the home directory (watched and reloaded automatically
+when the file changes); a path that leaves it or goes through a
+symbolic link is refused, as provider paths are. Compatible `ECH KEYS` PEM keypairs for `ech-key` can be generated
+with `mihomo generate ech-keypair <public_name>`. For automatic ECH retry (`retry_configs`) to work on clients that
+consume `retry_configs` (such as Concord and sing-box; mihomo does not consume `retry_configs`) when holding a stale
+ECH config, the listener's `certificate` must also cover that `public_name` (for example as a Subject Alternative
+Name), because the client verifies the outer handshake certificate against `public_name` before accepting the
+server's `retry_configs`. Rules see each connection's listener as `IN-NAME` and its user as
 `IN-USER`; a listener's `proxy` or `rule` sends its connections to that node or sub-rule. A port that cannot be bound
 is logged and tried again on the next reload while the other ports serve. [compatibility.md](compatibility.md)
 lists the types and options served.

@@ -79,6 +79,14 @@ pub(crate) fn test_encrypter(
     encrypter(suite, secrets, seq)
 }
 
+#[cfg(test)]
+pub(crate) fn test_decrypter(
+    suite: SupportedCipherSuite,
+    secrets: ConnectionTrafficSecrets,
+) -> io::Result<Box<dyn MessageDecrypter>> {
+    decrypter(suite, secrets)
+}
+
 fn decrypter(
     suite: SupportedCipherSuite,
     secrets: ConnectionTrafficSecrets,

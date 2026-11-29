@@ -135,6 +135,7 @@ pub struct ServerTls {
     pub private_key: String,
     pub client_auth: ClientAuth,
     pub client_auth_cert: String,
+    pub ech_key: String,
 }
 
 /// mihomo's `component/ca/auth.go:17-30`.

@@ -143,11 +143,11 @@ impl KeySchedule for Tls13Schedule {
     }
 }
 
-/// A client's TLS 1.3 record keys from its application traffic secrets.
+/// TLS 1.3 record keys from the application traffic secrets.
 pub(crate) fn tls13_keys(
     suite: Suite,
-    client_secret: Vec<u8>,
-    server_secret: Vec<u8>,
+    tx_secret: Vec<u8>,
+    rx_secret: Vec<u8>,
     write_seq: u64,
     read_seq: u64,
 ) -> io::Result<Keys> {
@@ -158,15 +158,12 @@ pub(crate) fn tls13_keys(
     Ok(Keys {
         tls13: true,
         limit,
-        tx: (
-            write_seq,
-            Box::new(Tls13Cipher::new(suite, &client_secret)?),
-        ),
-        rx: (read_seq, Box::new(Tls13Cipher::new(suite, &server_secret)?)),
+        tx: (write_seq, Box::new(Tls13Cipher::new(suite, &tx_secret)?)),
+        rx: (read_seq, Box::new(Tls13Cipher::new(suite, &rx_secret)?)),
         schedule: Box::new(Tls13Schedule {
             suite,
-            tx: client_secret,
-            rx: server_secret,
+            tx: tx_secret,
+            rx: rx_secret,
         }),
     })
 }
@@ -348,13 +345,14 @@ pub(crate) fn tls12_is_aead(suite: u16) -> bool {
     tls12_aead(suite).is_some()
 }
 
-/// A client's TLS 1.2 record keys from the key block. With no MAC keys, RFC 5246 6.3 lays it
-/// out as client key, server key, client IV, server IV.
+/// TLS 1.2 record keys from the key block. With no MAC keys, RFC 5246 6.3 lays it out as
+/// client key, server key, client IV, server IV.
 pub(crate) fn tls12_keys(
     suite: u16,
     key_block: &[u8],
     write_seq: u64,
     read_seq: u64,
+    is_server: bool,
 ) -> io::Result<Keys> {
     let aead = tls12_aead(suite).ok_or_else(|| invalid("tls: not an AEAD suite"))?;
     let (key_len, iv_len) = match aead {
@@ -367,33 +365,36 @@ pub(crate) fn tls12_keys(
     let (client_key, rest) = key_block.split_at(key_len);
     let (server_key, rest) = rest.split_at(key_len);
     let (client_iv, server_iv) = rest.split_at(iv_len);
+    let (tx_key, rx_key, tx_iv, rx_iv) = if is_server {
+        (server_key, client_key, server_iv, client_iv)
+    } else {
+        (client_key, server_key, client_iv, server_iv)
+    };
     let (tx, rx, limit): (Box<dyn MessageEncrypter>, Box<dyn MessageDecrypter>, u64) = match aead {
         Tls12Aead::Gcm(algorithm) => {
             let mut iv = [0u8; NONCE_LEN];
-            iv.get_mut(..4)
-                .unwrap_or_default()
-                .copy_from_slice(client_iv);
-            let salt = server_iv
+            iv.get_mut(..4).unwrap_or_default().copy_from_slice(tx_iv);
+            let salt = rx_iv
                 .try_into()
                 .map_err(|_| invalid("tls: bad AES-GCM iv"))?;
             let open = Tls12GcmOpen {
-                key: key(algorithm, server_key)?,
+                key: key(algorithm, rx_key)?,
                 salt,
             };
             (
-                Box::new(Tls12GcmSeal::new(algorithm, client_key, &iv)?),
+                Box::new(Tls12GcmSeal::new(algorithm, tx_key, &iv)?),
                 Box::new(open),
                 AES_GCM_LIMIT,
             )
         }
         Tls12Aead::ChaCha => (
             Box::new(Tls12ChaCha {
-                key: key(&aead::CHACHA20_POLY1305, client_key)?,
-                iv: Iv::copy(client_iv),
+                key: key(&aead::CHACHA20_POLY1305, tx_key)?,
+                iv: Iv::copy(tx_iv),
             }),
             Box::new(Tls12ChaCha {
-                key: key(&aead::CHACHA20_POLY1305, server_key)?,
-                iv: Iv::copy(server_iv),
+                key: key(&aead::CHACHA20_POLY1305, rx_key)?,
+                iv: Iv::copy(rx_iv),
             }),
             CHACHA_LIMIT,
         ),

@@ -14,15 +14,20 @@ const DEFAULT_REALM_NAME_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
 
 /// A QUIC listener always serves TLS; with neither part named it signs its own
 /// (`component/ca/keypair.go:25-33`).
-pub(super) fn quic_tls(f: &mut Fields<'_>) -> Result<ServerTls> {
+pub(super) fn quic_tls(f: &mut Fields<'_>) -> R<ServerTls> {
     let certificate = f.string("certificate")?;
     let private_key = f.string("private-key")?;
     let (client_auth, client_auth_cert) = client_auth(f)?;
+    let ech_key = f.string("ech-key")?;
+    if !ech_key.is_empty() {
+        return skip("option 'ech-key' is not supported on QUIC listeners yet");
+    }
     Ok(ServerTls {
         certificate,
         private_key,
         client_auth,
         client_auth_cert,
+        ech_key,
     })
 }
 
