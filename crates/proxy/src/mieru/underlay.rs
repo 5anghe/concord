@@ -18,11 +18,11 @@ use super::padding;
 use super::pattern::Pattern;
 use crate::util::lock;
 
-const OUT_QUEUE: usize = 32;
-const EVENT_QUEUE: usize = 256;
-const BATCH: usize = 16;
-const STREAM_OVERHEAD: usize = META_LEN + TAG_LEN * 2;
-const WINDOW: u16 = 4096;
+pub(crate) const OUT_QUEUE: usize = 32;
+pub(crate) const EVENT_QUEUE: usize = 256;
+pub(crate) const BATCH: usize = 16;
+pub(crate) const STREAM_OVERHEAD: usize = META_LEN + TAG_LEN * 2;
+pub(crate) const WINDOW: u16 = 4096;
 const TICK: Duration = Duration::from_secs(5);
 const IDLE_BASE: Duration = Duration::from_secs(120);
 
@@ -73,7 +73,7 @@ pub(super) enum Out {
     CloseAck { id: u32 },
 }
 
-pub(super) enum Event {
+pub(crate) enum Event {
     Data(Bytes),
     Closed,
 }
@@ -161,7 +161,11 @@ fn is_session_frame(out: &Out) -> bool {
     matches!(out, Out::Close { .. } | Out::CloseAck { .. })
 }
 
-async fn write_fragmented(sink: &mut BoxWrite, data: &[u8], max_sleep_ms: u32) -> io::Result<()> {
+pub(crate) async fn write_fragmented(
+    sink: &mut BoxWrite,
+    data: &[u8],
+    max_sleep_ms: u32,
+) -> io::Result<()> {
     let total = data.len();
     let min = total.isqrt() + 1;
     let max = min.max(total / 2);

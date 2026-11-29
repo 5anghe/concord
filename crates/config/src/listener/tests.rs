@@ -110,7 +110,7 @@ fn listeners_this_core_does_not_serve_are_skipped_with_a_warning() {
             "not supported",
         ),
         (
-            json!({"name": "m", "type": "mieru", "users": {"u": "pw"}}),
+            json!({"name": "m", "type": "shadowquic", "users": []}),
             "not implemented yet",
         ),
         (
@@ -961,5 +961,113 @@ fn a_hysteria2_realm_listener_reads_defaults_limits_and_validates_pattern() {
             "ech-key": "k",
         }))
         .contains("ech-key")
+    );
+}
+
+#[test]
+fn a_mieru_listener_parses_options_and_validates_fields() {
+    let def = one(json!({
+        "name": "m-tcp", "type": "mieru", "port": "2012-2013",
+        "transport": "TCP", "users": {"alice": "secret"},
+        "traffic-pattern": "CgA=", "user-hint-is-mandatory": true,
+        "tcp-idle-timeout": 120,
+    }));
+    assert_eq!(
+        def.binds.addrs(),
+        ["0.0.0.0:2012", "0.0.0.0:2013"]
+            .map(|addr| addr.parse().unwrap())
+            .to_vec()
+    );
+    let ListenerKind::Mieru(server) = def.kind else {
+        panic!("mieru")
+    };
+    assert_eq!(server.transport, MieruTransport::Tcp);
+    assert_eq!(
+        server.users.get("alice").map(String::as_str),
+        Some("secret")
+    );
+    assert_eq!(server.traffic_pattern, "CgA=");
+    assert!(server.user_hint_is_mandatory);
+    assert_eq!(server.tcp_idle_timeout_secs, 120);
+
+    let udp = one(json!({
+        "name": "m-udp", "type": "mieru", "port": 2014,
+        "transport": "UDP", "users": {"bob": "pw"},
+    }));
+    let ListenerKind::Mieru(server) = udp.kind else {
+        panic!("mieru udp")
+    };
+    assert_eq!(server.transport, MieruTransport::Udp);
+    assert!(!server.user_hint_is_mandatory);
+    assert_eq!(server.tcp_idle_timeout_secs, 0);
+
+    assert!(error(json!([{"name": "m", "type": "mieru", "port": 2014}])).contains("transport"));
+    assert!(
+        error(json!([{"name": "m", "type": "mieru", "port": 2014, "transport": "TCP"}]))
+            .contains("users")
+    );
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "QUIC", "users": {"a": "b"},
+        }))
+        .contains("TCP or UDP")
+    );
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru",
+            "transport": "TCP", "users": {"a": "b"},
+        }))
+        .contains("port is not set")
+    );
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {},
+        }))
+        .contains("users is empty")
+    );
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {"": "b"},
+        }))
+        .contains("username is empty")
+    );
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {"a": ""},
+        }))
+        .contains("password is empty")
+    );
+    let long = "x".repeat(65);
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {long: "b"},
+        }))
+        .contains("64 bytes")
+    );
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {"a": "x".repeat(65)},
+        }))
+        .contains("64 bytes")
+    );
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {"a": "b"}, "tcp-idle-timeout": 59,
+        }))
+        .contains("60")
+    );
+    assert!(
+        skipped(json!({
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {"a": "b"}, "tcp-idle-timeout": -1,
+        }))
+        .contains("60")
     );
 }

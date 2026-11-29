@@ -6,6 +6,7 @@ mod flows;
 mod front;
 mod hysteria2;
 mod inner;
+mod mieru;
 mod mux;
 mod muxcool;
 mod packets;
@@ -97,6 +98,7 @@ struct Kept {
     snell: snell::Kept,
     trojan_ss: trojan::Kept,
     realm: realm::Kept,
+    mieru: Arc<mieru::Replays>,
     self_signed: certs::SelfSigned,
     reality: Arc<RealityReplays>,
 }
@@ -210,6 +212,10 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             let kept = env.carried.of(env.keep);
             let service: Arc<dyn StreamService> = realm::Realm::new(server, &kept.realm, env)?;
             (InboundKind::Hysteria2Realm, service)
+        }
+        ListenerKind::Mieru(server) => {
+            let kept = env.carried.of(env.keep);
+            return Ok(Some(mieru::build(server, &kept.mieru, env.clock)?));
         }
         _ => return Ok(None),
     };

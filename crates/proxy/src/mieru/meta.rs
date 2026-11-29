@@ -1,45 +1,45 @@
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) const META_LEN: usize = 32;
-pub(super) const TAG_LEN: usize = 16;
-pub(super) const NONCE_LEN: usize = 24;
-pub(super) const MAX_OPEN_PAYLOAD: usize = 1024;
-pub(super) const MAX_PDU: usize = 32 * 1024;
+pub(crate) const META_LEN: usize = 32;
+pub(crate) const TAG_LEN: usize = 16;
+pub(crate) const NONCE_LEN: usize = 24;
+pub(crate) const MAX_OPEN_PAYLOAD: usize = 1024;
+pub(crate) const MAX_PDU: usize = 32 * 1024;
 
-pub(super) const OPEN_REQUEST: u8 = 2;
-pub(super) const OPEN_RESPONSE: u8 = 3;
-pub(super) const CLOSE_REQUEST: u8 = 4;
-pub(super) const CLOSE_RESPONSE: u8 = 5;
-pub(super) const DATA_C2S: u8 = 6;
-pub(super) const DATA_S2C: u8 = 7;
-pub(super) const ACK_C2S: u8 = 8;
-pub(super) const ACK_S2C: u8 = 9;
-pub(super) const DATA_C2S_LOW: u8 = 10;
-pub(super) const DATA_S2C_LOW: u8 = 11;
+pub(crate) const OPEN_REQUEST: u8 = 2;
+pub(crate) const OPEN_RESPONSE: u8 = 3;
+pub(crate) const CLOSE_REQUEST: u8 = 4;
+pub(crate) const CLOSE_RESPONSE: u8 = 5;
+pub(crate) const DATA_C2S: u8 = 6;
+pub(crate) const DATA_S2C: u8 = 7;
+pub(crate) const ACK_C2S: u8 = 8;
+pub(crate) const ACK_S2C: u8 = 9;
+pub(crate) const DATA_C2S_LOW: u8 = 10;
+pub(crate) const DATA_S2C_LOW: u8 = 11;
 
-pub(super) fn is_session(kind: u8) -> bool {
+pub(crate) fn is_session(kind: u8) -> bool {
     (OPEN_REQUEST..=CLOSE_RESPONSE).contains(&kind)
 }
 
-pub(super) fn is_data_or_ack(kind: u8) -> bool {
+pub(crate) fn is_data_or_ack(kind: u8) -> bool {
     (DATA_C2S..=DATA_S2C_LOW).contains(&kind)
 }
 
-pub(super) fn is_low_entropy(kind: u8) -> bool {
+pub(crate) fn is_low_entropy(kind: u8) -> bool {
     kind == DATA_C2S_LOW || kind == DATA_S2C_LOW
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct LowEntropyMeta {
-    pub(super) mode: u8,
-    pub(super) mask: u32,
-    pub(super) extracted_len: u16,
-    pub(super) rotation: u8,
+pub(crate) struct LowEntropyMeta {
+    pub(crate) mode: u8,
+    pub(crate) mask: u32,
+    pub(crate) extracted_len: u16,
+    pub(crate) rotation: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Meta {
+pub(crate) enum Meta {
     Session {
         kind: u8,
         id: u32,
@@ -84,7 +84,7 @@ fn take<const N: usize>(from: &[u8], at: usize) -> [u8; N] {
 }
 
 impl Meta {
-    pub(super) fn encode(&self) -> [u8; META_LEN] {
+    pub(crate) fn encode(&self) -> [u8; META_LEN] {
         let mut out = [0u8; META_LEN];
         put(&mut out, 2, &minutes().to_be_bytes());
         match *self {
@@ -134,7 +134,7 @@ impl Meta {
         out
     }
 
-    pub(super) fn decode(raw: &[u8]) -> io::Result<Meta> {
+    pub(crate) fn decode(raw: &[u8]) -> io::Result<Meta> {
         let kind = raw
             .first()
             .copied()
@@ -184,6 +184,6 @@ impl Meta {
     }
 }
 
-pub(super) fn invalid(message: &str) -> io::Error {
+pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("mieru: {message}"))
 }

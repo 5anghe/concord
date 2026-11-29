@@ -212,6 +212,21 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
             Some("grace"),
         ));
     }
+    cases.push((
+        format!("{{name: in, type: mieru, listen: 127.0.0.1, port: {port}, transport: TCP, users: {{alice: secret}}}}"),
+        format!("{{name: out, type: mieru, server: 127.0.0.1, port: {port}, transport: TCP, username: alice, password: secret, udp: true}}"),
+        Some("alice"),
+    ));
+    cases.push((
+        format!("{{name: in, type: mieru, listen: 127.0.0.1, port: {port}, transport: TCP, users: {{alice: secret}}, traffic-pattern: \"EAESBAgBEAE=\", user-hint-is-mandatory: true, tcp-idle-timeout: 120}}"),
+        format!("{{name: out, type: mieru, server: 127.0.0.1, port: {port}, transport: TCP, username: alice, password: secret, traffic-pattern: \"EAESBAgBEAE=\", handshake-mode: HANDSHAKE_NO_WAIT, udp: true}}"),
+        Some("alice"),
+    ));
+    cases.push((
+        format!("{{name: in, type: mieru, listen: 127.0.0.1, port: {port}, transport: UDP, users: {{bob: secret}}}}"),
+        format!("{{name: out, type: mieru, server: 127.0.0.1, port: {port}, transport: UDP, username: bob, password: secret, udp: true}}"),
+        Some("bob"),
+    ));
     cases
 }
 

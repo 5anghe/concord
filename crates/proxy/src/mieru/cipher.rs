@@ -11,13 +11,13 @@ use super::meta::{NONCE_LEN, invalid};
 use super::pattern::{NonceKind, NoncePattern};
 
 const KEY_ITERATIONS: u32 = 64;
-const REFRESH_SECS: i64 = 120;
+pub(crate) const REFRESH_SECS: i64 = 120;
 const HINT_PREFIX: usize = 16;
 const SUBKEY_INPUT: usize = 16;
 const HINT_LEN: usize = 4;
 const COMMON64: &[u8; 64] = b"CCOzB3KKr9NDAgVnJcCn9ib37T1JH6vRSVx8YaNnXbfo6yFU1EHPy2r3D5LM1Qi4";
 
-pub(super) fn hash_password(password: &str, user: &str) -> [u8; 32] {
+pub(crate) fn hash_password(password: &str, user: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(password.as_bytes());
     hasher.update([0u8]);
@@ -46,10 +46,46 @@ fn pbkdf2(password: &[u8], salt: &[u8]) -> [u8; 32] {
     out
 }
 
-pub(super) fn derive_key(hashed: &[u8; 32], unix_secs: i64) -> [u8; 32] {
-    let rounded = (unix_secs + REFRESH_SECS / 2).div_euclid(REFRESH_SECS) * REFRESH_SECS;
-    let salt = Sha256::digest((u64::try_from(rounded).unwrap_or(0)).to_be_bytes());
+pub(crate) fn rounded_epoch(unix_secs: i64) -> i64 {
+    (unix_secs + REFRESH_SECS / 2).div_euclid(REFRESH_SECS) * REFRESH_SECS
+}
+
+pub(crate) fn derive_key_for_epoch(hashed: &[u8; 32], epoch_secs: i64) -> [u8; 32] {
+    let salt = Sha256::digest((u64::try_from(epoch_secs).unwrap_or(0)).to_be_bytes());
     pbkdf2(hashed, &salt)
+}
+
+pub(crate) fn derive_key(hashed: &[u8; 32], unix_secs: i64) -> [u8; 32] {
+    derive_key_for_epoch(hashed, rounded_epoch(unix_secs))
+}
+
+/// Three salt windows `[epoch - 120, epoch, epoch + 120]` (`pkg/cipher/keygen.go:56-73`).
+#[cfg(feature = "server")]
+pub(crate) fn derive_keys_for_epoch(hashed: &[u8; 32], epoch_secs: i64) -> [[u8; 32]; 3] {
+    [
+        derive_key_for_epoch(hashed, epoch_secs - REFRESH_SECS),
+        derive_key_for_epoch(hashed, epoch_secs),
+        derive_key_for_epoch(hashed, epoch_secs + REFRESH_SECS),
+    ]
+}
+
+/// `pkg/cipher/api.go:216-231`.
+#[cfg(feature = "server")]
+pub(crate) fn check_user_hint(user: &str, nonce: &[u8]) -> bool {
+    if user.is_empty() || nonce.len() < HINT_PREFIX + HINT_LEN {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(user.as_bytes());
+    hasher.update(nonce.get(..HINT_PREFIX).unwrap_or_default());
+    let digest = hasher.finalize();
+    nonce.get(nonce.len() - HINT_LEN..) == digest.get(..HINT_LEN)
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn open_stateless(key: &[u8; 32], nonce: &[u8], sealed: &[u8]) -> io::Result<Vec<u8>> {
+    let nonce: &[u8; NONCE_LEN] = nonce.try_into().map_err(|_| invalid("nonce length"))?;
+    XChaCha::new(key).open_once(nonce, sealed)
 }
 
 fn increment(nonce: &mut [u8; NONCE_LEN]) {
@@ -229,11 +265,11 @@ impl XChaCha {
     }
 }
 
-pub(super) trait Seal {
+pub(crate) trait Seal {
     fn seal(&mut self, out: &mut Vec<u8>, plain: &[u8]) -> io::Result<()>;
 }
 
-pub(super) struct Sealer {
+pub(crate) struct Sealer {
     aead: XChaCha,
     nonce: Option<[u8; NONCE_LEN]>,
     user: String,
@@ -241,7 +277,7 @@ pub(super) struct Sealer {
 }
 
 impl Sealer {
-    pub(super) fn new(key: &[u8; 32], user: &str, pattern: NoncePattern) -> Sealer {
+    pub(crate) fn new(key: &[u8; 32], user: &str, pattern: NoncePattern) -> Sealer {
         Sealer {
             aead: XChaCha::new(key),
             nonce: None,
@@ -272,14 +308,14 @@ impl Seal for Sealer {
     }
 }
 
-pub(super) struct Opener {
+pub(crate) struct Opener {
     aead: XChaCha,
     nonce: Option<[u8; NONCE_LEN]>,
     fresh: bool,
 }
 
 impl Opener {
-    pub(super) fn new(key: &[u8; 32]) -> Opener {
+    pub(crate) fn new(key: &[u8; 32]) -> Opener {
         Opener {
             aead: XChaCha::new(key),
             nonce: None,
@@ -287,11 +323,21 @@ impl Opener {
         }
     }
 
-    pub(super) fn started(&self) -> bool {
+    /// Server stream opener initialized after the first metadata block was already opened
+    /// with `nonce`; the next `open` advances `nonce` by 1.
+    #[cfg(feature = "server")]
+    pub(crate) fn started_after_first(key: &[u8; 32], nonce: &[u8]) -> io::Result<Opener> {
+        let mut opener = Opener::new(key);
+        opener.start(nonce)?;
+        opener.fresh = false;
+        Ok(opener)
+    }
+
+    pub(crate) fn started(&self) -> bool {
         self.nonce.is_some()
     }
 
-    pub(super) fn start(&mut self, nonce: &[u8]) -> io::Result<()> {
+    pub(crate) fn start(&mut self, nonce: &[u8]) -> io::Result<()> {
         let mut first = [0u8; NONCE_LEN];
         if nonce.len() != NONCE_LEN {
             return Err(invalid("nonce length"));
@@ -303,7 +349,7 @@ impl Opener {
     }
 
     /// The first `open` after `start` uses the nonce as read; later ones step it first.
-    pub(super) fn open(&mut self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn open(&mut self, sealed: &[u8]) -> io::Result<Vec<u8>> {
         let nonce = self
             .nonce
             .as_mut()
@@ -320,20 +366,20 @@ impl Opener {
 
 /// The cipher of a datagram underlay: every datagram starts with a fresh nonce, which
 /// seals both its metadata and its payload.
-pub(super) struct PacketCipher {
+pub(crate) struct PacketCipher {
     aead: XChaCha,
     user: String,
     pattern: NoncePattern,
     patterned: AtomicBool,
 }
 
-pub(super) struct PacketSealer<'a> {
+pub(crate) struct PacketSealer<'a> {
     cipher: &'a PacketCipher,
     nonce: Option<[u8; NONCE_LEN]>,
 }
 
 impl PacketCipher {
-    pub(super) fn new(key: &[u8; 32], user: &str, pattern: NoncePattern) -> PacketCipher {
+    pub(crate) fn new(key: &[u8; 32], user: &str, pattern: NoncePattern) -> PacketCipher {
         PacketCipher {
             aead: XChaCha::new(key),
             user: user.to_string(),
@@ -342,14 +388,14 @@ impl PacketCipher {
         }
     }
 
-    pub(super) fn sealer(&self) -> PacketSealer<'_> {
+    pub(crate) fn sealer(&self) -> PacketSealer<'_> {
         PacketSealer {
             cipher: self,
             nonce: None,
         }
     }
 
-    pub(super) fn open(&self, nonce: &[u8], sealed: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn open(&self, nonce: &[u8], sealed: &[u8]) -> io::Result<Vec<u8>> {
         let nonce: &[u8; NONCE_LEN] = nonce.try_into().map_err(|_| invalid("nonce length"))?;
         self.aead.open_once(nonce, sealed)
     }

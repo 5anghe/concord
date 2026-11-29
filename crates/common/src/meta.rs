@@ -23,11 +23,12 @@ pub enum InboundKind {
     Hysteria2,
     Hysteria2Realm,
     AnyTls,
+    Mieru,
     Tunnel,
 }
 
 impl InboundKind {
-    pub const ALL: [InboundKind; 18] = [
+    pub const ALL: [InboundKind; 19] = [
         InboundKind::Http,
         InboundKind::Https,
         InboundKind::Socks4,
@@ -45,6 +46,7 @@ impl InboundKind {
         InboundKind::Hysteria2,
         InboundKind::Hysteria2Realm,
         InboundKind::AnyTls,
+        InboundKind::Mieru,
         InboundKind::Tunnel,
     ];
 
@@ -68,6 +70,7 @@ impl InboundKind {
             InboundKind::Hysteria2 => "Hysteria2",
             InboundKind::Hysteria2Realm => "Hysteria2Realm",
             InboundKind::AnyTls => "AnyTLS",
+            InboundKind::Mieru => "Mieru",
             InboundKind::Tunnel => "Tunnel",
         }
     }
@@ -92,6 +95,7 @@ impl InboundKind {
             InboundKind::Hysteria2 => "HYSTERIA2",
             InboundKind::Hysteria2Realm => "HYSTERIA2-REALM",
             InboundKind::AnyTls => "ANYTLS",
+            InboundKind::Mieru => "MIERU",
             InboundKind::Tunnel => "TUNNEL",
         }
     }
@@ -204,6 +208,7 @@ impl FlowMeta {
             | InboundKind::Hysteria2
             | InboundKind::Hysteria2Realm
             | InboundKind::AnyTls
+            | InboundKind::Mieru
             | InboundKind::Tunnel => self.inbound.addr,
             InboundKind::Tun | InboundKind::Redir | InboundKind::TProxy => match &self.dst {
                 Address::Socket(addr) => Some(*addr),

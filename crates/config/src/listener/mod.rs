@@ -76,6 +76,7 @@ pub enum ListenerKind {
     Hysteria2(Hysteria2Server),
     Hysteria2Realm(Hysteria2RealmServer),
     AnyTls(AnyTlsServer),
+    Mieru(MieruServer),
 }
 
 impl ListenerKind {
@@ -96,6 +97,7 @@ impl ListenerKind {
             ListenerKind::Hysteria2(_) => "hysteria2",
             ListenerKind::Hysteria2Realm(_) => "hysteria2-realm",
             ListenerKind::AnyTls(_) => "anytls",
+            ListenerKind::Mieru(_) => "mieru",
         }
     }
 }
@@ -410,6 +412,22 @@ pub enum Masquerade {
     File(String),
     /// A reverse proxy to this `http` or `https` URL.
     Proxy(http::Uri),
+}
+
+/// Underlay transport a mieru listener accepts (`listener/inbound/mieru.go:122-128`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MieruTransport {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MieruServer {
+    pub transport: MieruTransport,
+    pub users: IndexMap<String, String>,
+    pub traffic_pattern: String,
+    pub user_hint_is_mandatory: bool,
+    pub tcp_idle_timeout_secs: u64,
 }
 
 /// Everything a profile opens besides the fixed ports of the general section.

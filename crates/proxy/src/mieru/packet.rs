@@ -23,19 +23,19 @@ use super::session::Session;
 use super::underlay::{Event, Out, Wire};
 use crate::util::lock;
 
-pub(super) const PACKET_OVERHEAD: usize = NONCE_LEN + META_LEN + TAG_LEN * 2;
-const NON_HEADER: usize = NONCE_LEN + META_LEN + TAG_LEN;
+pub(crate) const PACKET_OVERHEAD: usize = NONCE_LEN + META_LEN + TAG_LEN * 2;
+pub(crate) const NON_HEADER: usize = NONCE_LEN + META_LEN + TAG_LEN;
 const KEY_LIFE: Duration = Duration::from_secs(60);
 const IDLE_BASE: Duration = Duration::from_secs(120);
-const TICK: Duration = Duration::from_secs(5);
-const OUT_QUEUE: usize = 32;
-const INBOUND_QUEUE: usize = 256;
-const EVENT_QUEUE: usize = 256;
-const MAX_PADDING: usize = 255;
+pub(crate) const TICK: Duration = Duration::from_secs(5);
+pub(crate) const OUT_QUEUE: usize = 32;
+pub(crate) const INBOUND_QUEUE: usize = 256;
+pub(crate) const EVENT_QUEUE: usize = 256;
+pub(crate) const MAX_PADDING: usize = 255;
 
-pub(super) struct Inbound {
-    pub(super) meta: Meta,
-    pub(super) payload: Vec<u8>,
+pub(crate) struct Inbound {
+    pub(crate) meta: Meta,
+    pub(crate) payload: Vec<u8>,
 }
 
 struct Handle {
@@ -297,7 +297,17 @@ pub(super) fn parse(cipher: &PacketCipher, raw: &[u8]) -> io::Result<Inbound> {
     let (nonce, rest) = raw.split_at(NONCE_LEN);
     let (sealed, rest) = rest.split_at(META_LEN + TAG_LEN);
     let meta = Meta::decode(&cipher.open(nonce, sealed)?)?;
-    let payload = match meta {
+    let payload = parse_payload(cipher, nonce, meta, rest)?;
+    Ok(Inbound { meta, payload })
+}
+
+pub(crate) fn parse_payload(
+    cipher: &PacketCipher,
+    nonce: &[u8],
+    meta: Meta,
+    rest: &[u8],
+) -> io::Result<Vec<u8>> {
+    match meta {
         Meta::Session {
             payload_len,
             suffix_len,
@@ -309,7 +319,7 @@ pub(super) fn parse(cipher: &PacketCipher, raw: &[u8]) -> io::Result<Inbound> {
             usize::from(payload_len),
             usize::from(suffix_len),
             None,
-        )?,
+        ),
         Meta::Data {
             kind,
             prefix_len,
@@ -329,10 +339,9 @@ pub(super) fn parse(cipher: &PacketCipher, raw: &[u8]) -> io::Result<Inbound> {
                 usize::from(payload_len),
                 usize::from(suffix_len),
                 low,
-            )?
+            )
         }
-    };
-    Ok(Inbound { meta, payload })
+    }
 }
 
 fn payload(

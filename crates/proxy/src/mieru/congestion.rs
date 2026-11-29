@@ -9,7 +9,7 @@ const MIN_DEVIATION: Duration = Duration::from_millis(10);
 const CUBIC_BETA: f64 = 0.7;
 const CUBIC_C: f64 = 0.4;
 
-pub(super) struct Rtt {
+pub(crate) struct Rtt {
     smoothed: Option<Duration>,
     deviation: Duration,
     max_ack_delay: Duration,
@@ -17,7 +17,7 @@ pub(super) struct Rtt {
 }
 
 impl Rtt {
-    pub(super) fn new(max_ack_delay: Duration, multiplier: f64) -> Rtt {
+    pub(crate) fn new(max_ack_delay: Duration, multiplier: f64) -> Rtt {
         Rtt {
             smoothed: None,
             deviation: Duration::ZERO,
@@ -26,7 +26,7 @@ impl Rtt {
         }
     }
 
-    pub(super) fn rto(&self) -> Duration {
+    pub(crate) fn rto(&self) -> Duration {
         let Some(smoothed) = self.smoothed else {
             return INITIAL_RTO;
         };
@@ -34,7 +34,7 @@ impl Rtt {
         rto.mul_f64(self.multiplier)
     }
 
-    pub(super) fn update(&mut self, sample: Duration) {
+    pub(crate) fn update(&mut self, sample: Duration) {
         if sample.is_zero() {
             return;
         }
@@ -54,7 +54,7 @@ impl Rtt {
     }
 }
 
-pub(super) struct Cubic {
+pub(crate) struct Cubic {
     min: u32,
     max: u32,
     slow_start: bool,
@@ -65,7 +65,7 @@ pub(super) struct Cubic {
 }
 
 impl Cubic {
-    pub(super) fn new(min: u32, max: u32) -> Cubic {
+    pub(crate) fn new(min: u32, max: u32) -> Cubic {
         Cubic {
             min,
             max,
@@ -77,11 +77,11 @@ impl Cubic {
         }
     }
 
-    pub(super) fn window(&self) -> u32 {
+    pub(crate) fn window(&self) -> u32 {
         self.window
     }
 
-    pub(super) fn on_ack(&mut self) {
+    pub(crate) fn on_ack(&mut self) {
         if self.slow_start {
             self.window += 1;
         } else {
@@ -94,7 +94,7 @@ impl Cubic {
         self.clamp();
     }
 
-    pub(super) fn on_loss(&mut self) {
+    pub(crate) fn on_loss(&mut self) {
         self.slow_start = false;
         self.reduced_at = Some(Instant::now());
         self.before_reduction = self.window;
@@ -103,7 +103,7 @@ impl Cubic {
         self.clamp();
     }
 
-    pub(super) fn on_timeout(&mut self) {
+    pub(crate) fn on_timeout(&mut self) {
         self.slow_start = true;
         self.window = self.min;
         self.before_reduction = 0;

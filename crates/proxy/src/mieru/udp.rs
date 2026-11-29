@@ -9,7 +9,7 @@ use crate::dgram::{Decoded, Decoder, Encoder};
 const START: u8 = 0x00;
 const END: u8 = 0xff;
 
-pub(super) struct Frames;
+pub(crate) struct Frames;
 
 impl Encoder for Frames {
     fn headroom(&self) -> usize {

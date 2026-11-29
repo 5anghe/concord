@@ -5,7 +5,7 @@ use super::meta::{self, LowEntropyMeta, Meta, TAG_LEN, invalid};
 use super::padding;
 use super::pattern::LowEntropy;
 
-pub(super) fn write_session<S: Seal>(
+pub(crate) fn write_session<S: Seal>(
     seal: &mut S,
     kind: u8,
     id: u32,
@@ -30,32 +30,32 @@ pub(super) fn write_session<S: Seal>(
     Ok(())
 }
 
-pub(super) struct DataFrame<'a> {
-    pub(super) kind: u8,
-    pub(super) id: u32,
-    pub(super) seq: u32,
-    pub(super) unack: u32,
-    pub(super) window: u16,
-    pub(super) fragment: u8,
-    pub(super) prefix: &'a [u8],
-    pub(super) suffix: &'a [u8],
-    pub(super) payload: &'a [u8],
-    pub(super) low: Option<LowEntropy>,
+pub(crate) struct DataFrame<'a> {
+    pub(crate) kind: u8,
+    pub(crate) id: u32,
+    pub(crate) seq: u32,
+    pub(crate) unack: u32,
+    pub(crate) window: u16,
+    pub(crate) fragment: u8,
+    pub(crate) prefix: &'a [u8],
+    pub(crate) suffix: &'a [u8],
+    pub(crate) payload: &'a [u8],
+    pub(crate) low: Option<LowEntropy>,
 }
 
-pub(super) fn write_data<S: Seal>(
+pub(crate) fn write_data<S: Seal>(
     seal: &mut S,
     frame: &DataFrame<'_>,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     let payload = frame.payload;
-    let low = frame.low.filter(|_| frame.kind == meta::DATA_C2S);
+    let (kind, low) = match (frame.kind, frame.low) {
+        (meta::DATA_C2S, Some(low)) => (meta::DATA_C2S_LOW, Some(low)),
+        (meta::DATA_S2C, Some(low)) => (meta::DATA_S2C_LOW, Some(low)),
+        (kind, _) => (kind, None),
+    };
     let mut meta = Meta::Data {
-        kind: if low.is_some() {
-            meta::DATA_C2S_LOW
-        } else {
-            frame.kind
-        },
+        kind,
         id: frame.id,
         seq: frame.seq,
         unack: frame.unack,

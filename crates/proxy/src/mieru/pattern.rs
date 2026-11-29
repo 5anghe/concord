@@ -10,7 +10,7 @@ const MAX_NONCE_LEN: i64 = 12;
 const ROTATION_COUNT: i64 = 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NonceKind {
+pub(crate) enum NonceKind {
     Random,
     Printable,
     PrintableSubset,
@@ -18,33 +18,33 @@ pub(super) enum NonceKind {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct NoncePattern {
-    pub(super) kind: NonceKind,
-    pub(super) min_len: usize,
-    pub(super) max_len: usize,
-    pub(super) fixed: Vec<Vec<u8>>,
-    pub(super) every_udp_packet: bool,
+pub(crate) struct NoncePattern {
+    pub(crate) kind: NonceKind,
+    pub(crate) min_len: usize,
+    pub(crate) max_len: usize,
+    pub(crate) fixed: Vec<Vec<u8>>,
+    pub(crate) every_udp_packet: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Fragment {
-    pub(super) enable: bool,
-    pub(super) max_sleep_ms: u32,
+pub(crate) struct Fragment {
+    pub(crate) enable: bool,
+    pub(crate) max_sleep_ms: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct LowEntropy {
-    pub(super) mode: u8,
-    pub(super) rotation: u8,
+pub(crate) struct LowEntropy {
+    pub(crate) mode: u8,
+    pub(crate) rotation: u8,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Pattern {
-    pub(super) fragment: Fragment,
-    pub(super) nonce: NoncePattern,
-    pub(super) max_middle: usize,
-    pub(super) max_end: usize,
-    pub(super) low_entropy: Option<LowEntropy>,
+pub(crate) struct Pattern {
+    pub(crate) fragment: Fragment,
+    pub(crate) nonce: NoncePattern,
+    pub(crate) max_middle: usize,
+    pub(crate) max_end: usize,
+    pub(crate) low_entropy: Option<LowEntropy>,
 }
 
 #[derive(Default)]
@@ -263,7 +263,7 @@ fn fixed_int(n: i64, hint: &str) -> i64 {
 }
 
 impl Pattern {
-    pub(super) fn parse(encoded: &str) -> io::Result<Pattern> {
+    pub(crate) fn parse(encoded: &str) -> io::Result<Pattern> {
         let bytes = if encoded.is_empty() {
             Vec::new()
         } else {

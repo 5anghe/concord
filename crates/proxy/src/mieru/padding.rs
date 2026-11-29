@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::meta::invalid;
 
-pub(super) const CHUNK: usize = 8;
+pub(crate) const CHUNK: usize = 8;
 const RECOMMENDED_ASCII: usize = 24;
 const TARGET_PROBABILITY: f64 = 0.325;
 
@@ -30,11 +30,11 @@ fn random_bytes(len: usize) -> Vec<u8> {
     out
 }
 
-pub(super) fn middle_padding(max: usize) -> Vec<u8> {
+pub(crate) fn middle_padding(max: usize) -> Vec<u8> {
     random_bytes(skewed(max))
 }
 
-pub(super) fn session_padding(max: usize, overhead: usize, user: &str) -> Vec<u8> {
+pub(crate) fn session_padding(max: usize, overhead: usize, user: &str) -> Vec<u8> {
     let strategy = Sha256::digest(user.as_bytes())
         .first()
         .copied()
@@ -78,12 +78,12 @@ pub(super) fn session_padding(max: usize, overhead: usize, user: &str) -> Vec<u8
     out
 }
 
-pub(super) struct Params {
-    pub(super) source_bytes: usize,
-    pub(super) mask_ones: u32,
+pub(crate) struct Params {
+    pub(crate) source_bytes: usize,
+    pub(crate) mask_ones: u32,
 }
 
-pub(super) fn params(mode: u8) -> io::Result<Params> {
+pub(crate) fn params(mode: u8) -> io::Result<Params> {
     let (source_bytes, mask_ones) = match mode {
         1 => (4, 16),
         2 => (5, 20),
@@ -101,7 +101,7 @@ pub(super) fn valid_rotation(rotation: u8) -> bool {
     rotation <= 15 || rotation.is_multiple_of(16)
 }
 
-pub(super) fn encoded_len(extracted: usize, mode: u8) -> io::Result<usize> {
+pub(crate) fn encoded_len(extracted: usize, mode: u8) -> io::Result<usize> {
     let params = params(mode)?;
     if extracted == 0 {
         return Err(invalid("empty low entropy payload"));
@@ -113,7 +113,7 @@ pub(super) fn encoded_len(extracted: usize, mode: u8) -> io::Result<usize> {
     Ok(chunks * CHUNK)
 }
 
-pub(super) fn max_fragment(mode: u8) -> usize {
+pub(crate) fn max_fragment(mode: u8) -> usize {
     match params(mode) {
         Ok(params) => {
             (usize::from(u16::MAX) / CHUNK * params.source_bytes).min(super::meta::MAX_PDU)
@@ -215,7 +215,7 @@ pub(super) fn encode_low(
     Ok(out)
 }
 
-pub(super) fn decode_low(
+pub(crate) fn decode_low(
     encoded: &[u8],
     extracted: usize,
     mode: u8,

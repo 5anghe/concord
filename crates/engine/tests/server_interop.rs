@@ -349,6 +349,30 @@ fn cases() -> Vec<Case> {
             "type: snell, psk: 0123456789abcdef, version: 6, mode: unsafe-raw, udp: true",
             None,
         ),
+        case(
+            "mieru-tcp",
+            "type: mieru, transport: TCP, users: {alice: secret}",
+            "type: mieru, transport: TCP, username: alice, password: secret, multiplexing: MULTIPLEXING_LOW, udp: true",
+            Some("alice"),
+        ),
+        case(
+            "mieru-tcp-low-entropy",
+            "type: mieru, transport: TCP, users: {alice: secret}, traffic-pattern: \"EAESBAgBEAE=\", user-hint-is-mandatory: true, tcp-idle-timeout: 120",
+            "type: mieru, transport: TCP, username: alice, password: secret, traffic-pattern: \"EAESBAgBEAE=\", handshake-mode: HANDSHAKE_NO_WAIT, udp: true",
+            Some("alice"),
+        ),
+        case(
+            "mieru-udp",
+            "type: mieru, transport: UDP, users: {bob: secret}",
+            "type: mieru, transport: UDP, username: bob, password: secret, multiplexing: MULTIPLEXING_LOW, udp: true",
+            Some("bob"),
+        ),
+        case(
+            "mieru-udp-low-entropy",
+            "type: mieru, transport: UDP, users: {bob: secret}, traffic-pattern: \"EAESBAgBEAE=\", user-hint-is-mandatory: true",
+            "type: mieru, transport: UDP, username: bob, password: secret, traffic-pattern: \"EAESBAgBEAE=\", handshake-mode: HANDSHAKE_NO_WAIT, udp: true",
+            Some("bob"),
+        ),
     ];
     all.extend(mux_cases());
     all.extend(shadow_tls_cases());
@@ -1834,4 +1858,214 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
         "Concord hy2 via mihomo realm UDP failed: {udp_res:?}\n--- mihomo ---\n{}",
         mihomo.log()
     );
+}
+
+async fn capture_mieru_open(
+    mixed_port: u16,
+    capture: &tokio::net::TcpListener,
+    host: &str,
+) -> Vec<u8> {
+    let host_owned = host.to_owned();
+    let client = tokio::spawn(async move {
+        let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed_port)).await else {
+            return;
+        };
+        let _ = s.write_all(&[5, 1, 0]).await;
+        let mut greeting = [0u8; 2];
+        if s.read_exact(&mut greeting).await.is_err() {
+            return;
+        }
+        let mut req = vec![5, 1, 0, 3, host_owned.len() as u8];
+        req.extend_from_slice(host_owned.as_bytes());
+        req.extend_from_slice(&80u16.to_be_bytes());
+        let _ = s.write_all(&req).await;
+        let mut drain = [0u8; 64];
+        let _ = timeout(Duration::from_secs(2), s.read(&mut drain)).await;
+    });
+
+    let (mut peer, _) = timeout(Duration::from_secs(5), capture.accept())
+        .await
+        .expect("mieru capture did not receive outbound connection")
+        .unwrap();
+    let mut frame = Vec::new();
+    let mut buf = [0u8; 4096];
+    let n = timeout(Duration::from_secs(5), peer.read(&mut buf))
+        .await
+        .expect("mieru capture timed out waiting for OPEN_REQUEST")
+        .unwrap();
+    assert!(n >= 72, "captured mieru OPEN_REQUEST too short: {n}");
+    frame.extend_from_slice(&buf[..n]);
+    drop(peer);
+    let _ = timeout(Duration::from_secs(2), client).await;
+    frame
+}
+
+async fn probe_mieru_drains(port: u16, payload: &[u8]) -> (bool, usize) {
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    s.write_all(payload).await.unwrap();
+    let mut buf = [0u8; 64];
+    let held_open = timeout(Duration::from_millis(250), s.read(&mut buf))
+        .await
+        .is_err();
+    let _ = s.write_all(&vec![0x42u8; 32 * 1024]).await;
+    let _ = s.shutdown().await;
+    let mut reply_bytes = 0usize;
+    while let Ok(Ok(n)) = timeout(Duration::from_secs(2), s.read(&mut buf)).await {
+        if n == 0 {
+            break;
+        }
+        reply_bytes += n;
+    }
+    (held_open, reply_bytes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn mieru_tcp_probe_matches_mihomo() {
+    let binary = concord_test_support::peer("CONCORD_MIHOMO");
+    let home = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+
+    let capture = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let capture_port = capture.local_addr().unwrap().port();
+    let mixed_port = port_to_bind_later();
+    let c_port = port_to_bind_later();
+    let m_port = port_to_bind_later();
+
+    let concord_cfg = format!(
+        "mixed-port: {mixed_port}\n\
+         proxies:\n\
+         \x20 - {{name: cap-alice, type: mieru, server: 127.0.0.1, port: {capture_port}, transport: TCP, username: alice, password: pw-alice, multiplexing: MULTIPLEXING_OFF, handshake-mode: HANDSHAKE_STANDARD}}\n\
+         \x20 - {{name: cap-wrong, type: mieru, server: 127.0.0.1, port: {capture_port}, transport: TCP, username: wrong, password: pw-wrong, multiplexing: MULTIPLEXING_OFF, handshake-mode: HANDSHAKE_STANDARD}}\n\
+         listeners:\n\
+         \x20 - name: mieru-tcp\n\
+         \x20   type: mieru\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {c_port}\n\
+         \x20   transport: TCP\n\
+         \x20   users:\n\
+         \x20     alice: pw-alice\n\
+         rules:\n\
+         \x20 - DOMAIN,capture-alice.test,cap-alice\n\
+         \x20 - DOMAIN,capture-wrong.test,cap-wrong\n\
+         \x20 - MATCH,DIRECT\n"
+    );
+    let mihomo_cfg = format!(
+        "log-level: {}\n\
+         ipv6: false\n\
+         listeners:\n\
+         \x20 - name: mieru-tcp\n\
+         \x20   type: mieru\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {m_port}\n\
+         \x20   transport: TCP\n\
+         \x20   users:\n\
+         \x20     alice: pw-alice\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n",
+        std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned()),
+    );
+
+    std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
+    let engine = Engine::without_loopback_guard(EngineConfig {
+        sink: Arc::new(Quiet),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+    engine.start_listeners().await;
+    assert_eq!(engine.faults(), []);
+
+    std::fs::write(peer_dir.path().join("config.yaml"), mihomo_cfg).unwrap();
+    let log = peer_dir.path().join("mihomo.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let child = Command::new(&binary)
+        .env("DISABLE_LOOPBACK_DETECTOR", "true")
+        .arg("-d")
+        .arg(peer_dir.path())
+        .arg("-f")
+        .arg(peer_dir.path().join("config.yaml"))
+        .stdout(Stdio::from(out.try_clone().unwrap()))
+        .stderr(Stdio::from(out))
+        .spawn()
+        .unwrap();
+    let mut mihomo = Mihomo { child, log };
+    wait_listening(&mut mihomo, std::iter::once(m_port)).await;
+
+    // Capture real wire-encoded OPEN_REQUEST frames for valid and wrong credentials.
+    let valid_concord = capture_mieru_open(mixed_port, &capture, "capture-alice.test").await;
+    let valid_mihomo = capture_mieru_open(mixed_port, &capture, "capture-alice.test").await;
+    let wrong_user = capture_mieru_open(mixed_port, &capture, "capture-wrong.test").await;
+    let mut garbage = [0u8; 100];
+    rand::fill(&mut garbage[..]);
+
+    // Send exact 72-byte mieru initial header (nonce + sealed metadata) so no leftover
+    // payload bytes immediately satisfy drainAfterError's randomized minRead before the hold check.
+    let garbage_head = &garbage[..72];
+    let wrong_head = &wrong_user[..72];
+
+    // 1) Garbage probe: both servers hold open (drainAfterError) and send 0 bytes.
+    let c_garbage = probe_mieru_drains(c_port, garbage_head).await;
+    let m_garbage = probe_mieru_drains(m_port, garbage_head).await;
+    assert_eq!(c_garbage, (true, 0), "Concord garbage probe diverged");
+    assert_eq!(
+        c_garbage,
+        m_garbage,
+        "mieru garbage probe: Concord {c_garbage:?} != mihomo {m_garbage:?}\n{}",
+        mihomo.log()
+    );
+
+    // 2) Wrong user probe: both servers hold open (drainAfterError) and send 0 bytes.
+    let c_wrong = probe_mieru_drains(c_port, wrong_head).await;
+    let m_wrong = probe_mieru_drains(m_port, wrong_head).await;
+    assert_eq!(c_wrong, (true, 0), "Concord wrong-user probe diverged");
+    assert_eq!(
+        c_wrong,
+        m_wrong,
+        "mieru wrong-user probe: Concord {c_wrong:?} != mihomo {m_wrong:?}\n{}",
+        mihomo.log()
+    );
+
+    // 3) Replay probe: first send succeeds with OPEN_RESPONSE on each arm, then exact replay drains.
+    for (label, port, frame) in [
+        ("Concord", c_port, &valid_concord),
+        ("mihomo", m_port, &valid_mihomo),
+    ] {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        s.write_all(frame).await.unwrap();
+        let mut resp = [0u8; 512];
+        let got = timeout(Duration::from_secs(2), s.read(&mut resp))
+            .await
+            .unwrap_or_else(|_| panic!("{label} did not answer initial valid OPEN_REQUEST"))
+            .unwrap();
+        assert!(
+            got >= 72,
+            "{label} initial OPEN_RESPONSE too short: {got} bytes"
+        );
+    }
+    let c_replay = probe_mieru_drains(c_port, &valid_concord[..72]).await;
+    let m_replay = probe_mieru_drains(m_port, &valid_mihomo[..72]).await;
+    assert_eq!(c_replay, (true, 0), "Concord replay probe diverged");
+    assert_eq!(
+        c_replay,
+        m_replay,
+        "mieru replay probe: Concord {c_replay:?} != mihomo {m_replay:?}\n{}",
+        mihomo.log()
+    );
+
+    engine.shutdown().await;
 }
