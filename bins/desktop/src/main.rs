@@ -87,6 +87,7 @@ fn main() -> ExitCode {
 }
 
 fn block_on<F: Future<Output = ExitCode>>(work: impl FnOnce() -> F) -> ExitCode {
+    concord_platform::disable_thp();
     concord_platform::raise_fd_limit();
     let workers = concord_platform::available_cpus().map_or(1, |count| count.get());
     let mut builder = Builder::new_multi_thread();

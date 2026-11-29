@@ -127,6 +127,16 @@ pub fn release_free_memory() {
     }
 }
 
+/// Disables transparent huge pages for this process on Linux glibc so per-thread malloc arenas do
+/// not fault 2 MiB pages for small allocations. Inherited across `fork`/`exec`.
+pub fn disable_thp() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `PR_SET_THP_DISABLE` takes plain integer flags on the calling process's `mm_struct`.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +257,104 @@ mod tests {
             after_free.saturating_sub(after_purge) >= 8 * 1024 * 1024,
             "expected release_free_memory() to purge jemalloc dirty pages: after_free={after_free} after_purge={after_purge}"
         );
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    #[test]
+    fn disable_thp_is_a_no_op_off_linux_gnu() {
+        disable_thp();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn disable_thp_prevents_huge_pages_on_new_mappings() {
+        const CHILD: &str = "CONCORD_TEST_DISABLE_THP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "mem::tests::disable_thp_prevents_huge_pages_on_new_mappings",
+                    "--test-threads=1",
+                ])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "child did not run the assertion body: {stdout}\n{stderr}"
+            );
+            return;
+        }
+        disable_thp();
+        // SAFETY: `PR_GET_THP_DISABLE` reads a process flag and takes no pointers.
+        let disabled = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+        assert_eq!(disabled, 1);
+
+        // Allocate a fresh 4 MiB mapping so an aligned 2 MiB slice mirrors glibc's
+        // `alloc_new_heap` (`madvise(MADV_HUGEPAGE)` + first-byte touch) without reusing an
+        // arena pre-faulted by `libtest` before `disable_thp()`.
+        const WINDOW: usize = 2 << 20;
+        const MAP_LEN: usize = WINDOW * 2;
+        // SAFETY: fresh private anonymous mapping of `MAP_LEN` bytes.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                MAP_LEN,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw, libc::MAP_FAILED);
+        let base = raw as usize;
+        let aligned = (base + WINDOW - 1) & !(WINDOW - 1);
+        // SAFETY: `[aligned, aligned + WINDOW)` lies wholly within `[raw, raw + MAP_LEN)`.
+        unsafe {
+            libc::madvise(aligned as *mut libc::c_void, WINDOW, libc::MADV_HUGEPAGE);
+            std::ptr::write_volatile(aligned as *mut u8, 1);
+        }
+
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        let (mut huge, mut eligible, mut rss) = (None, None, None);
+        for line in smaps.lines() {
+            let range = line.split_whitespace().next().unwrap_or_default();
+            if let Some((lo, hi)) = range.split_once('-')
+                && let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+            {
+                inside = (lo..hi).contains(&aligned);
+                continue;
+            }
+            if inside {
+                if let Some(rest) = line.strip_prefix("AnonHugePages:") {
+                    huge = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok());
+                } else if let Some(rest) = line.strip_prefix("THPeligible:") {
+                    eligible = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok());
+                } else if let Some(rest) = line.strip_prefix("Rss:") {
+                    rss = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok());
+                }
+            }
+        }
+        // SAFETY: `raw` and `MAP_LEN` match the successful `mmap` above.
+        unsafe {
+            libc::munmap(raw, MAP_LEN);
+        }
+        assert_eq!(huge, Some(0));
+        assert_eq!(eligible, Some(0));
+        assert!(rss.is_some_and(|kib| kib <= 64), "rss={rss:?} kB");
     }
 }
