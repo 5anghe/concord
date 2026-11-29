@@ -206,6 +206,10 @@ impl RecordKey {
         })
     }
 
+    pub(crate) fn next_sequence(&self) -> u64 {
+        self.seq
+    }
+
     fn next_nonce(&mut self) -> Nonce {
         let mut nonce = self.iv;
         for (dst, src) in nonce.iter_mut().skip(4).zip(self.seq.to_be_bytes()) {

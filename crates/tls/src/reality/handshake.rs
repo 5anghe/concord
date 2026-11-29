@@ -3,28 +3,27 @@ use std::sync::Arc;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, UnparsedPublicKey, X25519};
-use aws_lc_rs::kem::{DecapsulationKey, ML_KEM_768};
 use aws_lc_rs::signature::{self, ED25519};
 use concord_common::{BoxStream, Tasks};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod steps;
 mod verify;
+use steps::Handshake;
 pub(super) use verify::certificate_verify_message;
 
 use super::cert::{hmac_matches, parse_ed25519_cert};
-use super::hello::{HelloParams, SESSION_ID_LEN, SESSION_ID_OFFSET, build_client_hello};
+use super::hello::SESSION_ID_LEN;
 use super::schedule::{
-    CT_ALERT, CT_HANDSHAKE, Hash, RecordKey, Suite, application_secrets, expand, extract,
-    finished_verify_data, handshake_secrets,
+    CT_ALERT, CT_HANDSHAKE, Hash, RecordKey, application_secrets, expand, extract,
+    finished_verify_data,
 };
 use super::spider;
 use super::stream::RealityStream;
-use super::wire::{Cursor, put_u24};
+use super::wire::Cursor;
 use crate::error::invalid_data;
-use crate::fingerprints::{
-    ClientFingerprint, FingerprintSpec, GROUP_X25519, GROUP_X25519_MLKEM768,
-};
+use crate::fingerprints::{ClientFingerprint, FingerprintSpec};
 use crate::policy::CertPolicy;
 use crate::record::RecordStream;
 use crate::record_io::RecordIo;
@@ -438,171 +437,55 @@ impl RealityClient {
         sealer: Option<SessionIdSealer<'_>>,
     ) -> io::Result<Established> {
         let mut io = RecordIo::new(io);
-        let sni = match name {
-            ServerName::DnsName(dns) => Some(dns.as_ref().to_owned()),
-            _ => None,
-        };
-
-        let x25519 = agreement::PrivateKey::generate(&X25519)
-            .map_err(|_| invalid_data("REALITY: x25519 keygen"))?;
-        let x25519_public: [u8; 32] = x25519
-            .compute_public_key()
-            .map_err(|_| invalid_data("REALITY: x25519 public key"))?
-            .as_ref()
-            .try_into()
-            .map_err(|_| invalid_data("REALITY: x25519 public key length"))?;
-        let mlkem = if (self.decoy_hybrid
-            || self
-                .options
-                .as_ref()
-                .is_some_and(|o| o.support_x25519mlkem768))
-            && self.spec.offers_mlkem()
-        {
-            Some(
-                DecapsulationKey::generate(&ML_KEM_768)
-                    .map_err(|_| invalid_data("REALITY: ml-kem keygen"))?,
-            )
-        } else {
-            None
-        };
-        let mlkem_public = match &mlkem {
-            Some(key) => Some(
-                key.encapsulation_key()
-                    .and_then(|ek| ek.key_bytes())
-                    .map_err(|_| invalid_data("REALITY: ml-kem public key"))?,
-            ),
-            None => None,
-        };
-        let mut random = [0u8; 32];
-        aws_lc_rs::rand::fill(&mut random).map_err(|_| invalid_data("REALITY: random"))?;
-
-        let mut hello = build_client_hello(
-            self.spec,
-            &HelloParams {
-                jls: self.jls.is_some(),
-                server_name: sni.as_deref(),
-                alpn: (self.jls.is_some() || !self.alpn.is_empty()).then_some(self.alpn.as_slice()),
-                random: &random,
-                x25519_public: &x25519_public,
-                mlkem_encapsulation_key: mlkem_public.as_ref().map(|key| key.as_ref()),
-            },
-        )?;
-
-        let (session_id, auth_key) = match (&self.options, sealer) {
-            (Some(options), None) => {
-                let (session_id, auth_key) = seal_reality(
-                    options,
-                    &x25519,
-                    &random,
-                    &hello,
-                    self.policy.now().as_secs(),
-                )?;
-                (session_id, Some(auth_key))
-            }
-            (None, Some(sealer)) => (sealer(&hello)?, None),
-            (None, None) if self.jls.is_some() => (rand::random(), None),
-            _ => return Err(invalid_data("TLS: handshake mode mismatch")),
-        };
-        hello
-            .get_mut(SESSION_ID_OFFSET..SESSION_ID_OFFSET + SESSION_ID_LEN)
-            .ok_or_else(|| invalid_data("REALITY: hello layout"))?
-            .copy_from_slice(&session_id);
-        if let Some(auth) = &self.jls {
-            auth.seal(&mut hello)?;
-        }
-
-        let mut record = vec![22, 3, 1];
-        record.extend_from_slice(
-            &u16::try_from(hello.len())
-                .map_err(|_| invalid_data("REALITY: hello too large"))?
-                .to_be_bytes(),
-        );
-        record.extend_from_slice(&hello);
-        io.write_all(&record).await?;
+        let hello = self.hello(name, sealer, self.policy.now().as_secs())?;
+        io.write_all(&hello.record()?).await?;
         io.flush().await?;
-
-        let server_hello_raw = read_server_hello(&mut io).await?;
-        let server_hello = parse_server_hello(&server_hello_raw)?;
-        if server_hello.session_id != session_id {
-            return Err(invalid_data("REALITY: server did not echo the session id"));
-        }
-        let suite = Suite::from_id(server_hello.cipher)
-            .ok_or_else(|| invalid_data("REALITY: unsupported cipher suite"))?;
-        let hash = suite.hash();
-
-        let shared = match (server_hello.group, &mlkem) {
-            (GROUP_X25519, _) => x25519_agree(&x25519, &server_hello.key_share)?,
-            (GROUP_X25519_MLKEM768, Some(key)) => {
-                let (ciphertext, x_share) = server_hello
-                    .key_share
-                    .split_at_checked(MLKEM768_CIPHERTEXT_LEN)
-                    .filter(|(_, x)| x.len() == 32)
-                    .ok_or_else(|| invalid_data("REALITY: bad hybrid key share"))?;
-                let mut shared = key
-                    .decapsulate(ciphertext.into())
-                    .map_err(|_| invalid_data("REALITY: ml-kem decapsulation failed"))?
-                    .as_ref()
-                    .to_vec();
-                shared.extend_from_slice(&x25519_agree(&x25519, x_share)?);
-                shared
-            }
-            _ => {
-                return Err(invalid_data(
-                    "REALITY: server selected an unoffered key share",
-                ));
-            }
-        };
-
-        let mut transcript = hello;
-        transcript.extend_from_slice(&server_hello_raw);
-        let secrets = handshake_secrets(hash, &shared, &transcript);
-        let mut server_key = RecordKey::new(suite, &secrets.server)?;
-        let mut client_key = RecordKey::new(suite, &secrets.client)?;
-
-        let flight = self
-            .read_flight(
-                &mut io,
-                &mut server_key,
-                &mut transcript,
-                hash,
-                &secrets.server,
-            )
+        let mut handshake = self.handshake(io, name, hello).await?;
+        let finished = handshake.client_finished();
+        handshake
+            .io
+            .write_all(&handshake.client_key.seal(CT_HANDSHAKE, &finished)?)
             .await?;
+        handshake.io.flush().await?;
 
-        let authenticated =
-            self.authenticate(&flight, &server_hello_raw, auth_key.as_deref(), name)?;
-
-        let mut finished = vec![HS_FINISHED];
-        let verify_data = finished_verify_data(hash, &secrets.client, &transcript);
-        put_u24(&mut finished, verify_data.len());
-        finished.extend_from_slice(&verify_data);
-        io.write_all(&client_key.seal(CT_HANDSHAKE, &finished)?)
-            .await?;
-        io.flush().await?;
-
+        let Handshake {
+            io,
+            suite,
+            hash,
+            group,
+            secrets,
+            transcript,
+            alpn,
+            authenticated,
+            ..
+        } = handshake;
         if sealer.is_some() {
             return Ok(Established::Raw {
                 io: io.into_inner(),
-                alpn: flight.alpn,
+                alpn,
             });
         }
         let (client_secret, server_secret) =
             application_secrets(hash, &secrets.master, &transcript);
         let keys = crate::ciphers::tls13_keys(suite, client_secret, server_secret, 0, 0)?;
         let stream = RealityStream::new(
-            RecordStream::new(io, keys, flight.alpn, Vec::new(), Vec::new()),
-            server_hello.group,
+            RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()),
+            group,
         );
         if authenticated {
             return Ok(Established::Reality(Box::new(stream)));
         }
+        let sni = match name {
+            ServerName::DnsName(dns) => dns.as_ref().to_owned(),
+            _ => String::new(),
+        };
         if self.jls.is_some() {
             if !std::ptr::eq(self.spec, &crate::jls::NATIVE) {
                 self.browser.jls_fallback(stream, name).await;
             }
             Err(invalid_data("jls authentication failed"))
         } else {
-            self.browser.spawn(stream, sni.unwrap_or_default());
+            self.browser.spawn(stream, sni);
             Err(invalid_data("REALITY authentication failed"))
         }
     }

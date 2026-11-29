@@ -1,0 +1,417 @@
+use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use concord_common::BoxStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
+
+use super::super::schedule::Suite;
+use super::answer::answer;
+use super::auth::RealityAuth;
+use super::cert::RealityCert;
+use super::dest::{DestRead, DestReader, REALITY_SIZE};
+use super::fallback::{self, relay, upload_beside};
+use super::finish::{Finished, client_finished};
+use super::hello::ClientHello;
+use super::limit::FallbackLimit;
+use super::mirror::{MirroredHello, mirror_client_hello};
+use crate::ciphers::tls13_keys;
+use crate::reality::RealityStream;
+use crate::record::RecordStream;
+use crate::record_io::RecordIo;
+
+type Half<T> = (ReadHalf<T>, WriteHalf<T>);
+
+/// What ends the wait for the client's hello: the hello, or `dest` speaking first.
+enum First {
+    Hello(Option<MirroredHello>),
+    Dest(io::Result<usize>),
+}
+
+/// A listener's REALITY settings, as `RealityConfig` holds them (`reality.go:97-116`).
+pub(crate) struct RealityServer {
+    pub(crate) auth: RealityAuth,
+    pub(crate) cert: RealityCert,
+    pub(crate) upload: FallbackLimit,
+    pub(crate) download: FallbackLimit,
+}
+
+/// Go's `RealityServer` (`reality.go:345-596`) on a client and the `dest` dialed for it.
+/// `Err` when the connection fell back or failed; both are then closed whole, as Go closes
+/// them on every way out but the handshake's end (`:577-586`).
+pub(crate) async fn serve(
+    client: BoxStream,
+    dest: BoxStream,
+    server: &RealityServer,
+) -> io::Result<RealityStream> {
+    let (mut client, mut dest) = (split(client), split(dest));
+    let mut buf = vec![0; REALITY_SIZE];
+    let mut mirror = Box::pin(mirror_client_hello(&mut client.0, &mut dest.1));
+    let first = tokio::select! {
+        biased;
+        hello = &mut mirror => First::Hello(hello?),
+        read = dest.0.read(&mut buf) => First::Dest(read),
+    };
+    let hello = match first {
+        First::Hello(hello) => hello,
+        First::Dest(Ok(read)) if read > 0 => {
+            let saved = buf.get(..read).unwrap_or_default().to_vec();
+            let answered = fallback::answer(&mut dest.0, &mut client.1, saved, &server.download);
+            tokio::pin!(answered);
+            let mut spoke = None;
+            let hello = tokio::select! {
+                hello = &mut mirror => hello,
+                done = &mut answered => {
+                    spoke = Some(done);
+                    (&mut mirror).await
+                }
+            };
+            drop(mirror);
+            hello?;
+            let answered = async {
+                match spoke {
+                    Some(spoke) => spoke,
+                    None => answered.await,
+                }
+            };
+            upload_beside(&mut client.0, &mut dest.1, &server.upload, answered).await;
+            return Err(fell_back());
+        }
+        First::Dest(_) => return Err(dest_gone()),
+    };
+    drop(mirror);
+    match hello {
+        Some(mirrored) => authenticate(client, dest, mirrored, server).await,
+        None => fall_back(client, dest, Vec::new(), server).await,
+    }
+}
+
+async fn authenticate(
+    mut client: Half<BoxStream>,
+    mut dest: Half<BoxStream>,
+    mirrored: MirroredHello,
+    server: &RealityServer,
+) -> io::Result<RealityStream> {
+    let Ok(hello) = ClientHello::parse(&mirrored.message) else {
+        return fall_back(client, dest, Vec::new(), server).await;
+    };
+    let Some(authenticated) = server.auth.authenticate(&hello, unix_now) else {
+        return fall_back(client, dest, Vec::new(), server).await;
+    };
+    let mut reader = DestReader::default();
+    let mut saved = Vec::new();
+    let mut buf = vec![0; REALITY_SIZE];
+    loop {
+        let read = match dest.0.read(&mut buf).await {
+            Ok(read) if read > 0 => read,
+            _ => return Err(dest_gone()),
+        };
+        let chunk = buf.get(..read).unwrap_or_default();
+        saved.extend_from_slice(chunk);
+        match reader.push(chunk) {
+            DestRead::More => {}
+            DestRead::Ready => break,
+            // `reality.go:562`: once dest's ServerHello is taken, a bad answer is not relayed.
+            DestRead::Refused if reader.server_hello().is_some() => {
+                return Err(io::Error::other("REALITY: dest's answer refused"));
+            }
+            DestRead::Refused => return fall_back(client, dest, saved, server).await,
+        }
+    }
+    let answer = answer(&hello, &reader, &authenticated.auth_key, &server.cert)?;
+    client.1.write_all(&answer.wire).await?;
+    client.1.flush().await?;
+    let (suite, group) = (answer.suite, answer.group);
+    let mut client = client.0.unsplit(client.1);
+    let finished = client_finished(
+        &mut client,
+        mirrored.rest,
+        &mut dest.0,
+        reader.owed(),
+        answer.due,
+    )
+    .await?;
+    drop(dest);
+    established(client, suite, group, finished)
+}
+
+async fn fall_back(
+    mut client: Half<BoxStream>,
+    mut dest: Half<BoxStream>,
+    saved: Vec<u8>,
+    server: &RealityServer,
+) -> io::Result<RealityStream> {
+    relay(
+        (&mut client.0, &mut client.1),
+        (&mut dest.0, &mut dest.1),
+        saved,
+        &server.upload,
+        &server.download,
+    )
+    .await;
+    Err(fell_back())
+}
+
+fn established(
+    client: BoxStream,
+    suite: Suite,
+    group: u16,
+    finished: Finished,
+) -> io::Result<RealityStream> {
+    let Finished {
+        secrets,
+        leftover,
+        server_key,
+    } = finished;
+    let keys = tls13_keys(
+        suite,
+        secrets.server,
+        secrets.client,
+        server_key.next_sequence(),
+        0,
+    )?;
+    let records = RecordStream::new(RecordIo::new(client), keys, None, leftover, Vec::new());
+    Ok(RealityStream::new(records.serving(), group))
+}
+
+fn unix_now() -> std::time::Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+fn fell_back() -> io::Error {
+    io::Error::other("REALITY: processed invalid connection")
+}
+
+fn dest_gone() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "REALITY: dest closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use aws_lc_rs::agreement::{self, X25519};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::task::JoinHandle;
+
+    use super::super::super::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE};
+    use super::super::share::X25519_KEY;
+    use super::super::testing::{reality_cert, record, sealed_hello, server_hello};
+    use super::*;
+    use crate::fingerprints::GROUP_X25519;
+
+    const NAME: &str = "reality.test";
+    const SHORT_ID: [u8; 8] = [0x5e, 0x77, 0, 0, 0, 0, 0, 0];
+
+    struct Served {
+        serve: JoinHandle<io::Result<RealityStream>>,
+        client: DuplexStream,
+        dest: DuplexStream,
+        hello: Vec<u8>,
+    }
+
+    fn served() -> Served {
+        let mut key = [0; 32];
+        aws_lc_rs::rand::fill(&mut key).unwrap();
+        let public = agreement::PrivateKey::from_private_key(&X25519, &key)
+            .unwrap()
+            .compute_public_key()
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let auth = RealityAuth::new(
+            &key,
+            HashSet::from([NAME.to_owned()]),
+            HashSet::from([SHORT_ID]),
+            Duration::ZERO,
+            Arc::default(),
+        )
+        .unwrap();
+        let server = RealityServer {
+            auth,
+            cert: reality_cert(),
+            upload: FallbackLimit::default(),
+            download: FallbackLimit::default(),
+        };
+        let (near_client, client) = duplex(1 << 16);
+        let (near_dest, dest) = duplex(1 << 16);
+        let serve = tokio::spawn(async move {
+            serve(Box::new(near_client), Box::new(near_dest), &server).await
+        });
+        let hello = record(
+            CT_HANDSHAKE,
+            &sealed_hello(public, [7; 32], NAME, SHORT_ID, unix_now().as_secs()),
+        );
+        Served {
+            serve,
+            client,
+            dest,
+            hello,
+        }
+    }
+
+    fn opening() -> Vec<u8> {
+        [
+            record(
+                CT_HANDSHAKE,
+                &server_hello(0x1301, GROUP_X25519, X25519_KEY, true),
+            ),
+            record(CT_CHANGE_CIPHER_SPEC, &[1]),
+        ]
+        .concat()
+    }
+
+    fn flight() -> Vec<u8> {
+        [40, 800, 100, 53]
+            .map(|len| record(CT_APPLICATION_DATA, &vec![0; len]))
+            .concat()
+    }
+
+    async fn read_len(stream: &mut DuplexStream, len: usize) -> Vec<u8> {
+        let mut got = vec![0; len];
+        let read = tokio::time::timeout(Duration::from_secs(60), stream.read_exact(&mut got));
+        read.await.expect("nothing came").unwrap();
+        got
+    }
+
+    async fn rest(stream: &mut DuplexStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut got));
+        read.await.expect("left open").unwrap();
+        got
+    }
+
+    async fn ended(serve: JoinHandle<io::Result<RealityStream>>) -> io::Result<RealityStream> {
+        let ended = tokio::time::timeout(Duration::from_secs(60), serve).await;
+        ended.expect("serve went on").unwrap()
+    }
+
+    /// `reality.go:461-466`: dest answers the client's end with bytes, which the client never hears.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_ends_mid_hello_is_closed_with_dest_unheard() {
+        let Served {
+            serve,
+            mut client,
+            mut dest,
+            hello,
+        } = served();
+        client.write_all(&hello[..100]).await.unwrap();
+        client.shutdown().await.unwrap();
+        read_len(&mut dest, 100).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let _ = dest.write_all(b"bye").await;
+        assert!(ended(serve).await.is_err());
+        assert_eq!(rest(&mut client).await, b"");
+        assert_eq!(rest(&mut dest).await, b"");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dest_that_ends_before_its_first_byte_closes_the_client() {
+        let Served {
+            serve,
+            mut client,
+            dest,
+            hello,
+        } = served();
+        drop(dest);
+        client.write_all(&hello).await.unwrap();
+        assert!(ended(serve).await.is_err());
+        assert_eq!(rest(&mut client).await, b"");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dest_that_speaks_first_is_relayed_while_the_hello_goes_on_to_it() {
+        let Served {
+            serve,
+            mut client,
+            mut dest,
+            hello,
+        } = served();
+        dest.write_all(b"banner").await.unwrap();
+        assert_eq!(read_len(&mut client, 6).await, b"banner");
+        client.write_all(&hello).await.unwrap();
+        assert_eq!(read_len(&mut dest, hello.len()).await, hello);
+        client.write_all(b"after").await.unwrap();
+        assert_eq!(read_len(&mut dest, 5).await, b"after");
+        dest.write_all(b"answer").await.unwrap();
+        assert_eq!(read_len(&mut client, 6).await, b"answer");
+        drop(dest);
+        drop(client);
+        assert!(ended(serve).await.is_err());
+    }
+
+    /// `reality.go:562-572`: before a ServerHello is taken, the client gets what dest sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_dest_refused_before_its_server_hello_is_fallen_back_to_with_what_it_sent() {
+        let Served {
+            serve: _serve,
+            mut client,
+            mut dest,
+            hello,
+        } = served();
+        client.write_all(&hello).await.unwrap();
+        read_len(&mut dest, hello.len()).await;
+        let refused = b"HTTP/1.1 400 Bad Request\r\n";
+        dest.write_all(refused).await.unwrap();
+        assert_eq!(read_len(&mut client, refused.len()).await, refused);
+        client.write_all(b"more").await.unwrap();
+        assert_eq!(read_len(&mut dest, 4).await, b"more");
+    }
+
+    /// `reality.go:562`: once dest's ServerHello is taken, a bad answer ends the connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_dest_refused_after_its_server_hello_closes_both_without_a_fallback() {
+        let Served {
+            serve,
+            mut client,
+            mut dest,
+            hello,
+        } = served();
+        client.write_all(&hello).await.unwrap();
+        read_len(&mut dest, hello.len()).await;
+        let bad = [
+            record(
+                CT_HANDSHAKE,
+                &server_hello(0x1301, GROUP_X25519, X25519_KEY, true),
+            ),
+            record(CT_CHANGE_CIPHER_SPEC, &[1, 1]),
+        ]
+        .concat();
+        dest.write_all(&bad).await.unwrap();
+        assert!(ended(serve).await.is_err());
+        assert_eq!(rest(&mut client).await, b"");
+        assert_eq!(rest(&mut dest).await, b"");
+    }
+
+    /// `reality.go:577-586`: a refused Finished closes the client after its alert, and dest.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_finished_closes_the_client_and_dest() {
+        let Served {
+            serve,
+            mut client,
+            mut dest,
+            hello,
+        } = served();
+        client.write_all(&hello).await.unwrap();
+        read_len(&mut dest, hello.len()).await;
+        dest.write_all(&[opening(), flight()].concat())
+            .await
+            .unwrap();
+        client
+            .write_all(&record(CT_APPLICATION_DATA, &[0; 40]))
+            .await
+            .unwrap();
+        assert!(ended(serve).await.is_err());
+        let heard = rest(&mut client).await;
+        let alert = heard
+            .len()
+            .checked_sub(24)
+            .and_then(|at| heard.get(at..at + 5));
+        assert_eq!(alert, Some(&[CT_APPLICATION_DATA, 3, 3, 0, 19][..]));
+        assert_eq!(rest(&mut dest).await, b"");
+    }
+}

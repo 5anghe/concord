@@ -18,6 +18,7 @@ const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 pub(crate) struct Answer {
     pub(crate) wire: Vec<u8>,
     pub(crate) suite: Suite,
+    pub(crate) group: u16,
     pub(crate) due: FinishedDue,
 }
 
@@ -33,6 +34,7 @@ pub(crate) fn answer(
     let suite = Suite::from_id(server_hello.cipher_suite).ok_or_else(unusable)?;
     let (share, shared) = server_share(server_hello.share_group, hello)?;
     server_hello.share = &share;
+    let group = server_hello.share_group;
     let server_hello = server_hello.marshal()?;
     let flight = ServerFlight::new(suite, &shared, hello.message(), &server_hello);
     let mut server_key = flight.server_key()?;
@@ -63,6 +65,7 @@ pub(crate) fn answer(
     Ok(Answer {
         wire,
         suite,
+        group,
         due: FinishedDue {
             client_key,
             awaiting,
