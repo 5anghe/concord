@@ -261,14 +261,17 @@ impl TcpStack {
         if len == 0 || limit == 0 {
             return (None, 0);
         }
+        let start = start % len;
         let mut occupied = 0usize;
         let mut steps = 0usize;
-        while steps < len && occupied < limit {
-            let index = (start + steps) % len;
+        for (index, slot) in self
+            .slots
+            .iter()
+            .enumerate()
+            .skip(start)
+            .chain(self.slots.iter().enumerate().take(start))
+        {
             steps += 1;
-            let Some(slot) = self.slots.get(index) else {
-                continue;
-            };
             let Some(conn) = slot.conn.as_deref() else {
                 continue;
             };
@@ -281,6 +284,9 @@ impl TcpStack {
                     }),
                     steps,
                 );
+            }
+            if occupied >= limit {
+                break;
             }
         }
         (None, steps)
