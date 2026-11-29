@@ -94,7 +94,7 @@ impl JlsFront {
 
 /// Random P-256 self-signed certificate shaped like mihomo's `ca.NewRandomTLSKeyPair(P256)`
 /// (`component/ca/keypair.go:116-150`): serial 1, empty subject/issuer DN, `now ± 365 days`.
-fn random_p256_cert() -> Result<(Vec<u8>, Vec<u8>), ServerError> {
+pub(super) fn random_p256_cert() -> Result<(Vec<u8>, Vec<u8>), ServerError> {
     let invalid = |err: rcgen::Error| ServerError::Invalid(format!("JLS certificate: {err}"));
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(invalid)?;
     let mut params = CertificateParams::default();

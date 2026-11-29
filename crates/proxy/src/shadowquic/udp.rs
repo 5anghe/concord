@@ -45,7 +45,7 @@ struct SendIds {
 /// this side have handed out, and the packets that arrived before their id was
 /// introduced.
 #[derive(Default)]
-pub(super) struct Shared {
+pub(crate) struct Shared {
     recv: Mutex<RecvSlots>,
     send: Mutex<SendIds>,
     introduced: Notify,
@@ -123,7 +123,7 @@ impl Shared {
 
     /// The packets of a unidirectional stream belong to an id the server may
     /// introduce only after the stream was opened.
-    pub(super) async fn target(&self, id: u16) -> io::Result<(WeakInbox, Address)> {
+    pub(crate) async fn target(&self, id: u16) -> io::Result<(WeakInbox, Address)> {
         loop {
             let introduced = self.introduced.notified();
             tokio::pin!(introduced);
@@ -167,7 +167,7 @@ enum Job {
 
 /// One UDP association. Control entries and stream packets go through a writer
 /// task so that `poll_send` never waits.
-pub(super) struct ShadowPackets {
+pub(crate) struct ShadowPackets {
     conn: quinn::Connection,
     shared: Arc<Shared>,
     inbox: WeakInbox,
@@ -182,7 +182,7 @@ pub(super) struct ShadowPackets {
 }
 
 impl ShadowPackets {
-    pub(super) fn new(
+    pub(crate) fn new(
         conn: quinn::Connection,
         shared: Arc<Shared>,
         control: QuicStream,

@@ -1,6 +1,7 @@
 mod cert;
 mod hello;
-mod rate_limit;
+pub(crate) mod quic;
+pub(crate) mod rate_limit;
 pub(crate) mod replay;
 pub(crate) mod server;
 
@@ -89,6 +90,42 @@ impl JlsAuth {
         Ok(auth)
     }
 
+    /// Seals a fresh 16-byte seed into a 32-byte JLS hello random bound to `auth_data`
+    /// (a wire hello with its 32-byte random and any PSK binders zeroed), retrying any
+    /// TLS 1.3 downgrade or HelloRetryRequest sentinel tail (`jls-tls` `jls.go`).
+    pub fn seal_random(&self, auth_data: &[u8]) -> std::io::Result<[u8; 32]> {
+        let nonce = Self::digest(&self.username, auth_data);
+        let cipher = self.cipher(auth_data);
+        loop {
+            let seed: [u8; 16] = rand::random();
+            let sealed = cipher
+                .encrypt(&nonce.into(), seed.as_slice())
+                .map_err(|_| invalid_data("jls: random seal failed"))?;
+            let random: [u8; 32] = sealed
+                .try_into()
+                .map_err(|_| invalid_data("jls: random seal length mismatch"))?;
+            if !forbidden(&random) {
+                return Ok(random);
+            }
+        }
+    }
+
+    /// Verifies that a 32-byte JLS hello `random` decrypts to a 16-byte seed under `auth_data`.
+    pub fn verify_random(&self, random: &[u8], auth_data: &[u8]) -> bool {
+        if random.len() != 32 {
+            return false;
+        }
+        let nonce = Self::digest(&self.username, auth_data);
+        self.cipher(auth_data)
+            .decrypt(&nonce.into(), random)
+            .is_ok_and(|seed| seed.len() == 16)
+    }
+
+    /// Returns whether `random` ends with a TLS 1.3 downgrade or HelloRetryRequest sentinel tail.
+    pub fn is_forbidden_random(random: &[u8]) -> bool {
+        forbidden(random)
+    }
+
     pub(crate) fn seal(&self, hello: &mut [u8]) -> std::io::Result<()> {
         self.seal_kind(hello, 1)
     }
@@ -99,22 +136,12 @@ impl JlsAuth {
 
     fn seal_kind(&self, hello: &mut [u8], kind: u8) -> std::io::Result<()> {
         let auth = Self::auth_data(hello, kind)?;
-        let nonce = Self::digest(&self.username, &auth);
-        let cipher = self.cipher(&auth);
-        loop {
-            let seed: [u8; 16] = rand::random();
-            let sealed = cipher
-                .encrypt(&nonce.into(), seed.as_slice())
-                .map_err(|_| invalid_data("jls: random seal failed"))?;
-            if forbidden(&sealed) {
-                continue;
-            }
-            hello
-                .get_mut(6..38)
-                .ok_or_else(|| invalid_data("jls: short hello"))?
-                .copy_from_slice(&sealed);
-            return Ok(());
-        }
+        let sealed = self.seal_random(&auth)?;
+        hello
+            .get_mut(6..38)
+            .ok_or_else(|| invalid_data("jls: short hello"))?
+            .copy_from_slice(&sealed);
+        Ok(())
     }
 
     pub(crate) fn verify(&self, hello: &[u8]) -> std::io::Result<bool> {
@@ -139,11 +166,7 @@ impl JlsAuth {
     }
 
     fn verify_auth(&self, hello: &[u8], auth: &[u8]) -> std::io::Result<bool> {
-        let nonce = Self::digest(&self.username, auth);
-        Ok(self
-            .cipher(auth)
-            .decrypt(&nonce.into(), hello.get(6..38).unwrap_or_default())
-            .is_ok_and(|seed| seed.len() == 16))
+        Ok(self.verify_random(hello.get(6..38).unwrap_or_default(), auth))
     }
 }
 

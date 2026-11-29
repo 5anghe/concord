@@ -237,10 +237,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 
 - **Inbound servers** (`listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server`): the `http`, `socks`,
   `mixed`, `redir`, `tproxy`, `tunnel`, `shadowsocks`, `snell`, `vmess`, `vless`, `trojan`, `tuic`, `hysteria2`,
-  `hysteria2-realm`, `anytls` and `mieru` types are served, with `users`, `rule`, `proxy`,
+  `hysteria2-realm`, `anytls`, `mieru` and `shadowquic` types are served, with `users`, `rule`, `proxy`,
   `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ech-key`, `ws-path` and `grpc-service-name`.
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
-  that asks for something not served (`res-tls`, QUIC `jls-config`, `tlsmirror-config`,
+  that asks for something not served (`res-tls`, `tlsmirror-config`,
   `mkcp-config`, `mekya-config`, `kcp-tun`, `xhttp-config`,
   TLS or `reality-config` on `http`, `socks` or `mixed`, or `ech-key` on QUIC listeners `tuic`, `hysteria2` and `tuic-server`), stays closed with a `listener_skipped` warning while
   the rest of the profile loads. `ech-key` on TCP TLS listeners (`vmess`, `vless` including `xtls-rprx-vision`, `trojan`,
@@ -256,6 +256,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   certificates, zero-byte fallback to `dest` (dialed lazily via `proxy` or rules only on fallback) and `rate-limit`
   throttling; on `shadowsocks` and `snell`, the JLS username feeds `IN-USER` when the inner protocol does not name one,
   and initial ClientHello reading is bounded by the 15 s listener handshake timeout (fallback relay is unbounded).
+  `shadowquic` listeners serve QUIC v1 over JLS with zero pre-authentication packet output and rate-limited UDP camouflage forwarding to `jls-upstream` (via `proxy` or rules); `quic-versions` accepts empty, `v1`, or `[v1, v2]` (serving v1 only and forwarding incoming v2 packets transparently to `jls-upstream` without emitting a local Version Negotiation), while `[v2]`-only is rejected at config load with an explicit v1-only error; `zero-rtt` is accepted and emits a matching post-handshake 1-RTT `NewSessionTicket` without the `early_data` extension so returning clients run clean 1-RTT handshakes.
   `reality-config` in front of `vmess`, `vless` and `trojan` is served as metacubex/utls
   `v1.9.0-alpha.1` serves it, `limit-fallback-upload` and `-download` included, and its `dest` is dialed through the
   rules, or the `proxy` it names; a value of 2^63 or more in a limit, which Go turns negative, skips the listener, as

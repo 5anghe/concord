@@ -17,6 +17,7 @@ mod quic_testing;
 mod reality;
 mod realm;
 mod salt;
+mod shadowquic;
 mod shadowtls;
 mod snell;
 mod ss;
@@ -28,7 +29,7 @@ mod vmess;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
+use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, QuicService, StreamService};
 use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
 use concord_config::listener::{ClientAuth, ListenerKind, Security, ServerTls, SimpleObfsMode};
 use concord_platform::HomeDir;
@@ -198,22 +199,18 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         ListenerKind::Tuic(server) => {
             let kept = env.carried.of(env.keep);
             let tls = TlsSetup::new(&server.tls, Some(&kept.self_signed), env)?;
-            let service = tuic::Tuic::new(server, tls)?;
-            return Ok(Some(Protocol {
-                kind: InboundKind::Tuic,
-                stream: None,
-                udp: Some(OnUdp::Endpoint(Arc::new(service))),
-            }));
+            return Ok(Some(quic_protocol(
+                InboundKind::Tuic,
+                tuic::Tuic::new(server, tls)?,
+            )));
         }
         ListenerKind::Hysteria2(server) => {
             let kept = env.carried.of(env.keep);
             let tls = TlsSetup::new(&server.tls, Some(&kept.self_signed), env)?;
-            let service = hysteria2::Hysteria2::new(server, tls, env)?;
-            return Ok(Some(Protocol {
-                kind: InboundKind::Hysteria2,
-                stream: None,
-                udp: Some(OnUdp::Endpoint(Arc::new(service))),
-            }));
+            return Ok(Some(quic_protocol(
+                InboundKind::Hysteria2,
+                hysteria2::Hysteria2::new(server, tls, env)?,
+            )));
         }
         ListenerKind::Hysteria2Realm(server) => {
             let kept = env.carried.of(env.keep);
@@ -224,6 +221,11 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             let kept = env.carried.of(env.keep);
             return Ok(Some(mieru::build(server, &kept.mieru, env.clock)?));
         }
+        ListenerKind::ShadowQuic(server) => {
+            let kept = env.carried.of(env.keep);
+            let service = shadowquic::ShadowQuic::new(server, kept.jls.clone())?;
+            return Ok(Some(quic_protocol(InboundKind::ShadowQuic, service)));
+        }
         _ => return Ok(None),
     };
     Ok(Some(Protocol {
@@ -231,6 +233,14 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         stream: Some(stream),
         udp: None,
     }))
+}
+
+fn quic_protocol<S: QuicService + 'static>(kind: InboundKind, service: S) -> Protocol {
+    Protocol {
+        kind,
+        stream: None,
+        udp: Some(OnUdp::Endpoint(Arc::new(service))),
+    }
 }
 
 fn front(

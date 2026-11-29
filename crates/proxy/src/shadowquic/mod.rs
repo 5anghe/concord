@@ -1,6 +1,6 @@
 mod jls;
-mod udp;
-mod wire;
+pub(crate) mod udp;
+pub(crate) mod wire;
 
 #[cfg(test)]
 mod tests;
@@ -23,7 +23,7 @@ use quinn::congestion::ControllerFactory;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
-use self::jls::{JlsClient, JlsUser};
+use self::jls::JlsClient;
 use self::udp::{ShadowPackets, Shared};
 use self::wire::{
     ASSOCIATE_DATAGRAM, ASSOCIATE_STREAM, CONNECT, brutal_request, read_brutal_response, request,
@@ -34,6 +34,7 @@ use crate::node::{Egress, info_for};
 use crate::quic::{Crypto, LinkTransport, QuicLink};
 use crate::session_slot::SessionSlot;
 use crate::util::parse_bps;
+use concord_tls::JlsAuth;
 
 const DEFAULT_FRAME: u64 = 1400;
 const DEFAULT_STREAMS: u64 = 1024;
@@ -75,7 +76,7 @@ struct ShadowQuic {
     connecting: tokio::sync::Mutex<()>,
 }
 
-async fn read_uni(stream: &mut quinn::RecvStream, shared: &Shared) -> io::Result<()> {
+pub(crate) async fn read_uni(stream: &mut quinn::RecvStream, shared: &Shared) -> io::Result<()> {
     let id = stream.read_u16().await?;
     let (inbox, addr) = shared.target(id).await?;
     loop {
@@ -229,7 +230,7 @@ impl Outbound for ShadowQuic {
     }
 }
 
-fn controller(
+pub(crate) fn controller(
     name: &str,
     window: u64,
     profile: BbrProfile,
@@ -296,7 +297,7 @@ pub(crate) fn build(
     } else {
         opts.alpn.clone()
     };
-    let user = JlsUser {
+    let user = JlsAuth {
         username: opts.username.clone(),
         password: opts.password.clone(),
     };

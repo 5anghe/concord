@@ -190,12 +190,34 @@ pub fn server_endpoint_wrapped<F>(
 where
     F: FnOnce(Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket>,
 {
+    server_endpoint_custom(socket, obfs, tasks, |raw| {
+        (wrap_raw(raw), quinn::EndpointConfig::default(), config)
+    })
+}
+
+/// Like [`server_endpoint_wrapped`], letting `setup` construct a per-socket raw wrapper,
+/// [`quinn::EndpointConfig`], and [`quinn::ServerConfig`] together.
+pub fn server_endpoint_custom<F>(
+    socket: std::net::UdpSocket,
+    obfs: &ObfsSpec,
+    tasks: &Tasks,
+    setup: F,
+) -> io::Result<(Endpoint, Released)>
+where
+    F: FnOnce(
+        Arc<dyn AsyncUdpSocket>,
+    ) -> (
+        Arc<dyn AsyncUdpSocket>,
+        quinn::EndpointConfig,
+        quinn::ServerConfig,
+    ),
+{
     use quinn::Runtime;
     let (raw, gone) = release::hold(quinn::TokioRuntime.wrap_udp_socket(socket)?);
-    let raw = wrap_raw(raw);
+    let (raw, endpoint_config, config) = setup(raw);
     let wrapped = wrap_socket(raw, obfs, None, tasks);
     let endpoint = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_config,
         Some(config),
         wrapped.clone(),
         Arc::new(TrackedRuntime(tasks.clone())),

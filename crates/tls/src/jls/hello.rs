@@ -161,7 +161,7 @@ pub(super) struct ParsedClientHello<'a> {
     pub(super) psk_dhe_ke: bool,
     pub(super) key_shares: Vec<(u16, &'a [u8])>,
     pub(super) early_data: bool,
-    pub(super) quic_transport_parameters: bool,
+    pub(super) quic_transport_parameters: Option<&'a [u8]>,
     pub(super) renegotiation_info_non_empty: bool,
     pub(super) psk_binder_ranges: Vec<Range<usize>>,
 }
@@ -210,7 +210,7 @@ impl<'a> ParsedClientHello<'a> {
             psk_dhe_ke: false,
             key_shares: Vec::new(),
             early_data: false,
-            quic_transport_parameters: false,
+            quic_transport_parameters: None,
             renegotiation_info_non_empty: false,
             psk_binder_ranges: Vec::new(),
         };
@@ -323,7 +323,7 @@ impl<'a> ParsedClientHello<'a> {
                 self.early_data = true;
             }
             EXT_QUIC_TRANSPORT_PARAMETERS => {
-                self.quic_transport_parameters = true;
+                self.quic_transport_parameters = Some(data);
             }
             EXT_RENEGOTIATION_INFO => {
                 let mut ext = Cursor::new(data);

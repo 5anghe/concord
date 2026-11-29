@@ -5,6 +5,9 @@
 mod boring;
 
 pub use crate::ech::{EchKeyError, generate_ech_keypair, generate_ech_keypair_with_id};
+pub use crate::jls::quic::{
+    JlsQuicError, JlsQuicFlight, JlsQuicHandshake, JlsQuicOptions, JlsQuicServer, JlsQuicSuite,
+};
 pub use crate::jls::replay::JlsReplays;
 pub use crate::jls::server::{JlsAccepted, JlsServer, JlsServerOptions};
 pub use crate::reality::server::{

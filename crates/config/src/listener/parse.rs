@@ -10,6 +10,7 @@ mod mieru;
 mod quic;
 mod reality;
 mod shadow_tls;
+mod shadowquic;
 mod snell;
 
 use self::jls::jls;
@@ -17,6 +18,7 @@ use self::mieru::mieru_server;
 use self::quic::{hysteria2_realm_server, hysteria2_server, quic_tls, tuic_server};
 use self::reality::reality;
 use self::shadow_tls::shadow_tls;
+use self::shadowquic::shadowquic_server;
 use self::snell::snell_server;
 use super::tunnel::{bind_addr, parse_networks, parse_tunnel};
 use super::*;
@@ -350,6 +352,7 @@ fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<String>)> {
         "hysteria2-realm" => ListenerKind::Hysteria2Realm(hysteria2_realm_server(&mut f)?),
         "anytls" => ListenerKind::AnyTls(anytls_server(&mut f)?),
         "mieru" => ListenerKind::Mieru(mieru_server(&mut f, &binds)?),
+        "shadowquic" => ListenerKind::ShadowQuic(Box::new(shadowquic_server(&mut f)?)),
         "tuic" => {
             let tls = quic_tls(&mut f)?;
             let bbr_profile = f.string("bbr-profile")?;

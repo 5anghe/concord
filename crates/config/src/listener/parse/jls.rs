@@ -78,7 +78,7 @@ fn checked(
 }
 
 /// Splits `host:port` (including bracketed IPv6 `[::1]:443`) as Go's `net.SplitHostPort` does.
-fn split_host_port(addr: &str) -> Option<&str> {
+pub(super) fn split_host_port(addr: &str) -> Option<&str> {
     if let Some(rest) = addr.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
         let port = after.strip_prefix(':')?;

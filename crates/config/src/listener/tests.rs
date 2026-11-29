@@ -6,6 +6,7 @@ use crate::report::LoadReport;
 
 mod jls;
 mod reality;
+mod shadowquic;
 
 fn maps(items: Value) -> Vec<Map> {
     items
@@ -109,10 +110,6 @@ fn listeners_this_core_does_not_serve_are_skipped_with_a_warning() {
         (
             json!({"name": "s", "type": "sudoku", "key": "k"}),
             "not supported",
-        ),
-        (
-            json!({"name": "m", "type": "shadowquic", "users": []}),
-            "not implemented yet",
         ),
         (
             json!({"name": "e", "type": "vmess", "users": [{"uuid": "u"}], "ech-key": "k"}),

@@ -1463,3 +1463,317 @@ async fn ech_listeners_serve_concord_clients_with_retry_vision_and_mtls() {
     );
     rig.engine.shutdown().await;
 }
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadowquic_listener_serves_concord_clients_and_falls_back_strangers() {
+    let tcp = tcp_echo().await;
+    let udp = udp_echo().await;
+
+    // Loopback UDP echo upstream for non-QUIC fallback verification.
+    let udp_fallback = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let udp_fallback_addr = udp_fallback.local_addr().unwrap();
+    let fallback_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = udp_fallback.recv_from(&mut buf).await {
+            let mut reply = b"SQ-FALLBACK:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = udp_fallback.send_to(&reply, peer).await;
+        }
+    });
+
+    let port = port_to_bind_later();
+    let upstream =
+        format!("jls-upstream: {{addr: '{udp_fallback_addr}', sni: sq.test, proxy: DIRECT}}");
+
+    let cases = [
+        (
+            format!(
+                "{{name: in, type: shadowquic, listen: 127.0.0.1, port: {port}, \
+                 users: [{{username: sq-alice, password: sq-pw}}], alpn: [h3], \
+                 quic-versions: [v1, v2], zero-rtt: true, {upstream}}}"
+            ),
+            format!(
+                "{{name: out, type: shadowquic, server: 127.0.0.1, port: {port}, \
+                 username: sq-alice, password: sq-pw, sni: sq.test, alpn: [h3], udp: true}}"
+            ),
+        ),
+        (
+            format!(
+                "{{name: in, type: shadowquic, listen: 127.0.0.1, port: {port}, \
+                 users: [{{username: sq-alice, password: sq-pw}}], alpn: [h3], {upstream}}}"
+            ),
+            format!(
+                "{{name: out, type: shadowquic, server: 127.0.0.1, port: {port}, \
+                 username: sq-alice, password: sq-pw, sni: sq.test, alpn: [h3], \
+                 udp: true, udp-over-stream: true}}"
+            ),
+        ),
+        (
+            format!(
+                "{{name: in, type: shadowquic, listen: 127.0.0.1, port: {port}, \
+                 users: [{{username: sq-alice, password: sq-pw}}], alpn: [h3], \
+                 congestion-controller: brutal, up: 100, down: 100, {upstream}}}"
+            ),
+            format!(
+                "{{name: out, type: shadowquic, server: 127.0.0.1, port: {port}, \
+                 username: sq-alice, password: sq-pw, sni: sq.test, alpn: [h3], \
+                 congestion-controller: brutal, up: 100, down: 100, udp: true}}"
+            ),
+        ),
+    ];
+    for (listener, client) in cases {
+        timeout(
+            Duration::from_secs(30),
+            serves_a_concord_client(&listener, &client, [Some("sq-alice"); 2], tcp, udp),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{listener}: timed out"));
+    }
+
+    // Verify IN-TYPE,SHADOWQUIC rule routing and stranger non-QUIC UDP fallback.
+    let rig = Rig::new();
+    let mixed = port_to_bind_later();
+    let yaml = format!(
+        "listeners:\n\
+         \x20 - {{name: in-sq, type: shadowquic, listen: 127.0.0.1, port: {port}, users: [{{username: sq-alice, password: sq-pw}}], alpn: [h3], {upstream}}}\n\
+         \x20 - {{name: in-mixed, type: mixed, listen: 127.0.0.1, port: {mixed}, proxy: out-sq}}\n\
+         proxies:\n\
+         \x20 - {{name: out-sq, type: shadowquic, server: 127.0.0.1, port: {port}, username: sq-alice, password: sq-pw, sni: sq.test, alpn: [h3], udp: true}}\n\
+         rules:\n\
+         \x20 - IN-TYPE,SHADOWQUIC,DIRECT\n\
+         \x20 - IN-TYPE,INNER,DIRECT\n\
+         \x20 - MATCH,REJECT\n"
+    );
+    rig.apply(&yaml).await.unwrap();
+    rig.engine.start_listeners().await;
+    assert_eq!(rig.engine.faults(), []);
+
+    let mut via_sq = socks_connect(mixed, tcp).await.unwrap();
+    round_trip(&mut via_sq).await;
+    drop(via_sq);
+
+    // Stranger non-QUIC UDP packet is forwarded verbatim to `jls-upstream` and echoed back.
+    let stranger = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    stranger
+        .send_to(b"HELLO-STRANGER", (Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let mut resp = [0u8; 64];
+    let (n, _) = timeout(Duration::from_secs(5), stranger.recv_from(&mut resp))
+        .await
+        .expect("stranger UDP fallback timed out")
+        .unwrap();
+    assert_eq!(&resp[..n], b"SQ-FALLBACK:HELLO-STRANGER");
+
+    fallback_task.abort();
+    rig.engine.shutdown().await;
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadowquic_multi_port_fallback_nat_rebinding_and_bulk_upload() {
+    let tcp = tcp_echo().await;
+
+    // Loopback UDP echo upstream recording every received packet count.
+    let udp_fallback = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let udp_fallback_addr = udp_fallback.local_addr().unwrap();
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = upstream_hits.clone();
+    let fallback_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = udp_fallback.recv_from(&mut buf).await {
+            hits_bg.fetch_add(1, Ordering::Relaxed);
+            let mut reply = b"SQ-FB:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = udp_fallback.send_to(&reply, peer).await;
+        }
+    });
+
+    // Multi-port shadowquic listener (two distinct ports on one listener).
+    let port1 = port_to_bind_later();
+    let port2 = port_to_bind_later();
+    let upstream =
+        format!("jls-upstream: {{addr: '{udp_fallback_addr}', sni: sq.test, proxy: DIRECT}}");
+    let srv_rig = Rig::new();
+    let srv_yaml = format!(
+        "listeners:\n\
+         \x20 - {{name: in-sq, type: shadowquic, listen: 127.0.0.1, port: '{port1},{port2}', users: [{{username: sq-alice, password: sq-pw}}], alpn: [h3], {upstream}}}\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n"
+    );
+    srv_rig.apply(&srv_yaml).await.unwrap();
+    srv_rig.engine.start_listeners().await;
+    assert_eq!(srv_rig.engine.faults(), []);
+
+    // 1. Multi-port fallback: each port must reply from its own bound UDP socket (Blocker 3).
+    for (label, p) in [
+        (b"PORT-ONE".as_slice(), port1),
+        (b"PORT-TWO".as_slice(), port2),
+    ] {
+        let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        s.send_to(label, (Ipv4Addr::LOCALHOST, p)).await.unwrap();
+        let mut buf = [0u8; 128];
+        let (n, from) = timeout(Duration::from_secs(5), s.recv_from(&mut buf))
+            .await
+            .expect("multi-port fallback timed out")
+            .unwrap();
+        assert_eq!(
+            from.port(),
+            p,
+            "fallback reply must come from the receiving socket port"
+        );
+        let mut expected = b"SQ-FB:".to_vec();
+        expected.extend_from_slice(label);
+        assert_eq!(&buf[..n], expected.as_slice());
+    }
+
+    // 2. Continuous burst of stranger UDP packets exercises GRO segment splitting on Linux (Blocker 1).
+    let burst_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let burst_payload = vec![0x5au8; 1100];
+    let burst_count = 32usize;
+    for seq in 0..burst_count {
+        let mut pkt = burst_payload.clone();
+        pkt[0] = (seq & 0xff) as u8;
+        burst_sock
+            .send_to(&pkt, (Ipv4Addr::LOCALHOST, port1))
+            .await
+            .unwrap();
+    }
+    let mut echoed = 0usize;
+    let mut rbuf = [0u8; 2048];
+    let burst_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while echoed < burst_count {
+        match tokio::time::timeout_at(burst_deadline, burst_sock.recv_from(&mut rbuf)).await {
+            Ok(Ok((n, from))) if from.port() == port1 && n == 6 + burst_payload.len() => {
+                echoed += 1;
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        echoed >= burst_count / 2,
+        "expected continuous stranger UDP burst to forward through GRO, got only {echoed}/{burst_count}"
+    );
+
+    // 3. NAT rebinding + 4 MiB authenticated bulk upload (Blockers 1 & 4).
+    // Loopback UDP NAT proxy that can swap its server-facing source port mid-connection.
+    let nat_front = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let nat_addr = nat_front.local_addr().unwrap();
+    let server_target = SocketAddr::from((Ipv4Addr::LOCALHOST, port2));
+    let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+    let nat_back: Arc<Mutex<Arc<UdpSocket>>> = Arc::new(Mutex::new(Arc::new(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+    )));
+    let spawn_back_reader =
+        |sock: Arc<UdpSocket>, front: Arc<UdpSocket>, cli: Arc<Mutex<Option<SocketAddr>>>| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65_535];
+                while let Ok((n, _)) = sock.recv_from(&mut buf).await {
+                    let dst = *lock(&cli);
+                    if let Some(dst) = dst {
+                        let _ = front.send_to(&buf[..n], dst).await;
+                    }
+                }
+            })
+        };
+    let mut back_readers = vec![spawn_back_reader(
+        lock(&nat_back).clone(),
+        nat_front.clone(),
+        client_addr.clone(),
+    )];
+    let nat_front_task = {
+        let front = nat_front.clone();
+        let back = nat_back.clone();
+        let cli = client_addr.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65_535];
+            while let Ok((n, src)) = front.recv_from(&mut buf).await {
+                *lock(&cli) = Some(src);
+                let out = lock(&back).clone();
+                let _ = out.send_to(&buf[..n], server_target).await;
+            }
+        })
+    };
+
+    let cli_rig = Rig::new();
+    let cli_mixed = port_to_bind_later();
+    let cli_yaml = format!(
+        "listeners:\n\
+         \x20 - {{name: in-mixed, type: mixed, listen: 127.0.0.1, port: {cli_mixed}, proxy: out-sq}}\n\
+         proxies:\n\
+         \x20 - {{name: out-sq, type: shadowquic, server: 127.0.0.1, port: {}, \
+         username: sq-alice, password: sq-pw, sni: sq.test, alpn: [h3], udp: true}}\n\
+         rules:\n\
+         \x20 - MATCH,out-sq\n",
+        nat_addr.port()
+    );
+    cli_rig.apply(&cli_yaml).await.unwrap();
+    cli_rig.engine.start_listeners().await;
+    assert_eq!(cli_rig.engine.faults(), []);
+
+    let hits_before_authed = upstream_hits.load(Ordering::Relaxed);
+
+    // First stream establishes the authenticated ShadowQUIC connection and sends 4 MiB bulk upload.
+    let mut bulk = socks_connect(cli_mixed, tcp).await.unwrap();
+    let total_bytes = 4 * 1024 * 1024usize;
+    let (mut rd, mut wr) = bulk.split();
+    let writer = async {
+        let chunk = vec![0x3cu8; 32 * 1024];
+        let mut left = total_bytes;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            wr.write_all(&chunk[..n]).await.unwrap();
+            left -= n;
+        }
+    };
+    let reader = async {
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 32 * 1024];
+        while got < total_bytes {
+            let n = rd.read(&mut buf).await.unwrap();
+            assert!(n > 0, "short bulk echo at {got}/{total_bytes}");
+            assert!(buf[..n].iter().all(|&b| b == 0x3c));
+            got += n;
+        }
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::join!(writer, reader)
+    })
+    .await
+    .expect("4 MiB ShadowQUIC bulk upload timed out");
+    drop(bulk);
+
+    // Simulate passive NAT rebinding: swap the server-facing UDP socket to a brand-new port.
+    let rebound = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let old_port = lock(&nat_back).local_addr().unwrap().port();
+    assert_ne!(rebound.local_addr().unwrap().port(), old_port);
+    back_readers.push(spawn_back_reader(
+        rebound.clone(),
+        nat_front.clone(),
+        client_addr.clone(),
+    ));
+    *lock(&nat_back) = rebound;
+
+    // A new stream over the SAME ShadowQUIC connection continues seamlessly after NAT rebinding.
+    let mut after_rebind = socks_connect(cli_mixed, tcp).await.unwrap();
+    timeout(Duration::from_secs(10), round_trip(&mut after_rebind))
+        .await
+        .expect("ShadowQUIC traffic stalled after NAT rebinding");
+    drop(after_rebind);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        upstream_hits.load(Ordering::Relaxed),
+        hits_before_authed,
+        "authenticated ShadowQUIC 1-RTT packets must never leak to jls-upstream during bulk upload or NAT rebinding"
+    );
+
+    cli_rig.engine.shutdown().await;
+    srv_rig.engine.shutdown().await;
+    nat_front_task.abort();
+    for h in back_readers {
+        h.abort();
+    }
+    fallback_task.abort();
+}

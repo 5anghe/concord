@@ -1122,6 +1122,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
+ "quinn",
  "rand 0.10.3",
  "rcgen",
  "regex",
@@ -1335,7 +1336,6 @@ name = "concord-proxy"
 version = "0.1.0"
 dependencies = [
  "aes",
- "aes-gcm",
  "arc-swap",
  "argon2",
  "async-trait",

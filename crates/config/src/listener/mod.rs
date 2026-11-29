@@ -77,6 +77,7 @@ pub enum ListenerKind {
     Hysteria2Realm(Hysteria2RealmServer),
     AnyTls(AnyTlsServer),
     Mieru(MieruServer),
+    ShadowQuic(Box<ShadowQuicServer>),
 }
 
 impl ListenerKind {
@@ -98,6 +99,7 @@ impl ListenerKind {
             ListenerKind::Hysteria2Realm(_) => "hysteria2-realm",
             ListenerKind::AnyTls(_) => "anytls",
             ListenerKind::Mieru(_) => "mieru",
+            ListenerKind::ShadowQuic(_) => "shadowquic",
         }
     }
 }
@@ -455,6 +457,37 @@ pub struct MieruServer {
     pub traffic_pattern: String,
     pub user_hint_is_mandatory: bool,
     pub tcp_idle_timeout_secs: u64,
+}
+
+/// Camouflage upstream a `shadowquic` listener forwards unauthenticated UDP traffic to
+/// (`listener/config/shadowquic.go:13-18`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowQuicJlsUpstream {
+    pub addr: String,
+    pub sni: String,
+    pub proxy: String,
+    pub rate_limit: u64,
+}
+
+/// `shadowquic` listener options (`listener/config/shadowquic.go:20-40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowQuicServer {
+    pub users: Vec<JlsUser>,
+    pub jls_upstream: ShadowQuicJlsUpstream,
+    pub alpn: Vec<String>,
+    pub zero_rtt: bool,
+    pub congestion: String,
+    pub up: String,
+    pub down: String,
+    pub ignore_client_bandwidth: bool,
+    pub max_idle_ms: u64,
+    pub max_datagram_frame_size: u64,
+    pub recv_window_conn: u64,
+    pub recv_window: u64,
+    pub disable_mtu_discovery: bool,
+    pub cwnd: u32,
+    pub bbr_profile: String,
+    pub mux: MuxServer,
 }
 
 /// Everything a profile opens besides the fixed ports of the general section.

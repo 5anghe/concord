@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +44,8 @@ const VLESS_MLKEM_SEED: &str =
     "6aaN3HzKy_py6HhMZIkuWHCyiegfTKOlu0i4P1yOg9w_L_GhB6V4TdsiJZxUe1wSjctVIYnY7SmZe6SyXZd8Iw";
 const VLESS_MLKEM_CLIENT: &str = "17SeDRB-xdzALZUSwFzLEsTI2ykn4tOsjXUAMLY4VJMmhIgqyYPNH-ZcDkxk7BZujypclwt8z7wQbdOQO3yLa0oay0KKz5GoR_MTzTTJyGMPwyRFzxQ-EQQVjAWrU7EJAzwsKOUA-tNkVaRcdWgUabiHRokLNNRNTAyZYzc6cxo9i1Rw9tOX_swegjDKSNYYVuE2BHASW-EyVjdGpkETknuvNVeUwaMRpzxzJwFuLxQDv3cpvuOH8XxxsxQU6rp7nCWXcAtbLxVQ6RxoF-xnChyU6yEuIviZLmkqkdSs9HmtegMhptZ1vdUMIsu2VypniXghtgW_WImUEPTOYSeUx2BVNXJDgvQnoIVTXzBvXBa2d9wkKvNFzNsAMKp2FByly3GvS8Ee3ZmB-Nof7UAJ5VzMu6OX2wOtAL0AEkC0zLQCzuh3NqIVyHV6WaUUvItFGlO9DiwNplOI_lCg9nS_y1k89ig-qaNTqVV1p9mIGAWHu0tk27Vl95bItyGt5QhsLVcmhXQqS9cI6YouX9o9DuklEsG8VReCKGbKU_V6jSK023An7hpJPHEIdzeRkxetl3fCrzOA3uKBTEqKEabL95vH5VpKXkSbOAsGGnc-CJcHKSIrJWqLNQMujARyooegeal4X-dCtAUB81EdxpRxBtFgwlN_nbm7OmkH8WfDAYtL3QBtBycx7KxhWrR5Wzq-mMIUaCmVZTMBbPUy-nt89qNS_oNeFcJxtOKCytpUIeVeQ-INoKeyKGofKXcoAaQBjHwEzAsRbMZ2hxkBCuJrnmkL-3YvOLg38gAbAvXKsTBoChGG0pBtZUejKOJgnXsFpCFmo-UDfEpveTpyYVEE8dNz-MUQ50m0HXYh-WJcZMZMnDpHEEG65IqipNoP-rRxhPyzO6PE8JMZxgSjbYZYF8PE0_F6XRkw-tNeWJoWXYLHxaIp8FMmkhu5fGuBAax5PRnPbErA_kBvf2M-IFw9XcdHB1ta_uqoxWAIkpNxKupWLLdPhPoOXJOfaaW3SCZuPmQDI4dK-dEupKQreUmVG0FYwKAoqmmjTjN9ngG-tiQjwgAKswBdtwSroec4dwpB_2Mr0dRSHzMpALdXiOZ8pKMv4hQ4KsK4MIVHImNeJNmv-mAr4hKtPXSypGOEtAYRvfygnpez4TADnQaccxEqLrtcfOgvLxITWaNTc1iX3bywt2BBbOlWkbQyfylRJndDj8EsfVFhRVQWbhPAjYxfLNtl_tGijusCNrVRpxykSDHCoWNpWFRWIGeqOmlv15U5sZUuckxKe6UcufgJfCKeSyMb6iaNaipVuJB2_9wRQRwO53PDCFAWfaSS2otKRfFj-2CGoxK8AixGoAVKkpWmqpp77cmnreRQjeVh7tBDtmwHeeKM_aBoGtgeJmgXNqcvxOIMx-tJ8VQqLudlnlmAFobJDIyxubW1jyRw9kjIwouAa0Vw3VYwXzOiOcKmZWw9BjE0Bko7EPLFocSTfrgy2_AxFrinJ9M91UYkO-Cfu6ueW8xV56hkLjGFsbRA_gJt2bsHMA6nx2n0fpsEzk_56G9ErgAcgB09IlvXyImrciY";
 const ECH_CONFIG: &str = "ECH_CONFIG_B64";
+/// Stands in a ShadowQUIC listener for the loopback UDP camouflage upstream sink.
+const JLS_UDP_UPSTREAM: &str = "JLS_UDP_UPSTREAM";
 
 struct Quiet;
 
@@ -385,6 +388,7 @@ fn cases() -> Vec<Case> {
     all.extend(jls_cases());
     all.extend(vless_decryption_cases());
     all.extend(ech_cases());
+    all.extend(shadowquic_cases());
     all.push(Case {
         udp: false,
         ..case(
@@ -712,6 +716,38 @@ fn ech_cases() -> Vec<Case> {
     ]
 }
 
+/// ShadowQUIC server over QUIC JLS (`mihomo alpha 3c0d10a5` / `v1.19.34+`).
+fn shadowquic_cases() -> Vec<Case> {
+    let upstream =
+        format!("jls-upstream: {{addr: '{JLS_UDP_UPSTREAM}', sni: sq.test, proxy: DIRECT}}");
+    let users = "users: [{username: sq-user, password: sq-pass}]";
+    let base_client = "type: shadowquic, username: sq-user, password: sq-pass, sni: sq.test, alpn: [h3], udp: true";
+    vec![
+        case(
+            "shadowquic-bbr",
+            &format!("type: shadowquic, {users}, alpn: [h3], {upstream}"),
+            base_client,
+            Some("sq-user"),
+        ),
+        case(
+            "shadowquic-uos",
+            &format!(
+                "type: shadowquic, {users}, alpn: [h3], quic-versions: [v1, v2], zero-rtt: true, {upstream}"
+            ),
+            &format!("{base_client}, udp-over-stream: true"),
+            Some("sq-user"),
+        ),
+        case(
+            "shadowquic-brutal",
+            &format!(
+                "type: shadowquic, {users}, alpn: [h3], congestion-controller: brutal, up: 100, down: 100, {upstream}"
+            ),
+            &format!("{base_client}, congestion-controller: brutal, up: 100, down: 100"),
+            Some("sq-user"),
+        ),
+    ]
+}
+
 /// sing-mux on the listeners that take `mux-option`: each protocol, with padding and
 /// without.
 fn mux_cases() -> Vec<Case> {
@@ -929,7 +965,7 @@ async fn start_concord(
     home: &Path,
     cases: &[Case],
     ports: &[(u16, u16)],
-    [handshake, x25519]: [SocketAddr; 2],
+    [handshake, x25519, sq_upstream]: [SocketAddr; 3],
 ) -> Arc<Engine> {
     let mut config = format!("mixed-port: {}\nlisteners:\n", port_to_bind_later());
     for (case, (server, _)) in cases.iter().zip(ports) {
@@ -940,6 +976,7 @@ async fn start_concord(
             case.server
                 .replace(HANDSHAKE_X25519, &x25519.to_string())
                 .replace(HANDSHAKE, &handshake.to_string())
+                .replace(JLS_UDP_UPSTREAM, &sq_upstream.to_string())
         );
     }
     config.push_str("rules:\n  - MATCH,DIRECT\n");
@@ -1240,7 +1277,23 @@ async fn mihomo_clients_reach_every_concord_server() {
     let logged = Logged::install();
     let (handshake, _, _) = tls13_echo().await;
     let (x25519, _, _) = tls13_echo_over(x25519_only()).await;
-    let engine = start_concord(home.path(), &cases, &ports, [handshake, x25519]).await;
+    let sq_upstream_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let sq_upstream = sq_upstream_sock.local_addr().unwrap();
+    let sq_upstream_hits = Arc::new(AtomicUsize::new(0));
+    let sq_hits_bg = sq_upstream_hits.clone();
+    let sq_sink = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while sq_upstream_sock.recv_from(&mut buf).await.is_ok() {
+            sq_hits_bg.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let engine = start_concord(
+        home.path(),
+        &cases,
+        &ports,
+        [handshake, x25519, sq_upstream],
+    )
+    .await;
     assert_eq!(engine.faults(), []);
     let started = logged.text();
     assert!(
@@ -1314,6 +1367,18 @@ async fn mihomo_clients_reach_every_concord_server() {
         }
         drop(held);
     }
+    if cases.iter().any(|c| c.name.starts_with("shadowquic-")) {
+        // Hold past ShadowQUIC's AUTH_CAPTURE_TTL (5 s) so any misclassified real-mihomo
+        // second-flight Initial(ACK)+ClientFinished packet would be swept to jls-upstream.
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        let leaked = sq_upstream_hits.load(Ordering::Relaxed);
+        if leaked != 0 {
+            failures.push(format!(
+                "shadowquic authenticated mihomo client leaked {leaked} packet(s) to jls-upstream after 5.5 s"
+            ));
+        }
+    }
+    sq_sink.abort();
     engine.shutdown().await;
     assert!(
         failures.is_empty(),
@@ -2841,7 +2906,13 @@ async fn mihomo_generated_ech_keypair_and_negative_control() {
         (port_to_bind_later(), port_to_bind_later()),
     ];
     let (handshake, _, _) = tls13_echo().await;
-    let engine = start_concord(home.path(), &cases, &ports, [handshake, handshake]).await;
+    let engine = start_concord(
+        home.path(),
+        &cases,
+        &ports,
+        [handshake, handshake, handshake],
+    )
+    .await;
     let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "");
     wait_listening(&mut mihomo, ports.iter().map(|(_, c)| *c)).await;
     let tcp = tcp_echo().await;

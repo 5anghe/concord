@@ -5,11 +5,25 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::addr_codec::SOCKS;
 
-pub(super) const CONNECT: u8 = 0x01;
-pub(super) const ASSOCIATE_DATAGRAM: u8 = 0x03;
-pub(super) const ASSOCIATE_STREAM: u8 = 0x04;
-const EXTENSION: u8 = 0xff;
-const OPCODE_BRUTAL: u64 = 0x6d69_686f_6d6f_0001;
+pub(crate) const CONNECT: u8 = 0x01;
+pub(crate) const ASSOCIATE_DATAGRAM: u8 = 0x03;
+pub(crate) const ASSOCIATE_STREAM: u8 = 0x04;
+pub(crate) const EXTENSION: u8 = 0xff;
+#[cfg(feature = "server")]
+pub(crate) const OPCODE_CONN: u64 = 0x01;
+#[cfg(feature = "server")]
+pub(crate) const OPCODE_USER: u64 = 0x02;
+pub(crate) const OPCODE_BRUTAL: u64 = 0x6d69_686f_6d6f_0001;
+#[cfg(feature = "server")]
+pub(crate) const EXTENSION_CONN_GET_STATS: u8 = 0x00;
+#[cfg(feature = "server")]
+const EXTENSION_RESULT_OK: u8 = 0x00;
+#[cfg(feature = "server")]
+const EXTENSION_RESULT_ERR: u8 = 0x01;
+#[cfg(feature = "server")]
+pub(crate) const EXTENSION_ERR_NOT_AVAILABLE: u8 = 0x00;
+#[cfg(feature = "server")]
+const EXTENSION_CONN_STATS_LEN: u32 = 8 + 8 + 8 + 2;
 const BRUTAL_VERSION: u8 = 1;
 const BRUTAL_RX_AUTO: u8 = 1;
 const BRUTAL_MIN_PAYLOAD: usize = 8;
@@ -67,7 +81,7 @@ fn brutal_frame(flags: u8, rx: u64) -> Vec<u8> {
 
 /// The server's grant: its receive rate and whether it asked the client to
 /// keep a congestion-controlled sender.
-pub(super) async fn read_brutal_response<R: AsyncRead + Unpin>(
+pub(crate) async fn read_brutal_response<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<(u64, bool)> {
     let bad = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message.to_string());
@@ -88,6 +102,33 @@ pub(super) async fn read_brutal_response<R: AsyncRead + Unpin>(
         .map(|bytes| u64::from_be_bytes(*bytes))
         .ok_or_else(|| bad("invalid brutal negotiation"))?;
     Ok((rx, flags & BRUTAL_RX_AUTO != 0))
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn brutal_response(rx: u64, rx_auto: bool) -> Vec<u8> {
+    brutal_frame(if rx_auto { BRUTAL_RX_AUTO } else { 0 }, rx)
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn extension_error(code: u8) -> [u8; 2] {
+    [EXTENSION_RESULT_ERR, code]
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn conn_stats_response(
+    lost_packets: u64,
+    sent_packets: u64,
+    rtt_ms: f64,
+    current_mtu: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + EXTENSION_CONN_STATS_LEN as usize);
+    out.push(EXTENSION_RESULT_OK);
+    out.extend_from_slice(&EXTENSION_CONN_STATS_LEN.to_be_bytes());
+    out.extend_from_slice(&lost_packets.to_be_bytes());
+    out.extend_from_slice(&sent_packets.to_be_bytes());
+    out.extend_from_slice(&rtt_ms.to_bits().to_be_bytes());
+    out.extend_from_slice(&current_mtu.to_be_bytes());
+    out
 }
 
 #[cfg(test)]

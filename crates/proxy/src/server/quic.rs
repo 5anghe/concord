@@ -38,6 +38,27 @@ pub(super) trait QuicServer: QuicService {
         raw
     }
 
+    /// Per-socket setup: wraps `raw`, optionally customizes [`quinn::EndpointConfig`] and
+    /// [`quinn::ServerConfig`], and returns an opaque per-socket cookie passed back on reloads.
+    fn bind_socket(
+        &self,
+        raw: Arc<dyn AsyncUdpSocket>,
+        cx: &Arc<InboundCx>,
+        stop: CancellationToken,
+    ) -> BoundSocket {
+        BoundSocket {
+            socket: self.wrap_raw(raw, cx, stop),
+            endpoint_config: quinn::EndpointConfig::default(),
+            server_config: None,
+            cookie: None,
+        }
+    }
+
+    /// Builds the reloaded [`quinn::ServerConfig`] bound to an existing socket's cookie.
+    fn reload_config(&self, _cookie: &Arc<dyn Any + Send + Sync>) -> Option<quinn::ServerConfig> {
+        None
+    }
+
     /// One connection, from the first packet the endpoint took for it.
     fn connection(
         self: Arc<Self>,
@@ -45,6 +66,17 @@ pub(super) trait QuicServer: QuicService {
         peer: Peer,
         cx: Arc<InboundCx>,
     ) -> ServeFuture;
+
+    /// Like [`QuicServer::connection`], receiving the per-socket cookie from `bind_socket`.
+    fn connection_for_socket(
+        self: Arc<Self>,
+        incoming: Incoming,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        _cookie: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> ServeFuture {
+        self.connection(incoming, peer, cx)
+    }
 }
 
 /// The TLS side of a QUIC server, offering `alpn` or, when it names none, `h3`.
@@ -70,6 +102,13 @@ pub(super) fn crypto(
 /// listener built in its place can bind it.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
+pub(super) struct BoundSocket {
+    pub(super) socket: Arc<dyn AsyncUdpSocket>,
+    pub(super) endpoint_config: quinn::EndpointConfig,
+    pub(super) server_config: Option<quinn::ServerConfig>,
+    pub(super) cookie: Option<Arc<dyn Any + Send + Sync>>,
+}
+
 pub(super) fn run<S: QuicServer>(
     first: Arc<S>,
     socket: std::net::UdpSocket,
@@ -79,18 +118,19 @@ pub(super) fn run<S: QuicServer>(
     let tasks = cx.tasks.clone();
     let stop = CancellationToken::new();
     let stop_guard = stop.clone().drop_guard();
-    let (endpoint, released) = concord_quic::server_endpoint_wrapped(
-        socket,
-        first.config(),
-        first.obfs(),
-        &tasks,
-        |raw| first.wrap_raw(raw, &cx, stop.clone()),
-    )?;
+    let mut cookie: Option<Arc<dyn Any + Send + Sync>> = None;
+    let (endpoint, released) =
+        concord_quic::server_endpoint_custom(socket, first.obfs(), &tasks, |raw| {
+            let setup = first.bind_socket(raw, &cx, stop.clone());
+            cookie = setup.cookie;
+            let cfg = setup.server_config.unwrap_or_else(|| first.config());
+            (setup.socket, setup.endpoint_config, cfg)
+        })?;
     let bound = endpoint.local_addr()?;
     Ok(Box::pin(async move {
         let _stop_guard = stop_guard;
         let closing = Closing(Some(endpoint.clone()));
-        serve(first, &endpoint, bound, current).await;
+        serve(first, &endpoint, bound, cookie, current).await;
         stop.cancel();
         drop(endpoint);
         closing.release(released).await;
@@ -101,6 +141,7 @@ async fn serve<S: QuicServer>(
     first: Arc<S>,
     endpoint: &Endpoint,
     bound: SocketAddr,
+    cookie: Option<Arc<dyn Any + Send + Sync>>,
     mut current: watch::Receiver<Current>,
 ) {
     let mut serving = first;
@@ -114,7 +155,11 @@ async fn serve<S: QuicServer>(
                 let Ok(next) = (service as Arc<dyn Any + Send + Sync>).downcast::<S>() else {
                     return;
                 };
-                endpoint.set_server_config(Some(next.config()));
+                let cfg = cookie
+                    .as_ref()
+                    .and_then(|c| next.reload_config(c))
+                    .unwrap_or_else(|| next.config());
+                endpoint.set_server_config(Some(cfg));
                 serving = next;
             }
             incoming = endpoint.accept() => {
@@ -128,7 +173,12 @@ async fn serve<S: QuicServer>(
                     local: SocketAddr::new(unmap(local), bound.port()),
                 };
                 let cx = current.borrow().cx.clone();
-                cx.tasks.spawn(serving.clone().connection(incoming, peer, cx.clone()));
+                cx.tasks.spawn(serving.clone().connection_for_socket(
+                    incoming,
+                    peer,
+                    cx.clone(),
+                    cookie.clone(),
+                ));
             }
         }
     }

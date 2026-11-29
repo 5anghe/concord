@@ -28,7 +28,8 @@ const EXT_SERVER_NAME: u16 = 0;
 const EXT_ALPN: u16 = 16;
 const EXT_SUPPORTED_VERSIONS: u16 = 43;
 const EXT_KEY_SHARE: u16 = 51;
-const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
+pub(super) const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
+const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 const TLS_LEGACY_VERSION: u16 = 0x0303;
 const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 /// `jls-tls` `common.go:83` `maxSessionTicketLifetime = 7 * 24 * time.Hour`.
@@ -159,7 +160,8 @@ impl JlsServer {
         let flight = ServerFlight::new(matched.suite, &shared, &message, &server_hello);
         let mut server_key = flight.server_key()?;
         let client_key = flight.client_key()?;
-        let ee = build_encrypted_extensions(matched.alpn.as_deref(), matched.server_name_ack)?;
+        let ee =
+            build_encrypted_extensions(matched.alpn.as_deref(), None, matched.server_name_ack)?;
         let (messages, awaiting) = flight.messages(&ee, self.cert.der(), &self.cert)?;
         let mut server_app_key = awaiting.server_application_key()?;
 
@@ -214,7 +216,9 @@ impl JlsServer {
         if hello.compression_methods != [0] {
             return None;
         }
-        if hello.renegotiation_info_non_empty || hello.early_data || hello.quic_transport_parameters
+        if hello.renegotiation_info_non_empty
+            || hello.early_data
+            || hello.quic_transport_parameters.is_some()
         {
             return None;
         }
@@ -268,7 +272,7 @@ fn is_aes_gcm_preferred(ciphers: &[u16]) -> bool {
     false
 }
 
-fn pick_suite(offered: &[u16]) -> Option<Suite> {
+pub(super) fn pick_suite(offered: &[u16]) -> Option<Suite> {
     let order = if is_aes_gcm_preferred(offered) {
         &SUITES_AES_FIRST
     } else {
@@ -282,7 +286,7 @@ fn pick_suite(offered: &[u16]) -> Option<Suite> {
 
 /// Group selection matching `jls-tls/handshake_server_tls13.go:210-247` (PQ first, then
 /// groups with a client key share, refusing HRR).
-fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, &'a [u8])> {
+pub(super) fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, &'a [u8])> {
     let mut groups: Vec<u16> = PREFERRED_GROUPS
         .iter()
         .copied()
@@ -299,7 +303,7 @@ fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, &'a [u8])> {
 }
 
 /// ALPN negotiation matching `jls-tls/handshake_server.go:328-355`.
-fn negotiate_alpn(server: &[String], client: &[String]) -> Option<Option<String>> {
+pub(super) fn negotiate_alpn(server: &[String], client: &[String]) -> Option<Option<String>> {
     if server.is_empty() || client.is_empty() {
         return Some(None);
     }
@@ -319,7 +323,7 @@ fn negotiate_alpn(server: &[String], client: &[String]) -> Option<Option<String>
 
 /// Builds a TLS 1.3 ServerHello with Go's exact extension order (`supported_versions`,
 /// then `key_share`) and a zeroed 32-byte random ready for JLS sealing.
-fn build_server_hello(
+pub(super) fn build_server_hello(
     session_id: &[u8],
     cipher_suite: u16,
     group: u16,
@@ -354,8 +358,12 @@ fn build_server_hello(
 }
 
 /// Builds EncryptedExtensions body in Go's exact order (`handshake_messages.go:1012-1053`):
-/// ALPN (0x0010), then empty server_name ack (0x0000).
-fn build_encrypted_extensions(alpn: Option<&str>, server_name_ack: bool) -> io::Result<Vec<u8>> {
+/// ALPN (0x0010), optional `quic_transport_parameters` (0x0039), then empty `server_name` ack.
+pub(super) fn build_encrypted_extensions(
+    alpn: Option<&str>,
+    quic_transport_params: Option<&[u8]>,
+    server_name_ack: bool,
+) -> io::Result<Vec<u8>> {
     let mut exts = Vec::new();
     if let Some(proto) = alpn
         && !proto.is_empty()
@@ -372,6 +380,11 @@ fn build_encrypted_extensions(alpn: Option<&str>, server_name_ack: bool) -> io::
         put_len16(&mut exts, list.len())?;
         exts.extend_from_slice(&list);
     }
+    if let Some(params) = quic_transport_params {
+        exts.extend_from_slice(&EXT_QUIC_TRANSPORT_PARAMETERS.to_be_bytes());
+        put_len16(&mut exts, params.len())?;
+        exts.extend_from_slice(params);
+    }
     if server_name_ack {
         exts.extend_from_slice(&EXT_SERVER_NAME.to_be_bytes());
         exts.extend_from_slice(&[0, 0]);
@@ -382,9 +395,18 @@ fn build_encrypted_extensions(alpn: Option<&str>, server_name_ack: bool) -> io::
 /// Builds a TLS 1.3 NewSessionTicket matching `jls-tls` `handshake_server_tls13.go:999-1052`
 /// and `ticket.go:112-177,329-355` (opaque encrypted ticket of exact Go wire length).
 fn build_new_session_ticket(hash_len: usize) -> io::Result<Vec<u8>> {
+    build_new_session_ticket_with_extra(hash_len, 0)
+}
+
+/// Builds a TLS 1.3 NewSessionTicket with `extra_bytes` of additional encrypted `SessionState`
+/// `Extra` payload (used by QUIC JLS to match `jls-quic-go` `crypto_setup.go:381-383`).
+pub(super) fn build_new_session_ticket_with_extra(
+    hash_len: usize,
+    extra_bytes: usize,
+) -> io::Result<Vec<u8>> {
     let mut age_add = [0u8; 4];
     fill(&mut age_add).map_err(|_| invalid_data("JLS: random failed"))?;
-    let mut label = vec![0u8; TICKET_BASE_LEN + hash_len];
+    let mut label = vec![0u8; TICKET_BASE_LEN + hash_len + extra_bytes];
     fill(&mut label).map_err(|_| invalid_data("JLS: random failed"))?;
 
     let body_len = 4 + 4 + 1 + 2 + label.len() + 2;

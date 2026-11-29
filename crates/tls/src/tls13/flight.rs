@@ -62,6 +62,10 @@ impl ServerFlight {
         RecordKey::new(self.suite, &self.secrets.client)
     }
 
+    pub(crate) fn handshake_secrets(&self) -> (&[u8], &[u8]) {
+        (&self.secrets.client, &self.secrets.server)
+    }
+
     /// EncryptedExtensions, Certificate, CertificateVerify and Finished, in the order they
     /// go out.
     pub(crate) fn messages<S: ServerSigner>(
@@ -109,14 +113,20 @@ impl ServerFlight {
 impl AwaitingFinished {
     /// The key Go writes with once its Finished is out (`handshake_server_tls13.go:941-942`).
     pub(crate) fn server_application_key(&self) -> io::Result<RecordKey> {
+        let secrets = self.application_secrets();
+        RecordKey::new(self.0.suite, &secrets.server)
+    }
+
+    /// 1-RTT traffic secrets derived immediately after the server's Finished (RFC 9001 §4.1.3).
+    pub(crate) fn application_secrets(&self) -> TrafficSecrets {
         let ServerFlight {
-            suite,
             hash,
             secrets,
             transcript,
+            ..
         } = &self.0;
-        let (_, server) = application_secrets(*hash, &secrets.master, transcript);
-        RecordKey::new(*suite, &server)
+        let (client, server) = application_secrets(*hash, &secrets.master, transcript);
+        TrafficSecrets { client, server }
     }
 
     pub(crate) fn client_finished(self, message: &[u8]) -> io::Result<TrafficSecrets> {

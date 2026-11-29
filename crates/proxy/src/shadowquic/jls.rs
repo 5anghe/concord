@@ -2,10 +2,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use aes_gcm::aead::array::Array;
-use aes_gcm::aead::array::typenum::U32;
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{AesGcm, aes::Aes256};
+use concord_tls::JlsAuth;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn_proto::crypto::{
     ClientConfig, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, Session,
@@ -19,80 +16,19 @@ use rustls::crypto::{
 };
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, NamedGroup, SignatureScheme};
-use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-type Gcm = AesGcm<Aes256, U32>;
-
 const RANDOM_LEN: usize = 32;
-const SEED_LEN: usize = 16;
 const HELLO_RANDOM_AT: usize = 6;
 const HELLO_HEADER: usize = 4;
 const SERVER_HELLO: u8 = 2;
+
 fn refusal(code: TransportErrorCode, reason: &str) -> TransportError {
     TransportError {
         code,
         frame: None,
         reason: reason.to_string(),
     }
-}
-
-const DOWNGRADE_CANARIES: [[u8; 8]; 2] = [
-    [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01],
-    [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00],
-];
-const HELLO_RETRY_TAIL: [u8; 8] = [0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c];
-
-/// A ShadowQUIC user: the name keys the nonce, the password the AES key.
-#[derive(Clone, Debug)]
-pub(super) struct JlsUser {
-    pub(super) username: String,
-    pub(super) password: String,
-}
-
-fn digest(first: &[u8], second: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(first);
-    hasher.update(second);
-    hasher.finalize().into()
-}
-
-fn cipher(user: &JlsUser, auth: &[u8]) -> Gcm {
-    let key = digest(user.password.as_bytes(), auth);
-    Gcm::new(&key.into())
-}
-
-fn nonce(user: &JlsUser, auth: &[u8]) -> Array<u8, U32> {
-    digest(user.username.as_bytes(), auth).into()
-}
-
-fn forbidden_tail(random: &[u8]) -> bool {
-    random.last_chunk::<8>().is_some_and(|tail| {
-        tail == &HELLO_RETRY_TAIL || DOWNGRADE_CANARIES.iter().any(|canary| canary == tail)
-    })
-}
-
-/// The ClientHello random: a sealed random seed, keyed by the hello itself
-/// with its random field zeroed.
-fn fake_random(user: &JlsUser, auth: &[u8]) -> Option<[u8; RANDOM_LEN]> {
-    let cipher = cipher(user, auth);
-    let nonce = nonce(user, auth);
-    loop {
-        let mut seed = [0u8; SEED_LEN];
-        rand::rng().fill(&mut seed);
-        let sealed = cipher.encrypt(&nonce, seed.as_slice()).ok()?;
-        let sealed: [u8; RANDOM_LEN] = sealed.try_into().ok()?;
-        if !forbidden_tail(&sealed) {
-            return Some(sealed);
-        }
-    }
-}
-
-fn check_random(user: &JlsUser, random: &[u8], auth: &[u8]) -> bool {
-    random.len() == RANDOM_LEN
-        && cipher(user, auth)
-            .decrypt(&nonce(user, auth), random)
-            .is_ok_and(|plain| plain.len() == SEED_LEN)
 }
 
 fn zero_random(message: &mut [u8]) -> Option<()> {
@@ -109,7 +45,7 @@ enum Verdict {
     Rejected,
 }
 
-fn judge_server_hello(user: &JlsUser, received: &[u8]) -> Verdict {
+fn judge_server_hello(user: &JlsAuth, received: &[u8]) -> Verdict {
     let Some(&[kind, a, b, c]) = received.get(..HELLO_HEADER) else {
         return Verdict::Incomplete;
     };
@@ -125,7 +61,7 @@ fn judge_server_hello(user: &JlsUser, received: &[u8]) -> Verdict {
         .get(HELLO_RANDOM_AT..HELLO_RANDOM_AT + RANDOM_LEN)
         .map(<[u8]>::to_vec);
     match (zero_random(&mut auth), random) {
-        (Some(()), Some(random)) if check_random(user, &random, &auth) => Verdict::Authenticated,
+        (Some(()), Some(random)) if user.verify_random(&random, &auth) => Verdict::Authenticated,
         _ => Verdict::Rejected,
     }
 }
@@ -274,11 +210,11 @@ impl ServerCertVerifier for Camouflage {
 /// QUIC client crypto that adds ShadowQUIC's JLS authentication to a TLS 1.3 handshake.
 pub(super) struct JlsClient {
     quic: Arc<QuicClientConfig>,
-    user: JlsUser,
+    user: JlsAuth,
 }
 
 impl JlsClient {
-    pub(super) fn new(user: JlsUser, alpn: &[String]) -> Result<Self, String> {
+    pub(super) fn new(user: JlsAuth, alpn: &[String]) -> Result<Self, String> {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider.kx_groups = vec![&SCRIPTED_X25519];
         provider.secure_random = &SCRIPTED;
@@ -323,7 +259,7 @@ impl ClientConfig for JlsClient {
         let mut probe = with_script(script([0; RANDOM_LEN]), start)?;
         let mut hello = Vec::new();
         probe.write_handshake(&mut hello);
-        let random = fake_random(&self.user, &hello).unwrap_or([0; RANDOM_LEN]);
+        let random = self.user.seal_random(&hello).unwrap_or([0; RANDOM_LEN]);
         let inner = with_script(script(random), start)?;
         Ok(Box::new(JlsSession {
             inner,
@@ -337,7 +273,7 @@ impl ClientConfig for JlsClient {
 
 struct JlsSession {
     inner: Box<dyn Session>,
-    user: JlsUser,
+    user: JlsAuth,
     /// The ClientHello the random was derived from, until the real one is written.
     probe: Option<Vec<u8>>,
     /// What has arrived of the first server flight, until it is judged.
@@ -427,10 +363,13 @@ impl Session for JlsSession {
 
 #[cfg(test)]
 mod tests {
+    use concord_tls::server::{JlsQuicOptions, JlsQuicServer, JlsReplays};
+    use rcgen::{CertificateParams, KeyPair as RcgenKeyPair};
+
     use super::*;
 
-    fn user() -> JlsUser {
-        JlsUser {
+    fn user() -> JlsAuth {
+        JlsAuth {
             username: "name".to_string(),
             password: "secret".to_string(),
         }
@@ -442,16 +381,16 @@ mod tests {
         hello.extend_from_slice(&[3, 3]);
         hello.extend_from_slice(&[0; RANDOM_LEN]);
         hello.extend_from_slice(&[7; 4]);
-        let random = fake_random(&user(), &hello).unwrap();
-        assert!(check_random(&user(), &random, &hello));
+        let random = user().seal_random(&hello).unwrap();
+        assert!(user().verify_random(&random, &hello));
         let mut other = hello.clone();
         other[40] ^= 1;
-        assert!(!check_random(&user(), &random, &other));
-        let stranger = JlsUser {
+        assert!(!user().verify_random(&random, &other));
+        let stranger = JlsAuth {
             password: "other".to_string(),
             ..user()
         };
-        assert!(!check_random(&stranger, &random, &hello));
+        assert!(!stranger.verify_random(&random, &hello));
     }
 
     #[test]
@@ -459,7 +398,7 @@ mod tests {
         let mut hello = vec![SERVER_HELLO, 0, 0, 34];
         hello.extend_from_slice(&[3, 3]);
         hello.extend_from_slice(&[0; RANDOM_LEN]);
-        let sealed = fake_random(&user(), &hello).unwrap();
+        let sealed = user().seal_random(&hello).unwrap();
         let mut wire = hello.clone();
         wire[HELLO_RANDOM_AT..HELLO_RANDOM_AT + RANDOM_LEN].copy_from_slice(&sealed);
         assert!(matches!(
@@ -485,17 +424,73 @@ mod tests {
 
     #[test]
     fn the_tails_tls_reserves_are_never_produced() {
-        assert!(forbidden_tail(&[
+        assert!(JlsAuth::is_forbidden_random(&[
             0, 0, 0, 0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01
         ]));
-        assert!(forbidden_tail(&[
+        assert!(JlsAuth::is_forbidden_random(&[
             1, 2, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
         ]));
-        assert!(!forbidden_tail(&[0; 32]));
+        assert!(!JlsAuth::is_forbidden_random(&[0; 32]));
         for _ in 0..50 {
-            let random = fake_random(&user(), b"hello").unwrap();
-            assert!(!forbidden_tail(&random));
+            let random = user().seal_random(b"hello").unwrap();
+            assert!(!JlsAuth::is_forbidden_random(&random));
         }
+    }
+
+    #[test]
+    fn shared_jls_vector_matches_across_client_and_quic_server() {
+        // Go 1.27.3 / mihomo 3c0d10a5 ServerHello vector shared with concord-tls::jls::tests.
+        let auth = user();
+        let mut auth_hello = vec![SERVER_HELLO, 0, 0, 38, 3, 3];
+        auth_hello.extend_from_slice(&[0; RANDOM_LEN]);
+        auth_hello.extend_from_slice(&[1, 2, 3, 4]);
+        let expected_random =
+            hex::decode("ccb6b2b0df1c6c5accadfa86c2200989274ebd9d5f4da8fbde8e78dc2f4b9576")
+                .unwrap();
+        assert!(auth.verify_random(&expected_random, &auth_hello));
+        let mut wire_sh = auth_hello.clone();
+        wire_sh[HELLO_RANDOM_AT..HELLO_RANDOM_AT + RANDOM_LEN].copy_from_slice(&expected_random);
+        assert!(matches!(
+            judge_server_hello(&auth, &wire_sh),
+            Verdict::Authenticated
+        ));
+
+        // End-to-end ClientHello from JlsClient -> JlsQuicServer -> ServerHello judged by client.
+        let key = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = CertificateParams::new(vec!["sq.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let server = JlsQuicServer::new(
+            JlsQuicOptions {
+                users: vec![auth.clone()],
+                server_name: "sq.test".into(),
+                alpn: vec!["h3".into()],
+                cert_der: cert.der().to_vec(),
+                cert_key: key.serialize_der(),
+            },
+            Arc::new(JlsReplays::default()),
+        )
+        .unwrap();
+
+        let client = Arc::new(JlsClient::new(auth.clone(), &["h3".to_string()]).unwrap());
+        let client_tp = TransportParameters::read(Side::Server, &mut &[][..]).unwrap();
+        let mut client_sess = client
+            .start_session(0x0000_0001, "sq.test", &client_tp)
+            .unwrap();
+        let mut client_hello = Vec::new();
+        client_sess.write_handshake(&mut client_hello);
+
+        let mut server_hs = server.start_handshake(Vec::new());
+        let flight = server_hs
+            .read_handshake(&client_hello)
+            .expect("JlsQuicServer must authenticate JlsClient ClientHello")
+            .expect("ServerHello flight ready");
+        assert_eq!(&*flight.user, "name");
+        assert!(matches!(
+            judge_server_hello(&auth, &flight.server_hello),
+            Verdict::Authenticated
+        ));
     }
 
     #[test]

@@ -1,0 +1,991 @@
+use std::collections::VecDeque;
+use std::io::{self, IoSliceMut};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use concord_common::serve::InboundCx;
+use concord_common::{
+    Address, BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply,
+};
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use super::forwarder::{
+    AUTH_CAPTURE_TTL, AUTH_DRAIN_TTL, FALLBACK_QUEUE, FORWARD_IDLE_TIMEOUT, JlsForwarder,
+    LOCAL_CID_LEN, MAX_AUTHENTICATING_CONNS, MAX_AUTHENTICATING_CONNS_PER_CLIENT,
+    MAX_CAPTURE_BYTES_PER_CLIENT, MAX_CAPTURE_BYTES_PER_CONN, MAX_CAPTURE_BYTES_PER_SERVER,
+    MAX_DRAINING_CIDS, MAX_FORWARD_CONNS, MAX_FORWARD_CONNS_PER_CLIENT, MAX_TENTATIVE_CLIENTS,
+    MAX_TENTATIVE_FORWARDS, MAX_TENTATIVE_PATHS_PER_CLIENT, MIN_QUIC_INITIAL_LEN, QUIC_V1_BYTES,
+    UpstreamTarget,
+};
+use super::socket::{JlsUdpSocket, UdpRateLimiter};
+use super::state::parse_quic_v1_initial;
+use crate::util::lock;
+
+const UPSTREAM_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
+const UPSTREAM_PORT: u16 = 443;
+
+#[derive(Default)]
+struct MockRawState {
+    sent: Vec<(SocketAddr, Vec<u8>)>,
+    recv_queue: VecDeque<(Vec<u8>, RecvMeta)>,
+}
+
+struct MockRawSocket {
+    local: SocketAddr,
+    segments: usize,
+    state: Mutex<MockRawState>,
+}
+
+impl MockRawSocket {
+    fn new(segments: usize) -> Arc<Self> {
+        Arc::new(Self {
+            local: SocketAddr::from((Ipv4Addr::LOCALHOST, 14_433)),
+            segments,
+            state: Mutex::default(),
+        })
+    }
+
+    fn push_recv(&self, data: Vec<u8>, meta: RecvMeta) {
+        lock(&self.state).recv_queue.push_back((data, meta));
+    }
+
+    fn sent(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        lock(&self.state).sent.clone()
+    }
+}
+
+impl std::fmt::Debug for MockRawSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockRawSocket").finish()
+    }
+}
+
+struct AlwaysWritable;
+
+impl std::fmt::Debug for AlwaysWritable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlwaysWritable").finish()
+    }
+}
+
+impl UdpPoller for AlwaysWritable {
+    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncUdpSocket for MockRawSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(AlwaysWritable)
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        lock(&self.state)
+            .sent
+            .push((transmit.destination, transmit.contents.to_vec()));
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut st = lock(&self.state);
+        let Some((data, m)) = st.recv_queue.pop_front() else {
+            return Poll::Pending;
+        };
+        bufs[0][..data.len()].copy_from_slice(&data);
+        meta[0] = m;
+        Poll::Ready(Ok(1))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.segments
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.segments
+    }
+
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+struct MockFlowState {
+    received: Vec<(SocketAddr, Vec<u8>)>,
+    replies: Vec<Arc<dyn UdpReply>>,
+}
+
+struct MockHandler {
+    state: Mutex<MockFlowState>,
+    notify: Notify,
+}
+
+impl MockHandler {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            notify: Notify::new(),
+        })
+    }
+
+    fn received_count(&self) -> usize {
+        lock(&self.state).received.len()
+    }
+
+    fn last_reply(&self) -> Option<Arc<dyn UdpReply>> {
+        lock(&self.state).replies.last().cloned()
+    }
+}
+
+impl FlowHandler for MockHandler {
+    fn handle_tcp(&self, _meta: FlowMeta, _stream: BoxStream) {}
+
+    fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        let mut st = lock(&self.state);
+        st.received.push((flow.src, payload.as_slice().to_vec()));
+        st.replies.push(reply.clone());
+        drop(st);
+        self.notify.notify_waiters();
+    }
+}
+
+fn make_forwarder(
+    segments: usize,
+) -> (
+    Arc<JlsForwarder>,
+    Arc<MockRawSocket>,
+    Arc<MockHandler>,
+    CancellationToken,
+) {
+    let raw = MockRawSocket::new(segments);
+    let raw_dyn: Arc<dyn AsyncUdpSocket> = raw.clone();
+    let handler = MockHandler::new();
+    let tracker = TaskTracker::new();
+    let stop = CancellationToken::new();
+    let cx = Arc::new(InboundCx {
+        name: Arc::from("sq"),
+        handler: handler.clone(),
+        special: None,
+        tasks: Tasks::current(tracker, stop.clone()),
+    });
+    let upstream = UpstreamTarget {
+        addr: format!("{UPSTREAM_IP}:{UPSTREAM_PORT}"),
+        proxy: None,
+        rate_limit: 0,
+    };
+    let fwd = JlsForwarder::new(&raw_dyn, upstream, cx, stop.clone());
+    (fwd, raw, handler, stop)
+}
+
+fn v1_initial(dcid: &[u8]) -> Vec<u8> {
+    let mut pkt = vec![0u8; MIN_QUIC_INITIAL_LEN];
+    pkt[0] = 0xc3;
+    pkt[1..5].copy_from_slice(&QUIC_V1_BYTES);
+    pkt[5] = dcid.len() as u8;
+    pkt[6..6 + dcid.len()].copy_from_slice(dcid);
+    pkt
+}
+
+fn long_header_with_scid(dcid: &[u8], scid: &[u8; LOCAL_CID_LEN]) -> Vec<u8> {
+    let mut pkt = vec![0xc3, 0, 0, 0, 1, dcid.len() as u8];
+    pkt.extend_from_slice(dcid);
+    pkt.push(LOCAL_CID_LEN as u8);
+    pkt.extend_from_slice(scid);
+    pkt.extend_from_slice(&[0u8; 32]);
+    pkt
+}
+
+fn short_header(dcid: &[u8; LOCAL_CID_LEN]) -> Vec<u8> {
+    let mut pkt = vec![0x43];
+    pkt.extend_from_slice(dcid);
+    pkt.extend_from_slice(&[0xaa; 32]);
+    pkt
+}
+
+#[test]
+fn quic_v1_initial_classifier_accepts_only_valid_v1_initials() {
+    let valid = v1_initial(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        parse_quic_v1_initial(&valid),
+        Some(vec![1, 2, 3, 4, 5, 6, 7, 8])
+    );
+
+    let mut v2 = valid.clone();
+    v2[1..5].copy_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    assert_eq!(parse_quic_v1_initial(&v2), None);
+
+    let mut greased = valid.clone();
+    greased[0] = 0x80;
+    assert_eq!(parse_quic_v1_initial(&greased), None);
+
+    let mut short_dcid = valid.clone();
+    short_dcid[5] = 4;
+    assert_eq!(parse_quic_v1_initial(&short_dcid), None);
+
+    assert_eq!(parse_quic_v1_initial(&valid[..1199]), None);
+    assert_eq!(parse_quic_v1_initial(b"hello world"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auth_handle_drop_releases_cid_and_prevents_leak_and_multi_conn_same_tuple_stays_isolated()
+{
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    let peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 40_000));
+    let dcid1 = [0x11; 8];
+    let scid1 = [0xa1; LOCAL_CID_LEN];
+    let dcid2 = [0x22; 8];
+    let scid2 = [0xa2; LOCAL_CID_LEN];
+
+    assert!(fwd.on_incoming(peer, &v1_initial(&dcid1)));
+    assert!(fwd.on_incoming(peer, &v1_initial(&dcid2)));
+    assert_eq!(fwd.authenticating_count(), 2);
+
+    // Pre-authentication output is blocked for both SCIDs.
+    assert!(!fwd.allow_outgoing(&long_header_with_scid(&dcid1, &scid1)));
+    assert!(!fwd.allow_outgoing(&long_header_with_scid(&dcid2, &scid2)));
+
+    let handle1 = fwd.authenticate(&dcid1, scid1);
+    let handle2 = fwd.authenticate(&dcid2, scid2);
+    assert_eq!(fwd.authenticated_count(), 2);
+    assert!(fwd.allow_outgoing(&long_header_with_scid(&dcid1, &scid1)));
+    assert!(fwd.allow_outgoing(&long_header_with_scid(&dcid2, &scid2)));
+
+    // Dropping conn 1 (handshake failure / timeout / close) revokes ONLY scid1; conn 2 stays live.
+    drop(handle1);
+    assert_eq!(fwd.authenticated_count(), 1);
+    assert!(!fwd.allow_outgoing(&long_header_with_scid(&dcid1, &scid1)));
+    assert!(fwd.allow_outgoing(&long_header_with_scid(&dcid2, &scid2)));
+    assert!(fwd.allow_outgoing(&short_header(&scid2)));
+
+    // Dropping conn 2 leaves zero authenticated sessions and blocks all outgoing packets.
+    drop(handle2);
+    assert_eq!(fwd.authenticated_count(), 0);
+    assert!(!fwd.allow_outgoing(&long_header_with_scid(&dcid2, &scid2)));
+    assert!(!fwd.allow_outgoing(&short_header(&scid2)));
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn nat_rebinding_routes_1rtt_packets_by_cid_and_never_forwards_upstream() {
+    use quinn_proto::ConnectionIdGenerator;
+
+    let (fwd, _raw, handler, stop) = make_forwarder(1);
+    let old_peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 41_000));
+    let new_peer = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 77), 55_555));
+    let dcid = [0x33; 8];
+    let scid = [0xb3; LOCAL_CID_LEN];
+
+    // Extra CID generated by NeedIdentifiers before authenticate() must not route before auth,
+    // and must route once the connection authenticates.
+    let mut cid_gen = fwd.cid_generator();
+    let extra_cid_raw = cid_gen.generate_cid();
+    let extra_cid: [u8; LOCAL_CID_LEN] = extra_cid_raw[..].try_into().unwrap();
+    assert!(!fwd.on_incoming(old_peer, &short_header(&extra_cid)));
+
+    assert!(fwd.on_incoming(old_peer, &v1_initial(&dcid)));
+    let _handle = fwd.authenticate(&dcid, scid);
+
+    // After NAT rebinding to a completely different IP:port, 1-RTT packets (including RFC 9287
+    // greased fixed-bit = 0 and NeedIdentifiers extra CIDs) go to quinn, never to jls-upstream.
+    let mut greased_1rtt = short_header(&scid);
+    greased_1rtt[0] = 0x03;
+    assert!(fwd.on_incoming(new_peer, &short_header(&scid)));
+    assert!(fwd.on_incoming(new_peer, &greased_1rtt));
+    assert!(fwd.on_incoming(new_peer, &short_header(&extra_cid)));
+    tokio::task::yield_now().await;
+    assert_eq!(fwd.tentative_count(), 1); // only the pre-auth probe above
+    assert_eq!(fwd.fallback_count(), 0);
+    assert_eq!(handler.received_count(), 1);
+    assert!(fwd.allow_outgoing(&short_header(&[0xff; LOCAL_CID_LEN])));
+    assert!(fwd.allow_outgoing(&greased_1rtt));
+
+    // Unknown CID from the new address is NOT delivered to quinn; it goes to tentative forwarding.
+    assert!(!fwd.on_incoming(new_peer, &short_header(&[0x99; LOCAL_CID_LEN])));
+    assert_eq!(fwd.tentative_count(), 2);
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_cid_absorbs_trailing_packets_and_expires_after_ttl() {
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    let peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 3), 42_000));
+    let dcid = [0x44; 8];
+    let scid = [0xc4; LOCAL_CID_LEN];
+
+    assert!(fwd.on_incoming(peer, &v1_initial(&dcid)));
+    let handle = fwd.authenticate(&dcid, scid);
+    drop(handle);
+    assert_eq!(fwd.draining_count(), 1);
+
+    // Trailing CONNECTION_CLOSE for scid stays in quinn rather than leaking to upstream.
+    assert!(fwd.on_incoming(peer, &short_header(&scid)));
+    assert_eq!(fwd.tentative_count(), 0);
+
+    tokio::time::advance(AUTH_DRAIN_TTL + Duration::from_millis(100)).await;
+    fwd.sweep_expired(Instant::now());
+    assert_eq!(fwd.draining_count(), 0);
+
+    // Once drained past TTL, an unknown short-header packet enters tentative forwarding.
+    assert!(!fwd.on_incoming(peer, &short_header(&scid)));
+    assert_eq!(fwd.tentative_count(), 1);
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn authenticating_caps_and_rate_limits_enforce_per_client_and_global_bounds() {
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    let ip_a = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+
+    // Per-client concurrent cap (16).
+    for i in 0..MAX_AUTHENTICATING_CONNS_PER_CLIENT {
+        let mut dcid = [0u8; 8];
+        dcid[..2].copy_from_slice(&(i as u16).to_be_bytes());
+        assert!(fwd.on_incoming(SocketAddr::new(ip_a, 10_000 + i as u16), &v1_initial(&dcid)));
+    }
+    assert_eq!(
+        fwd.authenticating_count(),
+        MAX_AUTHENTICATING_CONNS_PER_CLIENT
+    );
+    assert!(!fwd.on_incoming(SocketAddr::new(ip_a, 20_000), &v1_initial(&[0xff; 8])));
+
+    // Per-client creation rate bucket (16/s): freeing all 16 slots at t=0 still rate-limits #17.
+    for i in 0..MAX_AUTHENTICATING_CONNS_PER_CLIENT {
+        let mut dcid = [0u8; 8];
+        dcid[..2].copy_from_slice(&(i as u16).to_be_bytes());
+        let h = fwd.authenticate(&dcid, [i as u8; LOCAL_CID_LEN]);
+        drop(h);
+    }
+    assert_eq!(fwd.authenticating_count(), 0);
+    assert!(!fwd.on_incoming(SocketAddr::new(ip_a, 20_001), &v1_initial(&[0xfe; 8])));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(fwd.on_incoming(SocketAddr::new(ip_a, 20_001), &v1_initial(&[0xfe; 8])));
+
+    // Global concurrent cap (256 across 16 distinct IPs).
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let (fwd2, _r2, _h2, stop2) = make_forwarder(1);
+    for idx in 0..MAX_AUTHENTICATING_CONNS {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 2, (idx / 16) as u8, 1));
+        let mut dcid = [0u8; 8];
+        dcid[..2].copy_from_slice(&(idx as u16).to_be_bytes());
+        assert!(fwd2.on_incoming(SocketAddr::new(ip, 30_000 + idx as u16), &v1_initial(&dcid)));
+    }
+    assert_eq!(fwd2.authenticating_count(), MAX_AUTHENTICATING_CONNS);
+    let extra_ip = IpAddr::V4(Ipv4Addr::new(10, 3, 0, 1));
+    assert!(!fwd2.on_incoming(SocketAddr::new(extra_ip, 40_000), &v1_initial(&[0xab; 8])));
+
+    // Global creation rate bucket (AUTH_RATE_PER_SEC = 256/s): freeing one slot at t=0 leaves
+    // authenticating_count() == 255 < 256, yet #257 in the same instant is still rate-limited.
+    let h_free = fwd2.authenticate(&[0u8; 8], [0xee; LOCAL_CID_LEN]);
+    drop(h_free);
+    assert_eq!(fwd2.authenticating_count(), MAX_AUTHENTICATING_CONNS - 1);
+    assert!(!fwd2.on_incoming(SocketAddr::new(extra_ip, 40_001), &v1_initial(&[0xac; 8])));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(fwd2.on_incoming(SocketAddr::new(extra_ip, 40_001), &v1_initial(&[0xac; 8])));
+
+    stop.cancel();
+    stop2.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_byte_caps_enforce_per_conn_10m_per_client_20m_and_global_100m() {
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    let big_chunk = vec![0x00u8; 2 << 20]; // 2 MiB synthetic retransmit chunk
+
+    // 1. Per-connection 10 MiB cap.
+    let ip1 = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1));
+    let mut pkt = v1_initial(&[1; 8]);
+    pkt.resize(big_chunk.len(), 0);
+    assert!(fwd.on_incoming(SocketAddr::new(ip1, 1001), &pkt)); // 2 MiB
+    for _ in 0..4 {
+        assert!(fwd.on_incoming(SocketAddr::new(ip1, 1001), &pkt)); // +8 MiB = 10 MiB
+    }
+    assert_eq!(fwd.authenticating_overflow(&[1; 8]), Some(false));
+    assert_eq!(fwd.authenticating_bytes(), MAX_CAPTURE_BYTES_PER_CONN);
+    // Exceeding 10 MiB overflows this connection and releases its captured bytes.
+    assert!(fwd.on_incoming(SocketAddr::new(ip1, 1001), &pkt));
+    assert_eq!(fwd.authenticating_overflow(&[1; 8]), Some(true));
+    assert_eq!(fwd.authenticating_bytes(), 0);
+
+    // 2. Per-client 20 MiB cap across multiple connections from same IP.
+    for conn_idx in 0u8..2 {
+        let mut p = v1_initial(&[10 + conn_idx; 8]);
+        p.resize(MAX_CAPTURE_BYTES_PER_CONN, 0);
+        assert!(fwd.on_incoming(SocketAddr::new(ip1, 1100 + u16::from(conn_idx)), &p));
+    }
+    assert_eq!(fwd.authenticating_bytes(), MAX_CAPTURE_BYTES_PER_CLIENT);
+    // 3rd connection from same IP exceeds 20 MiB per-client budget -> overflows immediately.
+    let mut p3 = v1_initial(&[12; 8]);
+    p3.resize(4096, 0);
+    assert!(fwd.on_incoming(SocketAddr::new(ip1, 1102), &p3));
+    assert_eq!(fwd.authenticating_overflow(&[12; 8]), Some(true));
+    assert_eq!(fwd.authenticating_bytes(), MAX_CAPTURE_BYTES_PER_CLIENT);
+
+    // 3. Server-wide 100 MiB cap across 5 distinct client IPs (20 MiB each).
+    for ip_idx in 2u8..6 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, ip_idx));
+        for conn_idx in 0u8..2 {
+            let mut p = v1_initial(&[ip_idx * 10 + conn_idx; 8]);
+            p.resize(MAX_CAPTURE_BYTES_PER_CONN, 0);
+            assert!(fwd.on_incoming(SocketAddr::new(ip, 1200 + u16::from(conn_idx)), &p));
+        }
+    }
+    assert_eq!(fwd.authenticating_bytes(), MAX_CAPTURE_BYTES_PER_SERVER);
+    let ip_extra = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 99));
+    assert!(fwd.on_incoming(SocketAddr::new(ip_extra, 1300), &v1_initial(&[99; 8])));
+    assert_eq!(fwd.authenticating_overflow(&[99; 8]), Some(true));
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn tentative_evicts_oldest_on_full_and_promotes_only_after_verified_upstream_reply() {
+    let (fwd, raw, handler, stop) = make_forwarder(1);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1));
+
+    // Fill per-client tentative cap (16) without upstream replies: zero formal fallbacks consumed.
+    for i in 0..MAX_TENTATIVE_PATHS_PER_CLIENT {
+        let peer = SocketAddr::new(ip, 5000 + i as u16);
+        assert!(!fwd.on_incoming(peer, b"STRANGER-UDP"));
+    }
+    assert_eq!(fwd.tentative_count(), MAX_TENTATIVE_PATHS_PER_CLIENT);
+    assert_eq!(fwd.fallback_count(), 0);
+    assert!(fwd.has_tentative(SocketAddr::new(ip, 5000)));
+
+    // After rate refill, 17th tentative evicts the oldest tentative (port 5000).
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let peer_new = SocketAddr::new(ip, 5000 + MAX_TENTATIVE_PATHS_PER_CLIENT as u16);
+    assert!(!fwd.on_incoming(peer_new, b"STRANGER-UDP-17"));
+    assert_eq!(fwd.tentative_count(), MAX_TENTATIVE_PATHS_PER_CLIENT);
+    assert!(!fwd.has_tentative(SocketAddr::new(ip, 5000)));
+    assert!(fwd.has_tentative(peer_new));
+
+    // Wait for mock handler to capture the reply sink for peer_new.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let reply = handler.last_reply().expect("tentative dialed upstream");
+
+    // Spoofed third-party reply is dropped and does NOT promote to formal fallback.
+    let spoofed = Address::Socket(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 99), 9999)));
+    let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, b"SPOOFED", &spoofed)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(raw.sent().is_empty());
+    assert_eq!(fwd.fallback_count(), 0);
+    assert!(fwd.has_tentative(peer_new));
+
+    // Verified upstream reply is relayed to peer_new AND promotes it to formal fallback.
+    let real_up = Address::Socket(SocketAddr::from((UPSTREAM_IP, UPSTREAM_PORT)));
+    let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, b"REAL-REPLY", &real_up)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(raw.sent(), vec![(peer_new, b"REAL-REPLY".to_vec())]);
+    assert!(!fwd.has_tentative(peer_new));
+    assert!(fwd.has_fallback(peer_new));
+    assert_eq!(fwd.fallback_count(), 1);
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn formal_fallback_caps_and_idle_timeout_reclaim_under_paused_clock() {
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 1));
+
+    // Capture 16 Initials at t=0, then advance 1 s so `auth_rate` refills before we spend
+    // `FORWARD_PER_CLIENT_RATE_PER_SEC` (16/s) via `fallback()` at t=1 s.
+    let dcids: Vec<[u8; 8]> = (0..MAX_FORWARD_CONNS_PER_CLIENT)
+        .map(|i| [0x50, i as u8, 0, 0, 0, 0, 0, 0])
+        .collect();
+    for (i, dcid) in dcids.iter().enumerate() {
+        let peer = SocketAddr::new(ip, 6000 + i as u16);
+        assert!(fwd.on_incoming(peer, &v1_initial(dcid)));
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for dcid in &dcids {
+        fwd.fallback(dcid);
+    }
+    assert_eq!(fwd.fallback_count(), MAX_FORWARD_CONNS_PER_CLIENT);
+
+    // Free 1 slot at t=1 s so concurrency is 15 < 16 while `auth_rate` has tokens;
+    // the 17th fallback is blocked purely by `FORWARD_PER_CLIENT_RATE_PER_SEC` (16/s).
+    fwd.release_fallback_for_test(SocketAddr::new(ip, 6000));
+    assert_eq!(fwd.fallback_count(), MAX_FORWARD_CONNS_PER_CLIENT - 1);
+    let dcid_rate = [0x50, 98, 0, 0, 0, 0, 0, 0];
+    let peer_rate = SocketAddr::new(ip, 6098);
+    assert!(fwd.on_incoming(peer_rate, &v1_initial(&dcid_rate)));
+    fwd.fallback(&dcid_rate);
+    assert_eq!(fwd.fallback_count(), MAX_FORWARD_CONNS_PER_CLIENT - 1);
+    assert!(!fwd.has_fallback(peer_rate));
+
+    // After 1 s rate refill, filling the freed slot succeeds back to 16.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let dcid_refill = [0x50, 97, 0, 0, 0, 0, 0, 0];
+    let peer_refill = SocketAddr::new(ip, 6097);
+    assert!(fwd.on_incoming(peer_refill, &v1_initial(&dcid_refill)));
+    fwd.fallback(&dcid_refill);
+    assert_eq!(fwd.fallback_count(), MAX_FORWARD_CONNS_PER_CLIENT);
+
+    // 17th formal fallback from same IP is rejected by MAX_FORWARD_CONNS_PER_CLIENT even after refill.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let dcid17 = [0x50, 99, 0, 0, 0, 0, 0, 0];
+    let peer17 = SocketAddr::new(ip, 6099);
+    assert!(fwd.on_incoming(peer17, &v1_initial(&dcid17)));
+    fwd.fallback(&dcid17);
+    assert_eq!(fwd.fallback_count(), MAX_FORWARD_CONNS_PER_CLIENT);
+    assert!(!fwd.has_fallback(peer17));
+
+    // Advance past FORWARD_IDLE_TIMEOUT (120 s) so all idle fallback tasks reclaim their slots.
+    tokio::time::advance(FORWARD_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fwd.fallback_count(), 0);
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn auth_capture_ttl_sweeps_stale_capture_to_fallback_under_paused_clock() {
+    let (fwd, _raw, handler, stop) = make_forwarder(1);
+    let peer = SocketAddr::from((Ipv4Addr::new(10, 40, 0, 1), 7000));
+    let dcid = [0x66; 8];
+
+    assert!(fwd.on_incoming(peer, &v1_initial(&dcid)));
+    assert_eq!(fwd.authenticating_count(), 1);
+    assert_eq!(fwd.fallback_count(), 0);
+
+    // Before AUTH_CAPTURE_TTL (5 s), capture remains authenticating.
+    tokio::time::advance(AUTH_CAPTURE_TTL - Duration::from_secs(1)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fwd.authenticating_count(), 1);
+    assert_eq!(fwd.fallback_count(), 0);
+
+    // Past AUTH_CAPTURE_TTL, periodic background sweeper promotes it to fallback and replays packet.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fwd.authenticating_count(), 0);
+    assert_eq!(fwd.fallback_count(), 1);
+    assert_eq!(handler.received_count(), 1);
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn gro_coalesced_batch_splits_by_stride_and_forwards_gso_capability() {
+    let (fwd, raw, handler, stop) = make_forwarder(16);
+    let raw_dyn: Arc<dyn AsyncUdpSocket> = raw.clone();
+    let sock = JlsUdpSocket::new(raw_dyn, fwd.clone());
+    assert_eq!(sock.max_transmit_segments(), 16);
+    assert_eq!(sock.max_receive_segments(), 16);
+
+    let peer = SocketAddr::from((Ipv4Addr::new(10, 50, 0, 1), 8000));
+    let dcid = [0x77; 8];
+    let scid = [0xd7; LOCAL_CID_LEN];
+    assert!(fwd.on_incoming(peer, &v1_initial(&dcid)));
+    let _auth = fwd.authenticate(&dcid, scid);
+
+    // Case A: all 3 GRO segments belong to authenticated CID -> delivered intact zero-copy.
+    let stride = 64usize;
+    let mut authed_seg = vec![0x43; stride];
+    authed_seg[1..1 + LOCAL_CID_LEN].copy_from_slice(&scid);
+    let mut batch_a = Vec::with_capacity(stride * 3);
+    for _ in 0..3 {
+        batch_a.extend_from_slice(&authed_seg);
+    }
+    raw.push_recv(
+        batch_a.clone(),
+        RecvMeta {
+            addr: peer,
+            len: batch_a.len(),
+            stride,
+            ecn: None,
+            dst_ip: None,
+        },
+    );
+    let mut storage = [vec![0u8; 4096], vec![0u8; 4096]];
+    let mut meta = [RecvMeta::default(); 2];
+    let n = tokio::time::timeout(
+        Duration::from_secs(1),
+        std::future::poll_fn(|cx| {
+            let [s0, s1] = &mut storage;
+            let mut slices = [IoSliceMut::new(s0), IoSliceMut::new(s1)];
+            sock.poll_recv(cx, &mut slices, &mut meta)
+        }),
+    )
+    .await
+    .expect("all-authenticated GRO batch must resolve immediately")
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(meta[0].len, stride * 3);
+    assert_eq!(meta[0].stride, stride);
+    assert_eq!(handler.received_count(), 0);
+
+    // Case B: mixed GRO batch (authed, stranger, authed) -> stranger forwarded, 2 authed delivered.
+    let stranger_seg = vec![0x01u8; stride];
+    let mut batch_b = Vec::with_capacity(stride * 3);
+    batch_b.extend_from_slice(&authed_seg);
+    batch_b.extend_from_slice(&stranger_seg);
+    batch_b.extend_from_slice(&authed_seg);
+    raw.push_recv(
+        batch_b.clone(),
+        RecvMeta {
+            addr: peer,
+            len: batch_b.len(),
+            stride,
+            ecn: None,
+            dst_ip: None,
+        },
+    );
+    let n2 = tokio::time::timeout(
+        Duration::from_secs(1),
+        std::future::poll_fn(|cx| {
+            let [s0, s1] = &mut storage;
+            let mut slices = [IoSliceMut::new(s0), IoSliceMut::new(s1)];
+            sock.poll_recv(cx, &mut slices, &mut meta)
+        }),
+    )
+    .await
+    .expect("mixed GRO batch must resolve immediately")
+    .unwrap();
+    assert_eq!(n2, 2);
+    assert_eq!(meta[0].len, stride);
+    assert_eq!(meta[0].stride, stride);
+    assert_eq!(meta[1].len, stride);
+    assert_eq!(meta[1].stride, stride);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(handler.received_count(), 1);
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn authenticated_subsequent_initial_to_server_scid_never_captures_or_leaks_to_upstream() {
+    let (fwd, _raw, handler, stop) = make_forwarder(1);
+    let peer = SocketAddr::from((Ipv4Addr::new(10, 60, 0, 1), 9001));
+    let orig_dcid = [0x88; 8];
+    let scid = [0xe8; LOCAL_CID_LEN];
+
+    assert!(fwd.on_incoming(peer, &v1_initial(&orig_dcid)));
+    let _auth = fwd.authenticate(&orig_dcid, scid);
+
+    // Client's second flight (e.g. jls-quic-go coalesced Initial(ACK) + Handshake(ClientFinished))
+    // addresses DCID = server's initial_scid and is padded to 1280 B.
+    let mut second_flight = v1_initial(&scid);
+    second_flight.resize(1280, 0xaa);
+    assert!(fwd.on_incoming(peer, &second_flight));
+    assert_eq!(fwd.authenticating_count(), 0);
+    assert_eq!(fwd.fallback_count(), 0);
+
+    // Advance paused clock past AUTH_CAPTURE_TTL (5 s): nothing swept, 0 upstream packets.
+    tokio::time::advance(AUTH_CAPTURE_TTL + Duration::from_secs(2)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fwd.authenticating_count(), 0);
+    assert_eq!(fwd.fallback_count(), 0);
+    assert_eq!(handler.received_count(), 0);
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_initial_flood_never_evicts_authenticated_cid_from_quinn_routing() {
+    use quinn_proto::ConnectionIdGenerator;
+
+    let (fwd, _raw, handler, stop) = make_forwarder(1);
+    let authed_peer = SocketAddr::from((Ipv4Addr::new(10, 70, 0, 1), 40_000));
+    let migrated_peer = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 88), 51_234));
+    let mut cid_gen = fwd.cid_generator();
+    let orig_dcid = [0x91; 8];
+    let initial_scid: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
+    let migrated_cid: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
+
+    assert!(fwd.on_incoming(authed_peer, &v1_initial(&orig_dcid)));
+    let _auth = fwd.authenticate(&orig_dcid, initial_scid);
+
+    // Flood > 2048 failed unauthenticated Initials and simulate Endpoint::initial_close
+    // generating a fresh CID on every failure.
+    for i in 0..2500u32 {
+        if i > 0 && i % 200 == 0 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let ip = IpAddr::V4(Ipv4Addr::new(
+            10,
+            71,
+            ((i / 250) & 0xff) as u8,
+            (i % 250 + 1) as u8,
+        ));
+        let mut dcid = [0u8; 8];
+        dcid[..4].copy_from_slice(&i.to_be_bytes());
+        let _ = fwd.on_incoming(
+            SocketAddr::new(ip, 10_000 + (i % 50_000) as u16),
+            &v1_initial(&dcid),
+        );
+        let close_cid: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
+        // Unauthenticated initial_close must be blocked by allow_outgoing (never emitted).
+        assert!(!fwd.allow_outgoing(&long_header_with_scid(&dcid, &close_cid)));
+        fwd.fallback(&dcid);
+    }
+
+    let upstream_before = handler.received_count();
+    let tentatives_before = fwd.tentative_count();
+
+    // Authenticated connection's initial_scid AND migrated extra CID (including greased fixed bit)
+    // must still route straight to quinn with 0 packets sent to jls-upstream.
+    let mut greased = short_header(&migrated_cid);
+    greased[0] = 0x03;
+    assert!(fwd.on_incoming(migrated_peer, &short_header(&initial_scid)));
+    assert!(fwd.on_incoming(migrated_peer, &short_header(&migrated_cid)));
+    assert!(fwd.on_incoming(migrated_peer, &greased));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fwd.tentative_count(), tentatives_before);
+    assert_eq!(handler.received_count(), upstream_before);
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_queue_and_draining_table_stay_bounded() {
+    // 1. FALLBACK_QUEUE (64): without yielding, initial packet + 64 queued fit; excess dropped.
+    let (fwd, _raw, handler, stop) = make_forwarder(1);
+    let peer = SocketAddr::from((Ipv4Addr::new(10, 80, 0, 1), 12_000));
+    let dcid = [0x92; 8];
+    assert!(fwd.on_incoming(peer, &v1_initial(&dcid)));
+    fwd.fallback(&dcid);
+    assert_eq!(fwd.fallback_count(), 1);
+    for seq in 0..(FALLBACK_QUEUE + 10) {
+        let pkt = vec![0x01u8, (seq & 0xff) as u8, 0xaa, 0xbb];
+        assert!(!fwd.on_incoming(peer, &pkt));
+    }
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(handler.received_count(), 1 + FALLBACK_QUEUE);
+    stop.cancel();
+
+    // 2. MAX_DRAINING_CIDS (1024): oldest draining CID is evicted when inserting #1025.
+    let (fwd2, _r2, _h2, stop2) = make_forwarder(1);
+    let mut oldest_cid = [0u8; LOCAL_CID_LEN];
+    let mut newest_cid = [0u8; LOCAL_CID_LEN];
+    for idx in 0..=MAX_DRAINING_CIDS {
+        let mut scid = [0u8; LOCAL_CID_LEN];
+        scid[..4].copy_from_slice(&(idx as u32).to_be_bytes());
+        if idx == 0 {
+            oldest_cid = scid;
+        }
+        newest_cid = scid;
+        let h = fwd2.authenticate(&[idx as u8; 8], scid);
+        drop(h);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    assert_eq!(fwd2.draining_count(), MAX_DRAINING_CIDS);
+    // Newest CID is still draining (delivered to quinn); oldest CID was evicted (enters tentative).
+    assert!(fwd2.on_incoming(peer, &short_header(&newest_cid)));
+    assert_eq!(fwd2.tentative_count(), 0);
+    assert!(!fwd2.on_incoming(peer, &short_header(&oldest_cid)));
+    assert_eq!(fwd2.tentative_count(), 1);
+    stop2.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_tentative_cap_and_rate_buckets_bound_camouflage_creation() {
+    // 1. Per-client rate bucket (16/s) rejects #17 at t=0 WITHOUT spuriously evicting oldest.
+    let (fwd1, _r1, _h1, stop1) = make_forwarder(1);
+    let ip1 = IpAddr::V4(Ipv4Addr::new(10, 81, 0, 1));
+    for i in 0..MAX_TENTATIVE_PATHS_PER_CLIENT {
+        assert!(!fwd1.on_incoming(SocketAddr::new(ip1, 5000 + i as u16), b"STRANGER"));
+    }
+    let peer17 = SocketAddr::new(ip1, 5000 + MAX_TENTATIVE_PATHS_PER_CLIENT as u16);
+    assert!(!fwd1.on_incoming(peer17, b"RATE-LIMITED"));
+    assert_eq!(fwd1.tentative_count(), MAX_TENTATIVE_PATHS_PER_CLIENT);
+    assert!(fwd1.has_tentative(SocketAddr::new(ip1, 5000)));
+    assert!(!fwd1.has_tentative(peer17));
+    stop1.cancel();
+
+    // 2. Global TENTATIVE_RATE_PER_SEC (64/s) & global MAX_TENTATIVE_FORWARDS (64).
+    let (fwd2, _r2, _h2, stop2) = make_forwarder(1);
+    for idx in 0..MAX_TENTATIVE_FORWARDS {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 82, (idx / 16) as u8, 1));
+        assert!(!fwd2.on_incoming(SocketAddr::new(ip, 6000 + idx as u16), b"STRANGER"));
+    }
+    assert_eq!(fwd2.tentative_count(), MAX_TENTATIVE_FORWARDS);
+    let oldest_global = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 82, 0, 1)), 6000);
+    let peer65 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 82, 99, 1)), 7000);
+    // At t=0 global rate bucket (64/s) is empty -> rejected without evicting oldest_global.
+    assert!(!fwd2.on_incoming(peer65, b"STRANGER-65"));
+    assert!(fwd2.has_tentative(oldest_global));
+    assert!(!fwd2.has_tentative(peer65));
+    // After 1 s refill, #65 succeeds and evicts oldest_global while capping total at 64.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!fwd2.on_incoming(peer65, b"STRANGER-65"));
+    assert_eq!(fwd2.tentative_count(), MAX_TENTATIVE_FORWARDS);
+    assert!(!fwd2.has_tentative(oldest_global));
+    assert!(fwd2.has_tentative(peer65));
+    stop2.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_forward_cap_rate_bucket_and_client_table_stay_bounded() {
+    // 1. Global FORWARD_RATE_PER_SEC (64/s) + global MAX_FORWARD_CONNS (256).
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    // Batch 1 (65 distinct flows across 17 IPs, <= 4 per IP): 64 succeed, 65th rate-limited.
+    for idx in 0..65usize {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 83, (idx / 4) as u8, 1));
+        let mut dcid = [0u8; 8];
+        dcid[..2].copy_from_slice(&(idx as u16).to_be_bytes());
+        assert!(fwd.on_incoming(SocketAddr::new(ip, 10_000 + idx as u16), &v1_initial(&dcid)));
+        fwd.fallback(&dcid);
+    }
+    assert_eq!(fwd.fallback_count(), 64);
+
+    // Fill remaining 192 formal slots in 3 refills of 64/s across distinct IPs (<= 16 per IP).
+    for batch in 1..4usize {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for j in 0..64usize {
+            let idx = batch * 64 + j;
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 84, (idx / 16) as u8, 1));
+            let mut dcid = [0u8; 8];
+            dcid[..2].copy_from_slice(&(idx as u16).to_be_bytes());
+            assert!(fwd.on_incoming(SocketAddr::new(ip, 20_000 + idx as u16), &v1_initial(&dcid)));
+            fwd.fallback(&dcid);
+        }
+    }
+    assert_eq!(fwd.fallback_count(), MAX_FORWARD_CONNS);
+
+    // Refill rate buckets and try #257 from a brand-new IP -> rejected by MAX_FORWARD_CONNS.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let peer257 = SocketAddr::from((Ipv4Addr::new(10, 85, 0, 1), 30_000));
+    let dcid257 = [0xd7; 8];
+    assert!(fwd.on_incoming(peer257, &v1_initial(&dcid257)));
+    fwd.fallback(&dcid257);
+    assert_eq!(fwd.fallback_count(), MAX_FORWARD_CONNS);
+    assert!(!fwd.has_fallback(peer257));
+    stop.cancel();
+
+    // 2. MAX_TENTATIVE_CLIENTS (1024): cycling > 1024 distinct IPs bounds clients table at 1024.
+    let (fwd2, _r2, _h2, stop2) = make_forwarder(1);
+    for idx in 0..(MAX_TENTATIVE_CLIENTS + 50) {
+        if idx > 0 && idx % 200 == 0 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let ip = IpAddr::V4(Ipv4Addr::new(
+            10,
+            86,
+            ((idx / 250) & 0xff) as u8,
+            (idx % 250 + 1) as u8,
+        ));
+        let mut dcid = [0u8; 8];
+        dcid[..4].copy_from_slice(&(idx as u32).to_be_bytes());
+        assert!(fwd2.on_incoming(SocketAddr::new(ip, 40_000), &v1_initial(&dcid)));
+        let h = fwd2.authenticate(&dcid, [0xaa; LOCAL_CID_LEN]);
+        drop(h);
+    }
+    assert_eq!(fwd2.client_count(), MAX_TENTATIVE_CLIENTS);
+    stop2.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_rate_limiter_drops_over_burst_and_refills() {
+    let start = Instant::now();
+    // 16_000 bps = 2000 B/s; burst floor is 1452 B.
+    let mut lim = UdpRateLimiter::at(16_000, start);
+    assert!(lim.allow_at(1024, start));
+    assert!(!lim.allow_at(1024, start));
+    assert!(lim.allow_at(1024, start + Duration::from_millis(500)));
+
+    let mut unlimited = UdpRateLimiter::at(0, start);
+    assert!(unlimited.allow_at(65_535, start));
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_v1_long_header_with_authenticated_cid_is_dropped_and_vn_blocked() {
+    let (fwd, _raw, handler, stop) = make_forwarder(1);
+    let authed_peer = SocketAddr::from((Ipv4Addr::new(10, 90, 0, 1), 41_000));
+    let prober = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 77), 55_555));
+    let orig_dcid = [0x95; 8];
+    let scid = [0xe9; LOCAL_CID_LEN];
+
+    assert!(fwd.on_incoming(authed_peer, &v1_initial(&orig_dcid)));
+    let _auth = fwd.authenticate(&orig_dcid, scid);
+
+    // 1. Prober sends a >=1200 B QUIC v2 long-header targeting the authenticated initial_scid.
+    // Must be silently dropped: never enters quinn (no VN), never forwarded to jls-upstream.
+    let mut v2_probe = v1_initial(&scid);
+    v2_probe[1..5].copy_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    assert!(!fwd.on_incoming(prober, &v2_probe));
+    assert_eq!(fwd.tentative_count(), 0);
+    assert_eq!(fwd.fallback_count(), 0);
+
+    // Version 0 long-header targeting initial_scid is also silently dropped.
+    let mut v0_probe = v1_initial(&scid);
+    v0_probe[1..5].copy_from_slice(&0u32.to_be_bytes());
+    assert!(!fwd.on_incoming(prober, &v0_probe));
+    assert_eq!(fwd.tentative_count(), 0);
+    assert_eq!(fwd.fallback_count(), 0);
+
+    // Legitimate RFC 9287 greased QUIC v1 Handshake targeting initial_scid still reaches quinn.
+    let mut greased_v1_hs = long_header_with_scid(&scid, &[0x11; LOCAL_CID_LEN]);
+    greased_v1_hs[0] = 0xa3;
+    assert!(fwd.on_incoming(authed_peer, &greased_v1_hs));
+
+    // 2. Outgoing Version Negotiation (version == 0) and non-v1 long headers carrying initial_scid
+    // are always blocked by allow_outgoing, while v1 long headers with initial_scid pass.
+    let v1_out = long_header_with_scid(&orig_dcid, &scid);
+    assert!(fwd.allow_outgoing(&v1_out));
+    let mut vn_out = v1_out.clone();
+    vn_out[1..5].copy_from_slice(&0u32.to_be_bytes());
+    assert!(!fwd.allow_outgoing(&vn_out));
+    let mut v2_out = v1_out;
+    v2_out[1..5].copy_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    assert!(!fwd.allow_outgoing(&v2_out));
+
+    // 3. Pre-auth authenticating flow: non-v1 or cleared-Fixed-Bit long-header with matching
+    // orig_dcid must NOT enter quinn or capture, falling through to tentative camouflage.
+    let pending_dcid = [0x96; 8];
+    let pending_peer = SocketAddr::from((Ipv4Addr::new(10, 90, 0, 2), 42_000));
+    assert!(fwd.on_incoming(pending_peer, &v1_initial(&pending_dcid)));
+    assert_eq!(fwd.authenticating_count(), 1);
+    let captured_before = fwd.authenticating_bytes();
+
+    let mut v2_pending = v1_initial(&pending_dcid);
+    v2_pending[1..5].copy_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    assert!(!fwd.on_incoming(prober, &v2_pending));
+    assert_eq!(fwd.authenticating_bytes(), captured_before);
+    assert_eq!(fwd.tentative_count(), 1);
+
+    let prober2 = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 78), 55_556));
+    let mut greased_pending = v1_initial(&pending_dcid);
+    greased_pending[0] = 0xa3;
+    assert!(!fwd.on_incoming(prober2, &greased_pending));
+    assert_eq!(fwd.authenticating_bytes(), captured_before);
+    assert_eq!(fwd.tentative_count(), 2);
+
+    // Yield and confirm the v2/v0 probes to initial_scid produced 0 upstream packets
+    // (only the 2 camouflage probes on pending_dcid reached the upstream handler).
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(handler.received_count(), 2);
+    stop.cancel();
+}
