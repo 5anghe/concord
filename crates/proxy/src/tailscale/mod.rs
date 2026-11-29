@@ -1,6 +1,6 @@
 mod inbox;
 mod launch;
-mod tunnel;
+pub(crate) mod tunnel;
 mod via;
 
 use std::future::poll_fn;

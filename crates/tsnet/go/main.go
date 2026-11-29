@@ -456,8 +456,11 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	g := newGate()
-	n := &node{cb: cb, gate: g, cfg: cfg, ctx: ctx, cancel: cancel, tun: newPacketTun(cb, g),
+	n := &node{cb: cb, gate: g, cfg: cfg, ctx: ctx, cancel: cancel,
 		startDone: make(chan struct{})}
+	n.tun = newPacketTun(cb, g, func(msg string) {
+		n.emit(C.CTS_EVENT_LOG, msg)
+	})
 	dial, listenPacket := n.dial, n.listenPacket
 	if cfg.Via {
 		n.via = newVia(cb, g)
@@ -495,16 +498,21 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	return C.int64_t(id)
 }
 
-// cts_send queues packets from Concord's stack for the tailnet and returns how many it took;
-// after a short count it calls `writable` once there is room again.
+// cts_send queues packets from Concord's stack for the tailnet and returns how many input packets
+// it took; after a short count it calls `writable` once there is room again. `gsoSizes` may be
+// NULL, or hold one TCP GSO segment payload size per packet (0 for a plain packet).
 //
 //export cts_send
-func cts_send(h C.int64_t, packets *unsafe.Pointer, lens *C.size_t, count C.size_t) C.size_t {
+func cts_send(h C.int64_t, packets *unsafe.Pointer, lens *C.size_t, gsoSizes *C.uint16_t, count C.size_t) C.size_t {
 	n := lookup(h)
-	if n == nil {
+	if n == nil || count == 0 {
 		return 0
 	}
-	return C.size_t(n.tun.send(unsafe.Slice(packets, int(count)), unsafe.Slice(lens, int(count))))
+	var gso []C.uint16_t
+	if gsoSizes != nil {
+		gso = unsafe.Slice(gsoSizes, int(count))
+	}
+	return C.size_t(n.tun.send(unsafe.Slice(packets, int(count)), unsafe.Slice(lens, int(count)), gso))
 }
 
 // cts_query_dns asks the node's resolver (MagicDNS, then the tailnet's upstreams) and answers

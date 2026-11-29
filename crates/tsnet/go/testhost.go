@@ -126,7 +126,40 @@ func testQuery(h int64, id uint64, msg []byte) int32 {
 	return int32(cts_query_dns(C.int64_t(h), C.uint64_t(id), (*C.uint8_t)(raw), C.size_t(len(msg))))
 }
 
-func testTun() *packetTun { return newPacketTun(C.cts_test_callbacks(), newGate()) }
+func testTun() *packetTun { return newPacketTun(C.cts_test_callbacks(), newGate(), nil) }
+
+func testABIVersion() int32 { return int32(cts_abi_version()) }
+
+func testSend(h int64, packets [][]byte, gsoSizes []uint16) int {
+	n := len(packets)
+	if n == 0 {
+		return int(cts_send(C.int64_t(h), nil, nil, nil, 0))
+	}
+	ptrs := (*unsafe.Pointer)(C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(unsafe.Pointer(nil)))))
+	lens := (*C.size_t)(C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(C.size_t(0)))))
+	defer C.free(unsafe.Pointer(ptrs))
+	defer C.free(unsafe.Pointer(lens))
+	ptrSlice := unsafe.Slice(ptrs, n)
+	lenSlice := unsafe.Slice(lens, n)
+	for i, pkt := range packets {
+		raw := C.CBytes(pkt)
+		defer C.free(raw)
+		ptrSlice[i] = raw
+		lenSlice[i] = C.size_t(len(pkt))
+	}
+	var gsoPtr *C.uint16_t
+	if gsoSizes != nil {
+		gsoPtr = (*C.uint16_t)(C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(C.uint16_t(0)))))
+		defer C.free(unsafe.Pointer(gsoPtr))
+		gsoSlice := unsafe.Slice(gsoPtr, n)
+		for i := range n {
+			if i < len(gsoSizes) {
+				gsoSlice[i] = C.uint16_t(gsoSizes[i])
+			}
+		}
+	}
+	return int(cts_send(C.int64_t(h), ptrs, lens, gsoPtr, C.size_t(n)))
+}
 
 func testCallbacks() *C.cts_callbacks { return C.cts_test_callbacks() }
 

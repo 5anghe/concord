@@ -18,8 +18,8 @@ use concord_common::RawSocket;
 
 mod stage;
 
-const ABI_VERSION: i32 = 3;
-/// The most packets one `Node::send` or `Host::deliver` carries (`CTS_BATCH`).
+const ABI_VERSION: i32 = 4;
+/// The most packets one `Node::send_gso` or `Host::deliver` carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
 const EVENT_LOGIN_URL: i32 = 2;
@@ -94,7 +94,7 @@ impl<'a> Packets<'a> {
 pub trait Host: Send + Sync + 'static {
     /// Packets from the tailnet.
     fn deliver(&self, packets: Packets<'_>);
-    /// The library has room again after `Node::send` took less than it was given.
+    /// The library has room again after `Node::send_gso` took less than it was given.
     fn writable(&self);
     /// A socket the library opened for control, DERP or WireGuard traffic, before it is used.
     /// `dest` is the address it connects or binds to; `None` for one tailscale opened through
@@ -199,7 +199,7 @@ struct Callbacks {
 
 type StartFn =
     unsafe extern "C" fn(*const c_char, usize, *const Callbacks, *mut c_char, *mut usize) -> i64;
-type SendFn = unsafe extern "C" fn(i64, *const *const u8, *const usize, usize) -> usize;
+type SendFn = unsafe extern "C" fn(i64, *const *const u8, *const usize, *const u16, usize) -> usize;
 type QueryFn = unsafe extern "C" fn(i64, u64, *const u8, usize) -> i32;
 type LinkFn = unsafe extern "C" fn(i64);
 type StopFn = unsafe extern "C" fn(i64);
@@ -421,18 +421,31 @@ impl Node {
         })
     }
 
-    /// Offers up to `BATCH` packets for the tailnet and returns how many were taken; Go copies
-    /// them before it returns. A short count is followed by one `Host::writable`.
-    pub fn send<'p>(&self, packets: impl IntoIterator<Item = &'p [u8]>) -> usize {
+    /// Offers up to `BATCH` packets for the tailnet, passing a TCP GSO segment payload size per
+    /// packet (0 for a plain packet), and returns how many were taken; Go copies them before it
+    /// returns. A short count is followed by one `Host::writable`.
+    pub fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize {
         let mut ptrs = [std::ptr::null::<u8>(); BATCH];
         let mut lens = [0usize; BATCH];
+        let mut gso_sizes = [0u16; BATCH];
         let mut count = 0;
-        for (packet, (ptr, len)) in packets.into_iter().zip(ptrs.iter_mut().zip(&mut lens)) {
-            (*ptr, *len) = (packet.as_ptr(), packet.len());
+        for ((packet, gso), ((ptr, len), gso_out)) in packets
+            .into_iter()
+            .zip(ptrs.iter_mut().zip(&mut lens).zip(&mut gso_sizes))
+        {
+            (*ptr, *len, *gso_out) = (packet.as_ptr(), packet.len(), gso);
             count += 1;
         }
-        // SAFETY: both arrays and the packets they point to outlive the call; Go copies them.
-        unsafe { (self.lib.send)(self.handle, ptrs.as_ptr(), lens.as_ptr(), count) }
+        // SAFETY: all arrays and the packets they point to outlive the call; Go copies them.
+        unsafe {
+            (self.lib.send)(
+                self.handle,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                gso_sizes.as_ptr(),
+                count,
+            )
+        }
     }
 
     /// Asks the node's resolver; the answer comes as `Host::dns_answer` with `id`, unless this
@@ -733,9 +746,16 @@ mod tests {
     fn a_library_that_does_not_fit_stays_loaded() {
         let unloaded = Arc::new(AtomicBool::new(false));
         let bound = kept_on_error(Loaded(unloaded.clone()), |_| {
-            Err::<(), _>(LoadError::Version { found: 2 })
+            Err::<(), _>(LoadError::Version {
+                found: ABI_VERSION - 1,
+            })
         });
-        assert!(matches!(bound, Err(LoadError::Version { found: 2 })));
+        let Err(err) = bound else {
+            panic!("expected version mismatch");
+        };
+        assert!(matches!(err, LoadError::Version { found: 3 }));
+        assert!(err.to_string().contains("ABI 3"));
+        assert!(err.to_string().contains(&format!("needs {ABI_VERSION}")));
         assert!(!unloaded.load(Ordering::SeqCst));
     }
 

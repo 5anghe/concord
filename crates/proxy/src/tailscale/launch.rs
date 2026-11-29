@@ -16,14 +16,14 @@ use super::tunnel::{Bridge, Phase, Start, Tunnel};
 const SWAP_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) trait NodeOps: Send + 'static {
-    fn send<'p>(&self, packets: impl IntoIterator<Item = &'p [u8]>) -> usize;
+    fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize;
     fn query_dns(&self, id: u64, query: &[u8]) -> bool;
     fn link_changed(&self);
 }
 
 impl NodeOps for Node {
-    fn send<'p>(&self, packets: impl IntoIterator<Item = &'p [u8]>) -> usize {
-        Node::send(self, packets)
+    fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize {
+        Node::send_gso(self, packets)
     }
 
     fn query_dns(&self, id: u64, query: &[u8]) -> bool {
@@ -376,7 +376,7 @@ mod tests {
     }
 
     impl NodeOps for MockNode {
-        fn send<'p>(&self, packets: impl IntoIterator<Item = &'p [u8]>) -> usize {
+        fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize {
             packets.into_iter().count()
         }
 

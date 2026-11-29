@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CTS_ABI_VERSION 3
+#define CTS_ABI_VERSION 4
 
 /* The most packets one cts_send or deliver carries: wireguard-go's conn.IdealBatchSize. */
 #define CTS_BATCH 128
@@ -63,8 +63,9 @@ typedef struct cts_callbacks {
 /* Every pointer a callback gets is valid for that call only, and no callback runs once cts_stop
    returned; cts_stop waits for the callbacks in flight, so a callback must not call it. The
    exported calls are main.go's: cts_abi_version, cts_start (a refused node returns -1
-   and its reason in the caller's buffer), cts_send, cts_query_dns (-1 when the node is gone),
-   cts_link_changed and cts_stop. */
+   and its reason in the caller's buffer), cts_send (packets, lens, optional gso_sizes where 0 or
+   NULL means a plain packet and >0 is the TCP GSO segment payload size), cts_query_dns (-1 when
+   the node is gone), cts_link_changed and cts_stop. */
 
 static inline void cts_call_deliver(const cts_callbacks *cb, const uint8_t *const *packets,
                                     const size_t *lens, size_t count) {

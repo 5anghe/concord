@@ -133,8 +133,13 @@ impl Tcb {
             self.after_send(flags, now);
             return true;
         }
+        let emit_checksum = if segment.is_some() {
+            egress.gso_checksum()
+        } else {
+            checksum
+        };
         let mut build = |buf: &mut [u8]| {
-            emit_tcp(buf, &header, &options, payload, checksum, |body| {
+            emit_tcp(buf, &header, &options, payload, emit_checksum, |body| {
                 if payload == 0 {
                     return Some(());
                 }
@@ -308,7 +313,11 @@ impl Tcb {
         room: u32,
         on_full: &mut Output,
     ) -> bool {
-        let frame = (egress.segment_limit() as u32 / room).max(1) * room;
+        let by_bytes = (egress.segment_limit() as u32 / room).max(1);
+        let by_segments = u32::try_from(egress.max_segments())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let frame = by_bytes.min(by_segments) * room;
         let frame = self.frame_cap(frame, room);
         loop {
             let queued_end = self.send_base + state.send.len() as u32;

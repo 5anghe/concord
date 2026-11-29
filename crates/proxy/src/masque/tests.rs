@@ -35,6 +35,7 @@ fn stack() -> Wired {
         &StackConfig {
             addrs: vec!["10.8.0.1".parse().unwrap(), "fd08::1".parse().unwrap()],
             mtu: 9000,
+            gso: false,
         },
         &Default::default(),
     );

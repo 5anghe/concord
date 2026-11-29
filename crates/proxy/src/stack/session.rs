@@ -173,6 +173,7 @@ mod tests {
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
+                gso: false,
             },
             &Default::default(),
         );
@@ -313,6 +314,7 @@ mod tests {
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
+                gso: false,
             },
             &Default::default(),
         );

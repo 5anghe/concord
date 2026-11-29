@@ -33,10 +33,20 @@ pub trait Egress {
         L4Checksum::Full
     }
 
+    /// Checksum mode for GSO frames passed to `send_segmented`; defaults to `checksum()`.
+    fn gso_checksum(&self) -> L4Checksum {
+        self.checksum()
+    }
+
     /// The most payload one frame may carry when the device cuts frames into segments; 0
     /// when it does not.
     fn segment_limit(&self) -> usize {
         0
+    }
+
+    /// The most segments one segmented frame may split into; `usize::MAX` when unlimited.
+    fn max_segments(&self) -> usize {
+        usize::MAX
     }
 
     /// Like `send`, for a frame the device cuts into segments of `segment` payload bytes.

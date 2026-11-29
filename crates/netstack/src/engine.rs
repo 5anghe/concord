@@ -131,6 +131,7 @@ pub struct TcpStack {
     evict_cursor: usize,
     receiving: usize,
     receive_epoch: u64,
+    batch_now: Option<u64>,
     flow_owner: Option<Arc<dyn FlowOwner>>,
 }
 
@@ -156,8 +157,13 @@ impl TcpStack {
             evict_cursor: 0,
             receiving: 0,
             receive_epoch: 0,
+            batch_now: None,
             flow_owner: None,
         }
+    }
+
+    pub fn set_batch_now(&mut self, now: Option<u64>) {
+        self.batch_now = now;
     }
 
     /// Sets the host registration used for future connections.

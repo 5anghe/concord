@@ -180,7 +180,9 @@ struct Wire {
     packets: Vec<Vec<u8>>,
     limit: Option<usize>,
     segment_limit: usize,
+    max_segments: Option<usize>,
     segmented: usize,
+    max_seen_segments: usize,
     /// Takes payloads in place and completes checksums as an offloading device does.
     in_place: bool,
     placed: usize,
@@ -238,6 +240,10 @@ impl Egress for Wire {
         self.segment_limit
     }
 
+    fn max_segments(&self) -> usize {
+        self.max_segments.unwrap_or(usize::MAX)
+    }
+
     fn send_segmented(
         &mut self,
         segment: u16,
@@ -246,8 +252,9 @@ impl Egress for Wire {
         let mut buf = vec![0u8; 65_535];
         if let Some(n) = build(&mut buf) {
             self.segmented += 1;
-            self.packets
-                .extend(segments(&buf[..n], usize::from(segment)));
+            let split = segments(&buf[..n], usize::from(segment));
+            self.max_seen_segments = self.max_seen_segments.max(split.len());
+            self.packets.extend(split);
         }
         true
     }
@@ -581,6 +588,23 @@ async fn a_sender_hands_the_device_frames_of_several_segments() {
     );
     assert_eq!(sizes.len(), 10);
     assert!(sizes.iter().all(|&n| n == sizes[0]), "{sizes:?}");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn gso_frames_respect_egress_max_segments_under_small_mss() {
+    let mut link = Link::new(0, 0);
+    let mut small = StackConfig::default();
+    small.tcp.mtu = 140; // IPv4 (20) + TCP (20) -> advertises MSS = 100
+    link.server = TcpStack::new(small);
+    link.to_server.segment_limit = 61_440;
+    link.to_server.max_segments = Some(128);
+    let link = transfer_with(link, 64 << 10).await;
+    assert!(link.to_server.segmented > 0, "expected segmented frames");
+    assert!(
+        link.to_server.max_seen_segments <= 128,
+        "emitted {} segments in one frame (cap 128)",
+        link.to_server.max_seen_segments
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

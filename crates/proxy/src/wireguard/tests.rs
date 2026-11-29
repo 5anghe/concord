@@ -83,6 +83,7 @@ async fn server(client_public: PublicKey) -> Server {
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
             mtu: 1408,
+            gso: false,
         },
         &Default::default(),
     );

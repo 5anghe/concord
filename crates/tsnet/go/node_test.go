@@ -163,6 +163,55 @@ func TestWriteAfterTheBuffersAreFreedIsClosed(t *testing.T) {
 	}
 }
 
+func TestCTSSendNullZeroAndGSO(t *testing.T) {
+	if got := testABIVersion(); got != 4 {
+		t.Fatalf("cts_abi_version() = %d, want 4", got)
+	}
+	pt := testTun()
+	defer pt.free()
+	id := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[id] = &node{tun: pt}
+	nodesMu.Unlock()
+	defer func() {
+		nodesMu.Lock()
+		delete(nodes, id)
+		nodesMu.Unlock()
+		pt.Close()
+	}()
+
+	plain := buildTCPv4(10, 0x10, []byte("hi"))
+	gsoPkt := buildTCPv4(2000, 0x18, make([]byte, 2500))
+	cases := []struct {
+		name      string
+		packets   [][]byte
+		gsoSizes  []uint16
+		wantReads int
+	}{
+		{"null gso_sizes", [][]byte{plain}, nil, 1},
+		{"zero gso_sizes", [][]byte{plain}, []uint16{0}, 1},
+		{"gso > 0", [][]byte{gsoPkt}, []uint16{1200}, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bufs := make([][]byte, 8)
+			for i := range bufs {
+				bufs[i] = make([]byte, 4096)
+			}
+			sizes := make([]int, len(bufs))
+			done := readingCount(pt, bufs, sizes, 0)
+			waitReader(t, pt)
+			if took := testSend(id, tc.packets, tc.gsoSizes); took != len(tc.packets) {
+				t.Fatalf("cts_send took %d, want %d", took, len(tc.packets))
+			}
+			res := <-done
+			if res.err != nil || res.n != tc.wantReads {
+				t.Fatalf("Read = (%d, %v), want (%d, nil)", res.n, res.err, tc.wantReads)
+			}
+		})
+	}
+}
+
 func TestQueryDNSDoesNotStartANodeWhoseStartWasSkipped(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

@@ -136,6 +136,7 @@ impl Tunnel {
             &StackConfig {
                 addrs: config.addrs.iter().map(|net| net.ip()).collect(),
                 mtu: config.mtu,
+                gso: false,
             },
             tasks,
         );

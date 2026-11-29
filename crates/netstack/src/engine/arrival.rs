@@ -39,7 +39,7 @@ impl<'a> TcpArrival<'_, 'a> {
             remote,
             index,
         } = self;
-        let now = stack.now();
+        let now = stack.batch_now.unwrap_or_else(|| stack.now());
         if let Some(index) = index {
             let id = stack.id_of(index);
             let Some(mut conn) = stack.take(id) else {

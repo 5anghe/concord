@@ -10,7 +10,6 @@ use concord_common::{
     CoreEvent, DialEnv, Initiator, IpVersion, LookupIps, RawSocket, SockOpts, Tasks,
 };
 use concord_tsnet::{BATCH, Conns, Event, Host, Node, Packets};
-use gotatun::packet::Packet;
 use hickory_proto::rr::RecordType;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -19,11 +18,11 @@ use super::inbox::Inbox;
 use super::launch::{NodeOps, NodeSlot};
 use super::via::Via;
 use super::wait_on;
-use crate::stack::{Stack, StackConfig, StackDriver, StackRecv, StackSend};
+use crate::stack::{Outbound, Stack, StackConfig, StackDriver, StackRecv, StackSend};
 use crate::wireguard::dns;
 
 /// The MTU tsnet gives its TUN device (`tstun.DefaultTUNMTU`).
-pub(super) const MTU: usize = 1280;
+pub(crate) const MTU: usize = 1280;
 /// mihomo's DNS request timeout, for a query to the node's resolver and for the node's own
 /// lookup of a control or DERP host.
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -234,6 +233,7 @@ impl<N: NodeOps> Tunnel<N> {
             &StackConfig {
                 addrs: addrs.clone(),
                 mtu: MTU,
+                gso: true,
             },
             tasks,
         );
@@ -332,18 +332,22 @@ impl<N: NodeOps> Tunnel<N> {
 }
 
 async fn send<N: NodeOps>(mut outgoing: StackRecv, tunnel: Arc<Tunnel<N>>) -> io::Result<()> {
-    let mut packets: Vec<Packet> = Vec::with_capacity(BATCH);
+    let mut packets: Vec<Outbound> = Vec::with_capacity(BATCH);
     loop {
-        packets.clear();
-        outgoing.recv_many(&mut packets, BATCH).await?;
+        outgoing.recycle_gso(&mut packets);
+        outgoing.recv_many_gso(&mut packets, BATCH).await?;
         let mut done = 0;
         while done < packets.len() {
             let rest = packets.get(done..).unwrap_or_default();
             let notified = tunnel.bridge.writable.notified();
-            done += tunnel
-                .node
-                .with(|node| node.send(rest.iter().map(AsRef::as_ref)))?;
-            if done < packets.len() {
+            let sent = tunnel.node.with(|node| {
+                node.send_gso(
+                    rest.iter()
+                        .map(|item| (item.packet.as_ref(), item.gso_size)),
+                )
+            })?;
+            done += sent;
+            if sent == 0 {
                 notified.await;
             }
         }
@@ -351,15 +355,10 @@ async fn send<N: NodeOps>(mut outgoing: StackRecv, tunnel: Arc<Tunnel<N>>) -> io
 }
 
 async fn receive(bridge: Arc<Bridge>, mut incoming: StackSend) -> io::Result<()> {
-    use gotatun::tun::IpSend;
     let mut batch = Inbox::spare();
     loop {
         bridge.inbox.take(&mut batch).await;
-        for packet in batch.drain(..) {
-            if let Ok(packet) = packet.try_into_ip() {
-                incoming.send(packet).await?;
-            }
-        }
+        incoming.send_batch(&mut batch).await?;
     }
 }
 

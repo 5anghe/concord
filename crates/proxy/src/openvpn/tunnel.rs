@@ -116,6 +116,7 @@ impl Tunnel {
             &StackConfig {
                 addrs: addrs.clone(),
                 mtu: config.mtu,
+                gso: false,
             },
             tasks,
         );
