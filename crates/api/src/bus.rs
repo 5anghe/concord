@@ -140,6 +140,26 @@ impl ConnPending {
     fn len(&self) -> usize {
         self.opened.len() + self.closed.len() + self.counters.len()
     }
+
+    fn record_opened(&mut self, record: Arc<ConnRecord>, counters: bool) {
+        if counters {
+            let seq = record.seq;
+            self.opened_ids.insert(seq);
+            self.counters.remove(&seq);
+        }
+        self.opened.push(record);
+    }
+
+    fn record_closed(&mut self, seq: u64, totals: (u64, u64), end: &ConnEnd) {
+        self.counters.remove(&seq);
+        self.closed.insert(
+            seq,
+            Closed {
+                totals,
+                end: end.clone(),
+            },
+        );
+    }
 }
 
 /// The changes to the connection table since a `connection.watch` last looked.
@@ -181,44 +201,18 @@ impl ConnSub {
     }
 
     fn opened(&self, record: Arc<ConnRecord>) {
-        self.change(|pending| {
-            if self.counters {
-                let seq = record.seq;
-                pending.opened_ids.insert(seq);
-                pending.counters.remove(&seq);
-            }
-            pending.opened.push(record);
-        });
+        self.change(|pending| pending.record_opened(record, self.counters));
     }
 
     fn closed(&self, seq: u64, totals: (u64, u64), end: &ConnEnd) {
-        self.change(|pending| {
-            pending.counters.remove(&seq);
-            pending.closed.insert(
-                seq,
-                Closed {
-                    totals,
-                    end: end.clone(),
-                },
-            );
-        });
+        self.change(|pending| pending.record_closed(seq, totals, end));
     }
 
     fn failed(&self, record: Arc<ConnRecord>, totals: (u64, u64), end: &ConnEnd) {
         self.change(|pending| {
             let seq = record.seq;
-            if self.counters {
-                pending.opened_ids.insert(seq);
-                pending.counters.remove(&seq);
-            }
-            pending.opened.push(record);
-            pending.closed.insert(
-                seq,
-                Closed {
-                    totals,
-                    end: end.clone(),
-                },
-            );
+            pending.record_opened(record, self.counters);
+            pending.record_closed(seq, totals, end);
         });
     }
 

@@ -812,10 +812,15 @@ mod tests {
         tokio::task::yield_now().await;
     }
 
-    async fn send(socket: &Arc<WrappedSocket>, to: SocketAddr, data: &[u8]) {
+    async fn send_within(
+        socket: &Arc<WrappedSocket>,
+        to: SocketAddr,
+        data: &[u8],
+        limit: Duration,
+    ) {
         let mut poller = socket.clone().create_io_poller();
         tokio::time::timeout(
-            PAUSED_RECV_LIMIT,
+            limit,
             std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)),
         )
         .await
@@ -830,6 +835,10 @@ mod tests {
                 src_ip: None,
             })
             .unwrap();
+    }
+
+    async fn send(socket: &Arc<WrappedSocket>, to: SocketAddr, data: &[u8]) {
+        send_within(socket, to, data, PAUSED_RECV_LIMIT).await;
     }
 
     async fn try_receive(socket: &Arc<WrappedSocket>) -> (Vec<u8>, SocketAddr) {
@@ -1236,7 +1245,7 @@ mod tests {
         let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let far_addr = far.local_addr().unwrap();
         let socket = wrap(near, Obfs::Seal(Box::new(Salamander::new(b"pw"))), None);
-        send(&socket, far_addr, b"hello salamander").await;
+        send_within(&socket, far_addr, b"hello salamander", REAL_RECV_LIMIT).await;
         let mut buf = [0u8; 64];
         let (len, from) = tokio::time::timeout(REAL_RECV_LIMIT, far.recv_from(&mut buf))
             .await
