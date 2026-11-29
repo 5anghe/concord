@@ -140,7 +140,9 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
                 &server.carriers,
                 env,
             )?;
-            let conn = vless::Vless::new(&server.users).with_mux(MuxServe::new(&server.mux));
+            let conn = vless::Vless::new(&server.users)
+                .with_decryption(server.decryption.as_deref())?
+                .with_mux(MuxServe::new(&server.mux));
             (InboundKind::Vless, Fronted::service(front, conn))
         }
         ListenerKind::AnyTls(server) => {

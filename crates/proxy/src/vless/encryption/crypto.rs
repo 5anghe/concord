@@ -37,6 +37,21 @@ impl Aead {
         Ok(())
     }
 
+    #[cfg(feature = "server")]
+    pub(super) fn seal_nonce(
+        &self,
+        data: &mut Vec<u8>,
+        aad: &[u8],
+        nonce: [u8; 12],
+    ) -> io::Result<()> {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), data)
+            .map_err(invalid)?;
+        data.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
     pub(super) fn seal_slice(&mut self, data: &mut [u8], aad: &[u8]) -> io::Result<Tag> {
         let nonce = self.next();
         self.key

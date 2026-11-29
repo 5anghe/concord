@@ -9,10 +9,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 use super::front::Conn;
 use super::mux::{Mux, MuxServe};
-use super::{bounded, flows, unread, user};
+use super::{ServerError, bounded, flows, unread, user};
 use crate::addr_codec::VMESS;
 use crate::lazy::HeadFirst;
-use crate::vless::{CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION, Vision};
+use crate::vless::{CMD_MUX, CMD_TCP, CMD_UDP, Decryption, FLOW_VISION, Vision};
 use crate::vmess::crypto::user_id;
 
 const VERSION: u8 = 0;
@@ -25,6 +25,7 @@ pub(super) struct Vless {
     users: HashMap<[u8; 16], Account>,
     /// Some user's flow is Vision, so the listener's TLS keeps its own record layer.
     vision: bool,
+    decryption: Option<Arc<Decryption>>,
     mux: Arc<MuxServe>,
 }
 
@@ -48,8 +49,17 @@ impl Vless {
         Vless {
             vision: users.values().any(|account| account.vision),
             users,
+            decryption: None,
             mux: Arc::default(),
         }
+    }
+
+    pub(super) fn with_decryption(mut self, value: Option<&str>) -> Result<Self, ServerError> {
+        self.decryption = match value {
+            Some(value) => Decryption::parse(value)?,
+            None => None,
+        };
+        Ok(self)
     }
 
     /// The listener's `mux-option`; without it, sing-mux sessions neither pad nor run Brutal.
@@ -151,6 +161,27 @@ impl Conn for Vless {
         mux: Mux,
     ) -> ServeFuture {
         Box::pin(async move {
+            if let Some(decryption) = &self.decryption {
+                let Some((encrypted, request)) = bounded(async {
+                    let mut encrypted = decryption.handshake(stream).await.ok()?;
+                    let request = self.request(&mut encrypted).await?;
+                    Some((encrypted, request))
+                })
+                .await
+                else {
+                    return;
+                };
+                let stream: BoxStream = match request.flow {
+                    Flow::Plain => Box::new(HeadFirst::new(encrypted, RESPONSE.to_vec())),
+                    Flow::Vision => Box::new(Vision::serve_encrypted(
+                        encrypted,
+                        RESPONSE.to_vec(),
+                        request.id,
+                    )),
+                };
+                relay(stream, request, peer, &cx, &mux);
+                return;
+            }
             let mut buffered = BufReader::with_capacity(512, stream);
             let Some(request) = bounded(self.request(&mut buffered)).await else {
                 return;
@@ -168,7 +199,7 @@ impl Conn for Vless {
     }
 
     fn takes_records(&self) -> bool {
-        self.vision
+        self.vision && self.decryption.is_none()
     }
 
     /// The request header is read straight from the records, so that nothing past it is
@@ -264,5 +295,71 @@ mod tests {
             taken(header("00000000-0000-0000-0000-000000000000", "")).await,
             None
         );
+    }
+
+    #[test]
+    fn decryption_takes_vision_without_outer_tls_records_and_rejects_invalid_config() {
+        let plain = server();
+        assert!(plain.takes_records());
+
+        let dec = "mlkem768x25519plus.native.600s.dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+        let encrypted = server().with_decryption(Some(dec)).unwrap();
+        assert!(!encrypted.takes_records());
+        assert!(encrypted.decryption.is_some());
+
+        assert!(server().with_decryption(Some("invalid")).is_err());
+    }
+
+    struct NoopHandler;
+
+    impl concord_common::FlowHandler for NoopHandler {
+        fn handle_tcp(&self, _: concord_common::FlowMeta, _: BoxStream) {}
+        fn handle_udp(
+            &self,
+            _: concord_common::UdpFlow<'_>,
+            _: concord_common::UdpPayload<'_>,
+            _: &Arc<dyn concord_common::UdpReply>,
+        ) {
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decryption_handshake_times_out_after_15_seconds() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let dec = "mlkem768x25519plus.native.600s.dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+        let vless = Arc::new(server().with_decryption(Some(dec)).unwrap());
+        let cx = Arc::new(InboundCx {
+            name: "in".into(),
+            special: None,
+            handler: Arc::new(NoopHandler),
+            tasks: concord_common::Tasks::default(),
+        });
+        let peer = Peer {
+            src: "10.0.0.2:4000".parse().unwrap(),
+            local: "10.0.0.1:443".parse().unwrap(),
+        };
+        let mux = Mux::new(&Arc::default());
+        let (mut client, server_io) = tokio::io::duplex(4096);
+        let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(14)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "handshake must stay open before HANDSHAKE_TIMEOUT (15 s)"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .expect("handshake must time out at 15 s")
+            .unwrap();
+
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty());
     }
 }

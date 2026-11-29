@@ -68,6 +68,15 @@ async fn a_listener_routes_by_its_proxy_and_by_its_name() {
 
 #[cfg(feature = "server")]
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+#[cfg(feature = "server")]
+const VLESS_X25519_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+#[cfg(feature = "server")]
+const VLESS_X25519_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
+#[cfg(feature = "server")]
+const VLESS_MLKEM_SEED: &str =
+    "6aaN3HzKy_py6HhMZIkuWHCyiegfTKOlu0i4P1yOg9w_L_GhB6V4TdsiJZxUe1wSjctVIYnY7SmZe6SyXZd8Iw";
+#[cfg(feature = "server")]
+const VLESS_MLKEM_CLIENT: &str = "17SeDRB-xdzALZUSwFzLEsTI2ykn4tOsjXUAMLY4VJMmhIgqyYPNH-ZcDkxk7BZujypclwt8z7wQbdOQO3yLa0oay0KKz5GoR_MTzTTJyGMPwyRFzxQ-EQQVjAWrU7EJAzwsKOUA-tNkVaRcdWgUabiHRokLNNRNTAyZYzc6cxo9i1Rw9tOX_swegjDKSNYYVuE2BHASW-EyVjdGpkETknuvNVeUwaMRpzxzJwFuLxQDv3cpvuOH8XxxsxQU6rp7nCWXcAtbLxVQ6RxoF-xnChyU6yEuIviZLmkqkdSs9HmtegMhptZ1vdUMIsu2VypniXghtgW_WImUEPTOYSeUx2BVNXJDgvQnoIVTXzBvXBa2d9wkKvNFzNsAMKp2FByly3GvS8Ee3ZmB-Nof7UAJ5VzMu6OX2wOtAL0AEkC0zLQCzuh3NqIVyHV6WaUUvItFGlO9DiwNplOI_lCg9nS_y1k89ig-qaNTqVV1p9mIGAWHu0tk27Vl95bItyGt5QhsLVcmhXQqS9cI6YouX9o9DuklEsG8VReCKGbKU_V6jSK023An7hpJPHEIdzeRkxetl3fCrzOA3uKBTEqKEabL95vH5VpKXkSbOAsGGnc-CJcHKSIrJWqLNQMujARyooegeal4X-dCtAUB81EdxpRxBtFgwlN_nbm7OmkH8WfDAYtL3QBtBycx7KxhWrR5Wzq-mMIUaCmVZTMBbPUy-nt89qNS_oNeFcJxtOKCytpUIeVeQ-INoKeyKGofKXcoAaQBjHwEzAsRbMZ2hxkBCuJrnmkL-3YvOLg38gAbAvXKsTBoChGG0pBtZUejKOJgnXsFpCFmo-UDfEpveTpyYVEE8dNz-MUQ50m0HXYh-WJcZMZMnDpHEEG65IqipNoP-rRxhPyzO6PE8JMZxgSjbYZYF8PE0_F6XRkw-tNeWJoWXYLHxaIp8FMmkhu5fGuBAax5PRnPbErA_kBvf2M-IFw9XcdHB1ta_uqoxWAIkpNxKupWLLdPhPoOXJOfaaW3SCZuPmQDI4dK-dEupKQreUmVG0FYwKAoqmmjTjN9ngG-tiQjwgAKswBdtwSroec4dwpB_2Mr0dRSHzMpALdXiOZ8pKMv4hQ4KsK4MIVHImNeJNmv-mAr4hKtPXSypGOEtAYRvfygnpez4TADnQaccxEqLrtcfOgvLxITWaNTc1iX3bywt2BBbOlWkbQyfylRJndDj8EsfVFhRVQWbhPAjYxfLNtl_tGijusCNrVRpxykSDHCoWNpWFRWIGeqOmlv15U5sZUuckxKe6UcufgJfCKeSyMb6iaNaipVuJB2_9wRQRwO53PDCFAWfaSS2otKRfFj-2CGoxK8AixGoAVKkpWmqpp77cmnreRQjeVh7tBDtmwHeeKM_aBoGtgeJmgXNqcvxOIMx-tJ8VQqLudlnlmAFobJDIyxubW1jyRw9kjIwouAa0Vw3VYwXzOiOcKmZWw9BjE0Bko7EPLFocSTfrgy2_AxFrinJ9M91UYkO-Cfu6ueW8xV56hkLjGFsbRA_gJt2bsHMA6nx2n0fpsEzk_56G9ErgAcgB09IlvXyImrciY";
 
 #[cfg(feature = "server")]
 fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
@@ -126,6 +135,21 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
     cases.push((
         format!("{{name: in, type: vless, listen: 127.0.0.1, port: {port}, allow-insecure: true, grpc-service-name: gun, users: [{{uuid: {UUID}}}]}}"),
         format!("{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true, network: grpc, grpc-opts: {{grpc-service-name: gun}}}}"),
+        None,
+    ));
+    cases.push((
+        format!("{{name: in, type: vless, listen: 127.0.0.1, port: {port}, decryption: 'mlkem768x25519plus.native.600s.{VLESS_X25519_PRIVATE}.{VLESS_MLKEM_SEED}', users: [{{username: erin, uuid: {UUID}}}]}}"),
+        format!("{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true, encryption: 'mlkem768x25519plus.native.0rtt.{VLESS_X25519_PUBLIC}.{VLESS_MLKEM_CLIENT}'}}"),
+        Some("erin"),
+    ));
+    cases.push((
+        format!("{{name: in, type: vless, listen: 127.0.0.1, port: {port}, decryption: 'mlkem768x25519plus.xorpub.600s.{VLESS_MLKEM_SEED}', users: [{{username: erin, uuid: {UUID}, flow: xtls-rprx-vision}}]}}"),
+        format!("{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, flow: xtls-rprx-vision, udp: true, encryption: 'mlkem768x25519plus.xorpub.0rtt.{VLESS_MLKEM_CLIENT}'}}"),
+        Some("erin"),
+    ));
+    cases.push((
+        format!("{{name: in, type: vless, listen: 127.0.0.1, port: {port}, ws-path: /vd, decryption: 'mlkem768x25519plus.random.600s.{VLESS_X25519_PRIVATE}', users: [{{uuid: {UUID}}}]}}"),
+        format!("{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true, network: ws, ws-opts: {{path: /vd}}, encryption: 'mlkem768x25519plus.random.0rtt.{VLESS_X25519_PUBLIC}'}}"),
         None,
     ));
     let tuic = format!(
@@ -1231,4 +1255,101 @@ async fn jls_listeners_serve_concord_clients_and_fall_back_strangers() {
 
     fallback_task.abort();
     rig.engine.shutdown().await;
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vless_decryption_vision_direct_and_restart_ticket_recovery() {
+    let (echo, inner, echoed) = tls13_echo().await;
+    let tcp = tcp_echo().await;
+    let port = port_to_bind_later();
+    let (relay, outer) =
+        concord_test_support::tap::tap(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await;
+    let relay = relay.port();
+
+    let server_cfg = format!(
+        "listeners:\n  - {{name: in, type: vless, listen: 127.0.0.1, port: {port}, decryption: 'mlkem768x25519plus.xorpub.600s.{VLESS_X25519_PRIVATE}.{VLESS_MLKEM_SEED}', users: [{{username: erin, uuid: {UUID}, flow: xtls-rprx-vision}}]}}\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let client_cfg = format!(
+        "proxies:\n  - {{name: out, type: vless, server: 127.0.0.1, port: {relay}, uuid: {UUID}, flow: xtls-rprx-vision, encryption: 'mlkem768x25519plus.xorpub.0rtt.{VLESS_X25519_PUBLIC}.{VLESS_MLKEM_CLIENT}'}}\nrules:\n  - MATCH,out\n"
+    );
+
+    let server1 = Rig::new();
+    server1.apply(&server_cfg).await.unwrap();
+    server1.engine.start_listeners().await;
+    let client = Rig::new();
+    client.apply(&client_cfg).await.unwrap();
+    client.engine.start_listeners().await;
+
+    // 1) Vision directly over VLESS decryption (no outer TLS): inner TLS 1.3 goes direct.
+    let stream = socks_connect(client.mixed, echo).await.unwrap();
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots.add(inner).unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(
+        tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let name = rustls_pki_types::ServerName::try_from("inner.test").unwrap();
+    let secured = timeout(Duration::from_secs(10), tls.connect(name, stream))
+        .await
+        .expect("inner TLS over VLESS decryption + Vision stalled")
+        .unwrap();
+    let (mut read, mut write) = tokio::io::split(secured);
+    let sent: Vec<u8> = (0..1u32 << 18).map(|i| (i % 251) as u8).collect();
+    let sending = {
+        let sent = sent.clone();
+        tokio::spawn(async move {
+            write.write_all(&sent).await.unwrap();
+            write.flush().await.unwrap();
+            write
+        })
+    };
+    let mut got = vec![0u8; sent.len()];
+    timeout(Duration::from_secs(20), read.read_exact(&mut got))
+        .await
+        .expect("inner TLS echo stalled")
+        .unwrap();
+    assert_eq!(got, sent, "inner TLS echo mismatch");
+    drop(sending.await.unwrap());
+    let middle = |bytes: Vec<u8>| bytes[bytes.len() / 2..][..1024].to_vec();
+    assert!(
+        concord_test_support::tap::carries(&outer.read(), &middle(echoed.read())),
+        "client inner TLS records did not go direct over VLESS decryption"
+    );
+    assert!(
+        concord_test_support::tap::carries(&outer.written(), &middle(echoed.written())),
+        "server inner TLS records did not go direct over VLESS decryption"
+    );
+
+    // 2) Second connection exercises 0-RTT resumption against server1.
+    let mut resumed = socks_connect(client.mixed, tcp).await.unwrap();
+    round_trip(&mut resumed).await;
+    drop(resumed);
+
+    // 3) Restart server on the same port: old SessionStore is dropped; stale 0-RTT ticket
+    // triggers expired-ticket noise, client invalidates it, and next dial recovers via 1-RTT.
+    server1.engine.shutdown().await;
+    let server2 = Rig::new();
+    server2.apply(&server_cfg).await.unwrap();
+    server2.engine.start_listeners().await;
+
+    let stale = async {
+        let mut s = socks_connect(client.mixed, tcp).await?;
+        s.write_all(b"stale-0rtt").await?;
+        let mut buf = [0u8; 10];
+        s.read_exact(&mut buf).await
+    }
+    .await;
+    assert!(
+        stale.is_err(),
+        "stale 0-RTT ticket should fail once after restart"
+    );
+
+    let mut recovered = socks_connect(client.mixed, tcp).await.unwrap();
+    round_trip(&mut recovered).await;
+    drop(recovered);
+
+    client.engine.shutdown().await;
+    server2.engine.shutdown().await;
 }

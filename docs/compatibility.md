@@ -237,7 +237,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ws-path` and `grpc-service-name`.
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
   that asks for something not served (`res-tls`, QUIC `jls-config`, `tlsmirror-config`,
-  `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`, VLESS `decryption`,
+  `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`,
   TLS or `reality-config` on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
   the rest of the profile loads. `shadow-tls` in front of `shadowsocks`, `snell`, `vmess`, `vless`, `trojan` and `anytls`
   is served in v1, v2 and v3 as in mihomo, with `handshake-for-server-name`, `strict-mode` and `wildcard-sni` (`all` lets anyone have the server relay them to port 443 of any host, as in mihomo, so `authed` is the one to use); on
@@ -257,9 +257,9 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   closes without the error status mihomo writes first. Brutal is set only on Linux and Android, where the tcp-brutal
   module must be loaded, and only for a session on the accepted TCP connection itself: elsewhere a listener that
   enables it is skipped, and a session inside TLS, a carrier, QUIC or another mux has its exchange refused, as in
-  mihomo; one past `shadow-tls` runs it, as in mihomo. A VLESS user with the `xtls-rprx-vision` flow is served over the listener's own TLS when nothing is carried
-  over it: as in mihomo, a request without a flow is still taken from that user, a Vision request needs TLS 1.3 and
-  TCP or Mux.Cool, and past an inner TLS 1.3 handshake both directions go to the socket, unless the inner suite is
+  mihomo; one past `shadow-tls` runs it, as in mihomo. A VLESS listener accepts `decryption` (`mlkem768x25519plus` in `native`, `xorpub` and `random` modes, X25519 and ML-KEM-768 relay chains, 1-RTT and 0-RTT tickets, and padding) on its own or combined with TLS, `reality-config`, `shadow-tls`, `ws-path` or `grpc-service-name`; unlike mihomo's unbounded maps and open-ended reads, Concord caps live 0-RTT tickets and total recorded 0-RTT replay keys at 16,384 each (retiring oldest tickets FIFO without reopening replay; if a passive observer replays a captured 1-RTT first flight to flush the table, an evicted client fails its next 0-RTT attempt once before automatically recovering via 1-RTT, whereas mihomo grows memory without bound), rejects ticket lifetimes outside `0..=65535` seconds, and bounds the encryption handshake and VLESS request header to 15 s. A VLESS user with the `xtls-rprx-vision` flow is served over the listener's own TLS when nothing is carried
+  over it, or over `decryption` on any carrier: as in mihomo, a request without a flow is still taken from that user, a Vision request without `decryption` needs TLS 1.3 and
+  TCP or Mux.Cool, and past an inner TLS 1.3 handshake both directions go to the socket (or the `random` header mask under `decryption`), unless the inner suite is
   `TLS_AES_128_CCM_8_SHA256`. An `anytls` listener takes `users` and `padding-scheme` and needs TLS or
   `allow-insecure`; a password it does not know closes the connection, as in mihomo. VMess takes AEAD requests only,
   so a client with `alterId`

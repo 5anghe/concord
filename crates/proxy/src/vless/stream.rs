@@ -374,6 +374,20 @@ impl Vision {
             user,
         ))
     }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn serve_encrypted(
+        encrypted: super::encryption::Encrypted,
+        response: Vec<u8>,
+        user: [u8; 16],
+    ) -> Vision<super::encryption::EncryptedRead, super::encryption::EncryptedWrite> {
+        let (read, write) = encrypted.into_halves();
+        Vision::over(
+            ResponseSkip::passed(read),
+            HeadFirst::new(write, response),
+            user,
+        )
+    }
 }
 
 fn halves(tls: TlsConn) -> io::Result<(TlsRead, TlsWrite)> {

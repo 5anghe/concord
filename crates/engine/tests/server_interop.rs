@@ -38,6 +38,10 @@ const HANDSHAKE_X25519: &str = "HANDSHAKE_X25519_SERVER";
 /// RFC 7748 §6.1, Alice's: the REALITY listener's key and the public key its clients take.
 const REALITY_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
 const REALITY_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
+/// Fixed ML-KEM-768 seed and encapsulation key pair for VLESS decryption interop tests.
+const VLESS_MLKEM_SEED: &str =
+    "6aaN3HzKy_py6HhMZIkuWHCyiegfTKOlu0i4P1yOg9w_L_GhB6V4TdsiJZxUe1wSjctVIYnY7SmZe6SyXZd8Iw";
+const VLESS_MLKEM_CLIENT: &str = "17SeDRB-xdzALZUSwFzLEsTI2ykn4tOsjXUAMLY4VJMmhIgqyYPNH-ZcDkxk7BZujypclwt8z7wQbdOQO3yLa0oay0KKz5GoR_MTzTTJyGMPwyRFzxQ-EQQVjAWrU7EJAzwsKOUA-tNkVaRcdWgUabiHRokLNNRNTAyZYzc6cxo9i1Rw9tOX_swegjDKSNYYVuE2BHASW-EyVjdGpkETknuvNVeUwaMRpzxzJwFuLxQDv3cpvuOH8XxxsxQU6rp7nCWXcAtbLxVQ6RxoF-xnChyU6yEuIviZLmkqkdSs9HmtegMhptZ1vdUMIsu2VypniXghtgW_WImUEPTOYSeUx2BVNXJDgvQnoIVTXzBvXBa2d9wkKvNFzNsAMKp2FByly3GvS8Ee3ZmB-Nof7UAJ5VzMu6OX2wOtAL0AEkC0zLQCzuh3NqIVyHV6WaUUvItFGlO9DiwNplOI_lCg9nS_y1k89ig-qaNTqVV1p9mIGAWHu0tk27Vl95bItyGt5QhsLVcmhXQqS9cI6YouX9o9DuklEsG8VReCKGbKU_V6jSK023An7hpJPHEIdzeRkxetl3fCrzOA3uKBTEqKEabL95vH5VpKXkSbOAsGGnc-CJcHKSIrJWqLNQMujARyooegeal4X-dCtAUB81EdxpRxBtFgwlN_nbm7OmkH8WfDAYtL3QBtBycx7KxhWrR5Wzq-mMIUaCmVZTMBbPUy-nt89qNS_oNeFcJxtOKCytpUIeVeQ-INoKeyKGofKXcoAaQBjHwEzAsRbMZ2hxkBCuJrnmkL-3YvOLg38gAbAvXKsTBoChGG0pBtZUejKOJgnXsFpCFmo-UDfEpveTpyYVEE8dNz-MUQ50m0HXYh-WJcZMZMnDpHEEG65IqipNoP-rRxhPyzO6PE8JMZxgSjbYZYF8PE0_F6XRkw-tNeWJoWXYLHxaIp8FMmkhu5fGuBAax5PRnPbErA_kBvf2M-IFw9XcdHB1ta_uqoxWAIkpNxKupWLLdPhPoOXJOfaaW3SCZuPmQDI4dK-dEupKQreUmVG0FYwKAoqmmjTjN9ngG-tiQjwgAKswBdtwSroec4dwpB_2Mr0dRSHzMpALdXiOZ8pKMv4hQ4KsK4MIVHImNeJNmv-mAr4hKtPXSypGOEtAYRvfygnpez4TADnQaccxEqLrtcfOgvLxITWaNTc1iX3bywt2BBbOlWkbQyfylRJndDj8EsfVFhRVQWbhPAjYxfLNtl_tGijusCNrVRpxykSDHCoWNpWFRWIGeqOmlv15U5sZUuckxKe6UcufgJfCKeSyMb6iaNaipVuJB2_9wRQRwO53PDCFAWfaSS2otKRfFj-2CGoxK8AixGoAVKkpWmqpp77cmnreRQjeVh7tBDtmwHeeKM_aBoGtgeJmgXNqcvxOIMx-tJ8VQqLudlnlmAFobJDIyxubW1jyRw9kjIwouAa0Vw3VYwXzOiOcKmZWw9BjE0Bko7EPLFocSTfrgy2_AxFrinJ9M91UYkO-Cfu6ueW8xV56hkLjGFsbRA_gJt2bsHMA6nx2n0fpsEzk_56G9ErgAcgB09IlvXyImrciY";
 
 struct Quiet;
 
@@ -378,6 +382,7 @@ fn cases() -> Vec<Case> {
     all.extend(shadow_tls_cases());
     all.extend(reality_cases());
     all.extend(jls_cases());
+    all.extend(vless_decryption_cases());
     all.push(Case {
         udp: false,
         ..case(
@@ -582,6 +587,72 @@ fn jls_cases() -> Vec<Case> {
                 Some("jls-user"),
             )
         },
+    ]
+}
+
+/// VLESS inbound `decryption` across modes, relays, Vision, carriers, and outer TLS/REALITY.
+fn vless_decryption_cases() -> Vec<Case> {
+    let tls = "certificate: server.crt, private-key: server.key";
+    let trust = "servername: localhost, skip-cert-verify: true";
+    let reality_srv = format!(
+        "reality-config: {{dest: '{HANDSHAKE}', private-key: {REALITY_PRIVATE}, short-id: ['', 0123abcd], \
+         server-names: [inner.test], max-time-difference: 60000000, proxy: DIRECT}}"
+    );
+    let reality_cli = format!(
+        "servername: inner.test, sni: inner.test, client-fingerprint: chrome, \
+         reality-opts: {{public-key: {REALITY_PUBLIC}, short-id: 0123abcd}}"
+    );
+    vec![
+        case(
+            "vless-decryption-native",
+            &format!(
+                "type: vless, decryption: 'mlkem768x25519plus.native.600s.{REALITY_PRIVATE}.{VLESS_MLKEM_SEED}', users: [{{username: erin, uuid: {UUID}}}]"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, encryption: 'mlkem768x25519plus.native.0rtt.{REALITY_PUBLIC}.{VLESS_MLKEM_CLIENT}'"
+            ),
+            Some("erin"),
+        ),
+        case(
+            "vless-decryption-xorpub-vision",
+            &format!(
+                "type: vless, decryption: 'mlkem768x25519plus.xorpub.600s.{VLESS_MLKEM_SEED}', users: [{{username: erin, uuid: {UUID}, flow: xtls-rprx-vision}}]"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, flow: xtls-rprx-vision, encryption: 'mlkem768x25519plus.xorpub.0rtt.{VLESS_MLKEM_CLIENT}'"
+            ),
+            Some("erin"),
+        ),
+        case(
+            "vless-decryption-random-ws",
+            &format!(
+                "type: vless, ws-path: /vd, decryption: 'mlkem768x25519plus.random.600s.{REALITY_PRIVATE}', users: [{{uuid: {UUID}}}]"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, network: ws, ws-opts: {{path: /vd}}, encryption: 'mlkem768x25519plus.random.0rtt.{REALITY_PUBLIC}'"
+            ),
+            None,
+        ),
+        case(
+            "vless-decryption-tls-grpc",
+            &format!(
+                "type: vless, {tls}, grpc-service-name: vdg, decryption: 'mlkem768x25519plus.native.0s.{VLESS_MLKEM_SEED}', users: [{{uuid: {UUID}}}]"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, network: grpc, grpc-opts: {{grpc-service-name: vdg}}, encryption: 'mlkem768x25519plus.native.0rtt.{VLESS_MLKEM_CLIENT}'"
+            ),
+            None,
+        ),
+        case(
+            "vless-decryption-reality",
+            &format!(
+                "type: vless, decryption: 'mlkem768x25519plus.random.600s.{REALITY_PRIVATE}.{VLESS_MLKEM_SEED}', users: [{{username: rita, uuid: {UUID}}}], {reality_srv}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {reality_cli}, encryption: 'mlkem768x25519plus.random.0rtt.{REALITY_PUBLIC}.{VLESS_MLKEM_CLIENT}'"
+            ),
+            Some("rita"),
+        ),
     ]
 }
 
@@ -2131,6 +2202,502 @@ async fn mieru_tcp_probe_matches_mihomo() {
         m_replay,
         "mieru replay probe: Concord {c_replay:?} != mihomo {m_replay:?}\n{}",
         mihomo.log()
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn vless_decryption_negative_and_restart_recovery() {
+    let binary = concord_test_support::peer("CONCORD_MIHOMO");
+    let tcp = tcp_echo().await;
+    let server_port = port_to_bind_later();
+    let good_port = port_to_bind_later();
+    let bad_port = port_to_bind_later();
+
+    let server_cfg = format!(
+        "mixed-port: {}\nlisteners:\n  - {{name: vd, type: vless, listen: 127.0.0.1, port: {server_port}, decryption: 'mlkem768x25519plus.native.600s.{REALITY_PRIVATE}.{VLESS_MLKEM_SEED}', users: [{{username: erin, uuid: {UUID}}}]}}\nrules:\n  - MATCH,DIRECT\n",
+        port_to_bind_later()
+    );
+    let start_engine = |cfg: String| async move {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.yaml"), cfg).unwrap();
+        let engine = Engine::without_loopback_guard(EngineConfig {
+            sink: Arc::new(Quiet),
+            android: false,
+            platform: Arc::new(NativePlatform::new()),
+        });
+        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .setup(SetupRequest {
+                base: None,
+                selected: BTreeMap::new(),
+                options: CoreOptions::default(),
+            })
+            .await
+            .unwrap();
+        engine.start_listeners().await;
+        assert_eq!(engine.faults(), []);
+        (home, engine)
+    };
+
+    let (_home1, engine1) = start_engine(server_cfg.clone()).await;
+
+    let wrong_pub = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let cases = vec![
+        case(
+            "vd-good",
+            "",
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, encryption: 'mlkem768x25519plus.native.0rtt.{REALITY_PUBLIC}.{VLESS_MLKEM_CLIENT}'"
+            ),
+            None,
+        ),
+        case(
+            "vd-wrong-key",
+            "",
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, encryption: 'mlkem768x25519plus.native.0rtt.{wrong_pub}.{VLESS_MLKEM_CLIENT}'"
+            ),
+            None,
+        ),
+    ];
+    let ports = vec![(server_port, good_port), (server_port, bad_port)];
+    let client_dir = tempfile::tempdir().unwrap();
+    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports);
+    wait_listening(&mut mihomo, [good_port, bad_port].into_iter()).await;
+
+    // 1) Negative control: wrong key must fail.
+    let bad = timeout(PATIENCE, socks_tcp(bad_port, tcp, 1024)).await;
+    assert!(
+        !matches!(bad, Ok(Ok(_))),
+        "mismatched decryption key unexpectedly succeeded"
+    );
+
+    // 2) Good client primes 1-RTT ticket then completes 0-RTT connection.
+    let _first = timeout(PATIENCE, socks_tcp(good_port, tcp, 4096))
+        .await
+        .expect("1-RTT timed out")
+        .unwrap_or_else(|e| panic!("1-RTT failed: {e}\n{}", mihomo.log()));
+    let _second = timeout(PATIENCE, socks_tcp(good_port, tcp, 4096))
+        .await
+        .expect("0-RTT timed out")
+        .unwrap_or_else(|e| panic!("0-RTT failed: {e}\n{}", mihomo.log()));
+
+    // 3) Restart Concord server on the same port: old SessionStore is gone.
+    // Mihomo sends stale 0-RTT ticket -> Concord sends expired-ticket noise -> mihomo
+    // invalidates its cached ticket and automatically recovers with 1-RTT on next dial.
+    engine1.shutdown().await;
+    let (_home2, engine2) = start_engine(server_cfg).await;
+
+    let stale = timeout(PATIENCE, socks_tcp(good_port, tcp, 1024)).await;
+    assert!(
+        !matches!(stale, Ok(Ok(_))),
+        "stale 0-RTT ticket should fail once after server restart"
+    );
+    let _recovered = timeout(PATIENCE, socks_tcp(good_port, tcp, 4096))
+        .await
+        .expect("post-restart 1-RTT recovery timed out")
+        .unwrap_or_else(|e| panic!("post-restart 1-RTT recovery failed: {e}\n{}", mihomo.log()));
+
+    engine2.shutdown().await;
+}
+
+/// Transparent TCP forwarding proxy that captures up to 4096 client->server bytes per accepted
+/// connection so probes can replay or mutate real VLESS 1-RTT / 0-RTT ClientHellos.
+async fn spawn_capture_relay(target: u16) -> (u16, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = TcpStream::connect((Ipv4Addr::LOCALHOST, target)).await else {
+                continue;
+            };
+            let sink = sink.clone();
+            tokio::spawn(async move {
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let idx = {
+                    let mut guard = sink.lock().unwrap();
+                    guard.push(Vec::new());
+                    guard.len() - 1
+                };
+                let up = {
+                    let sink = sink.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = cr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            {
+                                let mut guard = sink.lock().unwrap();
+                                let entry = &mut guard[idx];
+                                if entry.len() < 4096 {
+                                    let take = (4096 - entry.len()).min(n);
+                                    entry.extend_from_slice(&buf[..take]);
+                                }
+                            }
+                            if sw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = sw.shutdown().await;
+                    })
+                };
+                let down = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut sr, &mut cw).await;
+                    let _ = cw.shutdown().await;
+                });
+                let _ = tokio::join!(up, down);
+            });
+        }
+    });
+    (port, captured)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VlessProbeClass {
+    ClosedZero,
+    NoiseClosed,
+    StillOpen,
+    Other(String),
+}
+
+fn is_valid_tls_app_header(slice: &[u8]) -> bool {
+    if slice.len() < 5 {
+        return false;
+    }
+    let len = u16::from_be_bytes([slice[3], slice[4]]);
+    slice[0] == 23 && slice[1] == 3 && slice[2] == 3 && (17..=17000).contains(&len)
+}
+
+async fn probe_vless_failure(
+    port: u16,
+    payload: &[u8],
+    half_close: bool,
+    wait: Duration,
+) -> (VlessProbeClass, usize, Duration) {
+    let start = std::time::Instant::now();
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    if !payload.is_empty() {
+        let _ = stream.write_all(payload).await;
+        let _ = stream.flush().await;
+    }
+    if half_close {
+        let _ = stream.shutdown().await;
+    }
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut closed = false;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match timeout(rem, stream.read(&mut buf)).await {
+            Ok(Ok(0)) => {
+                closed = true;
+                break;
+            }
+            Ok(Ok(n)) => received.extend_from_slice(&buf[..n]),
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                closed = true;
+                break;
+            }
+            Ok(Err(e)) => {
+                return (
+                    VlessProbeClass::Other(format!("read err: {e}")),
+                    received.len(),
+                    start.elapsed(),
+                );
+            }
+            Err(_) => break,
+        }
+    }
+    let elapsed = start.elapsed();
+    let class = if !closed {
+        if received.is_empty() {
+            VlessProbeClass::StillOpen
+        } else {
+            VlessProbeClass::Other(format!("open after {} B", received.len()))
+        }
+    } else if received.is_empty() {
+        VlessProbeClass::ClosedZero
+    } else if (1279..2279).contains(&received.len())
+        && !is_valid_tls_app_header(&received)
+        && !is_valid_tls_app_header(&received[16..])
+    {
+        VlessProbeClass::NoiseClosed
+    } else {
+        VlessProbeClass::Other(format!("closed with {} B", received.len()))
+    };
+    (class, received.len(), elapsed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn vless_decryption_failure_probe_matches_mihomo() {
+    let binary = concord_test_support::peer("CONCORD_MIHOMO");
+    let home = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let tcp = tcp_echo().await;
+
+    let c_600 = port_to_bind_later();
+    let c_0s = port_to_bind_later();
+    let m_600 = port_to_bind_later();
+    let m_0s = port_to_bind_later();
+    let mixed_c = port_to_bind_later();
+    let mixed_m = port_to_bind_later();
+    let (relay_c, cap_c) = spawn_capture_relay(c_600).await;
+    let (relay_m, cap_m) = spawn_capture_relay(m_600).await;
+
+    let dec_600 = format!("mlkem768x25519plus.native.600s.{REALITY_PRIVATE}.{VLESS_MLKEM_SEED}");
+    let dec_0s = format!("mlkem768x25519plus.native.0s.{REALITY_PRIVATE}.{VLESS_MLKEM_SEED}");
+    let enc_0rtt = format!("mlkem768x25519plus.native.0rtt.{REALITY_PUBLIC}.{VLESS_MLKEM_CLIENT}");
+
+    let concord_cfg = format!(
+        "proxies:\n\
+         \x20 - {{name: to-c, type: vless, server: 127.0.0.1, port: {relay_c}, uuid: {UUID}, encryption: '{enc_0rtt}'}}\n\
+         \x20 - {{name: to-m, type: vless, server: 127.0.0.1, port: {relay_m}, uuid: {UUID}, encryption: '{enc_0rtt}'}}\n\
+         listeners:\n\
+         \x20 - {{name: vd-600, type: vless, listen: 127.0.0.1, port: {c_600}, decryption: '{dec_600}', users: [{{username: erin, uuid: {UUID}}}]}}\n\
+         \x20 - {{name: vd-0s, type: vless, listen: 127.0.0.1, port: {c_0s}, decryption: '{dec_0s}', users: [{{username: erin, uuid: {UUID}}}]}}\n\
+         \x20 - {{name: in-c, type: mixed, listen: 127.0.0.1, port: {mixed_c}, proxy: to-c}}\n\
+         \x20 - {{name: in-m, type: mixed, listen: 127.0.0.1, port: {mixed_m}, proxy: to-m}}\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n"
+    );
+    let mihomo_cfg = format!(
+        "log-level: {}\n\
+         ipv6: false\n\
+         listeners:\n\
+         \x20 - {{name: vd-600, type: vless, listen: 127.0.0.1, port: {m_600}, decryption: '{dec_600}', users: [{{username: erin, uuid: {UUID}}}]}}\n\
+         \x20 - {{name: vd-0s, type: vless, listen: 127.0.0.1, port: {m_0s}, decryption: '{dec_0s}', users: [{{username: erin, uuid: {UUID}}}]}}\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n",
+        std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned()),
+    );
+
+    std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
+    let engine = Engine::without_loopback_guard(EngineConfig {
+        sink: Arc::new(Quiet),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+    engine.start_listeners().await;
+    assert_eq!(engine.faults(), []);
+
+    std::fs::write(peer_dir.path().join("config.yaml"), mihomo_cfg).unwrap();
+    let log = peer_dir.path().join("mihomo.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let child = Command::new(&binary)
+        .env("DISABLE_LOOPBACK_DETECTOR", "true")
+        .arg("-d")
+        .arg(peer_dir.path())
+        .arg("-f")
+        .arg(peer_dir.path().join("config.yaml"))
+        .stdout(Stdio::from(out.try_clone().unwrap()))
+        .stderr(Stdio::from(out))
+        .spawn()
+        .unwrap();
+    let mut mihomo = Mihomo { child, log };
+    wait_listening(&mut mihomo, [m_600, m_0s].into_iter()).await;
+
+    // Prime 1-RTT then 0-RTT on both Concord and mihomo so we capture authentic ClientHellos.
+    for (label, port) in [("Concord", mixed_c), ("mihomo", mixed_m)] {
+        for step in ["1-RTT", "0-RTT"] {
+            let conn = timeout(PATIENCE, socks_tcp(port, tcp, 256))
+                .await
+                .unwrap_or_else(|_| panic!("{label} {step} prime timed out"))
+                .unwrap_or_else(|e| panic!("{label} {step} prime failed: {e}\n{}", mihomo.log()));
+            drop(conn);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (c_1rtt, c_0rtt) = {
+        let g = cap_c.lock().unwrap();
+        assert!(g.len() >= 2 && g[0].len() >= 2418 && g[1].len() >= 1218);
+        (g[0][..2418].to_vec(), g[1][..1218].to_vec())
+    };
+    let (m_1rtt, m_0rtt) = {
+        let g = cap_m.lock().unwrap();
+        assert!(g.len() >= 2 && g[0].len() >= 2418 && g[1].len() >= 1218);
+        (g[0][..2418].to_vec(), g[1][..1218].to_vec())
+    };
+
+    let mut garbage = vec![0u8; 1186];
+    rand::fill(&mut garbage[..]);
+    let mut msb_bad = c_1rtt.clone();
+    msb_bad[47] |= 0x80;
+    let mut low_order_bad = c_1rtt.clone();
+    low_order_bad[16..48].fill(0);
+    let mut hash_bad = c_1rtt.clone();
+    hash_bad[48] ^= 0xff;
+    let mut len_bad = c_1rtt[..1186].to_vec();
+    len_bad[1168] ^= 0xff;
+    let mut ticket_bad_for_c = m_0rtt.clone();
+    ticket_bad_for_c[1186] ^= 0xff;
+    let mut ticket_bad_for_m = c_0rtt.clone();
+    ticket_bad_for_m[1186] ^= 0xff;
+    let mut pfs_bad = c_1rtt.clone();
+    pfs_bad[1186] ^= 0xff;
+
+    type ProbeArm = (u16, Vec<u8>, bool);
+    let short_wait = Duration::from_secs(2);
+    let probes: Vec<(&str, ProbeArm, ProbeArm, VlessProbeClass)> = vec![
+        (
+            "close-at-once",
+            (c_600, vec![], true),
+            (m_600, vec![], true),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "truncated-relay",
+            (c_600, c_1rtt[..24].to_vec(), true),
+            (m_600, m_1rtt[..24].to_vec(), true),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "unauth-garbage",
+            (c_600, garbage.clone(), false),
+            (m_600, garbage, false),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "x25519-msb-set",
+            (c_600, msb_bad.clone(), false),
+            (m_600, msb_bad, false),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "x25519-low-order",
+            (c_600, low_order_bad.clone(), false),
+            (m_600, low_order_bad, false),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "wrong-hash32",
+            (c_600, hash_bad.clone(), false),
+            (m_600, hash_bad, false),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "bad-length-aead",
+            (c_600, len_bad.clone(), false),
+            (m_600, len_bad, false),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "0rtt-disallowed-on-0s",
+            (c_0s, m_0rtt.clone(), false),
+            (m_0s, c_0rtt.clone(), false),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "0rtt-bad-ticket-aead",
+            (c_600, ticket_bad_for_c, false),
+            (m_600, ticket_bad_for_m, false),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "0rtt-expired-ticket",
+            (c_600, m_0rtt.clone(), false),
+            (m_600, c_0rtt.clone(), false),
+            VlessProbeClass::NoiseClosed,
+        ),
+        (
+            "0rtt-replay",
+            (c_600, c_0rtt.clone(), false),
+            (m_600, m_0rtt.clone(), false),
+            VlessProbeClass::ClosedZero,
+        ),
+        (
+            "1rtt-bad-pfs-aead",
+            (c_600, pfs_bad.clone(), false),
+            (m_600, pfs_bad, false),
+            VlessProbeClass::ClosedZero,
+        ),
+    ];
+
+    eprintln!("| probe | mihomo (class / bytes / ms) | Concord (class / bytes / ms) | match |");
+    eprintln!("| --- | --- | --- | --- |");
+    for (name, (cp, c_bytes, c_fin), (mp, m_bytes, m_fin), expected) in probes {
+        let c_res = probe_vless_failure(cp, &c_bytes, c_fin, short_wait).await;
+        let m_res = probe_vless_failure(mp, &m_bytes, m_fin, short_wait).await;
+        eprintln!(
+            "| {name} | {:?} / {} B / {} ms | {:?} / {} B / {} ms | {} |",
+            m_res.0,
+            m_res.1,
+            m_res.2.as_millis(),
+            c_res.0,
+            c_res.1,
+            c_res.2.as_millis(),
+            c_res.0 == m_res.0
+        );
+        assert_eq!(
+            c_res.0, expected,
+            "Concord {name} probe unexpected: {c_res:?}"
+        );
+        assert_eq!(
+            m_res.0,
+            expected,
+            "mihomo {name} probe unexpected: {m_res:?}\n{}",
+            mihomo.log()
+        );
+    }
+
+    // 12) Silent-connection timeout (Deliberate Difference: Concord bounds at 15 s; mihomo holds open).
+    let (c_silent, m_silent) = tokio::join!(
+        probe_vless_failure(c_600, &[], false, Duration::from_secs(17)),
+        probe_vless_failure(m_600, &[], false, Duration::from_secs(17)),
+    );
+    eprintln!(
+        "| silent-timeout (17 s wait) | {:?} / {} B / {} ms | {:?} / {} B / {} ms | deliberate diff |",
+        m_silent.0,
+        m_silent.1,
+        m_silent.2.as_millis(),
+        c_silent.0,
+        c_silent.1,
+        c_silent.2.as_millis(),
+    );
+    assert_eq!(
+        c_silent.0,
+        VlessProbeClass::ClosedZero,
+        "Concord must close silent handshake within 15 s: {c_silent:?}"
+    );
+    assert!(
+        c_silent.2 >= Duration::from_secs(14) && c_silent.2 <= Duration::from_secs(17),
+        "Concord silent timeout elapsed {:?} outside 14..=17 s",
+        c_silent.2
+    );
+    assert_eq!(
+        m_silent.0,
+        VlessProbeClass::StillOpen,
+        "mihomo silent probe changed behavior: {m_silent:?}"
     );
 
     engine.shutdown().await;

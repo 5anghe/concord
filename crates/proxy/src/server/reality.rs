@@ -190,6 +190,7 @@ mod tests {
                 uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
                 flow: String::new(),
             }],
+            decryption: None,
             tls: None,
             security: Some(Security::Reality(def("a.test:443".into()))),
             carriers: Default::default(),

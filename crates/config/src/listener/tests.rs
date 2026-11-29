@@ -1072,3 +1072,47 @@ fn a_mieru_listener_parses_options_and_validates_fields() {
         .contains("60")
     );
 }
+
+#[test]
+fn vless_decryption_parses_and_satisfies_security_requirement() {
+    let dec = "mlkem768x25519plus.native.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let def = one(json!({
+        "name": "v", "type": "vless", "decryption": dec,
+        "users": [{"uuid": "u"}]
+    }));
+    let ListenerKind::Vless(server) = def.kind else {
+        panic!("vless")
+    };
+    assert_eq!(server.decryption.as_deref(), Some(dec));
+    assert!(server.tls.is_none());
+    assert!(server.security.is_none());
+
+    for none in ["", "none"] {
+        assert!(
+            skipped(json!({
+                "name": "v", "type": "vless", "decryption": none,
+                "users": [{"uuid": "u"}]
+            }))
+            .contains("disallow using Vless without any")
+        );
+        let def = one(json!({
+            "name": "v", "type": "vless", "decryption": none, "allow-insecure": true,
+            "users": [{"uuid": "u"}]
+        }));
+        let ListenerKind::Vless(server) = def.kind else {
+            panic!("vless")
+        };
+        assert!(server.decryption.is_none());
+    }
+
+    let combined = one(json!({
+        "name": "v", "type": "vless", "decryption": dec,
+        "certificate": "c", "private-key": "k",
+        "users": [{"uuid": "u"}]
+    }));
+    let ListenerKind::Vless(server) = combined.kind else {
+        panic!("vless")
+    };
+    assert_eq!(server.decryption.as_deref(), Some(dec));
+    assert!(server.tls.is_some());
+}

@@ -11,6 +11,8 @@ use concord_common::{
 };
 use concord_config::proxy::{ProxyDef, VlessOpts};
 
+#[cfg(feature = "server")]
+pub(crate) use self::encryption::Server as Decryption;
 pub(crate) use self::stream::{CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION, Vision};
 use self::stream::{ResponseSkip, request_header};
 use crate::addr_codec::{MAX_ADDR_LEN, PACKET_ADDR};

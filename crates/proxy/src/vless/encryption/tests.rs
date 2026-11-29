@@ -104,7 +104,7 @@ async fn records_match_wire_chunking_and_survive_split_backpressure() {
                 aes,
                 iv: [9; 16],
                 recv_iv: Some([8; 16]),
-                padding: 16,
+                padding: Some(16),
                 prewrite: Vec::new(),
                 resume: None,
                 random,
@@ -334,7 +334,7 @@ async fn tampered_padding_records_and_truncated_records_never_release_plaintext(
             aes: true,
             iv: [0; 16],
             recv_iv: Some([0; 16]),
-            padding: 16,
+            padding: Some(16),
             prewrite: Vec::new(),
             resume: None,
             random: false,
@@ -513,7 +513,7 @@ async fn vision_direct_drains_decrypted_tail_and_keeps_random_header_mask() {
             aes: true,
             iv: [8; 16],
             recv_iv: Some([9; 16]),
-            padding: 16,
+            padding: Some(16),
             prewrite: Vec::new(),
             resume: None,
             random,
@@ -691,7 +691,7 @@ async fn record_body_length_accepts_17_and_17000_and_rejects_adjacent_values() {
             aes: true,
             iv: [0; 16],
             recv_iv: Some([0; 16]),
-            padding: 16,
+            padding: Some(16),
             prewrite: Vec::new(),
             resume: None,
             random: false,
@@ -725,5 +725,68 @@ async fn record_body_length_accepts_17_and_17000_and_rejects_adjacent_values() {
             assert!(got.is_empty());
         }
         sending.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn zero_padding_session_starts_at_record_header() {
+    for aes in [true, false] {
+        for random in [true, false] {
+            let (near, mut far) = tokio::io::duplex(64);
+            let united: Arc<[u8]> = Arc::from(&b"united"[..]);
+            let session = record::Session {
+                united: united.clone(),
+                send: Aead::new(b"send", &united, aes).unwrap(),
+                recv: Some(Aead::new(b"recv", &united, aes).unwrap()),
+                aes,
+                iv: [3; 16],
+                recv_iv: Some([4; 16]),
+                padding: None,
+                prewrite: Vec::new(),
+                resume: None,
+                random,
+            };
+            let mut io = Encrypted::new(Box::new(near), session);
+            let mut peer = Aead::new(b"recv", &united, aes).unwrap();
+            let header = [23, 3, 3, 0, 21];
+            let mut body = b"hello".to_vec();
+            peer.seal(&mut body, &header).unwrap();
+            let mut wire = header.to_vec();
+            wire.extend_from_slice(&body);
+            if random {
+                mask::HeaderMask::new(&united, [4; 16], 0).apply(&mut wire, false);
+            }
+            let wire_copy = wire.clone();
+            let sending = tokio::spawn(async move {
+                far.write_all(&wire_copy).await.unwrap();
+                far.shutdown().await.unwrap();
+            });
+            let mut got = Vec::new();
+            io.read_to_end(&mut got).await.unwrap();
+            sending.await.unwrap();
+            assert_eq!(got, b"hello");
+
+            let (near, mut far) = tokio::io::duplex(64);
+            let declared_zero = record::Session {
+                united: united.clone(),
+                send: Aead::new(b"send", &united, aes).unwrap(),
+                recv: Some(Aead::new(b"recv", &united, aes).unwrap()),
+                aes,
+                iv: [3; 16],
+                recv_iv: Some([4; 16]),
+                padding: Some(0),
+                prewrite: Vec::new(),
+                resume: None,
+                random,
+            };
+            let mut io = Encrypted::new(Box::new(near), declared_zero);
+            far.write_all(&wire).await.unwrap();
+            far.shutdown().await.unwrap();
+            let mut buf = [0u8; 8];
+            assert!(
+                io.read(&mut buf).await.is_err(),
+                "declared 0-byte padding must fail AEAD open as in mihomo"
+            );
+        }
     }
 }

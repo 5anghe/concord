@@ -692,15 +692,17 @@ fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
         })
         .collect();
     let decryption = f.string("decryption")?;
-    if !decryption.is_empty() && decryption != "none" {
-        return skip("option 'decryption' is not served yet");
-    }
+    let decryption = (!decryption.is_empty() && decryption != "none").then_some(decryption);
     if asks_for(f, "xhttp-config") {
         return skip("option 'xhttp-config' is not served yet");
     }
     let tls = server_tls(f)?;
     let security = security(f, &tls)?;
-    if tls.is_none() && security.is_none() && !f.boolean("allow-insecure")? {
+    if tls.is_none()
+        && security.is_none()
+        && decryption.is_none()
+        && !f.boolean("allow-insecure")?
+    {
         return skip(
             "disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config",
         );
@@ -708,6 +710,7 @@ fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
     let mux = mux_option(f)?;
     Ok(VlessServer {
         users,
+        decryption,
         tls,
         security,
         carriers: carriers(f)?,

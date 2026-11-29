@@ -19,7 +19,7 @@ pub(super) struct Session {
     pub(super) aes: bool,
     pub(super) iv: [u8; 16],
     pub(super) recv_iv: Option<[u8; 16]>,
-    pub(super) padding: usize,
+    pub(super) padding: Option<usize>,
     pub(super) prewrite: Vec<u8>,
     pub(super) resume: Option<(Arc<Client>, [u8; 64])>,
     pub(super) random: bool,
@@ -75,11 +75,13 @@ impl Encrypted {
         let mask_in = session
             .recv_iv
             .filter(|_| session.random)
-            .map(|iv| HeaderMask::new(&session.united, iv, session.padding));
+            .map(|iv| HeaderMask::new(&session.united, iv, session.padding.unwrap_or(0)));
         let (state, needed) = if session.recv.is_none() {
             (ReadState::Random, 16)
+        } else if let Some(padding) = session.padding {
+            (ReadState::Padding, padding)
         } else {
-            (ReadState::Padding, session.padding)
+            (ReadState::Header, 5)
         };
         Self {
             reader: EncryptedRead {

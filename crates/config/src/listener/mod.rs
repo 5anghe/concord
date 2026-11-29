@@ -312,6 +312,7 @@ pub struct VlessUser {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VlessServer {
     pub users: Vec<VlessUser>,
+    pub decryption: Option<String>,
     pub tls: Option<ServerTls>,
     pub security: Option<Security>,
     pub carriers: HttpCarriers,

@@ -4,6 +4,8 @@ mod kdf;
 mod mask;
 mod padding;
 mod record;
+#[cfg(feature = "server")]
+mod server;
 
 use std::fmt::Display;
 use std::io;
@@ -20,6 +22,8 @@ use concord_common::BoxStream;
 use crate::ctx::BuildError;
 use padding::Padding;
 pub(super) use record::{Encrypted, EncryptedRead, EncryptedWrite};
+#[cfg(feature = "server")]
+pub(crate) use server::Server;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -79,12 +83,7 @@ impl Client {
         if segments.is_empty() {
             return Err(invalid("invalid encryption value"));
         }
-        let mode = match *mode {
-            "native" => Mode::Native,
-            "xorpub" => Mode::XorPub,
-            "random" => Mode::Random,
-            _ => return Err(invalid("invalid appearance mode")),
-        };
+        let mode = parse_mode(mode)?;
         let resume = match *rtt {
             "1rtt" => false,
             "0rtt" => true,
@@ -97,38 +96,12 @@ impl Client {
                 padding.push(*part);
                 continue;
             }
-            let decoder = GeneralPurpose::new(
-                &base64::alphabet::URL_SAFE,
-                GeneralPurposeConfig::new()
-                    .with_decode_padding_mode(DecodePaddingMode::RequireNone)
-                    .with_decode_allow_trailing_bits(true),
-            );
-            let encoded: Vec<_> = part
-                .bytes()
-                .filter(|b| !matches!(b, b'\r' | b'\n'))
-                .collect();
-            let bytes = decoder.decode(encoded).map_err(invalid)?;
+            let bytes = decode_raw_url_base64(part)?;
             let key = match bytes.len() {
                 32 => PublicKey::X25519(x25519_dalek::PublicKey::from(
                     <[u8; 32]>::try_from(bytes.as_slice()).map_err(invalid)?,
                 )),
-                1184 => {
-                    let encoded: &[u8; 1184] = bytes.as_slice().try_into().map_err(invalid)?;
-                    let (coefficients, _) = encoded.split_at(1152);
-                    if coefficients
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .any(|&[lo, mid, hi]| {
-                            let a = u16::from(lo) | (u16::from(mid & 15) << 8);
-                            let b = u16::from(mid >> 4) | (u16::from(hi) << 4);
-                            a >= 3329 || b >= 3329
-                        })
-                    {
-                        return Err(invalid("non-canonical ML-KEM-768 public key"));
-                    }
-                    PublicKey::MlKem(EncapsulationKey::new(&ML_KEM_768, &bytes).map_err(invalid)?)
-                }
+                1184 => PublicKey::MlKem(parse_mlkem_public(&bytes)?),
                 _ => return Err(invalid("invalid public key length")),
             };
             relays.push(Relay {
@@ -159,6 +132,47 @@ impl Client {
             *cache = None;
         }
     }
+}
+
+fn parse_mode(mode: &str) -> io::Result<Mode> {
+    match mode {
+        "native" => Ok(Mode::Native),
+        "xorpub" => Ok(Mode::XorPub),
+        "random" => Ok(Mode::Random),
+        _ => Err(invalid("invalid appearance mode")),
+    }
+}
+
+fn decode_raw_url_base64(part: &str) -> io::Result<Vec<u8>> {
+    let decoder = GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let encoded: Vec<_> = part
+        .bytes()
+        .filter(|b| !matches!(b, b'\r' | b'\n'))
+        .collect();
+    decoder.decode(encoded).map_err(invalid)
+}
+
+fn parse_mlkem_public(bytes: &[u8]) -> io::Result<EncapsulationKey> {
+    let encoded: &[u8; 1184] = bytes.try_into().map_err(invalid)?;
+    let (coefficients, _) = encoded.split_at(1152);
+    if coefficients
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .any(|&[lo, mid, hi]| {
+            let a = u16::from(lo) | (u16::from(mid & 15) << 8);
+            let b = u16::from(mid >> 4) | (u16::from(hi) << 4);
+            a >= 3329 || b >= 3329
+        })
+    {
+        return Err(invalid("non-canonical ML-KEM-768 public key"));
+    }
+    EncapsulationKey::new(&ML_KEM_768, bytes).map_err(invalid)
 }
 
 fn aes_gcm_hardware() -> bool {
