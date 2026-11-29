@@ -799,6 +799,15 @@ async fn split_handshake_writes_preface_settings_and_window_update_at_once() {
 
 type RawFrame = (u8, u8, Vec<u8>);
 
+async fn read_raw_frame(far: &mut DuplexStream) -> io::Result<RawFrame> {
+    let mut header = [0; 9];
+    far.read_exact(&mut header).await?;
+    let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+    let mut payload = vec![0; length];
+    far.read_exact(&mut payload).await?;
+    Ok((header[3], header[4], payload))
+}
+
 /// Plays a server that sends empty SETTINGS and no WINDOW_UPDATE, and returns the client's frames
 /// after the preface up to the one `last` picks.
 async fn raw_frames(mut far: DuplexStream, last: impl Fn(&[RawFrame]) -> bool) -> Vec<RawFrame> {
@@ -807,12 +816,7 @@ async fn raw_frames(mut far: DuplexStream, last: impl Fn(&[RawFrame]) -> bool) -
     far.read_exact(&mut preface).await.unwrap();
     let mut frames = Vec::new();
     while !last(&frames) {
-        let mut header = [0; 9];
-        far.read_exact(&mut header).await.unwrap();
-        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-        let mut payload = vec![0; length];
-        far.read_exact(&mut payload).await.unwrap();
-        frames.push((header[3], header[4], payload));
+        frames.push(read_raw_frame(&mut far).await.unwrap());
     }
     frames
 }

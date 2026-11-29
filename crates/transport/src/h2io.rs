@@ -479,10 +479,10 @@ impl H2Writer {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if self.send.has_direct_writer() {
-            if !self.send.has_direct_in_flight() && buffer.is_empty() {
+            let length = buffer.len();
+            if length == 0 {
                 return Poll::Ready(Ok(0));
             }
-            let length = buffer.len();
             let written = ready!(self.send.poll_write_direct(cx, length, false, |take| {
                 if take == length {
                     Bytes::from_owner(OwnedData(buffer.take_owned()))
@@ -524,8 +524,8 @@ impl H2Writer {
 }
 
 /// A tunnel dropped before its shutdown still ends as Chromium cancels a stream, and its reader,
-/// which may sit in the other half of a split, ends without an error; a direct write cut off
-/// mid-frame leaves a plain reset to h2, which finishes that frame first.
+/// which may sit in the other half of a split, ends without an error; the connection finishes any
+/// in-flight frame in `sink` before sending the queued padded reset.
 impl Drop for H2Writer {
     fn drop(&mut self) {
         let Some(end) = &self.end else {
@@ -535,10 +535,8 @@ impl Drop for H2Writer {
             return;
         }
         end.end();
-        if !self.send.has_direct_in_flight() {
-            self.send
-                .send_reset_padded(h2::Reason::CANCEL, end_padding());
-        }
+        self.send
+            .send_reset_padded(h2::Reason::CANCEL, end_padding());
     }
 }
 
@@ -553,7 +551,7 @@ impl AsyncWrite for H2Writer {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if this.send.has_direct_writer() {
-            if !this.send.has_direct_in_flight() && data.is_empty() {
+            if data.is_empty() {
                 return Poll::Ready(Ok(0));
             }
             let written = ready!(this.send.poll_write_direct(cx, data.len(), false, |take| {
@@ -617,10 +615,11 @@ impl AsyncWrite for H2Writer {
         if this.send.has_direct_writer() {
             if !this.ending {
                 ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
+                ready!(this.send.poll_write_direct(cx, 0, true, |_| Bytes::new()))
+                    .map_err(h2_io_error)?;
                 this.ending = true;
             }
-            ready!(this.send.poll_write_direct(cx, 0, true, |_| Bytes::new()))
-                .map_err(h2_io_error)?;
+            ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
             this.ended = true;
             return Poll::Ready(Ok(()));
         }

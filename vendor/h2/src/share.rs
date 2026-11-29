@@ -96,8 +96,8 @@ use std::task::{Context, Poll};
 #[derive(Debug)]
 pub struct SendStream<B> {
     inner: proto::StreamRef<B>,
-    // Concord: tracks in-flight direct write across Poll::Pending on split-I/O clients.
-    direct_in_flight: Option<proto::DirectInFlight>,
+    // Concord: flush sequence number of the latest direct write on split-I/O clients.
+    direct_flush_target: u64,
 }
 
 /// A stream identifier, as described in [Section 5.1.1] of RFC 7540.
@@ -225,7 +225,7 @@ impl<B: Buf> SendStream<B> {
     pub(crate) fn new(inner: proto::StreamRef<B>) -> Self {
         SendStream {
             inner,
-            direct_in_flight: None,
+            direct_flush_target: 0,
         }
     }
 
@@ -408,13 +408,10 @@ impl<B: Buf> SendStream<B> {
         self.inner.has_direct_writer()
     }
 
-    /// Returns true while a direct write is mid-flush on the outbound writer.
-    pub fn has_direct_in_flight(&self) -> bool {
-        self.direct_in_flight.is_some()
-    }
-
     /// Writes at most one DATA frame bounded by peer frame size and flow control
-    /// directly to the split outbound writer and flushes it before returning `Ready`.
+    /// directly to the split outbound writer, returning `Ready(n)` once accepted into
+    /// the sink (flushing inline when non-blocking) so `AsyncWrite` callers can safely
+    /// cancel or replace their buffer after `Pending`.
     pub fn poll_write_direct<F>(
         &mut self,
         cx: &mut Context<'_>,
@@ -425,13 +422,19 @@ impl<B: Buf> SendStream<B> {
     where
         F: FnOnce(usize) -> B,
     {
-        self.inner
-            .poll_write_direct(cx, &mut self.direct_in_flight, len, end_of_stream, make_buf)
+        self.inner.poll_write_direct(
+            cx,
+            &mut self.direct_flush_target,
+            len,
+            end_of_stream,
+            make_buf,
+        )
     }
 
     /// Polls any in-flight direct write to completion on the split outbound writer.
     pub fn poll_flush_direct(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
-        self.inner.poll_flush_direct(cx, &mut self.direct_in_flight)
+        self.inner
+            .poll_flush_direct(cx, &mut self.direct_flush_target)
     }
 }
 

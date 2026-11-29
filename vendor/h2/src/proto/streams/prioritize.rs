@@ -76,6 +76,9 @@ pub(crate) struct Prioritized<B> {
 
     // The stream that this is associated with
     stream: store::Key,
+
+    // Concord: true for split-I/O direct DATA frames that bypass `in_flight_data_frame`.
+    is_direct: bool,
 }
 
 // ===== impl Prioritize =====
@@ -667,6 +670,11 @@ impl Prioritize {
             "reclaimed"
         );
 
+        // Concord: direct-written DATA frames bypass `in_flight_data_frame`; drop cleanly.
+        if frame.payload().is_direct {
+            return false;
+        }
+
         let mut eos = false;
         let key = frame.payload().stream;
 
@@ -896,6 +904,7 @@ impl Prioritize {
                         inner: buf.take(len),
                         end_of_stream: eos,
                         stream: stream.key(),
+                        is_direct: false,
                     }))
                 }
                 Some(Frame::PushPromise(pp)) => {
@@ -992,6 +1001,7 @@ impl<B: Buf> Prioritized<B> {
             inner: buf.take(len),
             end_of_stream,
             stream,
+            is_direct: true,
         }
     }
 }

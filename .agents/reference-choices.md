@@ -310,20 +310,28 @@ Concord already takes these from the references; keep them unless the reference 
   picks the least-loaded connection with capacity where Go picks the first available (`h2_bundle.go:797-806`), opening
   the same connection count at peak. Dead or poisoned connections are evicted from the pool before selection.
 
-- [language-neutral] **HTTP/2 client outbound writes** follow Go's synchronous flow-control-and-socket-coupled model.
-  mihomo `v1.19.33` (`3f27ef39`) connects `gun` (`transport/gun/gun.go:339`, `:348`, `:368`, `:146`, `:170`) and VMess
-  HTTP/2 (`transport/vmess/h2.go:30`, `:49`, `:56`, `:83`, `:89`), sing-box `v1.15.0-alpha.13` connects
-  `v2raygrpclite` (`transport/v2raygrpclite/client.go:86`, `:90`, `:119`), and `metacubex/sing-mux` `v0.3.12` connects
-  `h2mux` (`h2mux.go:201`, `:204`, `:221`) through an unbuffered `io.Pipe`. In `metacubex/http` `v0.1.8`
+- [runtime-bound] **HTTP/2 client outbound writes** follow Go's synchronous flow-control-and-socket-coupled model as
+  closely as Rust's `AsyncWrite` contract allows. mihomo `v1.19.33` (`3f27ef39`) connects `gun`
+  (`transport/gun/gun.go:339`, `:348`, `:368`, `:146`, `:170`) and VMess HTTP/2
+  (`transport/vmess/h2.go:30`, `:49`, `:56`, `:83`, `:89`), sing-box `v1.15.0-alpha.13` connects `v2raygrpclite`
+  (`transport/v2raygrpclite/client.go:86`, `:90`, `:119`), and `metacubex/sing-mux` `v0.3.12` connects `h2mux`
+  (`h2mux.go:201`, `:204`, `:221`) through an unbuffered `io.Pipe`. In `metacubex/http` `v0.1.8`
   (`h2_bundle.go:9137-9154`, `:9179-9268`, `:9315-9350`), `writeRequestBody` has no background writer goroutine or
   in-memory send queue: `frameScratchBufferLen` takes `min(peer maxFrameSize, 512 KiB)`, `awaitFlowControl` grants at
   most `min(len(remain), cc.maxFrameSize, cs.flow.available())`, and the caller acquires `cc.wmu`, writes one DATA frame
-  (`cc.fr.WriteData`) and flushes it to the outbound socket (`cc.bw.Flush`) before reading the next body chunk.
-  Concord splits client transports via `BoxStream::into_split()` into `h2::client::Builder::handshake_split`
-  (`crates/transport/src/h2io.rs`, shared by `gun`, `h2_transport`, `xhttp`, `singmux::h2mux` and `masque`): the
-  connection task exclusively reads `FramedRead<R>`, while `H2Writer` writes at most one DATA frame bounded by
-  `min(len, peer_max_frame_size, stream_window, conn_window)` directly to the shared `FramedWrite<W>` and flushes it
-  before returning `Ready`, with strict FIFO release across streams and no per-stream send buffer or write-size cap.
+  (`cc.fr.WriteData`) and blocks until `cc.bw.Flush` completes. Concord splits client transports via
+  `BoxStream::into_split()` into `h2::client::Builder::handshake_split` (`crates/transport/src/h2io.rs`, shared by
+  `gun`, `h2_transport`, `xhttp`, `singmux::h2mux`, `masque` and `naive`): the connection task exclusively reads
+  `FramedRead<R>`, while `H2Writer` writes at most one DATA frame bounded by
+  `min(len, peer_max_frame_size, stream_window, conn_window)` directly into the shared `FramedWrite<W>`, attempts an
+  inline flush, and returns `Ready(n)` once the frame is accepted into the sink (leaving at most one frame in-flight on
+  `WouldBlock` for `SplitConnection` or the next write, flush or shutdown to drain first). Returning `Ready(n)` on
+  buffer acceptance is required by Rust's `AsyncWrite::poll_write` contract (a caller that sees `Pending` may cancel or
+  replace its buffer on the next poll), and removes cross-stream `Reserved` FIFO handoff in favor of sink-owned flush
+  drain that wakes queued write waiters when the sink becomes idle (`vendor/h2/src/proto/direct_writer.rs`). Contracts:
+  `h2io::tests::direct_write::maturity::async_write_replace_buffer_after_pending_and_empty_write_in_flight`,
+  `abandoned_pending_write_does_not_stall_control_sibling_or_closing`, and
+  `abandoned_queued_write_waiter_does_not_stall_following_sibling_when_conn_idle`.
 
 - [language-neutral] **Canceled HTTP/2 requests** follow the Go client mihomo pins, `processHeaders` and `processData`
   (`metacubex/http` 0.1.8 `h2_bundle.go:9637`, `:9965`): response HEADERS and DATA for forgotten local streams are

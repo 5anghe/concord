@@ -42,23 +42,29 @@ async fn finish_echo(mut body: H2Body, sent: &[u8]) -> io::Result<Vec<u8>> {
     .expect("the echo stream should finish")
 }
 
-/// Starts a write on `body` while the outbound flush is paused and returns once the write is
-/// parked on that flush, so the stream owns the writer.
+/// Starts a write + flush on `body` while the outbound flush is paused and returns once the flush
+/// is parked on the paused transport.
 async fn write_parked_on_flush(
     ctrl: &WriteControl,
     mut body: H2Body,
     data: Vec<u8>,
 ) -> tokio::task::JoinHandle<(H2Body, io::Result<usize>)> {
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    ctrl.set_flush_paused(true);
+    let paused = ctrl.pause_flush_and_notify();
     let task = tokio::spawn(async move {
-        let res = body.write(&data).await;
+        let written = match body.write(&data).await {
+            Ok(n) => n,
+            Err(err) => return (body, Err(err)),
+        };
+        let res = body.flush().await.map(|()| written);
         (body, res)
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(2), paused)
+        .await
+        .expect("the write should park on the paused flush")
+        .unwrap();
     assert!(
         !task.is_finished(),
-        "the write should wait on the paused flush"
+        "the flush should still wait while paused"
     );
     task
 }

@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use super::*;
 
 mod events;
+mod maturity;
 
 #[derive(Clone)]
 struct WriteControl {
@@ -23,6 +24,7 @@ struct WriteControl {
 struct WriteControlInner {
     paused: bool,
     flush_paused: bool,
+    panic_once: bool,
     max_chunk: usize,
     budget: Option<usize>,
     fail_with: Option<io::ErrorKind>,
@@ -38,6 +40,7 @@ impl WriteControl {
             state: Arc::new(Mutex::new(WriteControlInner {
                 paused: false,
                 flush_paused: false,
+                panic_once: false,
                 max_chunk: usize::MAX,
                 budget: None,
                 fail_with: None,
@@ -60,6 +63,14 @@ impl WriteControl {
         }
     }
 
+    fn pause_and_notify(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut s = lock(&self.state);
+        s.paused = true;
+        s.pause_hit = Some(tx);
+        rx
+    }
+
     fn set_flush_paused(&self, paused: bool) {
         let waker = {
             let mut s = lock(&self.state);
@@ -69,6 +80,19 @@ impl WriteControl {
         if let Some(w) = waker {
             w.wake();
         }
+    }
+
+    fn pause_flush_and_notify(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut s = lock(&self.state);
+        s.flush_paused = true;
+        s.pause_hit = Some(tx);
+        rx
+    }
+
+    fn inject_panic_once(&self) {
+        let mut s = lock(&self.state);
+        s.panic_once = true;
     }
 
     fn set_budget(&self, bytes: usize) -> tokio::sync::oneshot::Receiver<()> {
@@ -124,11 +148,19 @@ impl AsyncWrite for ControlledWrite {
     ) -> Poll<io::Result<usize>> {
         let take = {
             let mut s = lock(&self.ctrl.state);
+            if s.panic_once {
+                s.panic_once = false;
+                drop(s);
+                panic!("injected write panic");
+            }
             if let Some(kind) = s.fail_with {
                 return Poll::Ready(Err(io::Error::from(kind)));
             }
             if s.paused {
                 s.waker = Some(cx.waker().clone());
+                if let Some(tx) = s.pause_hit.take() {
+                    let _ = tx.send(());
+                }
                 return Poll::Pending;
             }
             if let Some(rem) = s.budget
@@ -172,6 +204,9 @@ impl AsyncWrite for ControlledWrite {
         }
         if s.paused || s.flush_paused {
             s.waker = Some(cx.waker().clone());
+            if let Some(tx) = s.pause_hit.take() {
+                let _ = tx.send(());
+            }
             return Poll::Pending;
         }
         drop(s);
@@ -275,12 +310,15 @@ async fn split_direct_write_blocks_on_outbound_backpressure_without_buffering_ah
 
     ctrl.set_paused(true);
     let payload = vec![0xABu8; 4096];
+    // First write buffers at most one DATA frame in `sink` and returns `Ready(len)` per
+    // `AsyncWrite` contract; the second write must wait until the outbound socket drains it.
+    assert_eq!(body.write(&payload).await.unwrap(), payload.len());
     let mut write_fut = Box::pin(body.write(&payload));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut write_fut)
             .await
             .is_err(),
-        "direct write must wait for outbound socket rather than buffering in memory"
+        "direct write must wait for outbound socket rather than buffering ahead past one frame"
     );
 
     ctrl.set_paused(false);
@@ -288,7 +326,7 @@ async fn split_direct_write_blocks_on_outbound_backpressure_without_buffering_ah
     assert_eq!(written, payload.len());
     body.shutdown().await.unwrap();
 
-    assert_eq!(got_rx.await.unwrap(), payload);
+    assert_eq!(got_rx.await.unwrap(), [payload.clone(), payload].concat());
     driver.abort();
     server.abort();
 }
@@ -595,12 +633,14 @@ async fn split_direct_write_mid_frame_drop_abandons_and_completes_wire_frame_for
     // 20 bytes end mid-frame: the 9-byte DATA header and 11 bytes of payload.
     let hit_pause = ctrl.set_budget(20);
     let payload1 = vec![0xCDu8; 4096];
-    let mut write1 = Box::pin(body1.write(&payload1));
+    assert_eq!(body1.write(&payload1).await.unwrap(), payload1.len());
+    let mut flush1 = Box::pin(body1.flush());
     tokio::select! {
-        _ = &mut write1 => panic!("write1 should have paused mid-frame"),
+        biased;
+        res = &mut flush1 => panic!("flush1 should have paused mid-frame: {res:?}"),
         _ = hit_pause => {}
     }
-    drop(write1);
+    drop(flush1);
     drop(body1);
 
     ctrl.clear_budget();
@@ -670,15 +710,14 @@ async fn split_direct_write_dropped_while_its_flush_waits_leaves_the_connection_
     let resp1 = resp1.await.unwrap();
     let mut body1 = H2Body::new(send1, Incoming::Body(resp1.into_body()));
 
-    ctrl.set_flush_paused(true);
+    let paused = ctrl.pause_flush_and_notify();
     {
-        let write1 = body1.write(b"written, flush pending");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), write1)
-                .await
-                .is_err(),
-            "the write should wait on the paused flush"
-        );
+        body1.write_all(b"written, flush pending").await.unwrap();
+        let mut flush1 = Box::pin(body1.flush());
+        tokio::select! {
+            res = &mut flush1 => panic!("flush completed while paused: {res:?}"),
+            _ = paused => {}
+        }
     }
     drop(body1);
     ctrl.set_flush_paused(false);
@@ -742,11 +781,15 @@ async fn split_direct_write_io_error_closes_connection_and_wakes_all_streams() {
     let mut body1 = H2Body::new(s1, Incoming::Body(r1.await.unwrap().into_body()));
     let mut body2 = H2Body::new(s2, Incoming::Body(r2.await.unwrap().into_body()));
 
-    ctrl.set_paused(true);
-    let t1 = tokio::spawn(async move { body1.write(&[1u8; 1024]).await });
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    let paused = ctrl.pause_and_notify();
+    assert_eq!(body1.write(&[1u8; 1024]).await.unwrap(), 1024);
+    let t1 = tokio::spawn(async move { body1.flush().await });
     let t2 = tokio::spawn(async move { body2.write(&[2u8; 1024]).await });
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(2), paused)
+        .await
+        .expect("write should park on paused outbound socket")
+        .unwrap();
+    tokio::task::yield_now().await;
 
     ctrl.inject_error(io::ErrorKind::BrokenPipe);
 
@@ -1038,11 +1081,17 @@ async fn split_connection_drop_wakes_active_flush_and_queued_writers() {
     let mut body1 = H2Body::new(s1, Incoming::Body(r1.await.unwrap().into_body()));
     let mut body2 = H2Body::new(s2, Incoming::Body(r2.await.unwrap().into_body()));
 
-    ctrl.set_paused(true);
-    let t1 = tokio::spawn(async move { body1.write(&[1u8; 1024]).await });
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    let paused = ctrl.pause_and_notify();
+    let t1 = tokio::spawn(async move {
+        body1.write_all(&[1u8; 1024]).await?;
+        body1.flush().await
+    });
+    tokio::time::timeout(Duration::from_secs(2), paused)
+        .await
+        .expect("writer 1 should park on paused write")
+        .unwrap();
     let t2 = tokio::spawn(async move { body2.write(&[2u8; 1024]).await });
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
 
     activity.close();
 
@@ -1119,44 +1168,26 @@ async fn split_connection_sends_ack_and_goaway_on_settings_window_overflow() {
     let peer = tokio::spawn(async move {
         let mut preface = [0u8; 24];
         far.read_exact(&mut preface).await.unwrap();
-        // Send empty server SETTINGS so client handshake completes.
         far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
 
         let mut seen = Vec::new();
         let mut sent_overflow = false;
-        loop {
-            let mut header = [0u8; 9];
-            if far.read_exact(&mut header).await.is_err() {
-                return seen;
-            }
-            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-            let mut payload = vec![0u8; length];
-            if far.read_exact(&mut payload).await.is_err() {
-                return seen;
-            }
-            let kind = header[3];
-            let flags = header[4];
-            seen.push((kind, flags, payload));
-            // Once stream 1 HEADERS arrives, push its send window to 2^31 - 1 and
-            // then send SETTINGS_INITIAL_WINDOW_SIZE = 65536 (+1) to overflow it.
-            if kind == 1 && !sent_overflow {
+        while let Ok(frame) = read_raw_frame(&mut far).await {
+            let is_headers = frame.0 == 1;
+            seen.push(frame);
+            if is_headers && !sent_overflow {
                 sent_overflow = true;
                 let inc: u32 = 0x7fff_ffff - 65_535;
-                let mut wu = [0u8; 13];
-                wu[2] = 4;
-                wu[3] = 8; // WINDOW_UPDATE
-                wu[8] = 1; // stream 1
+                let mut wu = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0];
                 wu[9..13].copy_from_slice(&inc.to_be_bytes());
                 far.write_all(&wu).await.unwrap();
 
-                let mut settings = [0u8; 15];
-                settings[2] = 6;
-                settings[3] = 4; // SETTINGS
-                settings[9..11].copy_from_slice(&4u16.to_be_bytes()); // INITIAL_WINDOW_SIZE
+                let mut settings = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
                 settings[11..15].copy_from_slice(&65_536u32.to_be_bytes());
                 far.write_all(&settings).await.unwrap();
             }
         }
+        seen
     });
 
     let (sender, conn) = handshake_split(&client_builder(), Box::new(near))
@@ -1182,20 +1213,22 @@ async fn split_connection_sends_ack_and_goaway_on_settings_window_overflow() {
         .await
         .expect("peer must observe EOF after GOAWAY")
         .unwrap();
-    // Expect two SETTINGS ACKs (for initial server SETTINGS and the overflow SETTINGS)
-    // followed by GOAWAY(FLOW_CONTROL_ERROR).
-    let acks = frames
+    let second_ack_pos = frames
         .iter()
-        .filter(|(kind, flags, payload)| *kind == 4 && (*flags & 1) == 1 && payload.is_empty())
-        .count();
-    assert!(
-        acks >= 2,
-        "peer must receive SETTINGS ACK for overflow SETTINGS, frames={frames:?}"
-    );
-    let goaway = frames
+        .enumerate()
+        .filter(|(_, (kind, flags, payload))| *kind == 4 && (*flags & 1) == 1 && payload.is_empty())
+        .nth(1)
+        .expect("peer must receive SETTINGS ACK for overflow SETTINGS")
+        .0;
+    let (goaway_pos, goaway) = frames
         .iter()
-        .find(|(kind, _, _)| *kind == 7)
+        .enumerate()
+        .find(|(_, (kind, _, _))| *kind == 7)
         .expect("peer must receive GOAWAY(FLOW_CONTROL_ERROR)");
+    assert!(
+        goaway_pos > second_ack_pos,
+        "GOAWAY must arrive after the overflow SETTINGS ACK, frames={frames:?}"
+    );
     assert!(goaway.2.len() >= 8);
     let code = u32::from_be_bytes([goaway.2[4], goaway.2[5], goaway.2[6], goaway.2[7]]);
     assert_eq!(code, u32::from(h2::Reason::FLOW_CONTROL_ERROR));

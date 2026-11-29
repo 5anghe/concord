@@ -1,9 +1,7 @@
 // Concord: shared outbound FramedWrite state for opt-in split-I/O client connections.
-// Mirrors Go metacubex/http ClientConn.wmu: callers write one DATA frame at a time
-// directly to the outbound AsyncWrite under a short mutex, never holding the mutex
-// across Poll::Pending. Half-written frames keep ownership until flushed (or are
-// handed off to Connection as Abandoned on drop), preserving HTTP/2 frame integrity
-// and HPACK encoding order.
+// Any in-flight frame in `sink` is owned by `sink` (tracked by `flush_pending` + `flush_seq`)
+// and driven through a connection-scoped `IoFanout` waker so abandoned callers never stall
+// `SplitConnection` or sibling streams.
 
 use crate::codec::FrameSink;
 use crate::proto::streams::{Prioritized, StoreKey};
@@ -11,15 +9,74 @@ use crate::proto::streams::{Prioritized, StoreKey};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::sync::{Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriteOwner {
-    Connection,
-    Stream(StoreKey),
-    Reserved(StoreKey),
-    Abandoned,
+/// Connection-scoped fan-out waker so `SplitConnection` and direct-writing streams sharing one
+/// `AsyncWrite` never clobber each other's single readiness waker.
+struct IoFanout {
+    epoch: AtomicU64,
+    has_waiters: AtomicBool,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl IoFanout {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            epoch: AtomicU64::new(0),
+            has_waiters: AtomicBool::new(false),
+            wakers: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn register(&self, waker: &Waker, seen_epoch: u64) {
+        let mut guard = self.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.epoch.load(Ordering::Acquire) != seen_epoch {
+            drop(guard);
+            waker.wake_by_ref();
+            return;
+        }
+        if !guard.iter().any(|existing| existing.will_wake(waker)) {
+            guard.push(waker.clone());
+        }
+        self.has_waiters.store(true, Ordering::Release);
+    }
+
+    fn drain_waiters(&self, out: &mut Vec<Waker>) {
+        if !self.has_waiters.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+        self.epoch.fetch_add(1, Ordering::Release);
+        self.has_waiters.store(false, Ordering::Release);
+        out.append(&mut *guard);
+    }
+
+    fn wake_all_registered(&self) {
+        let mut wakers = Vec::new();
+        {
+            let mut guard = self.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+            self.epoch.fetch_add(1, Ordering::Release);
+            self.has_waiters.store(false, Ordering::Release);
+            std::mem::swap(&mut wakers, &mut *guard);
+        }
+        wake_all(wakers);
+    }
+}
+
+impl Wake for IoFanout {
+    fn wake(self: Arc<Self>) {
+        self.wake_all_registered();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_all_registered();
+    }
 }
 
 pub(crate) struct DirectWriter<B> {
@@ -27,22 +84,25 @@ pub(crate) struct DirectWriter<B> {
 }
 
 pub(crate) struct DirectWriterState<B> {
-    // Concord: Option so fail/drop releases the outbound write half at once instead of
+    // Concord: Option so fail/drop releases the outbound write half immediately instead of
     // keeping the socket open until every SendRequest/SendStream drops its Arc<DirectWriter>.
     pub(crate) sink: Option<Box<dyn FrameSink<Prioritized<B>>>>,
-    pub(crate) owner: Option<WriteOwner>,
-    // Concord: waker for the stream currently paused in sink.flush() so close wakes it.
-    pub(crate) owner_waker: Option<Waker>,
-    /// True when the in-flight frame in `sink` is a direct-written DATA frame
-    /// (so reclaiming it must drop `take_last_data_frame()` rather than calling
-    /// `Prioritize::reclaim_written_frame`).
-    pub(crate) is_direct_data_frame: bool,
-    /// True once the outbound transport has encountered a fatal write error or closed;
-    /// streams then fail instead of taking the writer.
+    io_fanout: Arc<IoFanout>,
+    io_waker: Waker,
+    conn_io_epoch: u64,
+    /// Stays true even after `FramedWrite`'s buffer empties while the inner `AsyncWrite::poll_flush`
+    /// is still `Pending`.
+    pub(crate) flush_pending: bool,
+    pub(crate) flush_seq: u64,
+    /// Rejects new direct writes during `State::Closing` while letting buffered frames finish.
+    pub(crate) closing: bool,
+    /// Set on fatal write I/O error, connection protocol error (`fail_keep_sink`), or close.
     pub(crate) broken: bool,
-    pub(crate) conn_waiting: bool,
+    /// Set only while `SplitConnection` is parked waiting for an in-flight flush to drain.
     pub(crate) conn_waker: Option<Waker>,
-    pub(crate) waiters: VecDeque<(StoreKey, Waker)>,
+    /// Unified stream waiters: `target > 0` waits for `flush_seq >= target` (`poll_flush_direct`);
+    /// `target == 0` waits for the sink to become idle (`poll_write_direct`).
+    pub(crate) waiters: VecDeque<(StoreKey, u64, Waker)>,
 }
 
 impl<B> fmt::Debug for DirectWriter<B> {
@@ -53,14 +113,18 @@ impl<B> fmt::Debug for DirectWriter<B> {
 
 impl<B> DirectWriter<B> {
     pub(crate) fn new(sink: Box<dyn FrameSink<Prioritized<B>>>) -> Self {
+        let io_fanout = IoFanout::new();
+        let io_waker = Waker::from(io_fanout.clone());
         DirectWriter {
             state: Mutex::new(DirectWriterState {
                 sink: Some(sink),
-                owner: None,
-                owner_waker: None,
-                is_direct_data_frame: false,
+                io_fanout,
+                io_waker,
+                conn_io_epoch: u64::MAX,
+                flush_pending: false,
+                flush_seq: 0,
+                closing: false,
                 broken: false,
-                conn_waiting: false,
                 conn_waker: None,
                 waiters: VecDeque::new(),
             }),
@@ -71,25 +135,59 @@ impl<B> DirectWriter<B> {
         self.state.lock().unwrap()
     }
 
-    pub(crate) fn lock_unless_poisoned(&self) -> Option<MutexGuard<'_, DirectWriterState<B>>> {
-        self.state.lock().ok()
+    pub(crate) fn needs_flush(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .needs_flush()
     }
 
-    /// Drop the write half and wake everyone when the connection is dropped or hits a fatal error.
     pub(crate) fn wake_all_on_close(&self) {
-        let (sink, waiters) = match self.state.lock() {
-            Ok(mut state) => state.fail_and_take(),
-            Err(_) => return,
-        };
+        let (sink, waiters) = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fail_and_take();
         drop(sink);
-        for waker in waiters {
-            waker.wake();
+        wake_all(waiters);
+    }
+
+    /// Removes waiters on stream drop (recovering poisoned locks), wakes queued writers if `sink`
+    /// is idle, and reports whether `SplitConnection` must finish an in-flight flush.
+    pub(crate) fn on_stream_drop(&self, key: StoreKey) -> bool {
+        match self.state.lock() {
+            Ok(mut state) => {
+                state.waiters.retain(|(k, _, _)| *k != key);
+                let needs_flush = state.needs_flush();
+                let wakers = if !needs_flush && !state.broken && state.conn_waker.is_none() {
+                    state.drain_write_waiters()
+                } else {
+                    Vec::new()
+                };
+                drop(state);
+                wake_all(wakers);
+                needs_flush
+            }
+            Err(poisoned) => {
+                let (sink, waiters) = poisoned.into_inner().fail_and_take();
+                drop(sink);
+                wake_all(waiters);
+                true
+            }
         }
     }
 }
 
+pub(crate) fn wake_all(wakers: Vec<Waker>) {
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
 impl<B> DirectWriterState<B> {
-    pub(crate) fn sink_mut(&mut self) -> io::Result<&mut (dyn FrameSink<Prioritized<B>> + 'static)> {
+    pub(crate) fn sink_mut(
+        &mut self,
+    ) -> io::Result<&mut (dyn FrameSink<Prioritized<B>> + 'static)> {
         self.sink
             .as_deref_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
@@ -99,166 +197,189 @@ impl<B> DirectWriterState<B> {
         self.sink.as_ref().is_none_or(|sink| sink.is_write_empty())
     }
 
-    /// Returns true if `key` may take ownership of an idle writer right now.
-    pub(crate) fn can_stream_acquire(&self, key: StoreKey) -> bool {
-        !self.conn_waiting
-            && match self.owner {
-                None => true,
-                Some(WriteOwner::Reserved(k)) => k == key,
-                Some(WriteOwner::Stream(_))
-                | Some(WriteOwner::Connection)
-                | Some(WriteOwner::Abandoned) => false,
-            }
+    pub(crate) fn needs_flush(&self) -> bool {
+        self.sink.is_some() && (self.flush_pending || !self.is_sink_empty())
     }
 
-    pub(crate) fn enqueue_waiter(&mut self, key: StoreKey, waker: &Waker) {
-        for (existing, slot) in &mut self.waiters {
+    pub(crate) fn conn_is_watching_io(&self) -> bool {
+        self.conn_io_epoch == self.io_fanout.epoch()
+    }
+
+    pub(crate) fn register_waiter(&mut self, key: StoreKey, target: u64, waker: &Waker) {
+        for (existing, seq, slot) in &mut self.waiters {
             if *existing == key {
+                *seq = target;
                 slot.clone_from(waker);
                 return;
             }
         }
-        self.waiters.push_back((key, waker.clone()));
+        self.waiters.push_back((key, target, waker.clone()));
     }
 
-    /// Release ownership once `sink.is_write_empty()` is true, prioritizing Connection
-    /// control frames and otherwise passing FIFO reservation to the next waiting stream.
-    pub(crate) fn release_locked(&mut self) -> Option<Waker> {
-        debug_assert!(self.broken || self.is_sink_empty());
-        self.owner_waker = None;
-        self.is_direct_data_frame = false;
-        if self.conn_waiting {
-            self.owner = None;
-            return self.conn_waker.take();
+    pub(crate) fn poll_with_sink<T>(
+        &mut self,
+        cx: &mut Context,
+        f: impl FnOnce(&mut Context, &mut dyn FrameSink<Prioritized<B>>) -> Poll<T>,
+    ) -> io::Result<Poll<T>> {
+        let epoch = self.io_fanout.epoch();
+        let mut io_cx = Context::from_waker(&self.io_waker);
+        let sink = self
+            .sink
+            .as_deref_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let poll = f(&mut io_cx, sink);
+        if poll.is_pending() {
+            self.flush_pending = true;
+            self.conn_io_epoch = epoch;
+            self.io_fanout.register(cx.waker(), epoch);
         }
-        if let Some((next_key, waker)) = self.waiters.pop_front() {
-            self.owner = Some(WriteOwner::Reserved(next_key));
-            return Some(waker);
-        }
-        self.owner = None;
-        None
+        Ok(poll)
     }
 
-    /// Releases the writer to the next owner and wakes it, after unlocking.
+    pub(crate) fn poll_flush_sink(
+        &mut self,
+        cx: &mut Context,
+        is_conn: bool,
+        reclaim: impl FnOnce(&mut dyn FrameSink<Prioritized<B>>),
+    ) -> Poll<io::Result<()>> {
+        if !self.needs_flush() {
+            return Poll::Ready(Ok(()));
+        }
+        self.flush_pending = true;
+        let epoch = self.io_fanout.epoch();
+        let mut io_cx = Context::from_waker(&self.io_waker);
+        let res = match self.sink.as_deref_mut() {
+            Some(sink) => sink.flush(&mut io_cx),
+            None => {
+                self.flush_pending = false;
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            }
+        };
+        match res {
+            Poll::Pending => {
+                if is_conn {
+                    self.conn_io_epoch = epoch;
+                }
+                self.io_fanout.register(cx.waker(), epoch);
+                Poll::Pending
+            }
+            Poll::Ready(Err(err)) => {
+                self.flush_pending = false;
+                self.conn_io_epoch = u64::MAX;
+                Poll::Ready(Err(err))
+            }
+            Poll::Ready(Ok(())) => {
+                self.flush_pending = false;
+                self.conn_io_epoch = u64::MAX;
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    reclaim(sink);
+                }
+                self.flush_seq = self.flush_seq.wrapping_add(1);
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    fn drain_waiters_matching(&mut self, mut pred: impl FnMut(u64) -> bool, out: &mut Vec<Waker>) {
+        let mut i = 0;
+        while i < self.waiters.len() {
+            if pred(self.waiters[i].1) {
+                if let Some((_, _, w)) = self.waiters.remove(i) {
+                    out.push(w);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub(crate) fn drain_write_waiters(&mut self) -> Vec<Waker> {
+        let mut out = Vec::new();
+        self.drain_waiters_matching(|t| t == 0, &mut out);
+        out
+    }
+
+    /// Wakes satisfied flush waiters, gives `SplitConnection` first turn if waiting, or wakes
+    /// queued write waiters once `sink` becomes idle so an abandoned write future ahead in the
+    /// queue can never strand following sibling streams.
     pub(crate) fn release(mut state: MutexGuard<'_, Self>) {
-        let wake = state.release_locked();
-        drop(state);
-        if let Some(w) = wake {
-            w.wake();
+        let seq = state.flush_seq;
+        let mut wakers = Vec::new();
+        state.drain_waiters_matching(|t| t > 0 && t <= seq, &mut wakers);
+        if !state.needs_flush() {
+            state.io_fanout.drain_waiters(&mut wakers);
+            if let Some(w) = state.conn_waker.take() {
+                wakers.push(w);
+            } else {
+                state.drain_waiters_matching(|t| t == 0, &mut wakers);
+            }
         }
+        drop(state);
+        wake_all(wakers);
     }
 
-    /// Marks the writer broken, drops the write half, and wakes the connection, active owner,
-    /// and every waiting stream, after unlocking.
+    pub(crate) fn unlock_pending(mut state: MutexGuard<'_, Self>) {
+        let seq = state.flush_seq;
+        let mut wakers = Vec::new();
+        state.drain_waiters_matching(|t| t > 0 && t <= seq, &mut wakers);
+        drop(state);
+        wake_all(wakers);
+    }
+
     pub(crate) fn fail(mut state: MutexGuard<'_, Self>) {
         let (sink, waiters) = state.fail_and_take();
         drop(state);
         drop(sink);
-        for w in waiters {
-            w.wake();
-        }
+        wake_all(waiters);
     }
 
-    /// Marks the writer broken and wakes waiters while keeping `sink` intact so the connection
-    /// can still flush already-buffered control frames, GOAWAY, and shutdown on protocol errors.
     pub(crate) fn fail_keep_sink(mut state: MutexGuard<'_, Self>) {
         let waiters = state.fail_and_take_wakers();
         drop(state);
-        for w in waiters {
-            w.wake();
-        }
+        wake_all(waiters);
     }
 
-    /// After the in-flight frame is flushed: drops a direct DATA frame, or hands a frame the
-    /// connection path buffered back to `reclaim` (`Prioritize::reclaim_written_frame`).
-    pub(crate) fn reclaim_flushed(
-        &mut self,
-        reclaim: impl FnOnce(&mut dyn FrameSink<Prioritized<B>>),
-    ) {
-        if let Some(sink) = self.sink.as_deref_mut() {
-            if self.is_direct_data_frame {
-                let _ = sink.take_last_data_frame();
-            } else {
-                reclaim(sink);
-            }
-        }
-        self.is_direct_data_frame = false;
-    }
-
-    /// Takes the writer for the connection unless a stream owns it, in which case the
-    /// connection is woken when that stream releases it. Ready(true) means a frame a
-    /// dropped stream or the connection started is still in the sink.
-    pub(crate) fn take_for_connection(&mut self, cx: &Context) -> Poll<bool> {
-        let started = match self.owner {
-            Some(WriteOwner::Stream(_)) => {
-                self.conn_waiting = true;
-                self.conn_waker = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            Some(WriteOwner::Abandoned) | Some(WriteOwner::Connection) => true,
-            None | Some(WriteOwner::Reserved(_)) => false,
-        };
-        self.owner = Some(WriteOwner::Connection);
-        self.conn_waiting = false;
-        Poll::Ready(started)
-    }
-
-    /// `take_for_connection`, then finishes and reclaims a frame left in the sink. On an
-    /// error the caller still holds the writer and fails it.
     pub(crate) fn poll_acquire_for_connection(
         &mut self,
         cx: &mut Context,
         reclaim: impl FnOnce(&mut dyn FrameSink<Prioritized<B>>),
     ) -> Poll<io::Result<()>> {
-        if !ready!(self.take_for_connection(cx)) {
-            self.is_direct_data_frame = false;
-            return Poll::Ready(self.sink_mut().map(|_| ()));
+        match self.poll_flush_sink(cx, true, reclaim) {
+            Poll::Pending => {
+                self.conn_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            Poll::Ready(Err(err)) => {
+                self.conn_waker = None;
+                Poll::Ready(Err(err))
+            }
+            Poll::Ready(Ok(())) => {
+                self.conn_waker = None;
+                Poll::Ready(self.sink_mut().map(|_| ()))
+            }
         }
-        ready!(self.sink_mut()?.flush(cx))?;
-        self.reclaim_flushed(reclaim);
-        Poll::Ready(Ok(()))
     }
 
-    fn fail_and_take_wakers(&mut self) -> Vec<Waker> {
-        self.owner = None;
-        self.is_direct_data_frame = false;
+    pub(crate) fn fail_and_take_wakers(&mut self) -> Vec<Waker> {
         self.broken = true;
-        self.conn_waiting = false;
-        let mut out = Vec::with_capacity(self.waiters.len() + 2);
-        if let Some(w) = self.owner_waker.take() {
-            out.push(w);
-        }
+        self.conn_io_epoch = u64::MAX;
+        let mut out = Vec::with_capacity(self.waiters.len() + 1);
         if let Some(w) = self.conn_waker.take() {
             out.push(w);
         }
-        while let Some((_, w)) = self.waiters.pop_front() {
+        while let Some((_, _, w)) = self.waiters.pop_front() {
             out.push(w);
         }
+        self.io_fanout.drain_waiters(&mut out);
         out
     }
 
-    /// Release after fatal I/O error or connection close and return the taken sink (for the
-    /// caller to drop outside the mutex) and all wakers to notify.
     pub(crate) fn fail_and_take(
         &mut self,
     ) -> (Option<Box<dyn FrameSink<Prioritized<B>>>>, Vec<Waker>) {
+        self.flush_pending = false;
         let sink = self.sink.take();
         let out = self.fail_and_take_wakers();
         (sink, out)
-    }
-
-    /// Handle dropping a `SendStream` that may own or be queued on this writer.
-    /// Returns `(waker_to_wake, need_wake_connection_task)`.
-    pub(crate) fn on_stream_drop(&mut self, key: StoreKey) -> (Option<Waker>, bool) {
-        self.waiters.retain(|(k, _)| *k != key);
-        match self.owner {
-            Some(WriteOwner::Stream(k)) if k == key => {
-                self.owner_waker = None;
-                self.owner = Some(WriteOwner::Abandoned);
-                (self.conn_waker.take(), true)
-            }
-            Some(WriteOwner::Reserved(k)) if k == key => (self.release_locked(), false),
-            _ => (None, false),
-        }
     }
 }
