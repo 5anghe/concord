@@ -401,15 +401,14 @@
   },
   "profile": {
     "t0": [
-      "store-fake-ip"
+      "store-fake-ip",
+      "store-selected"
     ],
     "t1": [],
     "t2": [
       "smart-collector-size"
     ],
-    "inert": [
-      "store-selected"
-    ],
+    "inert": [],
     "defaults": {
       "store-selected": true,
       "store-fake-ip": false

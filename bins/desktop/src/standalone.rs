@@ -138,7 +138,7 @@ async fn load(control: &Control, config: Option<&Path>, home: &Path) -> Result<(
         .config_apply(ConfigApplyParams {
             profile: None,
             overlay: None,
-            selection: control.selections(),
+            selection: Default::default(),
             options: Default::default(),
             host: None,
         })

@@ -3,6 +3,8 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use bytes::Bytes;
+
 use super::HomeDir;
 
 pub const FRAME_HEADER_LEN: usize = 8;
@@ -39,18 +41,22 @@ pub fn encode_compacted(magic: &[u8; 4], snapshot: &[u8]) -> io::Result<Vec<u8>>
 #[derive(Debug, PartialEq, Eq)]
 pub enum FramedRead {
     Frames {
-        frames: Vec<Vec<u8>>,
+        frames: Vec<Bytes>,
         valid_len: u64,
         snapshot_bytes: u64,
         appended_bytes: u64,
         truncated: bool,
     },
-    Raw(Vec<u8>),
+    Raw(Bytes),
 }
 
 pub fn decode_frames(bytes: &[u8], magic: &[u8; 4]) -> FramedRead {
+    decode_owned(Bytes::copy_from_slice(bytes), magic)
+}
+
+fn decode_owned(bytes: Bytes, magic: &[u8; 4]) -> FramedRead {
     if !bytes.starts_with(magic) {
-        return FramedRead::Raw(bytes.to_vec());
+        return FramedRead::Raw(bytes);
     }
     let mut pos = magic.len();
     let mut frames = Vec::new();
@@ -82,7 +88,7 @@ pub fn decode_frames(bytes: &[u8], magic: &[u8; 4]) -> FramedRead {
         if crc32fast::hash(payload) != expected_crc {
             break;
         }
-        frames.push(payload.to_vec());
+        frames.push(bytes.slice(payload_start..end));
         if frames.len() == 1 {
             snapshot_bytes = end as u64;
         }
@@ -211,7 +217,7 @@ impl FramedLog {
     pub fn restore(
         &mut self,
         storage: &dyn LogStorage,
-        apply_frames: impl FnOnce(&[Vec<u8>]) -> Option<usize>,
+        apply_frames: impl FnOnce(&[Bytes]) -> Option<usize>,
         apply_raw: impl FnOnce(&[u8]) -> bool,
     ) -> io::Result<bool> {
         let read = match storage.read(&self.name, &self.magic) {
@@ -359,7 +365,7 @@ impl HomeDir {
     /// Reads and decodes a framed file without modifying it on disk.
     pub fn read_framed(&self, path: impl AsRef<Path>, magic: &[u8; 4]) -> io::Result<FramedRead> {
         let bytes = self.read(path)?;
-        Ok(decode_frames(&bytes, magic))
+        Ok(decode_owned(bytes.into(), magic))
     }
 
     pub fn compact_framed(
@@ -398,6 +404,25 @@ mod tests {
     const MAGIC: &[u8; 4] = b"TST2";
 
     #[test]
+    fn decoded_frames_share_the_read_buffer() {
+        let mut data = encode_compacted(MAGIC, b"first").unwrap();
+        let delta = data.len();
+        data.extend_from_slice(&encode_frame(b"second").unwrap());
+        let bytes = Bytes::from(data);
+        let FramedRead::Frames { frames, .. } = decode_owned(bytes.clone(), MAGIC) else {
+            panic!("expected frames");
+        };
+        assert_eq!(
+            frames[0].as_ptr(),
+            bytes[MAGIC.len() + FRAME_HEADER_LEN..].as_ptr()
+        );
+        assert_eq!(
+            frames[1].as_ptr(),
+            bytes[delta + FRAME_HEADER_LEN..].as_ptr()
+        );
+    }
+
+    #[test]
     fn compact_append_and_read_back_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let home = HomeDir::new(dir.path());
@@ -407,7 +432,11 @@ mod tests {
         assert_eq!(
             home.read_framed("log.bin", MAGIC).unwrap(),
             FramedRead::Frames {
-                frames: vec![b"snap".to_vec(), b"delta1".to_vec(), b"delta2".to_vec()],
+                frames: vec![
+                    Bytes::from_static(b"snap"),
+                    Bytes::from_static(b"delta1"),
+                    Bytes::from_static(b"delta2")
+                ],
                 valid_len: snap + d1 + d2,
                 snapshot_bytes: snap,
                 appended_bytes: d1 + d2,
@@ -435,7 +464,7 @@ mod tests {
         assert_eq!(
             read,
             FramedRead::Frames {
-                frames: vec![b"snap".to_vec(), b"good".to_vec()],
+                frames: vec![Bytes::from_static(b"snap"), Bytes::from_static(b"good")],
                 valid_len: snap + d1,
                 snapshot_bytes: snap,
                 appended_bytes: d1,
@@ -488,7 +517,7 @@ mod tests {
         home.write_atomic("legacy.bin", b"CFI1payload").unwrap();
         assert_eq!(
             home.read_framed("legacy.bin", MAGIC).unwrap(),
-            FramedRead::Raw(b"CFI1payload".to_vec())
+            FramedRead::Raw(Bytes::from_static(b"CFI1payload"))
         );
     }
 

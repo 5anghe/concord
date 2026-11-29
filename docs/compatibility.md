@@ -10,7 +10,7 @@ deliberate differences, what is left out, and what is supported only in part.
 | The profile is rejected, and the built-in empty config runs instead, routing everything direct | The profile is wrong: an unknown or malformed rule, an illegal field, a reference to something that does not exist |
 | The node is set aside with a warning | The node uses something Concord does not support, or its options cannot be built into a working node (a certificate that cannot be read, a malformed fingerprint pin, REALITY over `ws`). A group left empty by this, or whose selected node was set aside, refuses connections instead of falling back to another member; `empty-fallback` applies when given |
 | The key is ignored with a warning | It does not change where traffic goes |
-| The key is accepted with no effect and no warning | It only picks how mihomo does something that Concord does its own way, such as `geodata-mode`, `geox-url.geoip`, `geodata-loader`, `geosite-matcher`, `etag-support`, `tun.stack` and the TUN's `gso-max-size`, `recvmsgx`, `sendmsgx` and `processors-per-channel`, or the host owns it, such as `profile.store-selected` (see Not Supported) |
+| The key is accepted with no effect and no warning | It only picks how mihomo does something that Concord does its own way, such as `geodata-mode`, `geox-url.geoip`, `geodata-loader`, `geosite-matcher`, `etag-support`, `tun.stack` and the TUN's `gso-max-size`, `recvmsgx`, `sendmsgx` and `processors-per-channel` |
 
 A key that a node's type does not have in mihomo, such as `reality-opts` on `hysteria2` or `alpn` on `socks5`, is
 ignored with a warning, as is a `smux` that is not a map. A number mihomo keeps without checking its range, such as
@@ -102,6 +102,24 @@ Hysteria2's initial and maximum receive windows both apply, but quinn keeps one 
 where quic-go starts at the initial window and grows it up to the maximum: Concord holds the larger of the two from
 the start.
 
+## Local storage
+
+With `concord run`, `profile.store-selected` defaults to true. When storage is available, a change or clear is synced
+to `selected.bin` before the controller replies. A storage error is logged and the routing choice still takes effect.
+A forced exit can lose an in-flight change. On startup or reload the core restores picks by group name when the
+selected node is still a member. For an external provider, it checks the first available list. A new manual choice or
+clear takes precedence. Setting the option to false skips both reading and writing picks for that profile. Earlier
+standalone versions carried the current selections through a reload. Standalone mode now ignores selections supplied
+with an apply, so reloading with storage disabled restores the group defaults. Embedded cores use the selections
+supplied by the host.
+
+The MITM script store reads existing `mitm/store.json` files. Its first write atomically replaces the JSON with a
+private framed snapshot at the same path. Later writes append changes and compact when the deltas would exceed
+the snapshot's size. A forced exit can lose edits since the last completed flush (a 10 ms batching window plus
+scheduling and disk time). If writes stall, all pending changes can be lost, up to the 8 MiB live store. Clean
+shutdown flushes pending edits. An interrupted append recovers through the last complete frame. An older core that
+only reads JSON starts with an empty script store and overwrites the migrated data on its first write.
+
 ## Routing
 
 `rematch` outbounds support `target-rematch-name` and `target-sub-rule`, including empty strings that clear a
@@ -189,8 +207,6 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 - A rule provider's `path-in-bundle`: `BundleMRS.7z` is not read, so a provider whose local file is missing loads
   from its `url` or fails to load, as in mihomo when the home directory has no `BundleMRS.7z`. The key is ignored
   with a warning.
-- `profile.store-selected`: Concord does not save the selected nodes itself. The host saves them and hands them back
-  with each profile it applies, so the key is accepted and has no effect.
 - `uselightgbm`, `collectdata`, `sample-rate` and `prefer-asn` on a `smart` group, the top-level `lgbm-auto-update`,
   `lgbm-update-interval` and `lgbm-url`, and `profile.smart-collector-size`: ignored, with a warning when one asks
   for something, because Concord trains no model, collects no data and does not key nodes by ASN.

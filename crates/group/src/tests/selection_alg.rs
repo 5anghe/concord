@@ -842,7 +842,7 @@ proxy-groups:
     assert_eq!(take_refresh_visits(), 1);
     assert_eq!(rig.leaf("f"), "fa");
     assert_eq!(rig.moved.count(), moved_before + 2);
-    assert_eq!(rig.store.take_revoked().await, vec![Arc::from("f")]);
+    assert_eq!(rig.store.take_changes().await, vec![(Arc::from("f"), None)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -875,9 +875,15 @@ proxy-groups:
     );
 
     async fn drain_revoked(rig: &Rig) -> Vec<Arc<str>> {
-        tokio::time::timeout(Duration::ZERO, rig.store.take_revoked())
+        tokio::time::timeout(Duration::ZERO, rig.store.take_changes())
             .await
             .unwrap_or_default()
+            .into_iter()
+            .map(|(group, pick)| {
+                assert!(pick.is_none());
+                group
+            })
+            .collect()
     }
 
     async fn assert_batch_eq(full_rig: &Rig, dirty_rig: &Rig, label: &str) {

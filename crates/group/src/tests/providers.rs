@@ -48,6 +48,35 @@ fn write_file(rig: &Rig, text: &str) {
 }
 
 #[tokio::test]
+async fn restoring_a_file_member_waits_for_the_provider_and_yields_to_a_new_pick() {
+    for (saved, override_pick, expected) in [
+        ("n2", false, "n2"),
+        ("gone", false, "n1"),
+        ("n2", true, "n1"),
+    ] {
+        let rig = Rig::new(FILE_PROVIDER);
+        rig.out.restore_selections([("g".into(), saved.into())]);
+        assert!(rig.out.selections().is_empty());
+        if override_pick {
+            rig.out.select("g", "").await.unwrap();
+        }
+        write_file(&rig, &list(&["n1", "n2"]));
+        let provider = rig.out.provider("p").unwrap();
+        provider.initial().await.unwrap();
+        let _members = names(&rig, "g");
+        assert_eq!(rig.leaf("g"), expected);
+        if override_pick {
+            assert!(rig.out.selections().is_empty());
+        }
+        if saved == "gone" {
+            write_file(&rig, &list(&["n1", "gone"]));
+            provider.update().await.unwrap();
+            assert_eq!(rig.leaf("g"), "n1");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_file_provider_loads_from_the_home_directory() {
     let rig = Rig::new(FILE_PROVIDER);
     write_file(&rig, &list(&["n1", "n2"]));

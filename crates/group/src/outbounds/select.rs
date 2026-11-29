@@ -4,7 +4,7 @@ use std::time::Duration;
 use concord_common::{Address, Network};
 
 use super::{Found, Outbounds, dummy_flow};
-use crate::group::{Emptiness, Group, Policy};
+use crate::group::{Group, Policy};
 use crate::node::Node;
 use crate::selection::Probing;
 
@@ -40,6 +40,18 @@ impl Outbounds {
             .unwrap_or_default()
     }
 
+    pub fn restore_selections(&self, picks: impl IntoIterator<Item = (String, String)>) {
+        self.shared
+            .selections
+            .replace_all(picks.into_iter().filter(|(name, proxy)| {
+                !proxy.is_empty()
+                    && self
+                        .group(name)
+                        .is_some_and(|group| group.is_selectable() && group.restore_pick(proxy))
+            }));
+        self.refresh_picks();
+    }
+
     /// Whether routing moved.
     pub async fn select(&self, group: &str, proxy: &str) -> Result<bool, SelectError> {
         let staged = self.stage_selection(group, proxy)?;
@@ -65,6 +77,7 @@ impl Outbounds {
         let store = &self.shared.selections;
         let mut probing = None;
         if proxy.is_empty() {
+            target.cancel_pending_pick();
             if matches!(target.policy(), Policy::Select { .. }) {
                 store.set(group, "");
             } else {
@@ -72,12 +85,10 @@ impl Outbounds {
             }
         } else {
             let members = target.members();
-            let listed = members.find(proxy).is_some()
-                || (members.emptiness() == Emptiness::Fallback
-                    && target.empty_fallback().name().as_ref() == proxy);
-            if !listed {
+            if !target.lists(&members, proxy) {
                 return Err(SelectError::NoProxy);
             }
+            target.cancel_pending_pick();
             if matches!(target.policy(), Policy::Fallback)
                 && members
                     .find(proxy)

@@ -13,6 +13,8 @@ doctest = false
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
+serde_json = { workspace = true }
+bytes = { workspace = true }
 crc32fast = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "rt", "sync", "io-util"] }
 async-trait = { workspace = true }

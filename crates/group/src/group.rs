@@ -127,7 +127,8 @@ pub struct Group {
     members: ArcSwap<Members>,
     next_members_id: AtomicU64,
     health_watch: Arc<HealthWatch>,
-    rebuild: Mutex<()>,
+    // Also guards a saved pick awaiting the first external provider contents.
+    rebuild: Mutex<Option<String>>,
     health: NodeHealth,
     fast: Mutex<FastState>,
     fail: Mutex<FailState>,
@@ -150,7 +151,7 @@ impl Group {
             next_members_id: AtomicU64::new(1),
             health_watch: HealthWatch::new(),
             parts,
-            rebuild: Mutex::new(()),
+            rebuild: Mutex::default(),
             health: NodeHealth::default(),
             fast: Mutex::new(FastState::default()),
             fail: Mutex::new(FailState::default()),
@@ -280,14 +281,54 @@ impl Group {
         if self.is_current(&current) {
             return current;
         }
-        let _guard = lock(&self.rebuild);
+        let mut pending = lock(&self.rebuild);
         let current = self.members.load_full();
         if self.is_current(&current) {
             return current;
         }
         let next = Arc::new(self.compute());
+        if let Some(pick) = pending.as_deref() {
+            if self.lists(&next, pick) {
+                self.parts
+                    .shared
+                    .selections
+                    .restore_provider_pick(&self.parts.name, pick);
+                *pending = None;
+            } else if !self.awaiting_provider(&next) {
+                *pending = None;
+            }
+        }
         self.members.store(next.clone());
         next
+    }
+
+    pub(crate) fn lists(&self, members: &Members, proxy: &str) -> bool {
+        members.find(proxy).is_some()
+            || (members.emptiness() == Emptiness::Fallback
+                && self.empty_fallback().name().as_ref() == proxy)
+    }
+
+    fn awaiting_provider(&self, members: &Members) -> bool {
+        self.parts
+            .uses
+            .iter()
+            .zip(members.versions())
+            .any(|(p, version)| p.is_external() && *version == 0)
+    }
+
+    pub(crate) fn restore_pick(&self, proxy: &str) -> bool {
+        let members = self.members();
+        if self.lists(&members, proxy) {
+            return true;
+        }
+        if self.awaiting_provider(&members) {
+            *lock(&self.rebuild) = Some(proxy.to_owned());
+        }
+        false
+    }
+
+    pub(crate) fn cancel_pending_pick(&self) {
+        *lock(&self.rebuild) = None;
     }
 
     fn is_current(&self, members: &Members) -> bool {

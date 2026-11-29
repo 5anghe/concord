@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -37,12 +36,6 @@ fn core_options(options: Options) -> CoreOptions {
 }
 
 impl Control {
-    /// The picks in force, which a reload of the profile carries over as
-    /// mihomo's cache file does.
-    pub fn selections(&self) -> BTreeMap<String, String> {
-        self.engine.selections()
-    }
-
     /// The file a core running on its own was started with, which a reload
     /// that names no profile reads again, as mihomo's does.
     pub fn set_profile_source(&self, path: PathBuf) {
@@ -111,10 +104,7 @@ impl Control {
         }
         home.write_atomic(home.join(CONFIG_FILE), &bytes)
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        let params = ConfigApplyParams {
-            selection: self.selections(),
-            ..ConfigApplyParams::default()
-        };
+        let params = ConfigApplyParams::default();
         self.config_apply_as(origin, params).await
     }
 

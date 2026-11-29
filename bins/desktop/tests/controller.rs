@@ -251,3 +251,29 @@ fn the_controller_answers_in_mihomos_shapes() {
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+#[test]
+fn an_acknowledged_standalone_pick_survives_a_kill_and_a_clear_survives_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let port = port_to_bind_later();
+    let set = |name: &str| {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let body = serde_json::json!({"name":name}).to_string();
+        write!(socket, "PUT /proxies/G HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {SECRET}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    };
+    {
+        let _core = start(BINARY, true, home.path(), port);
+        assert_eq!(get(port, "/proxies/G").1["now"], "DIRECT");
+        set("REJECT");
+    }
+    {
+        let _core = start(BINARY, true, home.path(), port);
+        assert_eq!(get(port, "/proxies/G").1["now"], "REJECT");
+        set("");
+    }
+    let _core = start(BINARY, true, home.path(), port);
+    assert_eq!(get(port, "/proxies/G").1["now"], "DIRECT");
+}

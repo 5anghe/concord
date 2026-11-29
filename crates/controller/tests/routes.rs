@@ -1651,3 +1651,21 @@ async fn embedded_controller_allows_patch_rules_disable() {
 
     rig.control.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_selection_succeeds_when_its_file_cannot_be_written_and_retries_later() {
+    let rig = Rig::new(true).await;
+    let file = rig._dir.path().join("selected.bin");
+    std::fs::create_dir(&file).unwrap();
+    let choose = || rig.call("PUT", "/proxies/G", Some(json!({"name": "REJECT"})));
+    assert_eq!(choose().await.status, 204);
+    assert_eq!(
+        rig.call("GET", "/proxies/G", None).await.json()["now"],
+        "REJECT"
+    );
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(choose().await.status, 204);
+    assert!(file.is_file());
+    rig.stop.cancel();
+    rig.served.await.unwrap();
+}

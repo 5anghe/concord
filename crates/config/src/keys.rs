@@ -53,9 +53,6 @@ const TOP_INERT: &[&str] = &[
 /// Where mihomo fetches `GeoIP.dat` for `geodata-mode`.
 const GEOX_INERT: &[&str] = &["geoip"];
 
-/// The host saves the selected nodes and hands them back with each profile it applies.
-const PROFILE_INERT: &[&str] = &["store-selected"];
-
 /// How mihomo's stacks run: which stack, gVisor's goroutines per channel, the most it hands the
 /// kernel in one GSO write, and which darwin syscalls move packets. Concord has one stack of its
 /// own.
@@ -75,10 +72,10 @@ pub const SNIFFER: Tiers = tiers(SNIFFER_T0, SNIFFER_T1, SNIFFER_T2, &[]);
 pub const NTP: Tiers = tiers(NTP_KEYS, &[], &[], &[]);
 pub const GEOX: Tiers = tiers(GEOX_KEYS, &[], &[], GEOX_INERT);
 pub const PROFILE: Tiers = tiers(
-    &["store-fake-ip"],
+    &["store-fake-ip", "store-selected"],
     &[],
     &["smart-collector-size"],
-    PROFILE_INERT,
+    &[],
 );
 pub const GROUP: Tiers = tiers(
     GROUP_T0,

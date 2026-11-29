@@ -367,3 +367,125 @@ async fn every_setting_the_general_view_reports_is_part_of_a_change() {
     assert_eq!(general.mode, None);
     rig.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn standalone_restore_respects_membership_and_the_profile_switch() {
+    let rig = Rig::new(SELECT).await;
+    let apply = || {
+        rig.engine.setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::from([("G".to_string(), "REJECT".to_string())]),
+            options: CoreOptions::default(),
+        })
+    };
+    let config = rig._home.path().join("config.yaml");
+    let file = rig._home.path().join("selected.bin");
+    apply().await.unwrap();
+    assert_eq!(rig.engine.selections()["G"], "REJECT");
+    rig.engine.select("G", "DIRECT").await.unwrap();
+    assert!(!file.exists());
+
+    rig.engine.set_profile_controller(true);
+    apply().await.unwrap();
+    assert!(rig.engine.selections().is_empty());
+    rig.engine.select("G", "REJECT").await.unwrap();
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::write(&config, SELECT.replace("DIRECT, REJECT", "DIRECT")).unwrap();
+    apply().await.unwrap();
+    assert!(rig.engine.selections().is_empty());
+    std::fs::write(
+        &config,
+        format!("{SELECT}\nprofile: {{store-selected: false}}\n"),
+    )
+    .unwrap();
+    apply().await.unwrap();
+    assert!(rig.engine.selections().is_empty());
+    rig.engine.select("G", "DIRECT").await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    std::fs::write(&config, SELECT).unwrap();
+    apply().await.unwrap();
+    assert_eq!(rig.engine.selections()["G"], "REJECT");
+
+    rig.engine.set_profile_controller(false);
+    apply().await.unwrap();
+    rig.engine.select("G", "DIRECT").await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_selection_file_does_not_prevent_apply_or_reload() {
+    let rig = Rig::new(SELECT).await;
+    let file = rig._home.path().join("selected.bin");
+    std::fs::create_dir(&file).unwrap();
+    rig.engine.set_profile_controller(true);
+    let apply = || {
+        rig.engine.setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+    };
+    apply().await.unwrap();
+    rig.engine.select("G", "REJECT").await.unwrap();
+    assert!(file.is_dir());
+    apply().await.unwrap();
+    assert!(rig.engine.selections().is_empty());
+    std::fs::remove_dir(&file).unwrap();
+    apply().await.unwrap();
+    rig.engine.select("G", "REJECT").await.unwrap();
+    assert!(file.is_file());
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn restoring_a_provider_pick_publishes_a_core_selection_after_apply() {
+    let initial = "proxies: [{name: late, type: direct}]\nproxy-groups: [{name: G, type: select, proxies: [DIRECT, late]}]\n";
+    let rig = Rig::new(initial).await;
+    rig.engine.set_profile_controller(true);
+    let apply = || {
+        rig.engine.setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+    };
+    apply().await.unwrap();
+    rig.engine.select("G", "late").await.unwrap();
+    rig.taken();
+    std::fs::write(
+        rig._home.path().join("nodes.yaml"),
+        "proxies: [{name: late, type: direct}]\n",
+    )
+    .unwrap();
+    let profile = "proxy-providers: {p: {type: file, path: nodes.yaml}}
+proxy-groups: [{name: G, type: select, proxies: [DIRECT], use: [p]}]
+";
+    std::fs::write(rig._home.path().join("config.yaml"), profile).unwrap();
+    apply().await.unwrap();
+    let changes = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut changes = Vec::new();
+        loop {
+            changes.extend(rig.taken());
+            if changes
+                .iter()
+                .any(|change| matches!(change.change, Change::Selected { .. }))
+            {
+                return changes;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let applied = changes
+        .iter()
+        .find(|change| matches!(change.change, Change::Applied))
+        .unwrap();
+    let selected = changes.iter().find(|event| {
+        matches!(&event.change, Change::Selected { group, proxy } if group == "G" && proxy == "late")
+    }).unwrap();
+    assert_eq!(selected.origin, Origin::Core);
+    assert!(selected.seq > applied.seq);
+    rig.engine.shutdown().await;
+}

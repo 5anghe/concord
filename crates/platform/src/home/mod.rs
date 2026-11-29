@@ -1,4 +1,6 @@
 pub mod framed;
+mod string_map;
+pub use string_map::StringMapFile;
 #[cfg(unix)]
 mod reclaim;
 #[cfg(unix)]

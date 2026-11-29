@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{Change, DelayResult, Origin};
-use concord_group::{NodeStateView, ProxyViews, SelectError, StatusRanges};
+use concord_common::{Change, DelayResult, EventSink, Origin};
+use concord_group::{NodeStateView, ProxyViews, SelectError, SelectionStore, StatusRanges};
 use serde_json::Value;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
-use super::{Engine, NOT_INITIALIZED};
+use super::{Engine, NOT_INITIALIZED, selected_file};
 use crate::error::Failure;
 use crate::ops;
 use crate::views::Selected;
@@ -57,13 +60,15 @@ impl Engine {
                 },
             );
         }
+        let file = self.selected_file.record(group, proxy);
         let made = *seq;
         drop(seq);
-        outbounds.probe_selection(&staged).await;
-        Ok(Selected {
-            changed: outbounds.settle_selection(staged),
-            seq: made,
-        })
+        tokio::join!(
+            outbounds.probe_selection(&staged),
+            selected_file::flush(file)
+        );
+        let changed = outbounds.settle_selection(staged);
+        Ok(Selected { changed, seq: made })
     }
 
     pub async fn proxy_definition(&self, name: String) -> Result<Option<Value>, Failure> {
@@ -115,5 +120,33 @@ impl Engine {
         outbounds
             .test_delay_expecting(name, &url, expected, timeout)
             .await
+    }
+}
+
+/// A manual change may already have superseded a core-originated pick while its notification waited.
+pub(super) async fn report_selection_changes(
+    selections: Arc<SelectionStore>,
+    intent: Arc<Mutex<u64>>,
+    events: Arc<dyn EventSink>,
+    stop: CancellationToken,
+) {
+    loop {
+        let changes = tokio::select! {
+            () = stop.cancelled() => return,
+            changes = selections.take_changes() => changes,
+        };
+        let mut seq = intent.lock().await;
+        if stop.is_cancelled() {
+            return;
+        }
+        for (group, pick) in changes {
+            if selections.get(&group) == pick {
+                let change = Change::Selected {
+                    group: group.to_string(),
+                    proxy: pick.as_deref().unwrap_or_default().to_owned(),
+                };
+                super::publish_change(&*events, &mut seq, Origin::Core, change);
+            }
+        }
     }
 }

@@ -253,6 +253,7 @@ const SAMPLES: &[(&str, &str)] = &[
         "geox-url.geosite",
         "geox-url: {geosite: \"https://a.test/s.dat\"}",
     ),
+    ("profile.store-selected", "profile: {store-selected: false}"),
     ("profile.store-fake-ip", "profile: {store-fake-ip: true}"),
 ];
 

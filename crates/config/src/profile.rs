@@ -62,6 +62,7 @@ pub struct Profile {
     /// of them at once cost several times the text.
     pub rules: RuleLines,
     pub sub_rules: IndexMap<String, Vec<RuleDef>>,
+    pub store_selected: bool,
     pub store_fake_ip: bool,
     pub dialer_ip4p_convert: bool,
     pub refuse_all: bool,
@@ -112,6 +113,7 @@ impl Profile {
             rule_providers: Vec::new(),
             rules: RuleLines::default(),
             sub_rules: IndexMap::new(),
+            store_selected: false,
             store_fake_ip: false,
             dialer_ip4p_convert: false,
             refuse_all: true,
@@ -579,11 +581,6 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let inbounds = crate::listener::from_general(&raw.general, &mut report)?;
     crate::listener::check_refs(&inbounds, &names.known, &names.quarantined, &sub_rules)?;
 
-    let flag = |map: &Map, key: &str| {
-        map.get(key)
-            .and_then(crate::lenient::to_bool)
-            .unwrap_or(false)
-    };
     Ok(Profile {
         general,
         dns,
@@ -600,6 +597,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         proxy_providers,
         rule_providers,
         sub_rules,
+        store_selected: flag(&raw.profile, "store-selected"),
         store_fake_ip: flag(&raw.profile, "store-fake-ip"),
         dialer_ip4p_convert: flag(&raw.experimental, "dialer-ip4p-convert"),
         refuse_all: false,
@@ -610,6 +608,12 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         inbounds,
         report,
     })
+}
+
+fn flag(map: &Map, key: &str) -> bool {
+    map.get(key)
+        .and_then(crate::lenient::to_bool)
+        .unwrap_or(false)
 }
 
 fn check_fake_ip_filter(dns: &DnsConfig, provider_names: &HashSet<&str>) -> Result<()> {

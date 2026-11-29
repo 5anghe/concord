@@ -299,9 +299,9 @@ impl FakeIpPool {
     /// Replays a `CFI2` snapshot frame followed by zero or more delta frames. Returns `None` if
     /// the snapshot frame is missing or invalid, or `Some(consumed)` with the number of frames
     /// applied (`consumed < frames.len()` signals replay stopped at an unparseable delta frame).
-    pub fn restore_frames(&self, frames: &[Vec<u8>]) -> Option<usize> {
+    pub fn restore_frames(&self, frames: &[impl AsRef<[u8]>]) -> Option<usize> {
         let (first, deltas) = frames.split_first()?;
-        let (&FRAME_SNAPSHOT, body) = first.split_first()? else {
+        let (&FRAME_SNAPSHOT, body) = first.as_ref().split_first()? else {
             return None;
         };
         let snapshot = self.parse_snapshot_body(body)?;
@@ -309,7 +309,7 @@ impl FakeIpPool {
         apply_snapshot(&mut state, snapshot);
         let mut consumed = 1;
         for frame in deltas {
-            let Some(delta) = self.parse_delta_frame(frame) else {
+            let Some(delta) = self.parse_delta_frame(frame.as_ref()) else {
                 break;
             };
             for (ip, host) in delta.mappings {

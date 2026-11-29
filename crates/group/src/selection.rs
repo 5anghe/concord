@@ -6,6 +6,8 @@ use arc_swap::ArcSwap;
 use concord_common::sync::lock;
 use tokio::sync::Notify;
 
+type PickChange = (Arc<str>, Option<Arc<str>>);
+
 type Map = HashMap<Arc<str>, Arc<str>>;
 
 /// Picks by group name, so a pick survives a provider swapping the nodes behind
@@ -14,8 +16,9 @@ type Map = HashMap<Arc<str>, Arc<str>>;
 pub struct SelectionStore {
     map: ArcSwap<Map>,
     version: AtomicU64,
-    revoked: Mutex<Vec<Arc<str>>>,
-    revoked_ready: Notify,
+    /// The engine drains provider restorations and revocations to publish them in sequence with user choices.
+    changes: Mutex<Vec<PickChange>>,
+    changes_ready: Notify,
     probing: Mutex<HashSet<Arc<str>>>,
 }
 
@@ -116,27 +119,31 @@ impl SelectionStore {
         lock(&self.probing).contains(group)
     }
 
-    /// Drops a pick routing gave up on, and queues it for `take_revoked`, so the
-    /// engine reports a change no caller asked for.
+    pub(crate) fn restore_provider_pick(&self, group: &Arc<str>, proxy: &str) {
+        self.set(group, proxy);
+        self.report(group, Some(Arc::from(proxy)));
+    }
+
     pub fn revoke(&self, group: &Arc<str>) -> bool {
         let removed = self.remove(group);
         if removed {
-            {
-                let mut revoked = lock(&self.revoked);
-                revoked.push(group.clone());
-            }
-            self.revoked_ready.notify_one();
+            self.report(group, None);
         }
         removed
     }
 
-    pub async fn take_revoked(&self) -> Vec<Arc<str>> {
+    fn report(&self, group: &Arc<str>, proxy: Option<Arc<str>>) {
+        lock(&self.changes).push((group.clone(), proxy));
+        self.changes_ready.notify_one();
+    }
+
+    pub async fn take_changes(&self) -> Vec<PickChange> {
         loop {
-            let taken = std::mem::take(&mut *lock(&self.revoked));
+            let taken = std::mem::take(&mut *lock(&self.changes));
             if !taken.is_empty() {
                 return taken;
             }
-            self.revoked_ready.notified().await;
+            self.changes_ready.notified().await;
         }
     }
 

@@ -53,6 +53,7 @@ mod providers;
 mod proxies;
 mod reconcile;
 mod resource_ops;
+mod selected_file;
 #[cfg(test)]
 mod tests;
 mod tun;
@@ -142,6 +143,7 @@ pub struct Engine {
     /// True while the external controller is configured; gates per-rule stats allocation
     /// and serializes controller toggles against `tunnel.install` during reload.
     rule_stats_enabled: StdMutex<bool>,
+    selected_file: selected_file::SelectedFile,
     /// The credential the host's own requests carry through the proxy listeners. A host
     /// sets it through `config.patch` and an apply keeps it, as with the controller.
     host_credential: StdMutex<Option<(String, String)>>,
@@ -248,6 +250,7 @@ impl Engine {
             intent: Arc::new(AsyncMutex::new(0)),
             profile_controller: AtomicBool::new(false),
             rule_stats_enabled: StdMutex::new(false),
+            selected_file: Default::default(),
             host_credential: StdMutex::new(None),
             answered: StdMutex::new(released()),
         })
@@ -384,7 +387,10 @@ impl Engine {
         self.ensure_bootstrap(&home).await?;
 
         let selections = Arc::new(SelectionStore::new());
-        selections.replace_all(request.selected);
+        let standalone = self.profile_controller.load(Ordering::Relaxed);
+        if !standalone {
+            selections.replace_all(request.selected);
+        }
         let built = match apply::load_profile(&self.shared, &home, request.base).await {
             Ok(profile) => apply::build(&self.shared, &home, profile, selections.clone()).await,
             Err(err) => Err(err),
@@ -403,7 +409,12 @@ impl Engine {
             globals,
         } = built;
         applied.fell_back = rejected.is_some();
-        if !self.profile_controller.load(Ordering::Relaxed) {
+        let selected_file = if standalone && applied.store_selected && rejected.is_none() {
+            self.selected_file.open(&home).await
+        } else {
+            None
+        };
+        if !standalone {
             host_owns_controller(&mut applied.general, &mut warnings);
         }
 
@@ -424,6 +435,7 @@ impl Engine {
         }
         {
             let mut seq = self.intent.lock().await;
+            self.selected_file.install(selected_file, &outbounds);
             let stats_enabled = lock(&self.rule_stats_enabled);
             self.shared.tunnel.install(runtime.clone());
             runtime.program.set_stats_enabled(*stats_enabled);
@@ -446,7 +458,7 @@ impl Engine {
         self.start_ntp(&applied, &outbounds);
         let answered = lock(&self.answered).clone();
         outbounds.start_background(applied.stop.clone(), answered.clone());
-        self.own.spawn_to_end(report_revoked(
+        self.own.spawn_to_end(proxies::report_selection_changes(
             selections,
             self.intent.clone(),
             self.shared.events.clone(),
@@ -706,7 +718,11 @@ impl Engine {
         self.shared.proxy_tasks.stop();
         self.table.close_all();
         self.shared.tunnel.set_status(TunnelStatus::Suspended);
-        self.shared.tunnel.clear();
+        {
+            let _seq = self.intent.lock().await;
+            self.shared.tunnel.clear();
+        }
+        self.selected_file.close().await;
         self.tasks.close();
         if tokio::time::timeout(SHUTDOWN_GRACE, self.tasks.wait())
             .await
@@ -757,32 +773,6 @@ fn publish_change(events: &dyn EventSink, seq: &mut u64, origin: Origin, change:
             origin,
             change,
         }));
-    }
-}
-
-/// Reports each pick a fallback group dropped because its node died. A pick
-/// set again before the report is taken was already reported by its caller.
-async fn report_revoked(
-    selections: Arc<SelectionStore>,
-    intent: Arc<AsyncMutex<u64>>,
-    events: Arc<dyn EventSink>,
-    stop: CancellationToken,
-) {
-    loop {
-        let groups = tokio::select! {
-            () = stop.cancelled() => return,
-            groups = selections.take_revoked() => groups,
-        };
-        let mut seq = intent.lock().await;
-        for group in groups {
-            if selections.get(&group).is_none() {
-                let change = Change::Selected {
-                    group: group.to_string(),
-                    proxy: String::new(),
-                };
-                publish_change(&*events, &mut seq, Origin::Core, change);
-            }
-        }
     }
 }
 

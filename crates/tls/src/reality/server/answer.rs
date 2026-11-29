@@ -254,6 +254,6 @@ mod tests {
             [0, 0, 0, 0]
         );
         let unnamed = hello([7; 32], Some(&supported_versions(&[TLS13])));
-        assert_eq!(extensions(&ClientHello::parse(&unnamed).unwrap()), []);
+        assert!(extensions(&ClientHello::parse(&unnamed).unwrap()).is_empty());
     }
 }

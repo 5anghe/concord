@@ -347,6 +347,7 @@ pub(crate) struct Applied {
     pub tun_inet4: Option<Prefix>,
     pub dns_listen: String,
     pub dns_listen_mark: u32,
+    pub store_selected: bool,
     pub store_fake_ip: bool,
     pub sniffing: bool,
     pub fell_back: bool,
@@ -643,6 +644,7 @@ pub(crate) async fn build(
             String::new()
         },
         dns_listen_mark: profile.dns.listen_routing_mark,
+        store_selected: profile.store_selected,
         store_fake_ip: profile.store_fake_ip,
         sniffing: profile.sniffer.enable,
         fell_back: false,
