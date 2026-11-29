@@ -4,6 +4,7 @@ use super::*;
 use crate::Map;
 use crate::report::LoadReport;
 
+mod jls;
 mod reality;
 
 fn maps(items: Value) -> Vec<Map> {
@@ -678,7 +679,7 @@ fn an_anytls_listener_reads_users_padding_and_tls() {
 fn an_anytls_listener_without_a_security_layer_is_skipped() {
     for (listener, reason) in [
         (json!({}), "disallow using AnyTLS"),
-        (json!({"jls-config": {"enable": true}}), "jls-config"),
+        (json!({"res-tls": {"enable": true}}), "res-tls"),
     ] {
         let mut listener = listener;
         let fields = listener.as_object_mut().unwrap();
@@ -898,9 +899,9 @@ fn a_snell_listener_reads_versions_obfs_and_validates_v6_options() {
     assert!(
         skipped(json!({
             "name": "s", "type": "snell", "psk": "pw",
-            "jls-config": {"enable": true, "dest": "a.test:443"},
+            "res-tls": {"enable": true},
         }))
-        .contains("jls-config")
+        .contains("res-tls")
     );
 }
 

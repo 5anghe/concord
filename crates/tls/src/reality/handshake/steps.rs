@@ -6,10 +6,6 @@ use concord_common::BoxStream;
 use rustls_pki_types::ServerName;
 
 use super::super::hello::{HelloParams, SESSION_ID_LEN, SESSION_ID_OFFSET, build_client_hello};
-use super::super::schedule::{
-    HandshakeSecrets, Hash, RecordKey, Suite, finished_verify_data, handshake_secrets,
-};
-use super::super::wire::put_u24;
 use super::{
     HS_FINISHED, MLKEM768_CIPHERTEXT_LEN, RealityClient, SessionIdSealer, parse_server_hello,
     read_server_hello, seal_reality, x25519_agree,
@@ -17,6 +13,10 @@ use super::{
 use crate::error::invalid_data;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::record_io::RecordIo;
+use crate::tls13::schedule::{
+    HandshakeSecrets, Hash, RecordKey, Suite, finished_verify_data, handshake_secrets,
+};
+use crate::tls13::wire::put_u24;
 
 impl RealityClient {
     /// The ClientHello, sealed for a server whose clock reads `unix`.

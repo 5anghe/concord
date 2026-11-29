@@ -7,8 +7,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::boring_backend::{self, BoringStream};
 use crate::buffered::{BufferedTls, failed_split, split_event};
-use crate::reality::RealityStream;
 use crate::record::{RecordStream, TlsRead, TlsWrite};
+use crate::tls13::stream::Tls13Stream;
 
 /// Vision keeps record boundaries for transport handoff. Ordinary unsplit connections
 /// retain the upstream record engine until independent directions are requested.
@@ -18,7 +18,7 @@ pub enum TlsConn {
     Record(Box<RecordStream>),
     /// BoringSSL with a CBC suite, which only BoringSSL's record layer serves.
     Boring(Box<BoringStream>),
-    Reality(Box<RealityStream>),
+    Tls13(Box<Tls13Stream>),
 }
 
 impl TlsConn {
@@ -29,7 +29,7 @@ impl TlsConn {
         match self {
             TlsConn::Buffered(stream) => stream.io_mut().set_unaligned(),
             TlsConn::Record(stream) => stream.set_unaligned(),
-            TlsConn::Reality(stream) => stream.set_unaligned(),
+            TlsConn::Tls13(stream) => stream.set_unaligned(),
             TlsConn::Boring(_) => {}
         }
     }
@@ -39,7 +39,7 @@ impl TlsConn {
     pub fn into_halves(self) -> Result<(TlsRead, TlsWrite), TlsConn> {
         match self {
             TlsConn::Record(stream) => Ok(stream.into_halves()),
-            TlsConn::Reality(stream) => Ok(stream.into_record().into_halves()),
+            TlsConn::Tls13(stream) => Ok(stream.into_record().into_halves()),
             other => Err(other),
         }
     }
@@ -49,7 +49,7 @@ impl TlsConn {
             TlsConn::Buffered(stream) => stream.alpn(),
             TlsConn::Record(stream) => stream.alpn(),
             TlsConn::Boring(stream) => stream.ssl().selected_alpn_protocol(),
-            TlsConn::Reality(stream) => stream.negotiated_alpn(),
+            TlsConn::Tls13(stream) => stream.negotiated_alpn(),
         }
     }
 
@@ -60,7 +60,7 @@ impl TlsConn {
             TlsConn::Boring(stream) => {
                 stream.ssl().version2() == Some(boring::ssl::SslVersion::TLS1_3)
             }
-            TlsConn::Reality(_) => true,
+            TlsConn::Tls13(_) => true,
         }
     }
 
@@ -69,7 +69,7 @@ impl TlsConn {
             TlsConn::Buffered(stream) => stream.io_mut().get_mut(),
             TlsConn::Record(stream) => stream.raw_mut(),
             TlsConn::Boring(stream) => stream.get_mut().get_mut(),
-            TlsConn::Reality(stream) => stream.raw_mut(),
+            TlsConn::Tls13(stream) => stream.raw_mut(),
         }
     }
 
@@ -78,7 +78,7 @@ impl TlsConn {
             TlsConn::Buffered(stream) => stream.io().at_record_boundary(),
             TlsConn::Record(stream) => stream.at_record_boundary(),
             TlsConn::Boring(stream) => stream.get_ref().at_record_boundary(),
-            TlsConn::Reality(stream) => stream.at_record_boundary(),
+            TlsConn::Tls13(stream) => stream.at_record_boundary(),
         }
     }
 
@@ -87,7 +87,7 @@ impl TlsConn {
             TlsConn::Buffered(stream) => stream.has_plaintext(),
             TlsConn::Record(stream) => stream.has_pending_plaintext(),
             TlsConn::Boring(stream) => boring_backend::pending_plaintext(stream) > 0,
-            TlsConn::Reality(stream) => stream.has_pending_plaintext(),
+            TlsConn::Tls13(stream) => stream.has_pending_plaintext(),
         }
     }
 
@@ -96,7 +96,7 @@ impl TlsConn {
             TlsConn::Buffered(stream) => stream.drain_plaintext(out),
             TlsConn::Record(stream) => stream.drain_plaintext(out),
             TlsConn::Boring(stream) => boring_backend::drain_plaintext(stream, out),
-            TlsConn::Reality(stream) => stream.drain_plaintext(out),
+            TlsConn::Tls13(stream) => stream.drain_plaintext(out),
         }
     }
 }
@@ -107,7 +107,7 @@ macro_rules! delegate {
             TlsConn::Buffered(stream) => Pin::new(stream).$method($($arg),*),
             TlsConn::Record(stream) => Pin::new(&mut **stream).$method($($arg),*),
             TlsConn::Boring(stream) => Pin::new(&mut **stream).$method($($arg),*),
-            TlsConn::Reality(stream) => Pin::new(&mut **stream).$method($($arg),*),
+            TlsConn::Tls13(stream) => Pin::new(&mut **stream).$method($($arg),*),
         }
     };
 }
@@ -155,8 +155,8 @@ impl Stream for TlsConn {
                 split_event("record", "native", "record-owner");
                 stream.into_split()
             }
-            TlsConn::Reality(stream) => {
-                split_event("reality", "native", "record-owner");
+            TlsConn::Tls13(stream) => {
+                split_event("tls13", "native", "record-owner");
                 stream.into_split()
             }
             other => {

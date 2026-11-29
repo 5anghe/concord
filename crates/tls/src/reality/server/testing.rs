@@ -108,7 +108,7 @@ pub(super) fn sealed_hello(
     message
 }
 
-pub(super) fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = vec![kind, 3, 3];
     out.extend_from_slice(&u16_bytes(payload.len()));
     out.extend_from_slice(payload);

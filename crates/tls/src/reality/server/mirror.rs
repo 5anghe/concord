@@ -3,20 +3,20 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::super::handshake::MAX_HANDSHAKE;
-use super::super::schedule::{CT_ALERT, CT_HANDSHAKE, MAX_PLAINTEXT};
-use super::super::wire::Cursor;
 use super::dest::REALITY_SIZE;
 use super::hello::CLIENT_HELLO;
 use crate::record_io::RECORD_HEADER_LEN as HEADER;
+use crate::tls13::schedule::{CT_ALERT, CT_HANDSHAKE, MAX_PLAINTEXT};
+use crate::tls13::wire::Cursor;
 
 const MESSAGE_HEADER: usize = 4;
 /// Go's `maxCiphertext` (`common.go:66`), the longest record read before its body is judged.
 const MAX_CIPHERTEXT: usize = 16384 + 2048;
 const FIRST_IMPOSSIBLE_VERSION: u16 = 0x1000;
 /// Go's `maxUselessRecords` (`common.go:71`).
-pub(super) const MAX_USELESS: usize = 32;
+pub(crate) const MAX_USELESS: usize = 32;
 const WARNING: u8 = 1;
-pub(super) const CLOSE_NOTIFY: u8 = 0;
+pub(crate) use crate::tls13::wire::CLOSE_NOTIFY;
 
 pub(crate) struct MirroredHello {
     pub(crate) message: Vec<u8>,
@@ -133,7 +133,7 @@ mod tests {
 
     use super::super::testing::{hello, record};
     use super::*;
-    use crate::reality::schedule::CT_CHANGE_CIPHER_SPEC;
+    use crate::tls13::schedule::CT_CHANGE_CIPHER_SPEC;
 
     async fn mirrored_in(
         parts: &[&[u8]],

@@ -50,11 +50,7 @@ fn put_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-pub(super) fn put_len16(out: &mut Vec<u8>, len: usize) -> Result<(), TlsError> {
-    let len = u16::try_from(len).map_err(|_| TlsError::Config("tls field too long".into()))?;
-    put_u16(out, len);
-    Ok(())
-}
+pub(crate) use crate::tls13::wire::put_len16;
 
 fn put_u16_list(out: &mut Vec<u8>, values: &[u16], grease: u16) -> Result<(), TlsError> {
     put_len16(out, values.len() * 2)?;

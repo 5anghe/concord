@@ -1,11 +1,11 @@
 use super::super::handshake::{HS_SERVER_HELLO, MLKEM768_CIPHERTEXT_LEN};
-use super::super::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
-use super::super::wire::Cursor;
 use super::hello::TLS13;
 use super::server_hello::ServerHelloMsg;
-use super::share::X25519_KEY;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::record_io::RECORD_HEADER_LEN as HEADER;
+use crate::tls13::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
+use crate::tls13::share::X25519_KEY;
+use crate::tls13::wire::Cursor;
 
 /// `reality.go:72`: the most of `dest`'s answer kept before it is measured, the longest
 /// record taken from it, and what Go reads of it at a time.

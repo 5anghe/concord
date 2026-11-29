@@ -3,8 +3,10 @@ use std::io;
 use aws_lc_rs::hmac;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
-use super::super::schedule::hmac_sign;
 use crate::error::invalid_data;
+use crate::reality::handshake::SCHEME_ED25519;
+use crate::tls13::flight::ServerSigner;
+use crate::tls13::schedule::hmac_sign;
 
 const SIGNATURE_LEN: usize = 64;
 
@@ -40,5 +42,15 @@ impl RealityCert {
 
     pub(crate) fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.key.sign(message).as_ref().to_vec()
+    }
+}
+
+impl ServerSigner for RealityCert {
+    fn scheme(&self) -> u16 {
+        SCHEME_ED25519
+    }
+
+    fn sign(&self, message: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(RealityCert::sign(self, message))
     }
 }

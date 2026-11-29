@@ -11,33 +11,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod steps;
 mod verify;
 use steps::Handshake;
-pub(super) use verify::certificate_verify_message;
 
 use super::cert::{hmac_matches, parse_ed25519_cert};
 use super::hello::SESSION_ID_LEN;
-use super::schedule::{
-    CT_ALERT, CT_HANDSHAKE, Hash, RecordKey, application_secrets, expand, extract,
-    finished_verify_data,
-};
 use super::spider;
-use super::stream::RealityStream;
-use super::wire::Cursor;
 use crate::error::invalid_data;
 use crate::fingerprints::{ClientFingerprint, FingerprintSpec};
 use crate::policy::CertPolicy;
 use crate::record::RecordStream;
 use crate::record_io::RecordIo;
+use crate::tls13::schedule::{
+    CT_ALERT, CT_HANDSHAKE, Hash, RecordKey, application_secrets, expand, extract,
+    finished_verify_data,
+};
+use crate::tls13::stream::Tls13Stream;
+pub(crate) use crate::tls13::wire::{
+    Cursor, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
+    HS_SERVER_HELLO, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE, certificate_verify_message,
+};
 use crate::{RealityOptions, TlsError, TlsOptions, TrustStore};
 
-pub(super) const HS_SERVER_HELLO: u8 = 2;
-pub(super) const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
-pub(super) const HS_CERTIFICATE: u8 = 11;
-pub(super) const HS_CERTIFICATE_VERIFY: u8 = 15;
-pub(super) const HS_FINISHED: u8 = 20;
 const HS_COMPRESSED_CERTIFICATE: u8 = 25;
-pub(super) const SCHEME_ED25519: u16 = 0x0807;
-pub(super) const MAX_HANDSHAKE: usize = 65_536;
-pub(super) const MAX_CERTIFICATE_MESSAGE: usize = 262_144;
+pub(crate) const SCHEME_ED25519: u16 = 0x0807;
 const MAX_DECOMPRESSED: usize = (1 << 24) - 1;
 const HELLO_RETRY_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
@@ -49,7 +44,7 @@ pub type SessionIdSealer<'a> =
     &'a (dyn Fn(&[u8]) -> io::Result<[u8; SESSION_ID_LEN]> + Send + Sync);
 
 enum Established {
-    Reality(Box<RealityStream>),
+    Reality(Box<Tls13Stream>),
     Raw {
         io: BoxStream,
         alpn: Option<Vec<u8>>,
@@ -396,7 +391,7 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
-    ) -> io::Result<RealityStream> {
+    ) -> io::Result<Tls13Stream> {
         let run = self.run(io, name, None);
         let established = if self.jls.is_some() {
             tokio::time::timeout(crate::jls::HANDSHAKE_TIMEOUT, run)
@@ -468,7 +463,7 @@ impl RealityClient {
         let (client_secret, server_secret) =
             application_secrets(hash, &secrets.master, &transcript);
         let keys = crate::ciphers::tls13_keys(suite, client_secret, server_secret, 0, 0)?;
-        let stream = RealityStream::new(
+        let stream = Tls13Stream::new(
             RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()),
             group,
         );

@@ -6,6 +6,7 @@ mod flows;
 mod front;
 mod hysteria2;
 mod inner;
+mod jls;
 mod mieru;
 mod mux;
 mod muxcool;
@@ -33,7 +34,8 @@ use concord_config::listener::{ClientAuth, ListenerKind, Security, ServerTls, Si
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tls::server::{
-    ClientAuth as TlsClientAuth, RealityReplays, ServerOptions, ServerTlsError, TlsServer,
+    ClientAuth as TlsClientAuth, JlsReplays, RealityReplays, ServerOptions, ServerTlsError,
+    TlsServer,
 };
 use concord_transport::ObfsMode;
 
@@ -41,7 +43,8 @@ use self::certs::ServerCerts;
 use concord_transport::server::HttpCarriers;
 use tokio::io::BufReader;
 
-use self::front::{Front, Fronted, Wrap};
+use self::front::{AuthFront, Front, Fronted, Wrap};
+use self::jls::JlsFront;
 use self::mux::MuxServe;
 use self::reality::RealityFront;
 use self::shadowtls::ShadowFront;
@@ -101,6 +104,7 @@ struct Kept {
     mieru: Arc<mieru::Replays>,
     self_signed: certs::SelfSigned,
     reality: Arc<RealityReplays>,
+    jls: Arc<JlsReplays>,
 }
 
 impl Carried {
@@ -140,10 +144,9 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             (InboundKind::Vless, Fronted::service(front, conn))
         }
         ListenerKind::AnyTls(server) => {
-            let shadow_tls = server.shadow_tls.clone().map(Security::ShadowTls);
             let front = front(
                 server.tls.as_ref(),
-                shadow_tls.as_ref(),
+                server.security.as_ref(),
                 &Default::default(),
                 env,
             )?;
@@ -168,14 +171,16 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             (InboundKind::Vmess, Fronted::service(front, conn))
         }
         ListenerKind::Shadowsocks(server) => {
-            let service = ss::build(server, &env.carried.of(env.keep).ss, env.clock)?;
+            let kept = env.carried.of(env.keep);
+            let service = ss::build(server, &kept.ss, env.clock)?;
             let udp = server
                 .udp
                 .then(|| OnUdp::Datagram(Arc::new(ss::SsDatagrams(service.clone()))));
-            let stream: Arc<dyn StreamService> = match &server.shadow_tls {
-                Some(shadow) => Arc::new(ss::Shadowed(ShadowFront::new(shadow), service)),
-                None => service,
-            };
+            let stream: Arc<dyn StreamService> =
+                match AuthFront::from_security(server.security.as_ref(), &kept.jls)? {
+                    Some(front) => Arc::new(ss::Shadowed(front, service)),
+                    None => service,
+                };
             return Ok(Some(Protocol {
                 kind: InboundKind::Shadowsocks,
                 stream: Some(stream),
@@ -184,8 +189,8 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         }
         ListenerKind::Snell(server) => {
             let kept = env.carried.of(env.keep);
-            let shadow = server.shadow_tls.as_ref().map(ShadowFront::new);
-            let service: Arc<dyn StreamService> = snell::build(server, &kept.snell, shadow)?;
+            let front = AuthFront::from_security(server.security.as_ref(), &kept.jls)?;
+            let service: Arc<dyn StreamService> = snell::build(server, &kept.snell, front)?;
             (InboundKind::Snell, service)
         }
         ListenerKind::Tuic(server) => {
@@ -242,6 +247,10 @@ fn front(
             reality,
             env.carried.of(env.keep).reality.clone(),
             env.clock.clone(),
+        )?)),
+        Some(Security::Jls(jls)) => Some(Wrap::Jls(JlsFront::new(
+            jls,
+            env.carried.of(env.keep).jls.clone(),
         )?)),
         None => None,
     };

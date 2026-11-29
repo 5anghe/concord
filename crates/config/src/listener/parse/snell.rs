@@ -1,4 +1,4 @@
-use super::{R, shadow_tls_security, skip};
+use super::{R, non_reality_security, skip};
 use crate::error::ConfigError;
 use crate::lenient::Fields;
 use crate::listener::{SimpleObfsMode, SnellServer};
@@ -50,13 +50,13 @@ pub(super) fn snell_server(f: &mut Fields<'_>) -> R<SnellServer> {
             return skip(format!("snell v6 unknown mode: {mode}"));
         }
     }
-    let shadow_tls = shadow_tls_security(f, &None)?;
+    let security = non_reality_security(f, &None)?;
     Ok(SnellServer {
         psk,
         version,
         mode,
         udp,
         simple_obfs,
-        shadow_tls,
+        security,
     })
 }

@@ -5,6 +5,7 @@ mod ech_retry;
 mod hello;
 mod interop;
 mod jls;
+mod jls_probe;
 mod policy;
 mod probe;
 mod reality;

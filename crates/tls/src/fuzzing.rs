@@ -13,9 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::ciphers::{tls12_keys, tls13_keys};
-use crate::reality::schedule::Suite;
 use crate::record::{KeySchedule, Keys, RecordStream};
 use crate::record_io::RecordIo;
+use crate::tls13::schedule::Suite;
 
 const CLIENT_SECRET: [u8; 32] = [0x11; 32];
 const SERVER_SECRET: [u8; 32] = [0x22; 32];

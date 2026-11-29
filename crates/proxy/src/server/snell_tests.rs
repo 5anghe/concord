@@ -89,7 +89,7 @@ fn snell_cfg(version: u8, psk: &str, mode: &str, udp: bool) -> SnellServer {
         mode: mode.into(),
         udp,
         simple_obfs: None,
-        shadow_tls: None,
+        security: None,
     }
 }
 

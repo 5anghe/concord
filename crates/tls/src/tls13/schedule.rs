@@ -73,6 +73,14 @@ impl Suite {
         }
     }
 
+    pub(crate) fn id(self) -> u16 {
+        match self {
+            Suite::Aes128Gcm => TLS_AES_128_GCM_SHA256,
+            Suite::Aes256Gcm => TLS_AES_256_GCM_SHA384,
+            Suite::ChaCha20Poly1305 => TLS_CHACHA20_POLY1305_SHA256,
+        }
+    }
+
     pub(crate) fn hash(self) -> Hash {
         match self {
             Suite::Aes256Gcm => Hash::Sha384,

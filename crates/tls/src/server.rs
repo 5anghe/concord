@@ -2,6 +2,8 @@
 //! reload of their files replaces under live listeners, ALPN, and the client certificate
 //! modes of Go's `tls.ClientAuthType`.
 
+pub use crate::jls::replay::JlsReplays;
+pub use crate::jls::server::{JlsAccepted, JlsServer, JlsServerOptions};
 pub use crate::reality::server::{
     FallbackLimit, RealityReplays, RealityServer, RealityServerOptions,
 };

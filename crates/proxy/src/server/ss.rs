@@ -29,8 +29,8 @@ use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+use super::front::AuthFront;
 use super::mux::{Mux, MuxServe};
-use super::shadowtls::ShadowFront;
 use super::{ServerError, bounded, flows, obfs_mode, user};
 use crate::ss::crypto::{SsKey, parse_method};
 use crate::ss::window::SlidingWindow;
@@ -257,14 +257,13 @@ impl Ss {
     }
 }
 
-pub(super) struct Shadowed(pub(super) Arc<ShadowFront>, pub(super) Arc<Ss>);
+pub(super) struct Shadowed(pub(super) AuthFront, pub(super) Arc<Ss>);
 
 impl StreamService for Shadowed {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         let ss = self.1.clone();
         let mux = Mux::over(&ss.mux, &stream);
         self.0
-            .clone()
             .serve(stream, peer.src, cx, move |stream, signed, cx| {
                 ss.serve_stream(stream, signed, peer, cx, mux)
             });
@@ -589,7 +588,7 @@ mod tests {
             users: Default::default(),
             udp: true,
             simple_obfs: None,
-            shadow_tls: None,
+            security: None,
             mux: Default::default(),
         };
         for (name, password) in users {

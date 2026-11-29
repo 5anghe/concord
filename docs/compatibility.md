@@ -236,13 +236,18 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `hysteria2-realm`, `anytls` and `mieru` types are served, with `users`, `rule`, `proxy`,
   `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ws-path` and `grpc-service-name`.
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
-  that asks for something not served (`res-tls`, `jls`, `tlsmirror-config`,
+  that asks for something not served (`res-tls`, QUIC `jls-config`, `tlsmirror-config`,
   `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`, VLESS `decryption`,
   TLS or `reality-config` on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
   the rest of the profile loads. `shadow-tls` in front of `shadowsocks`, `snell`, `vmess`, `vless`, `trojan` and `anytls`
   is served in v1, v2 and v3 as in mihomo, with `handshake-for-server-name`, `strict-mode` and `wildcard-sni` (`all` lets anyone have the server relay them to port 443 of any host, as in mihomo, so `authed` is the one to use); on
   `shadowsocks` the v3 user names the flow unless the listener's own `users` name it, and the listener's UDP has no
-  ShadowTLS in front. `reality-config` in front of `vmess`, `vless` and `trojan` is served as metacubex/utls
+  ShadowTLS in front. TCP `jls-config` in front of `vless`, `vmess`, `trojan`, `anytls`, `snell` and `shadowsocks` is
+  served as mihomo `alpha 3c0d10a5` (`transport/jls` + `metacubex/jls-tls`) serves it, with per-listener random P-256
+  certificates, zero-byte fallback to `dest` (dialed lazily via `proxy` or rules only on fallback) and `rate-limit`
+  throttling; on `shadowsocks` and `snell`, the JLS username feeds `IN-USER` when the inner protocol does not name one,
+  and initial ClientHello reading is bounded by the 15 s listener handshake timeout (fallback relay is unbounded).
+  `reality-config` in front of `vmess`, `vless` and `trojan` is served as metacubex/utls
   `v1.9.0-alpha.1` serves it, `limit-fallback-upload` and `-download` included, and its `dest` is dialed through the
   rules, or the `proxy` it names; a value of 2^63 or more in a limit, which Go turns negative, skips the listener, as
   does a negative `max-time-difference`, under which mihomo lets no client in. Over v2, session tickets a TLS 1.3 handshake server sends that reach the client after its

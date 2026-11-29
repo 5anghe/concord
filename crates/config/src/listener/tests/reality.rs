@@ -134,7 +134,7 @@ fn reality_is_served_by_the_listeners_that_take_it() {
     let ListenerKind::Shadowsocks(server) = ss.kind else {
         panic!("shadowsocks")
     };
-    assert!(server.shadow_tls.is_none());
+    assert!(server.security.is_none());
     let message = skipped(json!({"name": "m", "type": "mixed",
         "reality-config": {"private-key": KEY}}));
     assert!(message.contains("reality-config"), "{message}");

@@ -1,0 +1,684 @@
+use std::collections::HashSet;
+use std::io;
+use std::ops::Range;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::record_io::RECORD_HEADER_LEN as HEADER;
+use crate::tls13::schedule::{CT_ALERT, CT_HANDSHAKE, MAX_PLAINTEXT};
+use crate::tls13::wire::{CLOSE_NOTIFY, Cursor, MAX_HANDSHAKE};
+
+/// `jls-tls` `common.go:68` `maxUselessRecords = 16`.
+pub(super) const MAX_USELESS: usize = 16;
+const CLIENT_HELLO: u8 = 1;
+const MESSAGE_HEADER: usize = 4;
+const MAX_CIPHERTEXT: usize = 16_384 + 2048;
+const FIRST_IMPOSSIBLE_VERSION: u16 = 0x1000;
+const WARNING: u8 = 1;
+const READ_CHUNK: usize = 16_384;
+
+const EXT_SERVER_NAME: u16 = 0;
+const HOST_NAME: u8 = 0;
+const EXT_SUPPORTED_GROUPS: u16 = 10;
+const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
+const EXT_ALPN: u16 = 16;
+const EXT_PRE_SHARED_KEY: u16 = 41;
+const EXT_EARLY_DATA: u16 = 42;
+const EXT_SUPPORTED_VERSIONS: u16 = 43;
+const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
+const EXT_KEY_SHARE: u16 = 51;
+const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 57;
+const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
+const PSK_MODE_DHE: u8 = 1;
+pub(super) const TLS13: u16 = 0x0304;
+
+pub(super) enum ReadHello {
+    /// A complete TLS ClientHello handshake message, plus every raw byte read from the
+    /// client (`recorded`) and any bytes arriving after the records that carried it (`rest`).
+    ClientHello {
+        message: Vec<u8>,
+        recorded: Vec<u8>,
+        rest: Vec<u8>,
+    },
+    /// The client's bytes cannot form a TLS ClientHello (non-TLS, bad record header,
+    /// truncated EOF, etc.); zero bytes were written to the client so `recorded` can be
+    /// replayed directly to `dest`.
+    NotHello { recorded: Vec<u8> },
+}
+
+/// Reads the client's first TLS ClientHello while recording every raw byte received and
+/// writing nothing to the client (`jls-tls` `canFallbackJLS` + `handshakeRecorderConn`).
+pub(super) async fn read_client_hello<R: AsyncRead + Unpin + ?Sized>(
+    client: &mut R,
+) -> io::Result<ReadHello> {
+    let mut recorded = Vec::new();
+    let mut pos = 0usize;
+    let mut message = Vec::new();
+    let mut useless = 0usize;
+    let mut first = true;
+
+    loop {
+        while recorded.len().saturating_sub(pos) < HEADER {
+            // Fast-path non-TLS probes: byte 0 must be Handshake (22) or Alert (21) before
+            // waiting for 5 bytes, so short plaintext probes fall back immediately.
+            if let Some(&byte0) = recorded.get(pos)
+                && byte0 != CT_HANDSHAKE
+                && byte0 != CT_ALERT
+            {
+                return Ok(ReadHello::NotHello { recorded });
+            }
+            if !read_more(client, &mut recorded).await? {
+                return Ok(ReadHello::NotHello { recorded });
+            }
+        }
+        let header: [u8; HEADER] = match recorded
+            .get(pos..pos + HEADER)
+            .and_then(|s| s.try_into().ok())
+        {
+            Some(header) => header,
+            None => return Ok(ReadHello::NotHello { recorded }),
+        };
+        let [kind, major, minor, hi, lo] = header;
+        let version = u16::from_be_bytes([major, minor]);
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
+        if (first && version >= FIRST_IMPOSSIBLE_VERSION) || len > MAX_CIPHERTEXT {
+            return Ok(ReadHello::NotHello { recorded });
+        }
+        first = false;
+        let record_end = pos + HEADER + len;
+        while recorded.len() < record_end {
+            if !read_more(client, &mut recorded).await? {
+                return Ok(ReadHello::NotHello { recorded });
+            }
+        }
+        let body = recorded.get(pos + HEADER..record_end).unwrap_or_default();
+        pos = record_end;
+        if body.len() > MAX_PLAINTEXT {
+            return Ok(ReadHello::NotHello { recorded });
+        }
+        match kind {
+            CT_HANDSHAKE if !body.is_empty() => {
+                message.extend_from_slice(body);
+            }
+            CT_ALERT
+                if message.is_empty()
+                    && matches!(body, [WARNING, alert] if *alert != CLOSE_NOTIFY) =>
+            {
+                useless += 1;
+                if useless > MAX_USELESS {
+                    return Ok(ReadHello::NotHello { recorded });
+                }
+                continue;
+            }
+            _ => return Ok(ReadHello::NotHello { recorded }),
+        }
+        let Some(&[msg_kind, a, b, c]) = message.first_chunk::<MESSAGE_HEADER>() else {
+            continue;
+        };
+        let total =
+            MESSAGE_HEADER + ((usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c));
+        if msg_kind != CLIENT_HELLO || total > MESSAGE_HEADER + MAX_HANDSHAKE {
+            return Ok(ReadHello::NotHello { recorded });
+        }
+        if message.len() < total {
+            continue;
+        }
+        if message.len() != total {
+            return Ok(ReadHello::NotHello { recorded });
+        }
+        let rest = recorded.get(pos..).unwrap_or_default().to_vec();
+        return Ok(ReadHello::ClientHello {
+            message,
+            recorded,
+            rest,
+        });
+    }
+}
+
+async fn read_more<R: AsyncRead + Unpin + ?Sized>(
+    client: &mut R,
+    recorded: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let mut buf = [0u8; READ_CHUNK];
+    let n = client.read(&mut buf).await?;
+    if n == 0 {
+        return Ok(false);
+    }
+    recorded.extend_from_slice(buf.get(..n).unwrap_or_default());
+    Ok(true)
+}
+
+pub(super) struct ParsedClientHello<'a> {
+    pub(super) random: [u8; 32],
+    pub(super) session_id: &'a [u8],
+    pub(super) cipher_suites: Vec<u16>,
+    pub(super) compression_methods: &'a [u8],
+    pub(super) server_name: Option<String>,
+    pub(super) supported_groups: Vec<u16>,
+    pub(super) signature_algorithms: Vec<u16>,
+    pub(super) alpn: Vec<String>,
+    pub(super) supported_versions: Vec<u16>,
+    pub(super) psk_dhe_ke: bool,
+    pub(super) key_shares: Vec<(u16, &'a [u8])>,
+    pub(super) early_data: bool,
+    pub(super) quic_transport_parameters: bool,
+    pub(super) renegotiation_info_non_empty: bool,
+    pub(super) psk_binder_ranges: Vec<Range<usize>>,
+}
+
+impl<'a> ParsedClientHello<'a> {
+    pub(super) fn parse(message: &'a [u8]) -> Option<Self> {
+        let mut c = Cursor::new(message);
+        if c.u8().ok()? != CLIENT_HELLO {
+            return None;
+        }
+        let body_len = c.u24().ok()?;
+        let body = c.take(body_len).ok()?;
+        if !c.is_empty() {
+            return None;
+        }
+        let mut s = Cursor::new(body);
+        let _legacy_version = s.u16().ok()?;
+        let random: [u8; 32] = s.take(32).ok()?.try_into().ok()?;
+        let session_id = s.vec8().ok()?;
+        if session_id.len() > 32 {
+            return None;
+        }
+        let suites_raw = s.vec16().ok()?;
+        if suites_raw.is_empty() || !suites_raw.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut cipher_suites = Vec::with_capacity(suites_raw.len() / 2);
+        for &[hi, lo] in suites_raw.as_chunks::<2>().0 {
+            cipher_suites.push(u16::from_be_bytes([hi, lo]));
+        }
+        let compression_methods = s.vec8().ok()?;
+        if compression_methods.is_empty() {
+            return None;
+        }
+
+        let mut parsed = ParsedClientHello {
+            random,
+            session_id,
+            cipher_suites,
+            compression_methods,
+            server_name: None,
+            supported_groups: Vec::new(),
+            signature_algorithms: Vec::new(),
+            alpn: Vec::new(),
+            supported_versions: Vec::new(),
+            psk_dhe_ke: false,
+            key_shares: Vec::new(),
+            early_data: false,
+            quic_transport_parameters: false,
+            renegotiation_info_non_empty: false,
+            psk_binder_ranges: Vec::new(),
+        };
+
+        if s.is_empty() {
+            return Some(parsed);
+        }
+        let exts_raw = s.vec16().ok()?;
+        if !s.is_empty() {
+            return None;
+        }
+        let base_ptr = message.as_ptr() as usize;
+        let mut exts = Cursor::new(exts_raw);
+        let mut seen = HashSet::new();
+        while !exts.is_empty() {
+            let kind = exts.u16().ok()?;
+            let data = exts.vec16().ok()?;
+            if !seen.insert(kind) {
+                return None;
+            }
+            parsed.parse_extension(kind, data, exts.is_empty(), base_ptr, message.len())?;
+        }
+        Some(parsed)
+    }
+
+    fn parse_extension(
+        &mut self,
+        kind: u16,
+        data: &'a [u8],
+        is_last: bool,
+        base_ptr: usize,
+        message_len: usize,
+    ) -> Option<()> {
+        match kind {
+            EXT_SERVER_NAME => {
+                let mut ext = Cursor::new(data);
+                let mut list = Cursor::new(ext.vec16().ok()?);
+                if !ext.is_empty() || list.is_empty() {
+                    return None;
+                }
+                while !list.is_empty() {
+                    let name_type = list.u8().ok()?;
+                    let name_bytes = list.vec16().ok()?;
+                    if name_type == HOST_NAME {
+                        if self.server_name.is_some() || name_bytes.is_empty() {
+                            return None;
+                        }
+                        let name = std::str::from_utf8(name_bytes).ok()?;
+                        // `jls-tls` `handshake_messages.go:498-501`: reject trailing dot.
+                        if name.ends_with('.') {
+                            return None;
+                        }
+                        self.server_name = Some(name.to_owned());
+                    }
+                }
+            }
+            EXT_SUPPORTED_GROUPS => parse_u16_list(data, &mut self.supported_groups)?,
+            EXT_SIGNATURE_ALGORITHMS => parse_u16_list(data, &mut self.signature_algorithms)?,
+            EXT_ALPN => {
+                let mut ext = Cursor::new(data);
+                let mut list = Cursor::new(ext.vec16().ok()?);
+                if !ext.is_empty() || list.is_empty() {
+                    return None;
+                }
+                while !list.is_empty() {
+                    let proto = list.vec8().ok()?;
+                    if proto.is_empty() {
+                        return None;
+                    }
+                    self.alpn.push(String::from_utf8(proto.to_vec()).ok()?);
+                }
+            }
+            EXT_SUPPORTED_VERSIONS => {
+                let mut ext = Cursor::new(data);
+                let list = ext.vec8().ok()?;
+                if !ext.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
+                    return None;
+                }
+                for &[hi, lo] in list.as_chunks::<2>().0 {
+                    self.supported_versions.push(u16::from_be_bytes([hi, lo]));
+                }
+            }
+            EXT_PSK_KEY_EXCHANGE_MODES => {
+                let mut ext = Cursor::new(data);
+                let modes = ext.vec8().ok()?;
+                if !ext.is_empty() {
+                    return None;
+                }
+                self.psk_dhe_ke = modes.contains(&PSK_MODE_DHE);
+            }
+            EXT_KEY_SHARE => {
+                let mut ext = Cursor::new(data);
+                let mut list = Cursor::new(ext.vec16().ok()?);
+                if !ext.is_empty() {
+                    return None;
+                }
+                while !list.is_empty() {
+                    let group = list.u16().ok()?;
+                    let key = list.vec16().ok()?;
+                    if key.is_empty() {
+                        return None;
+                    }
+                    self.key_shares.push((group, key));
+                }
+            }
+            EXT_EARLY_DATA => {
+                if !data.is_empty() {
+                    return None;
+                }
+                self.early_data = true;
+            }
+            EXT_QUIC_TRANSPORT_PARAMETERS => {
+                self.quic_transport_parameters = true;
+            }
+            EXT_RENEGOTIATION_INFO => {
+                let mut ext = Cursor::new(data);
+                let info = ext.vec8().ok()?;
+                if !ext.is_empty() {
+                    return None;
+                }
+                if !info.is_empty() {
+                    self.renegotiation_info_non_empty = true;
+                }
+            }
+            EXT_PRE_SHARED_KEY => {
+                if !is_last {
+                    return None;
+                }
+                self.parse_psk_binders(data, base_ptr, message_len)?;
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn parse_psk_binders(
+        &mut self,
+        data: &'a [u8],
+        base_ptr: usize,
+        message_len: usize,
+    ) -> Option<()> {
+        let mut ext = Cursor::new(data);
+        let mut identities = Cursor::new(ext.vec16().ok()?);
+        if identities.is_empty() {
+            return None;
+        }
+        let mut identity_count = 0usize;
+        while !identities.is_empty() {
+            let id = identities.vec16().ok()?;
+            let _age = identities.take(4).ok()?;
+            if id.is_empty() {
+                return None;
+            }
+            identity_count += 1;
+        }
+        let mut binders = Cursor::new(ext.vec16().ok()?);
+        if !ext.is_empty() || binders.is_empty() {
+            return None;
+        }
+        while !binders.is_empty() {
+            let binder = binders.vec8().ok()?;
+            if binder.is_empty() {
+                return None;
+            }
+            let start = (binder.as_ptr() as usize).checked_sub(base_ptr)?;
+            let end = start.checked_add(binder.len())?;
+            if end > message_len {
+                return None;
+            }
+            self.psk_binder_ranges.push(start..end);
+        }
+        if self.psk_binder_ranges.len() != identity_count {
+            return None;
+        }
+        Some(())
+    }
+
+    pub(super) fn offers_tls13(&self) -> bool {
+        self.supported_versions.contains(&TLS13)
+    }
+
+    pub(super) fn key_share(&self, group: u16) -> Option<&'a [u8]> {
+        self.key_shares
+            .iter()
+            .find_map(|(g, key)| (*g == group).then_some(*key))
+    }
+}
+
+fn parse_u16_list(data: &[u8], out: &mut Vec<u16>) -> Option<()> {
+    let mut ext = Cursor::new(data);
+    let list = ext.vec16().ok()?;
+    if !ext.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
+        return None;
+    }
+    for &[hi, lo] in list.as_chunks::<2>().0 {
+        out.push(u16::from_be_bytes([hi, lo]));
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    use super::*;
+
+    fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(payload.len()).unwrap();
+        let mut out = vec![kind, 3, 3];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ext(kind: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_be_bytes().to_vec();
+        out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn minimal_client_hello(exts: &[u8]) -> Vec<u8> {
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
+        if !exts.is_empty() {
+            body.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
+            body.extend_from_slice(exts);
+        }
+        let mut msg = vec![
+            CLIENT_HELLO,
+            (body.len() >> 16) as u8,
+            (body.len() >> 8) as u8,
+            body.len() as u8,
+        ];
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    async fn feed(bytes: &[u8]) -> ReadHello {
+        let (mut writer, mut reader) = duplex(bytes.len().max(1024) + 1024);
+        let data = bytes.to_vec();
+        let write = tokio::spawn(async move {
+            writer.write_all(&data).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let result = read_client_hello(&mut reader).await.unwrap();
+        write.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn non_tls_first_byte_falls_back_preserving_recorded() {
+        let (mut writer, mut reader) = duplex(64);
+        // Only 3 bytes (< 5-byte record header), non-TLS byte 0 -> falls back immediately without EOF.
+        writer.write_all(b"GET").await.unwrap();
+        writer.flush().await.unwrap();
+        let result = read_client_hello(&mut reader).await.unwrap();
+        match result {
+            ReadHello::NotHello { recorded } => assert_eq!(recorded, b"GET"),
+            ReadHello::ClientHello { .. } => panic!("expected NotHello"),
+        }
+    }
+
+    /// Writes `bytes` while keeping the write half open so `read_client_hello` can only return
+    /// by hitting a cap (never via EOF); removing any cap causes the outer timeout to fail.
+    async fn feed_open(bytes: &[u8]) -> ReadHello {
+        let (mut writer, mut reader) = duplex(bytes.len().max(1024) + 1024);
+        writer.write_all(bytes).await.unwrap();
+        writer.flush().await.unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_client_hello(&mut reader),
+        )
+        .await
+        .expect("cap must trigger immediately without waiting for EOF")
+        .unwrap();
+        drop(writer);
+        res
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_and_record_size_caps_fall_back_preserving_recorded() {
+        let over_ct = [CT_HANDSHAKE, 3, 1, 0x48, 0x01];
+        match feed_open(&over_ct).await {
+            ReadHello::NotHello { recorded } => assert_eq!(recorded, over_ct),
+            ReadHello::ClientHello { .. } => panic!("record over MAX_CIPHERTEXT must fall back"),
+        }
+
+        let over_pt = record(CT_HANDSHAKE, &vec![0u8; MAX_PLAINTEXT + 1]);
+        match feed_open(&over_pt).await {
+            ReadHello::NotHello { recorded } => assert_eq!(recorded, over_pt),
+            ReadHello::ClientHello { .. } => panic!("record over MAX_PLAINTEXT must fall back"),
+        }
+
+        let over_msg_len = MAX_HANDSHAKE + 1;
+        let header_msg = [
+            CLIENT_HELLO,
+            (over_msg_len >> 16) as u8,
+            (over_msg_len >> 8) as u8,
+            over_msg_len as u8,
+            3,
+            3,
+        ];
+        let over_msg = record(CT_HANDSHAKE, &header_msg);
+        match feed_open(&over_msg).await {
+            ReadHello::NotHello { recorded } => assert_eq!(recorded, over_msg),
+            ReadHello::ClientHello { .. } => panic!("message over MAX_HANDSHAKE must fall back"),
+        }
+
+        let mut with_trailing = minimal_client_hello(&[]);
+        with_trailing.push(0x99);
+        let trailing_rec = record(CT_HANDSHAKE, &with_trailing);
+        match feed_open(&trailing_rec).await {
+            ReadHello::NotHello { recorded } => assert_eq!(recorded, trailing_rec),
+            ReadHello::ClientHello { .. } => panic!("trailing handshake bytes must fall back"),
+        }
+    }
+
+    #[tokio::test]
+    async fn warning_alerts_allowed_up_to_go_limit_and_rejected_above() {
+        let hello = minimal_client_hello(&[]);
+        let warn_alert = record(CT_ALERT, &[WARNING, 90]);
+
+        let mut ok_wire = Vec::new();
+        for _ in 0..MAX_USELESS {
+            ok_wire.extend_from_slice(&warn_alert);
+        }
+        ok_wire.extend_from_slice(&record(CT_HANDSHAKE, &hello));
+        match feed(&ok_wire).await {
+            ReadHello::ClientHello {
+                message, recorded, ..
+            } => {
+                assert_eq!(message, hello);
+                assert_eq!(recorded, ok_wire);
+            }
+            ReadHello::NotHello { .. } => panic!("MAX_USELESS warning alerts should be allowed"),
+        }
+
+        let mut bad_wire = Vec::new();
+        for _ in 0..=MAX_USELESS {
+            bad_wire.extend_from_slice(&warn_alert);
+        }
+        bad_wire.extend_from_slice(&record(CT_HANDSHAKE, &hello));
+        match feed(&bad_wire).await {
+            ReadHello::NotHello { recorded } => {
+                assert!(!recorded.is_empty());
+                assert!(bad_wire.starts_with(&recorded));
+            }
+            ReadHello::ClientHello { .. } => {
+                panic!("MAX_USELESS + 1 warning alerts must fall back")
+            }
+        }
+    }
+
+    #[test]
+    fn client_hello_parse_rejects_go_malformed_extensions() {
+        let mut sni_dot = vec![0, 12, 0, 0, 9];
+        sni_dot.extend_from_slice(b"jls.test.");
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_SERVER_NAME, &sni_dot)))
+                .is_none()
+        );
+
+        let mut sni_ok = vec![0, 11, 0, 0, 8];
+        sni_ok.extend_from_slice(b"jls.test");
+        let ok_hello = minimal_client_hello(&ext(EXT_SERVER_NAME, &sni_ok));
+        let parsed = ParsedClientHello::parse(&ok_hello).unwrap();
+        assert_eq!(parsed.server_name.as_deref(), Some("jls.test"));
+
+        // Empty PSK identities.
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(
+                EXT_PRE_SHARED_KEY,
+                &[0, 0, 0, 2, 1, 0xaa]
+            )))
+            .is_none()
+        );
+        // Empty PSK identity label.
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(
+                EXT_PRE_SHARED_KEY,
+                &[0, 6, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0xaa]
+            )))
+            .is_none()
+        );
+        // Empty PSK binders list.
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(
+                EXT_PRE_SHARED_KEY,
+                &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 0]
+            )))
+            .is_none()
+        );
+        // Empty PSK binder entry.
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(
+                EXT_PRE_SHARED_KEY,
+                &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 1, 0]
+            )))
+            .is_none()
+        );
+        // Mismatched PSK identity/binder count (2 identities, 1 binder) rejected.
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(
+                EXT_PRE_SHARED_KEY,
+                &[
+                    0, 14, 0, 1, 0x41, 0, 0, 0, 1, 0, 1, 0x42, 0, 0, 0, 2, 0, 3, 2, 0xaa, 0xbb,
+                ],
+            )))
+            .is_none()
+        );
+        // Valid PSK identity + binder succeeds.
+        let valid_psk = minimal_client_hello(&ext(
+            EXT_PRE_SHARED_KEY,
+            &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 3, 2, 0xaa, 0xbb],
+        ));
+        let parsed = ParsedClientHello::parse(&valid_psk).unwrap();
+        assert_eq!(parsed.psk_binder_ranges.len(), 1);
+        assert_eq!(
+            &valid_psk[parsed.psk_binder_ranges[0].clone()],
+            &[0xaa, 0xbb]
+        );
+
+        // Empty supported_groups, signature_algorithms, or key_share data rejected.
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_SUPPORTED_GROUPS, &[0, 0])))
+                .is_none()
+        );
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(
+                EXT_SIGNATURE_ALGORITHMS,
+                &[0, 0]
+            )))
+            .is_none()
+        );
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(
+                EXT_KEY_SHARE,
+                &[0, 4, 0, 0x1d, 0, 0]
+            )))
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn many_tiny_records_assemble_without_losing_recorded_or_rest() {
+        let mut exts = Vec::new();
+        let pad = vec![0u8; 4096];
+        exts.extend_from_slice(&ext(0x0015, &pad));
+        let hello = minimal_client_hello(&exts);
+        let mut wire = Vec::with_capacity(hello.len() * 6 + 4);
+        for &byte in &hello {
+            wire.extend_from_slice(&record(CT_HANDSHAKE, &[byte]));
+        }
+        wire.extend_from_slice(b"tail");
+        match feed(&wire).await {
+            ReadHello::ClientHello {
+                message,
+                recorded,
+                rest,
+            } => {
+                assert_eq!(message, hello);
+                assert_eq!(recorded, wire);
+                assert_eq!(rest, b"tail");
+            }
+            ReadHello::NotHello { .. } => panic!("expected ClientHello across tiny records"),
+        }
+    }
+}

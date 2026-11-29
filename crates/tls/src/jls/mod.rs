@@ -1,10 +1,17 @@
+mod cert;
+mod hello;
+mod rate_limit;
+pub(crate) mod replay;
+pub(crate) mod server;
+
+use std::ops::Range;
+
 use aes_gcm::aead::array::typenum::U32;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{AesGcm, aes::Aes256};
 use sha2::{Digest, Sha256};
 
 use crate::error::invalid_data;
-
 use crate::fingerprints::{Ext, FingerprintSpec, KeyShareKind};
 
 pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -83,7 +90,15 @@ impl JlsAuth {
     }
 
     pub(crate) fn seal(&self, hello: &mut [u8]) -> std::io::Result<()> {
-        let auth = Self::auth_data(hello, 1)?;
+        self.seal_kind(hello, 1)
+    }
+
+    pub(crate) fn seal_server_hello(&self, hello: &mut [u8]) -> std::io::Result<()> {
+        self.seal_kind(hello, 2)
+    }
+
+    fn seal_kind(&self, hello: &mut [u8], kind: u8) -> std::io::Result<()> {
+        let auth = Self::auth_data(hello, kind)?;
         let nonce = Self::digest(&self.username, &auth);
         let cipher = self.cipher(&auth);
         loop {
@@ -104,9 +119,29 @@ impl JlsAuth {
 
     pub(crate) fn verify(&self, hello: &[u8]) -> std::io::Result<bool> {
         let auth = Self::auth_data(hello, 2)?;
-        let nonce = Self::digest(&self.username, &auth);
+        self.verify_auth(hello, &auth)
+    }
+
+    /// Authenticates a TLS 1.3 ClientHello wire message, zeroing both its 32-byte random
+    /// and any PSK binder bodies (`jls-tls` `jls.go:333-376`).
+    pub(crate) fn verify_client_hello(
+        &self,
+        hello: &[u8],
+        psk_binders: &[Range<usize>],
+    ) -> std::io::Result<bool> {
+        let mut auth = Self::auth_data(hello, 1)?;
+        for range in psk_binders {
+            auth.get_mut(range.clone())
+                .ok_or_else(|| invalid_data("jls: malformed psk binders"))?
+                .fill(0);
+        }
+        self.verify_auth(hello, &auth)
+    }
+
+    fn verify_auth(&self, hello: &[u8], auth: &[u8]) -> std::io::Result<bool> {
+        let nonce = Self::digest(&self.username, auth);
         Ok(self
-            .cipher(&auth)
+            .cipher(auth)
             .decrypt(&nonce.into(), hello.get(6..38).unwrap_or_default())
             .is_ok_and(|seed| seed.len() == 16))
     }

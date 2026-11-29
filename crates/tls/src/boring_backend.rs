@@ -26,9 +26,9 @@ use crate::conn::TlsConn;
 use crate::ech::BoringRejection;
 use crate::fingerprints::{Ext, FingerprintSpec, GREASE};
 use crate::policy::CertPolicy;
-use crate::reality::schedule::Suite;
 use crate::record::{Keys, RecordStream};
 use crate::record_io::RecordIo;
+use crate::tls13::schedule::Suite;
 
 pub(crate) type BoringStream = tokio_boring::SslStream<RecordIo<BoxStream>>;
 

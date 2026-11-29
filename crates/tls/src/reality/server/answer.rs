@@ -1,14 +1,14 @@
 use std::io;
 
-use super::super::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
 use super::cert::RealityCert;
 use super::dest::DestReader;
-use super::finish::FinishedDue;
-use super::flight::ServerFlight;
 use super::hello::{ClientHello, SERVER_NAME};
 use super::server_hello::ServerHelloMsg;
-use super::share::server_share;
 use crate::error::invalid_data;
+use crate::tls13::finish::FinishedDue;
+use crate::tls13::flight::ServerFlight;
+use crate::tls13::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
+use crate::tls13::share::server_share;
 
 const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 
@@ -32,7 +32,10 @@ pub(crate) fn answer(
     let template = dest.server_hello().ok_or_else(unusable)?;
     let mut server_hello = ServerHelloMsg::unmarshal(template).ok_or_else(unusable)?;
     let suite = Suite::from_id(server_hello.cipher_suite).ok_or_else(unusable)?;
-    let (share, shared) = server_share(server_hello.share_group, hello)?;
+    let client_share = hello
+        .share(server_hello.share_group)
+        .ok_or_else(|| invalid_data("REALITY: the client has no share of the chosen group"))?;
+    let (share, shared) = server_share(server_hello.share_group, client_share)?;
     server_hello.share = &share;
     let group = server_hello.share_group;
     let server_hello = server_hello.marshal()?;
@@ -258,5 +261,54 @@ mod tests {
         );
         let unnamed = hello([7; 32], Some(&supported_versions(&[TLS13])));
         assert!(extensions(&ClientHello::parse(&unnamed).unwrap()).is_empty());
+    }
+
+    /// Guards that adding P-256/P-384/P-521 to `tls13::share::server_share` for JLS does not
+    /// alter REALITY: `DestReader::usable` (`dest.rs:136-140`) still restricts `dest` to X25519
+    /// and X25519MLKEM768, so a P-256 `dest` is refused and falls back before `answer` runs.
+    #[test]
+    fn dest_selecting_p256_is_refused_by_reality_dest_reader() {
+        use crate::fingerprints::GROUP_P256;
+
+        let client_key = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let client_pub = client_key.compute_public_key().unwrap();
+        let mut exts = server_name(&[(0, b"reality.test")]);
+        exts.extend_from_slice(&supported_versions(&[TLS13]));
+        exts.extend_from_slice(&key_share(&[(GROUP_P256, client_pub.as_ref())]));
+        let ch = hello([7; 32], Some(&exts));
+
+        let mut ks_data = GROUP_P256.to_be_bytes().to_vec();
+        ks_data.extend_from_slice(&65u16.to_be_bytes());
+        ks_data.extend_from_slice(&[4u8; 65]);
+        let dest_sh = server_hello_with(
+            0x1301,
+            Some(
+                &[
+                    extension(SUPPORTED_VERSIONS, &[3, 4]),
+                    extension(KEY_SHARE, &ks_data),
+                ]
+                .concat(),
+            ),
+        );
+        let mut wire = dest_record(CT_HANDSHAKE, &dest_sh);
+        wire.extend_from_slice(&dest_record(20, &[1]));
+        for len in [40, 900, 120, 60] {
+            wire.extend_from_slice(&dest_record(CT_APPLICATION_DATA, &vec![0; len]));
+        }
+        let mut dest = DestReader::default();
+        assert_eq!(dest.push(&wire), DestRead::Refused);
+        let parsed = ClientHello::parse(&ch).unwrap();
+        assert!(answer(&parsed, &dest, &[3; 32], &reality_cert()).is_err());
+
+        // `tls13::share::server_share` itself supports P-256 for JLS.
+        let (srv_pub, srv_shared) = server_share(GROUP_P256, client_pub.as_ref()).unwrap();
+        let cli_shared = agreement::agree(
+            &client_key,
+            agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &srv_pub),
+            (),
+            |k| Ok(k.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(srv_shared, cli_shared);
     }
 }

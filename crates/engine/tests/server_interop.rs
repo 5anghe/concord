@@ -377,6 +377,7 @@ fn cases() -> Vec<Case> {
     all.extend(mux_cases());
     all.extend(shadow_tls_cases());
     all.extend(reality_cases());
+    all.extend(jls_cases());
     all.push(Case {
         udp: false,
         ..case(
@@ -516,6 +517,71 @@ fn reality_cases() -> Vec<Case> {
             ),
             None,
         ),
+    ]
+}
+
+/// TCP JLS in front of all six TCP inbounds (`mihomo alpha 3c0d10a5` / `v1.19.34+`).
+fn jls_cases() -> Vec<Case> {
+    let srv = format!(
+        "jls-config: {{enable: true, dest: '{HANDSHAKE}', sni: inner.test, \
+         users: [{{username: jls-user, password: jls-pass}}], proxy: DIRECT}}"
+    );
+    let client_opts = "servername: inner.test, sni: inner.test, client-fingerprint: chrome, \
+         jls-opts: {username: jls-user, password: jls-pass}";
+    vec![
+        case(
+            "vless-jls",
+            &format!("type: vless, users: [{{username: j-vless, uuid: {UUID}}}], {srv}"),
+            &format!("type: vless, uuid: {UUID}, udp: true, tls: true, {client_opts}"),
+            Some("j-vless"),
+        ),
+        case(
+            "vless-vision-jls",
+            &format!(
+                "type: vless, users: [{{username: j-vision, uuid: {UUID}, flow: xtls-rprx-vision}}], {srv}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, flow: xtls-rprx-vision, udp: true, tls: true, {client_opts}"
+            ),
+            Some("j-vision"),
+        ),
+        case(
+            "vmess-jls",
+            &format!("type: vmess, users: [{{uuid: {UUID}, alterId: 0}}], {srv}"),
+            &format!(
+                "type: vmess, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, {client_opts}"
+            ),
+            None,
+        ),
+        case(
+            "trojan-jls",
+            &format!("type: trojan, users: [{{username: j-trojan, password: pw}}], {srv}"),
+            &format!("type: trojan, password: pw, udp: true, {client_opts}"),
+            Some("j-trojan"),
+        ),
+        case(
+            "anytls-jls",
+            &format!("type: anytls, users: {{j-anytls: pw}}, {srv}"),
+            &format!("type: anytls, password: pw, udp: true, {client_opts}"),
+            Some("j-anytls"),
+        ),
+        case(
+            "snell-jls",
+            &format!("type: snell, psk: secret, version: 4, udp: true, {srv}"),
+            "type: snell, psk: secret, version: 4, udp: true, client-fingerprint: chrome, \
+             obfs-opts: {mode: jls, host: inner.test, username: jls-user, password: jls-pass}",
+            Some("jls-user"),
+        ),
+        Case {
+            udp: false,
+            ..case(
+                "ss-jls",
+                &format!("type: shadowsocks, cipher: aes-128-gcm, password: secret, {srv}"),
+                "type: ss, cipher: aes-128-gcm, password: secret, client-fingerprint: chrome, \
+                 plugin: jls, plugin-opts: {host: inner.test, username: jls-user, password: jls-pass}",
+                Some("jls-user"),
+            )
+        },
     ]
 }
 

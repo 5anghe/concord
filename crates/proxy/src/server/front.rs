@@ -1,18 +1,23 @@
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use concord_common::BoxStream;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
-use concord_tls::server::TlsServer;
-use concord_tls::{RealityStream, TlsConn};
+use concord_config::listener::Security;
+use concord_tls::server::{JlsReplays, TlsServer};
+use concord_tls::{Tls13Stream, TlsConn};
 use concord_transport::server::{self, HttpCarriers, OnStream};
 
+use super::ServerError;
 use super::certs::ServerCerts;
+use super::jls::JlsFront;
 use super::mux::{Mux, MuxServe};
 use super::reality::RealityFront;
 use super::shadowtls::ShadowFront;
 use tokio::net::TcpStream;
 
-/// What lies between an accepted connection and the protocol: TLS, ShadowTLS or REALITY,
+/// What lies between an accepted connection and the protocol: TLS, ShadowTLS, REALITY or JLS,
 /// then a websocket or gun streams, as the listener's options ask.
 pub(super) struct Front {
     pub(super) tls: Option<(TlsServer, ServerCerts)>,
@@ -24,6 +29,54 @@ pub(super) struct Front {
 pub(super) enum Wrap {
     ShadowTls(Arc<ShadowFront>),
     Reality(Arc<RealityFront>),
+    Jls(Arc<JlsFront>),
+}
+
+/// Authentication-carrying front layer (`shadow-tls` or TCP `jls-config`) for protocols
+/// (`shadowsocks`, `snell`) that propagate the outer authenticated user to `IN-USER`.
+pub(super) enum AuthFront {
+    ShadowTls(Arc<ShadowFront>),
+    Jls(Arc<JlsFront>),
+}
+
+impl AuthFront {
+    pub(super) fn from_security(
+        security: Option<&Security>,
+        jls_replays: &Arc<JlsReplays>,
+    ) -> Result<Option<Self>, ServerError> {
+        match security {
+            Some(Security::ShadowTls(shadow)) => {
+                Ok(Some(AuthFront::ShadowTls(ShadowFront::new(shadow))))
+            }
+            Some(Security::Jls(jls)) => Ok(Some(AuthFront::Jls(JlsFront::new(
+                jls,
+                jls_replays.clone(),
+            )?))),
+            Some(Security::Reality(_)) | None => Ok(None),
+        }
+    }
+
+    pub(super) fn serve<F, Fut>(
+        &self,
+        stream: TcpStream,
+        src: SocketAddr,
+        cx: Arc<InboundCx>,
+        then: F,
+    ) where
+        F: FnOnce(BoxStream, Option<Arc<str>>, Arc<InboundCx>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        match self {
+            AuthFront::ShadowTls(shadow) => {
+                shadow.clone().serve(stream, src, cx, then);
+            }
+            AuthFront::Jls(jls) => {
+                jls.clone().serve(stream, src, cx, |stream, user, cx| {
+                    then(Box::new(stream), Some(user), cx)
+                });
+            }
+        }
+    }
 }
 
 /// One protocol connection over a stream the front opened. It reads the request under its
@@ -92,7 +145,13 @@ impl<C: Conn> StreamService for Fronted<C> {
                         reality
                             .clone()
                             .serve(stream, peer.src, cx, move |stream, cx| {
-                                self.reality(stream, peer, cx, mux)
+                                self.tls13(stream, peer, cx, mux)
+                            });
+                    }
+                    Wrap::Jls(jls) => {
+                        jls.clone()
+                            .serve(stream, peer.src, cx, move |stream, _, cx| {
+                                self.tls13(stream, peer, cx, mux)
                             });
                     }
                 }
@@ -123,15 +182,9 @@ impl<C: Conn> StreamService for Fronted<C> {
 }
 
 impl<C: Conn> Fronted<C> {
-    async fn reality(
-        self: Arc<Self>,
-        stream: RealityStream,
-        peer: Peer,
-        cx: Arc<InboundCx>,
-        mux: Mux,
-    ) {
+    async fn tls13(self: Arc<Self>, stream: Tls13Stream, peer: Peer, cx: Arc<InboundCx>, mux: Mux) {
         if self.front.carriers.is_empty() && self.conn.takes_records() {
-            let tls = TlsConn::Reality(Box::new(stream));
+            let tls = TlsConn::Tls13(Box::new(stream));
             self.conn.clone().handle_tls(tls, peer, cx, mux).await;
         } else {
             self.carry(Box::new(stream), peer, cx, mux).await;

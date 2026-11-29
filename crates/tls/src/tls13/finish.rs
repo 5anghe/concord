@@ -3,16 +3,14 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::super::handshake::{
-    HS_CERTIFICATE, HS_FINISHED, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE,
-};
-use super::super::schedule::{
+use super::flight::{AwaitingFinished, TrafficSecrets};
+use super::schedule::{
     CT_ALERT, CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, MAX_PLAINTEXT, RecordKey,
     TAG_LEN,
 };
-use super::dest::REALITY_SIZE;
-use super::flight::{AwaitingFinished, TrafficSecrets};
-use super::mirror::{CLOSE_NOTIFY, MAX_USELESS};
+use super::wire::{
+    CLOSE_NOTIFY, HS_CERTIFICATE, HS_FINISHED, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE,
+};
 use crate::error::invalid_data;
 use crate::record_io::RECORD_HEADER_LEN as HEADER;
 
@@ -35,9 +33,9 @@ const GO_MESSAGES: [u8; 15] = [0, 1, 2, 4, 5, 8, 11, 12, 13, 14, 15, 16, 22, 24,
 
 /// What the client's Finished is read with, and the server's application key for its next record.
 pub(crate) struct FinishedDue {
-    pub(super) client_key: RecordKey,
-    pub(super) awaiting: AwaitingFinished,
-    pub(super) server_key: RecordKey,
+    pub(crate) client_key: RecordKey,
+    pub(crate) awaiting: AwaitingFinished,
+    pub(crate) server_key: RecordKey,
 }
 
 pub(crate) struct Finished {
@@ -47,38 +45,44 @@ pub(crate) struct Finished {
     pub(crate) server_key: RecordKey,
 }
 
-/// Go's `readClientFinished` (`reality.go:552`), bounded by [`FINISHED_TIMEOUT`], from `early`
-/// on, while `dest` is read as `reality.go:539-551` reads it; a `dest` that fails or closes
-/// first ends the handshake. On `Err` the client has had Go's alerts, if any, and a shut side.
-pub(crate) async fn client_finished<C, D>(
+/// Reads an authenticated TLS 1.3 client's Finished directly (no concurrent `dest`),
+/// bounded by [`FINISHED_TIMEOUT`]. On `Err`, sends Go's alerts and shuts down the client.
+pub(crate) async fn client_finished_direct<C>(
     client: &mut C,
     early: Vec<u8>,
-    dest: &mut D,
-    owed: usize,
     due: FinishedDue,
+    max_useless: usize,
 ) -> io::Result<Finished>
 where
     C: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    D: AsyncRead + Unpin + ?Sized,
 {
     let FinishedDue {
         client_key,
         awaiting,
-        mut server_key,
+        server_key,
     } = due;
     let read = tokio::time::timeout(
         FINISHED_TIMEOUT,
-        read_finished(client, early, client_key, awaiting),
-    );
-    let read = tokio::select! {
-        done = read => done.unwrap_or_else(|_| {
-            Err(Refusal::quiet(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "REALITY: no client Finished",
-            )))
-        }),
-        gone = dest_gone(dest, owed) => Err(Refusal::quiet(gone)),
-    };
+        read_finished(client, early, client_key, awaiting, max_useless),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(Refusal::quiet(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TLS 1.3: no client Finished",
+        )))
+    });
+    complete_finished(client, server_key, read).await
+}
+
+pub(crate) async fn complete_finished<C>(
+    client: &mut C,
+    mut server_key: RecordKey,
+    read: Result<(TrafficSecrets, Vec<u8>), Refusal>,
+) -> io::Result<Finished>
+where
+    C: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
     let refusal = match read {
         Ok((secrets, leftover)) => {
             return Ok(Finished {
@@ -100,13 +104,13 @@ where
 }
 
 /// Why the client's Finished was not taken, with the alerts Go sends for it (`conn.go:893-921`).
-struct Refusal {
+pub(crate) struct Refusal {
     alerts: Vec<u8>,
     error: io::Error,
 }
 
 impl Refusal {
-    fn quiet(error: io::Error) -> Self {
+    pub(crate) fn quiet(error: io::Error) -> Self {
         Self {
             alerts: Vec::new(),
             error,
@@ -122,28 +126,17 @@ fn refused(alert: u8, why: &'static str) -> Refusal {
 }
 
 fn unexpected() -> Refusal {
-    refused(UNEXPECTED_MESSAGE, "REALITY: unexpected client record")
-}
-
-async fn dest_gone<D: AsyncRead + Unpin + ?Sized>(dest: &mut D, owed: usize) -> io::Error {
-    let mut buf = vec![0; REALITY_SIZE];
-    if let Some(rest) = buf.get_mut(..owed) {
-        let _ = dest.read_exact(rest).await;
-    }
-    match dest.read(&mut buf).await {
-        Ok(read) if read > 0 => std::future::pending().await,
-        Ok(_) => io::ErrorKind::UnexpectedEof.into(),
-        Err(err) => err,
-    }
+    refused(UNEXPECTED_MESSAGE, "TLS 1.3: unexpected client record")
 }
 
 /// `conn.go:660-849` as it reads records before the handshake is complete, then
 /// `readClientFinished` (`handshake_server_tls13.go:1154-1175`).
-async fn read_finished<C: AsyncRead + Unpin + ?Sized>(
+pub(crate) async fn read_finished<C: AsyncRead + Unpin + ?Sized>(
     client: &mut C,
     mut raw: Vec<u8>,
     mut key: RecordKey,
     awaiting: AwaitingFinished,
+    max_useless: usize,
 ) -> Result<(TrafficSecrets, Vec<u8>), Refusal> {
     let mut handshake = Vec::new();
     let mut useless = 0;
@@ -163,19 +156,19 @@ async fn read_finished<C: AsyncRead + Unpin + ?Sized>(
         } else {
             let opened = key
                 .open_padded(&header, &mut body)
-                .map_err(|_| refused(BAD_RECORD_MAC, "REALITY: client record decrypt"))?;
+                .map_err(|_| refused(BAD_RECORD_MAC, "TLS 1.3: client record decrypt"))?;
             if header[0] != CT_APPLICATION_DATA {
                 return Err(unexpected());
             }
             if body.len() > TAG_LEN + MAX_PLAINTEXT + 1 {
-                return Err(refused(RECORD_OVERFLOW, "REALITY: client record overflow"));
+                return Err(refused(RECORD_OVERFLOW, "TLS 1.3: client record overflow"));
             }
             let (kind, len) = opened.ok_or_else(unexpected)?;
             body.truncate(len);
             (kind, body)
         };
         if data.len() > MAX_PLAINTEXT {
-            return Err(refused(RECORD_OVERFLOW, "REALITY: client record overflow"));
+            return Err(refused(RECORD_OVERFLOW, "TLS 1.3: client record overflow"));
         }
         if kind != CT_HANDSHAKE && !handshake.is_empty() {
             return Err(unexpected());
@@ -186,17 +179,17 @@ async fn read_finished<C: AsyncRead + Unpin + ?Sized>(
             }
             (CT_ALERT, [_, USER_CANCELED]) | (CT_CHANGE_CIPHER_SPEC, [1]) => {
                 useless += 1;
-                if useless > MAX_USELESS {
+                if useless > max_useless {
                     return Err(unexpected());
                 }
                 continue;
             }
             (CT_ALERT, [_, alert]) => {
-                let alert = format!("REALITY: client alert {alert}");
+                let alert = format!("TLS 1.3: client alert {alert}");
                 return Err(Refusal::quiet(io::Error::other(alert)));
             }
             (CT_CHANGE_CIPHER_SPEC, _) => {
-                return Err(refused(DECODE_ERROR, "REALITY: client change_cipher_spec"));
+                return Err(refused(DECODE_ERROR, "TLS 1.3: client change_cipher_spec"));
             }
             (CT_HANDSHAKE, [_, ..]) => handshake.extend_from_slice(&data),
             _ => return Err(unexpected()),
@@ -211,13 +204,13 @@ async fn read_finished<C: AsyncRead + Unpin + ?Sized>(
             _ => {
                 return Err(Refusal {
                     alerts: vec![UNEXPECTED_MESSAGE; 2],
-                    error: invalid_data("REALITY: unknown client handshake message"),
+                    error: invalid_data("TLS 1.3: unknown client handshake message"),
                 });
             }
         }
         let secrets = awaiting
             .client_finished(message)
-            .map_err(|_| refused(DECRYPT_ERROR, "REALITY: client Finished"))?;
+            .map_err(|_| refused(DECRYPT_ERROR, "TLS 1.3: client Finished"))?;
         // `setReadTrafficSecret` (`conn.go:1787-1790`).
         if message.len() != handshake.len() {
             return Err(unexpected());
@@ -236,10 +229,10 @@ fn record_header(raw: &[u8]) -> Result<Option<([u8; HEADER], usize)>, Refusal> {
     let [kind, major, minor, hi, lo] = header;
     let len = usize::from(u16::from_be_bytes([hi, lo]));
     if kind == SSL2 || [major, minor] != [3, 3] {
-        return Err(refused(PROTOCOL_VERSION, "REALITY: client record version"));
+        return Err(refused(PROTOCOL_VERSION, "TLS 1.3: client record version"));
     }
     if len > MAX_CIPHERTEXT {
-        return Err(refused(RECORD_OVERFLOW, "REALITY: client record overflow"));
+        return Err(refused(RECORD_OVERFLOW, "TLS 1.3: client record overflow"));
     }
     Ok(Some((header, len)))
 }
@@ -257,7 +250,7 @@ fn whole_message(handshake: &[u8]) -> Result<Option<&[u8]>, Refusal> {
     if len > max {
         return Err(refused(
             INTERNAL_ERROR,
-            "REALITY: client handshake message too large",
+            "TLS 1.3: client handshake message too large",
         ));
     }
     Ok(handshake.get(..4 + len))
@@ -281,10 +274,29 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
     use tokio::time::Instant;
 
-    use super::super::flight::ServerFlight;
-    use super::super::testing::{reality_cert, record};
+    use super::super::flight::{ServerFlight, ServerSigner};
     use super::*;
-    use crate::reality::Suite;
+    use crate::tls13::schedule::Suite;
+
+    const TEST_MAX_USELESS: usize = 32;
+
+    struct DummySigner;
+    impl ServerSigner for DummySigner {
+        fn scheme(&self) -> u16 {
+            0x0807
+        }
+        fn sign(&self, _message: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(vec![0xab; 64])
+        }
+    }
+
+    fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(payload.len()).unwrap();
+        let mut out = vec![kind, 3, 3];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
 
     type Sends = Box<dyn FnOnce(&mut RecordKey) -> Vec<u8>>;
 
@@ -303,20 +315,11 @@ mod tests {
         })
     }
 
-    async fn refusal_with(
-        early: Vec<u8>,
-        owed: usize,
-        client_sends: Sends,
-        dest_sends: &[u8],
-        dest_closes: bool,
-    ) -> (io::ErrorKind, Vec<u8>) {
+    async fn refusal_with(early: Vec<u8>, client_sends: Sends) -> (io::ErrorKind, Vec<u8>) {
         let flight = ServerFlight::new(Suite::Aes128Gcm, &[5; 32], b"hello", b"server");
         let client_key = flight.client_key().unwrap();
         let client_sends = client_sends(&mut flight.client_key().unwrap());
-        let cert = reality_cert();
-        let (_, awaiting) = flight
-            .messages(&[], &cert.for_client(&[3; 32]), &cert)
-            .unwrap();
+        let (_, awaiting) = flight.messages(&[], &[0x30, 0x00], &DummySigner).unwrap();
         let mut alert_key = awaiting.server_application_key().unwrap();
         let due = FinishedDue {
             client_key,
@@ -324,11 +327,8 @@ mod tests {
             awaiting,
         };
         let (mut client, mut far_client) = duplex(1 << 16);
-        let (mut dest, mut far_dest) = duplex(1 << 16);
         far_client.write_all(&client_sends).await.unwrap();
-        far_dest.write_all(dest_sends).await.unwrap();
-        let _dest_open = (!dest_closes).then_some(far_dest);
-        let err = client_finished(&mut client, early, &mut dest, owed, due)
+        let err = client_finished_direct(&mut client, early, due, TEST_MAX_USELESS)
             .await
             .err()
             .unwrap();
@@ -341,7 +341,7 @@ mod tests {
     }
 
     async fn refusal(client_sends: Sends) -> (io::ErrorKind, Vec<u8>) {
-        refusal_with(Vec::new(), 0, client_sends, b"", false).await
+        refusal_with(Vec::new(), client_sends).await
     }
 
     fn alerts(key: &mut RecordKey, heard: &[u8]) -> Vec<u8> {
@@ -362,39 +362,24 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_has_fifteen_seconds_for_its_finished() {
         let start = Instant::now();
-        let ended = refusal_with(Vec::new(), 0, plain(&[]), b"more from dest", false).await;
+        let ended = refusal_with(Vec::new(), plain(&[])).await;
         assert_eq!(ended, (io::ErrorKind::TimedOut, vec![]));
         assert_eq!(start.elapsed(), Duration::from_secs(15));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_dest_that_closes_first_ends_the_handshake() {
-        let start = Instant::now();
-        let ended = refusal_with(Vec::new(), 0, plain(&[]), b"", true).await;
-        assert_eq!(ended, (io::ErrorKind::UnexpectedEof, vec![]));
-        assert!(start.elapsed() < FINISHED_TIMEOUT);
-    }
-
-    /// `reality.go:539-551`: what `dest` still owed of a record is not its answer to the client.
-    #[tokio::test(start_paused = true)]
-    async fn what_dest_still_owed_is_read_before_dest_is_judged() {
-        let ended = refusal_with(Vec::new(), 5, plain(&[]), b"owed!", true).await;
-        assert_eq!(ended, (io::ErrorKind::UnexpectedEof, vec![]));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn what_came_with_the_hello_is_read_first() {
         let early = record(CT_CHANGE_CIPHER_SPEC, &[2]);
-        let ended = refusal_with(early, 0, plain(&[]), b"", false).await;
+        let ended = refusal_with(early, plain(&[])).await;
         assert_eq!(ended, (io::ErrorKind::InvalidData, vec![DECODE_ERROR]));
     }
 
     #[tokio::test(start_paused = true)]
     async fn change_cipher_specs_are_let_by_up_to_go_s_limit() {
         let ccs = record(CT_CHANGE_CIPHER_SPEC, &[1]);
-        let ended = refusal(plain(&ccs.repeat(MAX_USELESS))).await;
+        let ended = refusal(plain(&ccs.repeat(TEST_MAX_USELESS))).await;
         assert_eq!(ended, (io::ErrorKind::TimedOut, vec![]));
-        let ended = refusal(plain(&ccs.repeat(MAX_USELESS + 1))).await;
+        let ended = refusal(plain(&ccs.repeat(TEST_MAX_USELESS + 1))).await;
         assert_eq!(
             ended,
             (io::ErrorKind::InvalidData, vec![UNEXPECTED_MESSAGE])

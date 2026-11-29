@@ -11,8 +11,8 @@ use rustls::crypto::cipher::{
 };
 use rustls::{ContentType, ProtocolVersion};
 
-use crate::reality::schedule::{Suite, expand_label, prk_from_secret};
 use crate::record::{KeySchedule, Keys};
+use crate::tls13::schedule::{Suite, expand_label, prk_from_secret};
 
 const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 12;

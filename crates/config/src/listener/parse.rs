@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use indexmap::IndexMap;
 use serde_json::Value;
 
+mod jls;
 mod masquerade;
 mod mieru;
 mod quic;
@@ -11,6 +12,7 @@ mod reality;
 mod shadow_tls;
 mod snell;
 
+use self::jls::jls;
 use self::mieru::mieru_server;
 use self::quic::{hysteria2_realm_server, hysteria2_server, quic_tls, tuic_server};
 use self::reality::reality;
@@ -243,7 +245,7 @@ fn global_ss(cipher: String, password: String) -> ListenerKind {
         users: IndexMap::new(),
         udp: true,
         simple_obfs: None,
-        shadow_tls: None,
+        security: None,
         mux: MuxServer::default(),
     })
 }
@@ -393,28 +395,32 @@ fn asks_for(f: &Fields<'_>, key: &str) -> bool {
     }
 }
 
-/// `securityModes` (`sing_vmess/server.go:138-163`), of which ShadowTLS and REALITY are served.
+/// `securityModes` (`sing_vmess/server.go:138-163`), of which ShadowTLS, REALITY and JLS are served.
 fn security(f: &mut Fields<'_>, tls: &Option<ServerTls>) -> R<Option<Security>> {
     let reality = reality(f)?;
+    let jls = jls(f)?;
     let shadow_tls = shadow_tls(f)?;
     match chosen_security(f, tls, SECURITY_KEYS, reality.is_some())? {
         Some("reality-config") => Ok(reality.transpose()?.map(Security::Reality)),
-        chosen => Ok(served_shadow_tls(chosen, shadow_tls)?.map(Security::ShadowTls)),
+        chosen => served_non_reality(chosen, jls, shadow_tls),
     }
 }
 
-fn shadow_tls_security(f: &mut Fields<'_>, tls: &Option<ServerTls>) -> R<Option<ShadowTlsServer>> {
+fn non_reality_security(f: &mut Fields<'_>, tls: &Option<ServerTls>) -> R<Option<Security>> {
+    let jls = jls(f)?;
     let shadow_tls = shadow_tls(f)?;
     let chosen = chosen_security(f, tls, SHADOW_TLS_SECURITY_KEYS, false)?;
-    served_shadow_tls(chosen, shadow_tls)
+    served_non_reality(chosen, jls, shadow_tls)
 }
 
-fn served_shadow_tls(
+fn served_non_reality(
     chosen: Option<&str>,
+    jls: Option<R<JlsServer>>,
     shadow_tls: Option<R<ShadowTlsServer>>,
-) -> R<Option<ShadowTlsServer>> {
+) -> R<Option<Security>> {
     match chosen {
-        Some("shadow-tls") => shadow_tls.transpose(),
+        Some("jls-config") => Ok(jls.transpose()?.map(Security::Jls)),
+        Some("shadow-tls") => Ok(shadow_tls.transpose()?.map(Security::ShadowTls)),
         Some(key) => skip(format!("option '{key}' is not served yet")),
         None => Ok(None),
     }
@@ -630,7 +636,7 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
         }
         None => None,
     };
-    let shadow_tls = shadow_tls_security(f, &None)?;
+    let security = non_reality_security(f, &None)?;
     let mux = mux_option(f)?;
     Ok(SsServer {
         cipher,
@@ -638,7 +644,7 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
         users,
         udp,
         simple_obfs,
-        shadow_tls,
+        security,
         mux,
     })
 }
@@ -759,8 +765,8 @@ fn anytls_server(f: &mut Fields<'_>) -> R<AnyTlsServer> {
     let users = f.string_map("users")?;
     let padding_scheme = f.string("padding-scheme")?;
     let tls = server_tls(f)?;
-    let shadow_tls = shadow_tls_security(f, &tls)?;
-    if tls.is_none() && shadow_tls.is_none() && !f.boolean("allow-insecure")? {
+    let security = non_reality_security(f, &tls)?;
+    if tls.is_none() && security.is_none() && !f.boolean("allow-insecure")? {
         return skip(
             "disallow using AnyTLS without certificates/shadow-tls/res-tls/jls/allow-insecure config",
         );
@@ -769,6 +775,6 @@ fn anytls_server(f: &mut Fields<'_>) -> R<AnyTlsServer> {
         users,
         padding_scheme,
         tls,
-        shadow_tls,
+        security,
     })
 }

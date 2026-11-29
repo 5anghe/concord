@@ -1102,3 +1102,133 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
     stun_task.abort();
     rig.engine.shutdown().await;
 }
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jls_listeners_serve_concord_clients_and_fall_back_strangers() {
+    let tcp = tcp_echo().await;
+    let udp = udp_echo().await;
+
+    let fallback_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let fallback_addr = fallback_listener.local_addr().unwrap();
+    let fallback_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = fallback_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n @ 1..) = s.read(&mut buf).await {
+                    let reply = format!("FALLBACK:{n}:{}", String::from_utf8_lossy(&buf[..n]));
+                    let _ = s.write_all(reply.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let port = port_to_bind_later();
+    let jls_srv = format!(
+        "jls-config: {{enable: true, dest: '{fallback_addr}', sni: jls.test, users: [{{username: jls-alice, password: jls-pw}}], proxy: DIRECT}}"
+    );
+    let client_opts = "servername: jls.test, sni: jls.test, client-fingerprint: chrome, jls-opts: {username: jls-alice, password: jls-pw}";
+
+    let cases = [
+        (
+            format!(
+                "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, users: [{{username: u-vless, uuid: {UUID}}}], {jls_srv}}}"
+            ),
+            format!(
+                "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, udp: true, {client_opts}}}"
+            ),
+            [Some("u-vless"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, users: [{{username: u-vision, uuid: {UUID}, flow: xtls-rprx-vision}}], {jls_srv}}}"
+            ),
+            format!(
+                "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, flow: xtls-rprx-vision, tls: true, udp: true, {client_opts}}}"
+            ),
+            [Some("u-vision"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: vmess, listen: 127.0.0.1, port: {port}, users: [{{uuid: {UUID}, alterId: 0}}], {jls_srv}}}"
+            ),
+            format!(
+                "{{name: out, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, tls: true, udp: true, {client_opts}}}"
+            ),
+            [None; 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: trojan, listen: 127.0.0.1, port: {port}, users: [{{username: u-trojan, password: tpw}}], {jls_srv}}}"
+            ),
+            format!(
+                "{{name: out, type: trojan, server: 127.0.0.1, port: {port}, password: tpw, udp: true, {client_opts}}}"
+            ),
+            [Some("u-trojan"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: anytls, listen: 127.0.0.1, port: {port}, users: {{u-anytls: apw}}, {jls_srv}}}"
+            ),
+            format!(
+                "{{name: out, type: anytls, server: 127.0.0.1, port: {port}, password: apw, udp: true, {client_opts}}}"
+            ),
+            [Some("u-anytls"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: snell, listen: 127.0.0.1, port: {port}, psk: snell-psk, version: 4, udp: true, {jls_srv}}}"
+            ),
+            format!(
+                "{{name: out, type: snell, server: 127.0.0.1, port: {port}, psk: snell-psk, version: 4, udp: true, client-fingerprint: chrome, obfs-opts: {{mode: jls, host: jls.test, username: jls-alice, password: jls-pw}}}}"
+            ),
+            [Some("jls-alice"); 2],
+        ),
+        (
+            format!(
+                "{{name: in, type: shadowsocks, listen: 127.0.0.1, port: {port}, cipher: aes-128-gcm, password: ss-pw, {jls_srv}}}"
+            ),
+            format!(
+                "{{name: out, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-128-gcm, password: ss-pw, udp: true, client-fingerprint: chrome, plugin: jls, plugin-opts: {{host: jls.test, username: jls-alice, password: jls-pw}}}}"
+            ),
+            // Shadowsocks UDP has no JLS wrapper, so only TCP carries the JLS user.
+            [Some("jls-alice"), None],
+        ),
+    ];
+    for (listener, client, users) in cases {
+        timeout(
+            Duration::from_secs(30),
+            serves_a_concord_client(&listener, &client, users, tcp, udp),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{listener}: timed out"));
+    }
+
+    // Stranger plaintext probe falls back transparently to `fallback_addr`.
+    let rig = Rig::new();
+    let yaml = format!(
+        "listeners:\n\
+         \x20 - {{name: in-jls, type: vless, listen: 127.0.0.1, port: {port}, users: [{{username: u, uuid: {UUID}}}], {jls_srv}}}\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n"
+    );
+    rig.apply(&yaml).await.unwrap();
+    rig.engine.start_listeners().await;
+    assert_eq!(rig.engine.faults(), []);
+
+    let mut stranger = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stranger.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    stranger.shutdown().await.unwrap();
+    let mut resp = Vec::new();
+    timeout(Duration::from_secs(5), stranger.read_to_end(&mut resp))
+        .await
+        .expect("stranger fallback timed out")
+        .unwrap();
+    assert_eq!(resp, b"FALLBACK:18:GET / HTTP/1.1\r\n\r\n");
+
+    fallback_task.abort();
+    rig.engine.shutdown().await;
+}

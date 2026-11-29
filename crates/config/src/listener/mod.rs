@@ -187,15 +187,40 @@ pub struct ShadowTlsServer {
 pub enum Security {
     ShadowTls(ShadowTlsServer),
     Reality(RealityServer),
+    Jls(JlsServer),
 }
 
 impl Security {
     pub fn shadow_tls(&self) -> Option<&ShadowTlsServer> {
         match self {
             Security::ShadowTls(server) => Some(server),
-            Security::Reality(_) => None,
+            Security::Reality(_) | Security::Jls(_) => None,
         }
     }
+
+    pub fn jls(&self) -> Option<&JlsServer> {
+        match self {
+            Security::Jls(server) => Some(server),
+            Security::ShadowTls(_) | Security::Reality(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JlsUser {
+    pub username: String,
+    pub password: String,
+}
+
+/// mihomo's `listener/inbound/jls.go` (`jls-config`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JlsServer {
+    pub users: Vec<JlsUser>,
+    pub sni: String,
+    pub dest: String,
+    pub alpn: Vec<String>,
+    pub proxy: String,
+    pub rate_limit: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,7 +272,7 @@ pub struct SsServer {
     pub users: IndexMap<String, String>,
     pub udp: bool,
     pub simple_obfs: Option<SimpleObfsMode>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: Option<Security>,
     pub mux: MuxServer,
 }
 
@@ -258,7 +283,7 @@ pub struct SnellServer {
     pub mode: String,
     pub udp: bool,
     pub simple_obfs: Option<SimpleObfsMode>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: Option<Security>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,7 +360,7 @@ pub struct AnyTlsServer {
     /// As written; empty for the default scheme.
     pub padding_scheme: String,
     pub tls: Option<ServerTls>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: Option<Security>,
 }
 
 /// mihomo's `listener/config/tuic.go`. The numbers are as written, 0 where absent: the

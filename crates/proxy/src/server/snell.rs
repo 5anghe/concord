@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
+use super::front::AuthFront;
 use super::salt::SaltFilter;
-use super::shadowtls::ShadowFront;
 use super::{ServerError, bounded, obfs_mode, packets, user};
 use crate::snell::{
     CONNECT, CONNECT_V2, Chunk, Decode, Encode, MAX_CHUNK, Opener, PING, PONG, PROTOCOL,
@@ -42,14 +42,14 @@ pub(super) struct Snell {
     codec: CodecSpec,
     udp: bool,
     simple_obfs: Option<ObfsMode>,
-    shadow_tls: Option<Arc<ShadowFront>>,
+    front: Option<AuthFront>,
     salts: Arc<SaltFilter>,
 }
 
 pub(super) fn build(
     server: &SnellServer,
     kept: &Kept,
-    shadow_tls: Option<Arc<ShadowFront>>,
+    front: Option<AuthFront>,
 ) -> Result<Arc<Snell>, ServerError> {
     let psk = server.psk.as_bytes().to_vec();
     let codec = match server.version {
@@ -73,16 +73,16 @@ pub(super) fn build(
         codec,
         udp: server.udp,
         simple_obfs: server.simple_obfs.map(obfs_mode),
-        shadow_tls,
+        front,
         salts: kept.0.clone(),
     }))
 }
 
 impl StreamService for Snell {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
-        if let Some(shadow) = self.shadow_tls.clone() {
+        if let Some(front) = &self.front {
             let snell = self.clone();
-            shadow.serve(stream, peer.src, cx, move |stream, signed, cx| {
+            front.serve(stream, peer.src, cx, move |stream, signed, cx| {
                 snell.serve_stream(stream, signed, peer, cx)
             });
             return Box::pin(async {});

@@ -1,6 +1,6 @@
 use aws_lc_rs::hmac;
 
-use super::schedule::hmac_sign;
+use crate::tls13::schedule::hmac_sign;
 
 #[derive(Clone, Copy)]
 struct Der<'a> {

@@ -9,7 +9,7 @@ use super::auth::{RealityAuth, RealityReplays};
 use super::cert::RealityCert;
 use super::limit::FallbackLimit;
 use super::serve::{RealityServer, serve};
-use crate::reality::RealityStream;
+use crate::tls13::stream::Tls13Stream;
 
 /// What a listener's `reality-config` builds (`listener/reality/reality.go:37-86`).
 pub struct RealityServerOptions {
@@ -48,7 +48,7 @@ impl RealityServer {
     }
 
     /// `Err` once the connection fell back to `dest` and that ended, or failed.
-    pub async fn serve(&self, client: BoxStream, dest: BoxStream) -> io::Result<RealityStream> {
+    pub async fn serve(&self, client: BoxStream, dest: BoxStream) -> io::Result<Tls13Stream> {
         serve(client, dest, self).await
     }
 }

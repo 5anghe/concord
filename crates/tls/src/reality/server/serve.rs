@@ -3,22 +3,24 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use concord_common::{BoxStream, ClockOffset};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
 
-use super::super::schedule::Suite;
 use super::answer::answer;
 use super::auth::RealityAuth;
 use super::cert::RealityCert;
 use super::dest::{DestRead, DestReader, REALITY_SIZE};
 use super::fallback::{self, relay, upload_beside};
-use super::finish::{Finished, client_finished};
 use super::hello::ClientHello;
 use super::limit::FallbackLimit;
-use super::mirror::{MirroredHello, mirror_client_hello};
+use super::mirror::{MAX_USELESS, MirroredHello, mirror_client_hello};
 use crate::ciphers::tls13_keys;
-use crate::reality::RealityStream;
 use crate::record::RecordStream;
 use crate::record_io::RecordIo;
+use crate::tls13::finish::{
+    FINISHED_TIMEOUT, Finished, FinishedDue, Refusal, complete_finished, read_finished,
+};
+use crate::tls13::schedule::Suite;
+use crate::tls13::stream::Tls13Stream;
 
 type Half<T> = (ReadHalf<T>, WriteHalf<T>);
 
@@ -46,7 +48,7 @@ pub(crate) async fn serve(
     client: BoxStream,
     dest: BoxStream,
     server: &RealityServer,
-) -> io::Result<RealityStream> {
+) -> io::Result<Tls13Stream> {
     let (mut client, mut dest) = (split(client), split(dest));
     let mut buf = vec![0; REALITY_SIZE];
     let mut mirror = Box::pin(mirror_client_hello(&mut client.0, &mut dest.1));
@@ -94,7 +96,7 @@ async fn authenticate(
     mut dest: Half<BoxStream>,
     mirrored: MirroredHello,
     server: &RealityServer,
-) -> io::Result<RealityStream> {
+) -> io::Result<Tls13Stream> {
     let Ok(hello) = ClientHello::parse(&mirrored.message) else {
         return fall_back(client, dest, Vec::new(), server).await;
     };
@@ -143,7 +145,7 @@ async fn fall_back(
     mut dest: Half<BoxStream>,
     saved: Vec<u8>,
     server: &RealityServer,
-) -> io::Result<RealityStream> {
+) -> io::Result<Tls13Stream> {
     relay(
         (&mut client.0, &mut client.1),
         (&mut dest.0, &mut dest.1),
@@ -160,7 +162,7 @@ fn established(
     suite: Suite,
     group: u16,
     finished: Finished,
-) -> io::Result<RealityStream> {
+) -> io::Result<Tls13Stream> {
     let Finished {
         secrets,
         leftover,
@@ -174,7 +176,56 @@ fn established(
         0,
     )?;
     let records = RecordStream::new(RecordIo::new(client), keys, None, leftover, Vec::new());
-    Ok(RealityStream::new(records.serving(), group))
+    Ok(Tls13Stream::new(records.serving(), group))
+}
+
+/// Go's `readClientFinished` (`reality.go:552`), bounded by [`FINISHED_TIMEOUT`], while `dest`
+/// is read as `reality.go:539-551` reads it; a `dest` that fails or closes first ends the handshake.
+pub(crate) async fn client_finished<C, D>(
+    client: &mut C,
+    early: Vec<u8>,
+    dest: &mut D,
+    owed: usize,
+    due: FinishedDue,
+) -> io::Result<Finished>
+where
+    C: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    D: AsyncRead + Unpin + ?Sized,
+{
+    let FinishedDue {
+        client_key,
+        awaiting,
+        server_key,
+    } = due;
+    let read = tokio::time::timeout(
+        FINISHED_TIMEOUT,
+        read_finished(client, early, client_key, awaiting, MAX_USELESS),
+    );
+    let read = tokio::select! {
+        done = read => done.unwrap_or_else(|_| {
+            Err(Refusal::quiet(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "REALITY: no client Finished",
+            )))
+        }),
+        gone = dest_closed_during_finish(dest, owed) => Err(Refusal::quiet(gone)),
+    };
+    complete_finished(client, server_key, read).await
+}
+
+async fn dest_closed_during_finish<D: AsyncRead + Unpin + ?Sized>(
+    dest: &mut D,
+    owed: usize,
+) -> io::Error {
+    let mut buf = vec![0; REALITY_SIZE];
+    if let Some(rest) = buf.get_mut(..owed) {
+        let _ = dest.read_exact(rest).await;
+    }
+    match dest.read(&mut buf).await {
+        Ok(read) if read > 0 => std::future::pending().await,
+        Ok(_) => io::ErrorKind::UnexpectedEof.into(),
+        Err(err) => err,
+    }
 }
 
 fn unix(clock: &ClockOffset) -> Duration {
@@ -199,17 +250,17 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio::task::JoinHandle;
 
-    use super::super::super::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE};
-    use super::super::share::X25519_KEY;
     use super::super::testing::{reality_cert, record, sealed_hello, server_hello};
     use super::*;
     use crate::fingerprints::GROUP_X25519;
+    use crate::tls13::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE};
+    use crate::tls13::share::X25519_KEY;
 
     const NAME: &str = "reality.test";
     const SHORT_ID: [u8; 8] = [0x5e, 0x77, 0, 0, 0, 0, 0, 0];
 
     struct Served {
-        serve: JoinHandle<io::Result<RealityStream>>,
+        serve: JoinHandle<io::Result<Tls13Stream>>,
         client: DuplexStream,
         dest: DuplexStream,
         hello: Vec<u8>,
@@ -298,7 +349,7 @@ mod tests {
         got
     }
 
-    async fn ended(serve: JoinHandle<io::Result<RealityStream>>) -> io::Result<RealityStream> {
+    async fn ended(serve: JoinHandle<io::Result<Tls13Stream>>) -> io::Result<Tls13Stream> {
         let ended = tokio::time::timeout(Duration::from_secs(60), serve).await;
         ended.expect("serve went on").unwrap()
     }
@@ -445,5 +496,96 @@ mod tests {
             .and_then(|at| heard.get(at..at + 5));
         assert_eq!(alert, Some(&[CT_APPLICATION_DATA, 3, 3, 0, 19][..]));
         assert_eq!(rest(&mut dest).await, b"");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dest_that_closes_first_ends_the_handshake() {
+        use crate::tls13::flight::ServerFlight;
+        use crate::tls13::schedule::Suite;
+        let flight = ServerFlight::new(Suite::Aes128Gcm, &[5; 32], b"hello", b"server");
+        let client_key = flight.client_key().unwrap();
+        let cert = super::super::testing::reality_cert();
+        let (_, awaiting) = flight
+            .messages(&[], &cert.for_client(&[3; 32]), &cert)
+            .unwrap();
+        let due = FinishedDue {
+            client_key,
+            server_key: awaiting.server_application_key().unwrap(),
+            awaiting,
+        };
+        let (mut client, _far_client) = tokio::io::duplex(1 << 16);
+        let (mut dest, far_dest) = tokio::io::duplex(1 << 16);
+        drop(far_dest);
+        let start = tokio::time::Instant::now();
+        let err = client_finished(&mut client, Vec::new(), &mut dest, 0, due)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(start.elapsed() < FINISHED_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_dest_still_owed_is_read_before_dest_is_judged() {
+        use crate::tls13::flight::ServerFlight;
+        use crate::tls13::schedule::Suite;
+        let flight = ServerFlight::new(Suite::Aes128Gcm, &[5; 32], b"hello", b"server");
+        let client_key = flight.client_key().unwrap();
+        let cert = super::super::testing::reality_cert();
+        let (_, awaiting) = flight
+            .messages(&[], &cert.for_client(&[3; 32]), &cert)
+            .unwrap();
+        let due = FinishedDue {
+            client_key,
+            server_key: awaiting.server_application_key().unwrap(),
+            awaiting,
+        };
+        let (mut client, _far_client) = tokio::io::duplex(1 << 16);
+        let (mut dest, mut far_dest) = tokio::io::duplex(1 << 16);
+        far_dest.write_all(b"owed!").await.unwrap();
+        drop(far_dest);
+        let err = client_finished(&mut client, Vec::new(), &mut dest, 5, due)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reality_client_has_fifteen_seconds_for_its_finished() {
+        use crate::tls13::flight::ServerFlight;
+        use crate::tls13::schedule::Suite;
+
+        let flight = ServerFlight::new(Suite::Aes128Gcm, &[5; 32], b"hello", b"server");
+        let client_key = flight.client_key().unwrap();
+        let cert = super::super::testing::reality_cert();
+        let (_, awaiting) = flight
+            .messages(&[], &cert.for_client(&[3; 32]), &cert)
+            .unwrap();
+        let due = FinishedDue {
+            client_key,
+            server_key: awaiting.server_application_key().unwrap(),
+            awaiting,
+        };
+        let (mut client, _far_client) = tokio::io::duplex(1 << 16);
+        let (mut dest, _far_dest) = tokio::io::duplex(1 << 16);
+        let mut fut = tokio::spawn(async move {
+            client_finished(&mut client, Vec::new(), &mut dest, 0, due).await
+        });
+        tokio::task::yield_now().await;
+        let start = tokio::time::Instant::now();
+
+        tokio::time::advance(FINISHED_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!fut.is_finished(), "must not time out before 15 s");
+
+        let err = tokio::time::timeout(Duration::from_secs(2), &mut fut)
+            .await
+            .expect("must time out at 15 s")
+            .unwrap()
+            .err()
+            .expect("expected TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), FINISHED_TIMEOUT);
     }
 }

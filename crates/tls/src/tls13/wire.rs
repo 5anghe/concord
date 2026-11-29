@@ -1,6 +1,30 @@
 use std::io;
 
+use crate::TlsError;
 use crate::error::invalid_data;
+
+pub(crate) const HS_SERVER_HELLO: u8 = 2;
+pub(crate) const HS_NEW_SESSION_TICKET: u8 = 4;
+pub(crate) const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+pub(crate) const HS_CERTIFICATE: u8 = 11;
+pub(crate) const HS_CERTIFICATE_VERIFY: u8 = 15;
+pub(crate) const HS_FINISHED: u8 = 20;
+pub(crate) const CLOSE_NOTIFY: u8 = 0;
+pub(crate) const MAX_HANDSHAKE: usize = 65_536;
+pub(crate) const MAX_CERTIFICATE_MESSAGE: usize = 262_144;
+
+pub(crate) fn put_len16(out: &mut Vec<u8>, len: usize) -> Result<(), TlsError> {
+    let len = u16::try_from(len).map_err(|_| TlsError::Config("tls field too long".into()))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    Ok(())
+}
+
+pub(crate) fn certificate_verify_message(transcript_hash: &[u8]) -> Vec<u8> {
+    let mut message = vec![0x20u8; 64];
+    message.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    message.extend_from_slice(transcript_hash);
+    message
+}
 
 pub(crate) struct Cursor<'a> {
     data: &'a [u8],

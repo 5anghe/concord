@@ -409,7 +409,7 @@ impl TlsConnector {
             Engine::Boring(connector) if aligned => connector.connect(name, io).await?,
             Engine::Boring(connector) => connector.connect_buffered(name, io).await?,
             Engine::Reality(client) | Engine::Jls(client) => {
-                TlsConn::Reality(Box::new(client.connect(io, &name).await?))
+                TlsConn::Tls13(Box::new(client.connect(io, &name).await?))
             }
         };
         if !aligned {

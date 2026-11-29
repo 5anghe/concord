@@ -149,7 +149,7 @@ impl MockReality {
         } else {
             GROUP_X25519
         };
-        let (share, shared) = server_share(group, &parsed)?;
+        let (share, shared) = server_share(group, parsed.share(group).unwrap())?;
 
         let mut random = [0u8; 32];
         fill(&mut random).unwrap();

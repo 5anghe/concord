@@ -7,13 +7,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::record::RecordStream;
 
-/// A REALITY connection past its handshake, on the shared TLS 1.3 record layer.
-pub struct RealityStream {
+/// A TLS 1.3 connection (REALITY or JLS) past its handshake, on the shared record layer.
+pub struct Tls13Stream {
     inner: RecordStream,
     group: u16,
 }
 
-impl RealityStream {
+impl Tls13Stream {
     pub(crate) fn new(inner: RecordStream, group: u16) -> Self {
         Self { inner, group }
     }
@@ -51,7 +51,7 @@ impl RealityStream {
     }
 }
 
-impl AsyncRead for RealityStream {
+impl AsyncRead for Tls13Stream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -61,7 +61,7 @@ impl AsyncRead for RealityStream {
     }
 }
 
-impl AsyncWrite for RealityStream {
+impl AsyncWrite for Tls13Stream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -91,7 +91,7 @@ impl AsyncWrite for RealityStream {
     }
 }
 
-impl Stream for RealityStream {
+impl Stream for Tls13Stream {
     concord_common::stream_policy!(inner; forward: into_split;
         default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx};
 use concord_common::{Address, ClockOffset};
 use concord_config::listener::{RealityLimit, RealityServer as RealityDef};
-use concord_tls::RealityStream;
+use concord_tls::Tls13Stream;
 use concord_tls::server::{FallbackLimit, RealityReplays, RealityServer, RealityServerOptions};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ED25519, SerialNumber};
 use time::{Date, Month, OffsetDateTime, Time};
@@ -57,7 +57,7 @@ impl RealityFront {
         cx: Arc<InboundCx>,
         then: F,
     ) where
-        F: FnOnce(RealityStream, Arc<InboundCx>) -> Fut + Send + 'static,
+        F: FnOnce(Tls13Stream, Arc<InboundCx>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let tasks = cx.tasks.clone();

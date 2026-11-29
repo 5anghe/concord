@@ -3,9 +3,9 @@ use std::io;
 
 use super::super::handshake::HS_SERVER_HELLO;
 use super::super::hello::put_len16;
-use super::super::wire::{Cursor, put_u24};
 use super::hello::{KEY_SHARE, SERVER_NAME, SUPPORTED_VERSIONS};
 use crate::error::invalid_data;
+use crate::tls13::wire::{Cursor, put_u24};
 
 const STATUS_REQUEST: u16 = 5;
 const SUPPORTED_POINTS: u16 = 11;

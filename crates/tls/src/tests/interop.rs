@@ -87,7 +87,7 @@ async fn go_reality_server_accepts_every_fingerprint() {
             .connect(tcp(&info.addr).await, "ignored")
             .await
             .unwrap_or_else(|err| panic!("{fp} mlkem={mlkem}: {err}"));
-        if let crate::TlsConn::Reality(inner) = &stream {
+        if let crate::TlsConn::Tls13(inner) = &stream {
             eprintln!(
                 "{fp} mlkem={mlkem} group={:04x}",
                 inner.key_exchange_group()

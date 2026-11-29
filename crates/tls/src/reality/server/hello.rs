@@ -5,11 +5,11 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, UnparsedPublicKey, X25519};
 
 use super::super::hello::{SESSION_ID_LEN, SESSION_ID_OFFSET};
-use super::super::schedule::{Hash, expand, extract};
-use super::super::wire::Cursor;
-use super::share::{MLKEM768_KEY, X25519_KEY};
 use crate::error::invalid_data;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
+use crate::tls13::schedule::{Hash, expand, extract};
+use crate::tls13::share::{MLKEM768_KEY, X25519_KEY};
+use crate::tls13::wire::Cursor;
 
 pub(super) const CLIENT_HELLO: u8 = 1;
 pub(super) const SERVER_NAME: u16 = 0;

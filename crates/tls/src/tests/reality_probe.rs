@@ -29,13 +29,13 @@ use tokio::time::{Instant, timeout};
 
 use super::support::{Ca, ServerSpec, server_config};
 use crate::fingerprints::ClientFingerprint;
-use crate::reality::schedule::application_secrets;
 use crate::reality::server::RealityAuth;
 use crate::reality::server::limit::FallbackLimit;
 use crate::reality::server::serve::{RealityServer, serve};
 use crate::reality::server::testing::reality_cert;
 use crate::reality::{CT_APPLICATION_DATA, CT_HANDSHAKE, RealityClient, RecordKey};
 use crate::record_io::RecordIo;
+use crate::tls13::schedule::application_secrets;
 use crate::{RealityOptions, TlsConnector, TlsOptions, TrustStore};
 
 const NAME: &str = "reality.test";

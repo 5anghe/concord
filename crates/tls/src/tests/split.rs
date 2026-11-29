@@ -928,8 +928,9 @@ async fn reality_record_owner_keeps_cached_plaintext_and_key_update_on_late_spli
     let crate::TlsConn::Record(record) = client else {
         panic!("aligned TLS must own its records");
     };
-    let mut client =
-        crate::TlsConn::Reality(Box::new(crate::reality::RealityStream::new(*record, 29)));
+    let mut client = crate::TlsConn::Tls13(Box::new(crate::tls13::stream::Tls13Stream::new(
+        *record, 29,
+    )));
     server.get_mut().1.refresh_traffic_keys().unwrap();
     let expected = vec![43; 32768];
     server.write_all(&expected).await.unwrap();
