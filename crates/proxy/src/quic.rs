@@ -49,7 +49,8 @@ pub(crate) enum Crypto {
 pub(crate) enum LinkTransport {
     Fixed(Arc<quinn::TransportConfig>),
     /// Builds a fresh per-attempt [`SwitchFactory`] seeded with `initial` so concurrent dials
-    /// never share a controller slot.
+    /// never share a controller slot. `transport.congestion` must be `None` (it is replaced
+    /// with the per-attempt `SwitchFactory`).
     Switchable {
         transport: Transport,
         initial: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
@@ -61,6 +62,10 @@ impl LinkTransport {
         match self {
             LinkTransport::Fixed(config) => (config.clone(), None),
             LinkTransport::Switchable { transport, initial } => {
+                debug_assert!(
+                    transport.congestion.is_none(),
+                    "LinkTransport::Switchable overrides transport.congestion from initial"
+                );
                 let controllers = SwitchFactory::new(initial.clone());
                 let mut config = transport.clone();
                 config.congestion = Some(controllers.clone());

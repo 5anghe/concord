@@ -59,6 +59,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | Requeue unacknowledged STREAM data on a PTO; withdraw acknowledged copies | None; quinn `main` `765abecf` requeues only control frames | PR with the recovery contracts of `crates/proxy/tests/quinn_pto.rs` |
 | quinn-proto | `SendStream::wait_acked` and `StreamEvent::Acked` | None | With the quinn change |
 | quinn-proto | A DATAGRAM-only packet does not bundle a pending ACK | None | PR citing quic-go's default path and the `quinn_pto.rs` ACK contracts |
+| quinn-proto | `ControllerFactory::build_migrated` and `PathData::migrated` | None | Propose to quinn-rs/quinn alongside the controller hooks so migration can carry state without changing `PathData::reset` |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
 | shadowsocks | Send the first write over as many chunks as it needs | None | Bug-fix PR |
@@ -352,6 +353,13 @@ The package archive checksum is the original Cargo.lock checksum
   per small packet; on the Windows VM mihomo's BBR server then sampled about 75 KB/s and paced `udp-rr` replies at
   1.5 ms after a bulk transfer (`clw_rrack_2`, Go 0.21 ms). Contracts in `crates/proxy/tests/quinn_pto.rs`: every
   second datagram reply carries the ACK, a lone one waits for the ACK delay, and a STREAM reply still carries it.
+- `src/congestion.rs`, `src/connection/paths.rs`, `src/connection/mod.rs`: `ControllerFactory` gains a default method
+  `build_migrated` (defaulting to `build`) and `Connection::migrate` constructs non-NAT-rebind paths through
+  `PathData::migrated` instead of `PathData::new`, while `PathData::reset` (`Connection::path_changed`) continues to
+  call `build`. Stock controllers keep RFC 9000 §9.4 reset; switchable factories (`concord_quic::SwitchFactory`) can
+  carry active Brutal/BBR state across migration (with Brutal's cached RTT reset to the initial 100 ms) without
+  breaking `PathData::reset`'s fresh-start contract. Contracts in `crates/quic/src/congestion.rs` and
+  `crates/proxy/src/server/hysteria2/tests.rs`.
 
 Upstream comparison: [quinn main `765abecf`](https://github.com/quinn-rs/quinn/blob/765abecf7b5e18e5eeb8aa46e30e2174c54547d7/quinn-proto/src/connection/spaces.rs)
 still queues only control retransmits in `maybe_queue_probe`, with no equivalent STREAM requeue or ACK-copy

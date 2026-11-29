@@ -110,6 +110,12 @@ pub struct ControllerMetrics {
 pub trait ControllerFactory {
     /// Construct a fresh `Controller`
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller>;
+
+    /// Concord: construct a `Controller` for a migrated path (`Connection::migrate`),
+    /// defaulting to a fresh [`Self::build`] for stock controllers.
+    fn build_migrated(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        self.build(now, current_mtu)
+    }
 }
 
 const BASE_DATAGRAM_SIZE: u64 = 1200;

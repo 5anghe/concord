@@ -67,6 +67,51 @@ impl PathData {
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
+        Self::with_congestion(
+            remote,
+            allow_mtud,
+            peer_max_udp_payload_size,
+            generation,
+            now,
+            config,
+            congestion,
+        )
+    }
+
+    // Concord: path migration uses build_migrated so switchable controllers can carry state
+    // while PathData::new and PathData::reset keep fresh-build semantics.
+    pub(super) fn migrated(
+        remote: SocketAddr,
+        allow_mtud: bool,
+        peer_max_udp_payload_size: Option<u16>,
+        generation: u64,
+        now: Instant,
+        config: &TransportConfig,
+    ) -> Self {
+        let congestion = config
+            .congestion_controller_factory
+            .clone()
+            .build_migrated(now, config.get_initial_mtu());
+        Self::with_congestion(
+            remote,
+            allow_mtud,
+            peer_max_udp_payload_size,
+            generation,
+            now,
+            config,
+            congestion,
+        )
+    }
+
+    fn with_congestion(
+        remote: SocketAddr,
+        allow_mtud: bool,
+        peer_max_udp_payload_size: Option<u16>,
+        generation: u64,
+        now: Instant,
+        config: &TransportConfig,
+        congestion: Box<dyn congestion::Controller>,
+    ) -> Self {
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),

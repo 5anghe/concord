@@ -3097,7 +3097,8 @@ impl Connection {
             let peer_max_udp_payload_size =
                 u16::try_from(self.peer_params.max_udp_payload_size.into_inner())
                     .unwrap_or(u16::MAX);
-            PathData::new(
+            // Concord: route migration through PathData::migrated so PathData::reset keeps fresh build.
+            PathData::migrated(
                 remote,
                 self.allow_mtud,
                 Some(peer_max_udp_payload_size),

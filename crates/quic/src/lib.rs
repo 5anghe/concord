@@ -51,7 +51,7 @@ pub fn transport_config() -> quinn::TransportConfig {
     config
 }
 
-const INITIAL_RTT: Duration = Duration::from_millis(100);
+pub(crate) const INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// quic-go's `InitialPacketSize`, the datagram size its congestion controllers count in.
 pub const INITIAL_PACKET_SIZE: u64 = 1280;
