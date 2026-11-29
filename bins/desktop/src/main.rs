@@ -24,6 +24,23 @@ const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// The token and its line end, which the host writes with `writeln`.
 const TOKEN_LINE_LIMIT: u64 = concord_ipc::TOKEN_LEN as u64 + 2;
 
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Low-RSS jemalloc defaults for opt-in `linux-musl` builds; runtime overrides remain available
+/// via `_RJEM_MALLOC_CONF` (see `.agents/reference-choices.md` for per-option rationale).
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "musl"))]
+#[allow(
+    unsafe_code,
+    reason = "jemalloc reads compile-time defaults from this exported C string pointer"
+)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static MALLOC_CONF: Option<&'static libc::c_char> = Some({
+    // SAFETY: `CStr::as_ptr` returns a valid pointer to a `'static` NUL-terminated C string.
+    unsafe { &*c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false".as_ptr() }
+});
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next() else {
@@ -215,5 +232,46 @@ mod tests {
         assert_eq!(read_token(&b"secret\n"[..]).unwrap_err(), "malformed");
         let endless = vec![b'a'; 4096];
         assert_eq!(read_token(&endless[..]).unwrap_err(), "malformed");
+    }
+
+    #[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "musl"))]
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "queries jemalloc runtime options through its C mallctl symbol"
+    )]
+    fn musl_jemalloc_conf_is_applied() {
+        unsafe extern "C" {
+            fn _rjem_mallctl(
+                name: *const libc::c_char,
+                oldp: *mut libc::c_void,
+                oldlenp: *mut libc::size_t,
+                newp: *mut libc::c_void,
+                newlen: libc::size_t,
+            ) -> libc::c_int;
+        }
+
+        fn read_opt<T: Default>(name: &std::ffi::CStr) -> T {
+            let mut value = T::default();
+            let mut len = std::mem::size_of::<T>();
+            // SAFETY: `name` is NUL-terminated and `value` has size `len`.
+            let rc = unsafe {
+                _rjem_mallctl(
+                    name.as_ptr(),
+                    std::ptr::from_mut(&mut value).cast(),
+                    &raw mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(rc, 0, "mallctl({name:?}) failed with {rc}");
+            assert_eq!(len, std::mem::size_of::<T>());
+            value
+        }
+
+        assert_eq!(read_opt::<libc::c_uint>(c"opt.narenas"), 1);
+        assert_eq!(read_opt::<libc::ssize_t>(c"opt.dirty_decay_ms"), 0);
+        assert_eq!(read_opt::<libc::ssize_t>(c"opt.muzzy_decay_ms"), 0);
+        assert!(!read_opt::<bool>(c"opt.tcache"));
     }
 }

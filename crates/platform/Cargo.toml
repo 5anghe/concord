@@ -11,6 +11,9 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+jemalloc = ["dep:tikv-jemalloc-sys"]
+
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 serde_json = { workspace = true }
@@ -24,6 +27,9 @@ rustls-pki-types = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+tikv-jemalloc-sys = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 rustls-native-certs = { workspace = true }

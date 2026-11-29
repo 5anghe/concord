@@ -514,3 +514,31 @@ UDP needs `udp-over-tcp`, as in sing-box; without it the node does not offer UDP
 requests on a new connection before the tunnels) and its tunnel rotation are not done; cronet-go does neither. When
 the network changes, the node drops its HTTP/2 connections without a GOAWAY frame, where Chromium sends one first;
 HTTP/3 connections are closed with a CONNECTION_CLOSE.
+
+## Self-Compiled `linux-musl` Builds
+
+Concord does not publish official `linux-musl` release binaries, and default builds keep the platform libc allocator.
+On `linux-musl`, `musl`'s `mallocng` provides no `malloc_trim` equivalent, so after config reloads and rule or geo
+updates Concord cannot ask the allocator to return freed pages to the OS unless an alternative allocator is selected.
+
+Users compiling `concord-desktop` themselves for `linux-musl` environments (such as OpenWrt or Alpine) can opt in to
+jemalloc with the default-off `jemalloc` Cargo feature. Prerequisites: add the Rust musl target
+(`rustup target add aarch64-unknown-linux-musl`, since the repository toolchain does not include musl targets) and
+provide a musl cross C/C++ toolchain and `make` so jemalloc can be compiled from C source:
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-musl -p concord-desktop --features jemalloc
+```
+
+On non-musl targets, `--features jemalloc` is a no-op and does not change the allocator.
+
+- **Default tuning and runtime override**: On `linux-musl` with `--features jemalloc`, `concord` uses jemalloc with
+  low-RSS compile-time defaults (`narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false`) and returns freed memory
+  to the OS after config reloads and rule or geo updates. Any jemalloc option can be overridden at runtime through
+  `_RJEM_MALLOC_CONF` (note the `_RJEM_` prefix).
+- **4 KiB-page ARM64 Linux builds**: jemalloc builds for `aarch64-unknown-linux-*` default to a 64 KiB page size
+  (`LG_PAGE=16`) so one binary can boot on 4 KiB, 16 KiB, and 64 KiB ARM64 kernels; Concord does not hardcode
+  `LG_PAGE=12` because allocator initialization fails and the first allocation aborts if the runtime kernel page size
+  exceeds the compiled page size. When building exclusively for 4 KiB-page ARM64 Linux or OpenWrt routers, set
+  `JEMALLOC_SYS_WITH_LG_PAGE=12` at build time to avoid 64 KiB extent rounding overhead.

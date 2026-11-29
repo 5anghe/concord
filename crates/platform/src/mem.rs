@@ -62,6 +62,33 @@ pub fn resident_memory() -> u64 {
     0
 }
 
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "musl"))]
+fn purge_jemalloc() -> libc::c_int {
+    // Flush the calling thread's tcache if the user enabled tcache via `_RJEM_MALLOC_CONF`.
+    // Returns `EFAULT` when `tcache:false`, which is harmless.
+    // SAFETY: `thread.tcache.flush` is NUL-terminated and neither reads nor writes buffers.
+    unsafe {
+        let _ = tikv_jemalloc_sys::mallctl(
+            c"thread.tcache.flush".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    // `4096` is `MALLCTL_ARENAS_ALL` (`jemalloc_macros.h.in`), purging all arenas.
+    // SAFETY: `arena.4096.purge` is NUL-terminated and neither reads nor writes buffers.
+    unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"arena.4096.purge".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    }
+}
+
 pub fn release_free_memory() {
     #[cfg(target_vendor = "apple")]
     {
@@ -80,6 +107,10 @@ pub fn release_free_memory() {
     // SAFETY: `malloc_trim` takes no pointers.
     unsafe {
         libc::malloc_trim(0);
+    }
+    #[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "musl"))]
+    {
+        let _ = purge_jemalloc();
     }
     #[cfg(target_os = "android")]
     {
@@ -112,5 +143,109 @@ mod tests {
     fn the_running_test_has_resident_memory() {
         assert!(resident_memory() > 1024 * 1024);
         release_free_memory();
+    }
+
+    #[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "musl"))]
+    #[test]
+    fn release_free_memory_purges_jemalloc_dirty_pages() {
+        fn read_rss_anon() -> u64 {
+            let status =
+                std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+            let line = status
+                .lines()
+                .find_map(|line| line.strip_prefix("RssAnon:"))
+                .expect("RssAnon line present");
+            let kib: u64 = line
+                .split_whitespace()
+                .next()
+                .expect("RssAnon value")
+                .parse()
+                .expect("RssAnon integer");
+            kib * 1024
+        }
+
+        fn set_dirty_decay(ms: libc::ssize_t) -> libc::ssize_t {
+            let mut arena: libc::c_uint = 0;
+            let mut arena_len = std::mem::size_of::<libc::c_uint>();
+            // SAFETY: `arena` is a valid `c_uint` matching `arena_len`.
+            let rc_arena = unsafe {
+                tikv_jemalloc_sys::mallctl(
+                    c"thread.arena".as_ptr(),
+                    std::ptr::from_mut(&mut arena).cast(),
+                    &raw mut arena_len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(rc_arena, 0, "thread.arena mallctl failed");
+            let mut prev: libc::ssize_t = 0;
+            let mut prev_len = std::mem::size_of::<libc::ssize_t>();
+            let mut next = ms;
+            let key = std::ffi::CString::new(format!("arena.{arena}.dirty_decay_ms"))
+                .expect("valid mallctl name");
+            // SAFETY: both pointers refer to valid `ssize_t` values matching the passed lengths.
+            let rc_arena_decay = unsafe {
+                tikv_jemalloc_sys::mallctl(
+                    key.as_ptr(),
+                    std::ptr::from_mut(&mut prev).cast(),
+                    &raw mut prev_len,
+                    std::ptr::from_mut(&mut next).cast(),
+                    std::mem::size_of::<libc::ssize_t>(),
+                )
+            };
+            assert_eq!(
+                rc_arena_decay, 0,
+                "arena.{arena}.dirty_decay_ms mallctl failed"
+            );
+            prev
+        }
+
+        struct DecayGuard(libc::ssize_t);
+        impl Drop for DecayGuard {
+            fn drop(&mut self) {
+                let _ = set_dirty_decay(self.0);
+            }
+        }
+
+        let _guard = DecayGuard(set_dirty_decay(60_000));
+        assert_eq!(purge_jemalloc(), 0);
+        let baseline = read_rss_anon();
+
+        // Allocate 32 x 512 KiB (16 MiB), below jemalloc's 8 MiB oversize_threshold and above
+        // 32 KiB tcache_max, so freed pages land directly in arena dirty extents.
+        const BLOCKS: usize = 32;
+        const BLOCK_SIZE: usize = 512 * 1024;
+        let mut ptrs = Vec::with_capacity(BLOCKS);
+        for _ in 0..BLOCKS {
+            // SAFETY: non-zero allocation size; result is checked for null before use.
+            let ptr = unsafe { tikv_jemalloc_sys::malloc(BLOCK_SIZE) }.cast::<u8>();
+            assert!(!ptr.is_null(), "jemalloc allocation failed");
+            for offset in (0..BLOCK_SIZE).step_by(4096) {
+                // SAFETY: `offset < BLOCK_SIZE` lies within the allocated block.
+                unsafe {
+                    ptr.add(offset).write_volatile(0xA5);
+                }
+            }
+            ptrs.push(ptr);
+        }
+        for ptr in ptrs {
+            // SAFETY: each pointer came from `tikv_jemalloc_sys::malloc` and is freed once.
+            unsafe {
+                tikv_jemalloc_sys::free(ptr.cast());
+            }
+        }
+
+        let after_free = read_rss_anon();
+        assert!(
+            after_free >= baseline + 12 * 1024 * 1024,
+            "expected jemalloc dirty pages to stay resident before purge: baseline={baseline} after_free={after_free}"
+        );
+
+        release_free_memory();
+        let after_purge = read_rss_anon();
+        assert!(
+            after_free.saturating_sub(after_purge) >= 8 * 1024 * 1024,
+            "expected release_free_memory() to purge jemalloc dirty pages: after_free={after_free} after_purge={after_purge}"
+        );
     }
 }

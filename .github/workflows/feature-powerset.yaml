@@ -1,7 +1,7 @@
 name: feature-powerset
 
 # `ci` checks the default features and each crate that has optional ones without them. This checks every crate under
-# every combination of its features; no crate has more than one optional feature, so the run is short.
+# every combination of its features; few crates have optional features (at most two on concord-desktop), so the run is short.
 on:
   schedule:
     - cron: "17 4 * * 1"
