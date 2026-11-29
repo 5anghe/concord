@@ -595,11 +595,11 @@ async fn trojan_ss_option_runs_without_tls() {
         plain.extend_from_slice(format!("{byte:02x}").as_bytes());
     }
     plain.extend_from_slice(b"\r\n");
-    plain.push(1); // CMD_TCP
+    plain.push(1);
     let std::net::IpAddr::V4(ip) = tcp.ip() else {
         panic!("expected ipv4 echo address");
     };
-    plain.push(1); // IPv4
+    plain.push(1);
     plain.extend_from_slice(&ip.octets());
     plain.extend_from_slice(&tcp.port().to_be_bytes());
     plain.extend_from_slice(b"\r\naead-ss-option");
@@ -647,5 +647,138 @@ async fn trojan_ss_option_runs_without_tls() {
             .any(|record| record.meta.inbound.user.as_deref() == Some("frank"))
     );
     drop(conn);
+    rig.engine.shutdown().await;
+}
+#[cfg(feature = "server")]
+async fn realm_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &[u8],
+) -> (u16, String) {
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(req.as_bytes()).await.unwrap();
+    conn.write_all(body).await.unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        conn.read_to_end(&mut resp),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body.to_owned())
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hysteria2_realm_listener_serves_register_and_deregister() {
+    let port = port_to_bind_later();
+    let yaml_for = |token: &str| {
+        format!(
+            "listeners:\n  - {{name: rm, type: hysteria2-realm, listen: 127.0.0.1, port: {port}, token: {token}}}\nrules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    let rig = Rig::new();
+    rig.apply(&yaml_for("realm-tok")).await.unwrap();
+    rig.engine.start_listeners().await;
+
+    let (status, body) = realm_http(
+        port,
+        "POST",
+        "/v1/edge1",
+        "realm-tok",
+        br#"{"addresses":["203.0.113.20:4433"]}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let reg: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let sid = reg["session_id"].as_str().unwrap().to_owned();
+
+    let mut sse = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let sse_req = format!(
+        "GET /v1/edge1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {sid}\r\n\r\n"
+    );
+    sse.write_all(sse_req.as_bytes()).await.unwrap();
+    let mut sse_buf = [0u8; 512];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), sse.read(&mut sse_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&sse_buf[..n]).starts_with("HTTP/1.1 200 OK"),
+        "{}",
+        String::from_utf8_lossy(&sse_buf[..n])
+    );
+
+    rig.apply(&yaml_for("realm-tok")).await.unwrap();
+    let (hb_status, hb_body) = realm_http(port, "POST", "/v1/edge1/heartbeat", &sid, b"").await;
+    assert_eq!(hb_status, 200, "{hb_body}");
+
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let obfs = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let connect_body =
+        format!(r#"{{"addresses":["198.51.100.5:5555"],"nonce":"{nonce}","obfs":"{obfs}"}}"#);
+    let connect_task = tokio::spawn(async move {
+        realm_http(
+            port,
+            "POST",
+            "/v1/edge1/connect",
+            "realm-tok",
+            connect_body.as_bytes(),
+        )
+        .await
+    });
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !seen.contains("event: punch") {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let n = tokio::time::timeout(left, sse.read(&mut sse_buf))
+            .await
+            .expect("SSE punch event did not arrive after unchanged apply")
+            .unwrap();
+        assert!(n > 0, "SSE stream closed during unchanged apply");
+        seen.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+    }
+    let (resp_status, _) = realm_http(
+        port,
+        "POST",
+        &format!("/v1/edge1/connects/{nonce}"),
+        &sid,
+        br#"{"addresses":["203.0.113.21:4433"]}"#,
+    )
+    .await;
+    assert_eq!(resp_status, 204);
+    let (conn_status, conn_body) = connect_task.await.unwrap();
+    assert_eq!(conn_status, 200, "{conn_body}");
+    assert!(conn_body.contains("203.0.113.21:4433"), "{conn_body}");
+
+    rig.apply(&yaml_for("realm-tok-2")).await.unwrap();
+    let connect_body2 =
+        format!(r#"{{"addresses":["198.51.100.5:5555"],"nonce":"{nonce}","obfs":"{obfs}"}}"#);
+    let (after_status, after_body) = realm_http(
+        port,
+        "POST",
+        "/v1/edge1/connect",
+        "realm-tok-2",
+        connect_body2.as_bytes(),
+    )
+    .await;
+    assert_eq!(after_status, 404, "{after_body}");
+
+    drop(sse);
     rig.engine.shutdown().await;
 }

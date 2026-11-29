@@ -235,6 +235,18 @@ struct Header {
     seq: u32,
 }
 
+impl Header {
+    fn body_len(&self, mode: Mode) -> usize {
+        self.padding
+            + self.payload
+            + if self.payload > 0 && mode != Mode::Raw {
+                TAG
+            } else {
+                0
+            }
+    }
+}
+
 pub(crate) struct Opener {
     mode: Mode,
     psk: Vec<u8>,
@@ -260,11 +272,23 @@ impl Opener {
         }
     }
 
+    fn salt_len(&self) -> usize {
+        self.profile.as_ref().map_or(SALT, |p| p.salt_len)
+    }
+
+    fn prefix_len(&self) -> usize {
+        self.profile.as_ref().map_or(0, |p| p.prefix_len(self.seq))
+    }
+
+    fn header_len(&self) -> usize {
+        self.prefix_len() + HEADER + if self.mode == Mode::Raw { 0 } else { TAG }
+    }
+
     fn init(&mut self, input: &mut BytesMut) -> io::Result<bool> {
         if self.mode == Mode::Raw || self.aead.is_some() {
             return Ok(true);
         }
-        let len = self.profile.as_ref().map_or(SALT, |p| p.salt_len);
+        let len = self.salt_len();
         if input.len() < len {
             return Ok(false);
         }
@@ -283,8 +307,8 @@ impl Opener {
     }
 
     fn header(&mut self, input: &mut BytesMut) -> io::Result<bool> {
-        let prefix_len = self.profile.as_ref().map_or(0, |p| p.prefix_len(self.seq));
-        let size = prefix_len + HEADER + if self.mode == Mode::Raw { 0 } else { TAG };
+        let prefix_len = self.prefix_len();
+        let size = self.header_len();
         if input.len() < size {
             return Ok(false);
         }
@@ -327,18 +351,11 @@ impl Decode for Opener {
     #[cfg(feature = "server")]
     fn wanted(&self, buffered: usize) -> usize {
         let need = if self.mode != Mode::Raw && self.aead.is_none() {
-            self.profile.as_ref().map_or(SALT, |p| p.salt_len)
+            self.salt_len()
         } else if let Some(head) = &self.pending {
-            head.padding
-                + head.payload
-                + if head.payload > 0 && self.mode != Mode::Raw {
-                    TAG
-                } else {
-                    0
-                }
+            head.body_len(self.mode)
         } else {
-            let prefix_len = self.profile.as_ref().map_or(0, |p| p.prefix_len(self.seq));
-            prefix_len + HEADER + if self.mode == Mode::Raw { 0 } else { TAG }
+            self.header_len()
         };
         need.saturating_sub(buffered).max(1)
     }
@@ -352,13 +369,7 @@ impl Decode for Opener {
         let Some(head) = &self.pending else {
             return Ok(None);
         };
-        let len = head.padding
-            + head.payload
-            + if head.payload > 0 && self.mode != Mode::Raw {
-                TAG
-            } else {
-                0
-            };
+        let len = head.body_len(self.mode);
         if input.len() < len {
             return Ok(None);
         }

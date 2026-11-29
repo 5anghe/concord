@@ -1379,6 +1379,7 @@ dependencies = [
  "quinn-proto",
  "rand 0.10.3",
  "rcgen",
+ "regex",
  "russh",
  "rustls",
  "serde_json",

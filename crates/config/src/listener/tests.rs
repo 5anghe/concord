@@ -860,3 +860,63 @@ fn a_snell_listener_reads_versions_obfs_and_validates_v6_options() {
         .contains("jls-config")
     );
 }
+
+#[test]
+fn a_hysteria2_realm_listener_reads_defaults_limits_and_validates_pattern() {
+    let def = one(json!({
+        "name": "rm", "type": "hysteria2-realm", "token": "tok",
+    }));
+    let ListenerKind::Hysteria2Realm(server) = def.kind else {
+        panic!("hysteria2-realm")
+    };
+    assert_eq!(server.token, "tok");
+    assert_eq!(server.max_realms, 65_536);
+    assert_eq!(server.max_realms_per_ip, 4);
+    assert_eq!(
+        server.realm_name_pattern,
+        "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    );
+    assert_eq!(server.alpn, ["h2", "http/1.1"]);
+    assert!(server.tls.is_none());
+
+    let def = one(json!({
+        "name": "rm2", "type": "hysteria2-realm", "token": "t",
+        "max-realms": 0, "max-realms-per-ip": 2,
+        "trusted-proxy-header": "X-Forwarded-For",
+        "realm-name-pattern": "^[a-z]+$",
+        "alpn": ["http/1.1"],
+    }));
+    let ListenerKind::Hysteria2Realm(server) = def.kind else {
+        panic!("hysteria2-realm 2")
+    };
+    assert_eq!(server.max_realms, 0);
+    assert_eq!(server.max_realms_per_ip, 2);
+    assert_eq!(server.trusted_proxy_header, "X-Forwarded-For");
+    assert_eq!(server.realm_name_pattern, "^[a-z]+$");
+    assert_eq!(server.alpn, ["http/1.1"]);
+
+    let def = one(json!({
+        "name": "rm-empty-pat", "type": "hysteria2-realm", "token": "t",
+        "realm-name-pattern": "",
+    }));
+    let ListenerKind::Hysteria2Realm(server) = def.kind else {
+        panic!("hysteria2-realm empty pattern")
+    };
+    assert_eq!(server.realm_name_pattern, "");
+
+    assert!(error(json!([{"name": "rm", "type": "hysteria2-realm"}])).contains("token"));
+    assert!(
+        skipped(json!({
+            "name": "rm", "type": "hysteria2-realm", "token": "t",
+            "realm-name-pattern": "[unclosed",
+        }))
+        .contains("invalid realm name pattern")
+    );
+    assert!(
+        skipped(json!({
+            "name": "rm", "type": "hysteria2-realm", "token": "t",
+            "ech-key": "k",
+        }))
+        .contains("ech-key")
+    );
+}

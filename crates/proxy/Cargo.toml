@@ -9,7 +9,7 @@ description = "Outbound proxy protocols for Concord"
 repository.workspace = true
 
 [features]
-server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:percent-encoding"]
+server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:percent-encoding", "dep:regex"]
 
 [lib]
 doctest = false
@@ -42,6 +42,7 @@ hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 rcgen = { workspace = true }
 x509-parser = { workspace = true }

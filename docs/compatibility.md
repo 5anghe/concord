@@ -231,7 +231,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 ## Partial Support
 
 - **Inbound servers** (`listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server`): the `http`, `socks`,
-  `mixed`, `redir`, `tproxy`, `tunnel`, `shadowsocks`, `snell`, `vmess`, `vless`, `trojan`, `tuic`, `hysteria2` and `anytls` types are served, with `users`, `rule`, `proxy`,
+  `mixed`, `redir`, `tproxy`, `tunnel`, `shadowsocks`, `snell`, `vmess`, `vless`, `trojan`, `tuic`, `hysteria2`,
+  `hysteria2-realm` and `anytls` types are served, with `users`, `rule`, `proxy`,
   `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ws-path` and `grpc-service-name`.
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
   that asks for something not served (`res-tls`, `jls`, `tlsmirror-config`,
@@ -263,7 +264,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   node does (`aes-192-gcm`, which mihomo's server also takes, is not served) and serves TCP `simple-obfs` (`http` and
   `tls` modes). A `snell` listener serves v1 through v6 (including v6 `mode`: `default`, `unshaped`, `unsafe-raw`),
   TCP connection reuse, UDP when enabled, `obfs-opts` (`http` and `tls` on v1–v5), and `shadow-tls`. A `hysteria2` listener serves
-  Salamander but not Gecko obfuscation nor `realm-opts`, which skip it. A request other than a client's authentication
+  Salamander but not Gecko obfuscation nor `realm-opts`, which skip it; a standalone `hysteria2-realm` listener serves
+  the HTTP/1.1 rendezvous API over plain TCP or TLS (`token`, `max-realms`, `max-realms-per-ip`,
+  `trusted-proxy-header`, `realm-name-pattern`, TLS; `alpn` is parsed for parity and not advertised,
+  matching mihomo). A request other than a client's authentication
   gets the `masquerade`, as in mihomo: a 404 without one, the files under the directory of a `file://` URL inside the
   home directory, or a reverse proxy to an `http://` or `https://` URL, dialled through the rules as mihomo's inner
   connections are; another scheme skips the listener. A certificate, key or client CA is the PEM text itself or a file

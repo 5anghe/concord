@@ -1,8 +1,12 @@
 use super::masquerade::masquerade;
-use super::{R, asks_for, client_auth, mux_option, skip};
+use super::{R, asks_for, client_auth, mux_option, server_tls, skip};
 use crate::error::Result;
 use crate::lenient::Fields;
-use crate::listener::{Hysteria2Server, MuxServer, ServerTls, TuicServer};
+use crate::listener::{Hysteria2RealmServer, Hysteria2Server, MuxServer, ServerTls, TuicServer};
+
+const DEFAULT_MAX_REALMS: usize = 65_536;
+const DEFAULT_MAX_REALMS_PER_IP: usize = 4;
+const DEFAULT_REALM_NAME_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
 
 /// A QUIC listener always serves TLS; with neither part named it signs its own
 /// (`component/ca/keypair.go:25-33`).
@@ -77,5 +81,36 @@ pub(super) fn hysteria2_server(f: &mut Fields<'_>) -> R<Hysteria2Server> {
         max_conn_window: f.u64("max-connection-receive-window")?,
         masquerade,
         mux,
+    })
+}
+
+pub(super) fn hysteria2_realm_server(f: &mut Fields<'_>) -> R<Hysteria2RealmServer> {
+    f.require("token");
+    let token = f.string("token")?;
+    let max_realms = f.loose("max-realms", DEFAULT_MAX_REALMS)?;
+    let max_realms_per_ip = f.loose("max-realms-per-ip", DEFAULT_MAX_REALMS_PER_IP)?;
+    let trusted_proxy_header = f.string("trusted-proxy-header")?;
+    let realm_name_pattern = match f.opt_string("realm-name-pattern")? {
+        Some(pat) => pat,
+        None => DEFAULT_REALM_NAME_PATTERN.to_owned(),
+    };
+    if let Err(err) = regex::Regex::new(&realm_name_pattern) {
+        return skip(format!(
+            "invalid realm name pattern {realm_name_pattern:?}: {err}"
+        ));
+    }
+    let tls = server_tls(f)?;
+    let alpn = match f.strings("alpn")? {
+        list if !list.is_empty() => list,
+        _ => vec!["h2".to_owned(), "http/1.1".to_owned()],
+    };
+    Ok(Hysteria2RealmServer {
+        token,
+        max_realms,
+        max_realms_per_ip,
+        trusted_proxy_header,
+        realm_name_pattern,
+        tls,
+        alpn,
     })
 }

@@ -1060,17 +1060,9 @@ async fn mihomo_clients_reach_every_concord_server() {
     );
 }
 
-async fn probe_random_first_packet(port: u16) -> std::io::Result<bool> {
-    let mut stream = loop {
-        match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
-            Ok(s) => break s,
-            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(err) => return Err(err),
-        }
-    };
-    stream.write_all(&[0xA5u8; 600]).await?;
+async fn probe_random_first_packet(port: u16, probe: &[u8]) -> std::io::Result<bool> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    stream.write_all(probe).await?;
     stream.flush().await?;
     let mut buf = [0u8; 64];
     match timeout(PATIENCE, stream.read(&mut buf)).await {
@@ -1085,9 +1077,25 @@ async fn probe_random_first_packet(port: u16) -> std::io::Result<bool> {
     }
 }
 
+/// Sends a partial HTTP probe and reports whether the peer closed immediately (`true`) or kept
+/// waiting for more header lines (`false`).
+async fn probe_obfs_http_closed_early(port: u16, probe: &[u8]) -> std::io::Result<bool> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    stream.write_all(probe).await?;
+    stream.flush().await?;
+    let mut buf = [0u8; 64];
+    match timeout(Duration::from_millis(250), stream.read(&mut buf)).await {
+        Ok(Ok(0)) => Ok(true),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(true),
+        Ok(Ok(n)) => Err(std::io::Error::other(format!("unexpected {n} reply bytes"))),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Sends a 600-byte random first packet to both Concord's and mihomo's Snell listeners and
-/// verifies both close with a TCP RST (leaving unread bytes in the kernel recv queue) rather
-/// than draining the buffer and sending FIN.
+/// verifies both close with the same TCP signal (RST for bare Snell and `obfs-tls`, FIN for
+/// `obfs-http`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs CONCORD_MIHOMO"]
 async fn snell_random_probe_matches_mihomo() {
@@ -1095,21 +1103,40 @@ async fn snell_random_probe_matches_mihomo() {
     let home = tempfile::tempdir().unwrap();
     let peer_dir = tempfile::tempdir().unwrap();
     let v6 = std::env::var("CONCORD_SNELL_V6").is_ok_and(|v| v == "1");
-    let specs: Vec<(&str, &str)> = if v6 {
+    let specs: Vec<(&str, &str, bool)> = if v6 {
         vec![
-            ("snell-v4", "type: snell, psk: 0123456789abcdef, version: 4"),
-            ("snell-v6", "type: snell, psk: 0123456789abcdef, version: 6"),
+            (
+                "snell-v4",
+                "type: snell, psk: 0123456789abcdef, version: 4",
+                true,
+            ),
+            (
+                "snell-v6",
+                "type: snell, psk: 0123456789abcdef, version: 6",
+                true,
+            ),
             (
                 "snell-v6-unshaped",
                 "type: snell, psk: 0123456789abcdef, version: 6, mode: unshaped",
+                true,
             ),
         ]
     } else {
         vec![
-            ("snell-v1", "type: snell, psk: secret, version: 1"),
-            ("snell-v2", "type: snell, psk: secret, version: 2"),
-            ("snell-v3", "type: snell, psk: secret, version: 3"),
-            ("snell-v4", "type: snell, psk: secret, version: 4"),
+            ("snell-v1", "type: snell, psk: secret, version: 1", true),
+            ("snell-v2", "type: snell, psk: secret, version: 2", true),
+            ("snell-v3", "type: snell, psk: secret, version: 3", true),
+            ("snell-v4", "type: snell, psk: secret, version: 4", true),
+            (
+                "snell-v4-obfs-http",
+                "type: snell, psk: secret, version: 4, obfs-opts: {mode: http, host: example.com}",
+                false,
+            ),
+            (
+                "snell-v4-obfs-tls",
+                "type: snell, psk: secret, version: 4, obfs-opts: {mode: tls, host: example.com}",
+                true,
+            ),
         ]
     };
     let ports: Vec<(u16, u16)> = specs
@@ -1122,7 +1149,7 @@ async fn snell_random_probe_matches_mihomo() {
         "log-level: {}\nipv6: false\nlisteners:\n",
         std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned())
     );
-    for ((name, body), (c_port, m_port)) in specs.iter().zip(&ports) {
+    for ((name, body, _), (c_port, m_port)) in specs.iter().zip(&ports) {
         let _ = writeln!(
             concord_cfg,
             "  - {{name: {name}, listen: 127.0.0.1, port: {c_port}, {body}}}"
@@ -1132,11 +1159,6 @@ async fn snell_random_probe_matches_mihomo() {
             "  - {{name: {name}, listen: 127.0.0.1, port: {m_port}, {body}}}"
         );
     }
-    let ready_port = port_to_bind_later();
-    let _ = writeln!(
-        mihomo_cfg,
-        "  - {{name: ready, type: mixed, listen: 127.0.0.1, port: {ready_port}}}"
-    );
     concord_cfg.push_str("rules:\n  - MATCH,DIRECT\n");
     mihomo_cfg.push_str("rules:\n  - MATCH,DIRECT\n");
 
@@ -1172,29 +1194,240 @@ async fn snell_random_probe_matches_mihomo() {
         .spawn()
         .unwrap();
     let mut mihomo = Mihomo { child, log };
-    wait_listening(&mut mihomo, [ready_port].into_iter()).await;
-    // Give mihomo a moment to bind the snell listeners alongside `ready`.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_listening(&mut mihomo, ports.iter().map(|(_, m)| *m)).await;
 
-    for ((name, _), (c_port, m_port)) in specs.iter().zip(&ports) {
-        let concord_rst = probe_random_first_packet(*c_port)
+    let mut probe = [0u8; 600];
+    rand::fill(&mut probe[..]);
+    if !probe.contains(&b'\n') {
+        probe[300] = b'\n';
+    }
+    for ((name, _, expect_rst), (c_port, m_port)) in specs.iter().zip(&ports) {
+        let concord_rst = probe_random_first_packet(*c_port, &probe)
             .await
             .unwrap_or_else(|e| {
                 panic!("{name} Concord probe error: {e}");
             });
-        let mihomo_rst = probe_random_first_packet(*m_port)
+        let mihomo_rst = probe_random_first_packet(*m_port, &probe)
             .await
             .unwrap_or_else(|e| {
                 panic!("{name} mihomo probe error: {e}\n{}", mihomo.log());
             });
-        assert!(
-            concord_rst,
-            "{name}: Concord drained random probe and sent FIN instead of RST"
+        assert_eq!(
+            concord_rst, *expect_rst,
+            "{name}: unexpected Concord close signal (rst={concord_rst}, expected={expect_rst})"
         );
         assert_eq!(
             concord_rst, mihomo_rst,
             "{name}: Concord (rst={concord_rst}) diverged from mihomo (rst={mihomo_rst})"
         );
     }
+    if let Some((_, (c_port, m_port))) = specs
+        .iter()
+        .zip(&ports)
+        .find(|((name, _, _), _)| *name == "snell-v4-obfs-http")
+    {
+        for (probe, expect_close) in [
+            (&b"POST / HTTP/1.1\r\n"[..], false),
+            (&b"get / HTTP/1.1\r\n"[..], false),
+            (&b"GET / HTTP/2.0\r\n"[..], false),
+            (&b"GET http://a]b/ HTTP/1.1\r\n"[..], false),
+            (&b"GET http://a:1:2/ HTTP/1.1\r\n"[..], false),
+            (&b"GET http://[::1]:80/ HTTP/1.1\r\n"[..], false),
+            (&b"GET http://[fe80::1%25en0]/ HTTP/1.1\r\n"[..], false),
+            (&b"GET http://[fe80::1%25\xff]/ HTTP/1.1\r\n"[..], false),
+            (&b"GET / HTTP/1.1\r\nBad\x01: v\r\n"[..], false),
+            (&b"GET / HTTP/1.1\r\nHost: a\x01\r\n"[..], false),
+            (
+                &b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection:\r\n Upgrade\r\n\r\n"[..],
+                false,
+            ),
+            (&b"GET foo HTTP/1.1\r\n"[..], true),
+            (&b"GET / HTTP/1.1junk\r\n"[..], true),
+            (&b"GET / HTTP/1.1 x\r\n"[..], true),
+            (&b"GET http://a^b/ HTTP/1.1\r\n"[..], true),
+            (&b"GET http://a%41b/ HTTP/1.1\r\n"[..], true),
+            (&b"GET http://[1.2.3.4]/ HTTP/1.1\r\n"[..], true),
+            (&b"GET http://[x]/ HTTP/1.1\r\n"[..], true),
+            (&b"GET http://[a[b]/ HTTP/1.1\r\n"[..], true),
+            (&b"GET http://[fe80::1%25%C3%A9]/ HTTP/1.1\r\n"[..], true),
+            (&b"GET http://a:1:bad/ HTTP/1.1\r\n"[..], true),
+            (&b"GET / HTTP/1.1\r\nmalformed-header\r\n"[..], true),
+            (&b"GET / HTTP/1.1\r\n leading-space: 1\r\n"[..], true),
+            (&b"GET / HTTP/1.1\r\nBad\x01: v\r\nX"[..], true),
+            (&b"GET / HTTP/1.1\r\nHost: a\x01\r\nX"[..], true),
+            (
+                &b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"[..],
+                true,
+            ),
+        ] {
+            let concord_closed = probe_obfs_http_closed_early(*c_port, probe).await.unwrap();
+            let mihomo_closed = probe_obfs_http_closed_early(*m_port, probe).await.unwrap();
+            assert_eq!(
+                concord_closed, expect_close,
+                "obfs-http Concord probe {probe:?}: closed={concord_closed}, expected={expect_close}"
+            );
+            assert_eq!(
+                concord_closed, mihomo_closed,
+                "obfs-http probe {probe:?}: Concord closed={concord_closed} != mihomo closed={mihomo_closed}"
+            );
+        }
+    }
     engine.shutdown().await;
+}
+
+async fn stun_echo() -> SocketAddr {
+    const COOKIE: u32 = 0x2112_A442;
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            if n < 20 || buf.get(0..2) != Some(&[0x00, 0x01]) {
+                continue;
+            }
+            if buf.get(4..8) != Some(&COOKIE.to_be_bytes()) {
+                continue;
+            }
+            let SocketAddr::V4(v4) = from else { continue };
+            let mut reply = Vec::with_capacity(32);
+            reply.extend_from_slice(&[0x01, 0x01]);
+            reply.extend_from_slice(&12u16.to_be_bytes());
+            reply.extend_from_slice(&COOKIE.to_be_bytes());
+            reply.extend_from_slice(buf.get(8..20).unwrap_or(&[0u8; 12]));
+            reply.extend_from_slice(&0x0020u16.to_be_bytes());
+            reply.extend_from_slice(&8u16.to_be_bytes());
+            reply.extend_from_slice(&[0x00, 0x01]);
+            let xport = v4.port() ^ (COOKIE >> 16) as u16;
+            reply.extend_from_slice(&xport.to_be_bytes());
+            let xip = u32::from_be_bytes(v4.ip().octets()) ^ COOKIE;
+            reply.extend_from_slice(&xip.to_be_bytes());
+            let _ = socket.send_to(&reply, from).await;
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn mihomo_hysteria2_uses_concord_realm_server() {
+    let binary = concord_test_support::peer("CONCORD_MIHOMO");
+    let home = tempfile::tempdir().unwrap();
+    let client_dir = tempfile::tempdir().unwrap();
+    write_certificate(home.path());
+    write_certificate(client_dir.path());
+    let realm_port = port_to_bind_later();
+    let hy2_port = port_to_bind_later();
+    let mixed_port = port_to_bind_later();
+    let stun = stun_echo().await;
+
+    let concord_cfg = format!(
+        "mixed-port: {}\n\
+         listeners:\n\
+         \x20 - name: hy2-realm\n\
+         \x20   type: hysteria2-realm\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {realm_port}\n\
+         \x20   token: realm-secret\n\
+         \x20   certificate: server.crt\n\
+         \x20   private-key: server.key\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n",
+        port_to_bind_later()
+    );
+    std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
+    let engine = Engine::without_loopback_guard(EngineConfig {
+        sink: Arc::new(Quiet),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+    engine.start_listeners().await;
+    assert_eq!(engine.faults(), []);
+
+    let mihomo_cfg = format!(
+        "log-level: {}\n\
+         ipv6: false\n\
+         proxies:\n\
+         \x20 - name: hy2-out\n\
+         \x20   type: hysteria2\n\
+         \x20   server: 127.0.0.1\n\
+         \x20   port: 1\n\
+         \x20   password: secret\n\
+         \x20   sni: localhost\n\
+         \x20   skip-cert-verify: true\n\
+         \x20   udp: true\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: https://127.0.0.1:{realm_port}\n\
+         \x20     token: realm-secret\n\
+         \x20     realm-id: interop-realm\n\
+         \x20     skip-cert-verify: true\n\
+         \x20     stun-servers: [\"{stun}\"]\n\
+         listeners:\n\
+         \x20 - name: hy2-in\n\
+         \x20   type: hysteria2\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {hy2_port}\n\
+         \x20   users:\n\
+         \x20     alice: secret\n\
+         \x20   certificate: server.crt\n\
+         \x20   private-key: server.key\n\
+         \x20   realm-opts:\n\
+         \x20     enable: true\n\
+         \x20     server-url: https://127.0.0.1:{realm_port}\n\
+         \x20     token: realm-secret\n\
+         \x20     realm-id: interop-realm\n\
+         \x20     skip-cert-verify: true\n\
+         \x20     stun-servers: [\"{stun}\"]\n\
+         \x20 - name: mixed-in\n\
+         \x20   type: mixed\n\
+         \x20   listen: 127.0.0.1\n\
+         \x20   port: {mixed_port}\n\
+         \x20   udp: true\n\
+         \x20   proxy: hy2-out\n\
+         rules:\n\
+         \x20 - MATCH,DIRECT\n",
+        std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned()),
+    );
+    std::fs::write(client_dir.path().join("config.yaml"), mihomo_cfg).unwrap();
+    let log = client_dir.path().join("mihomo.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let child = Command::new(&binary)
+        .env("DISABLE_LOOPBACK_DETECTOR", "true")
+        .arg("-d")
+        .arg(client_dir.path())
+        .arg("-f")
+        .arg(client_dir.path().join("config.yaml"))
+        .stdout(Stdio::from(out.try_clone().unwrap()))
+        .stderr(Stdio::from(out))
+        .spawn()
+        .unwrap();
+    let mut mihomo = Mihomo { child, log };
+    wait_listening(&mut mihomo, [mixed_port].into_iter()).await;
+    // Allow mihomo's hysteria2 listener to finish initial STUN + POST /v1/{id} registration.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let tcp = tcp_echo().await;
+    let udp = udp_echo().await;
+    let tcp_res = timeout(PATIENCE, socks_tcp(mixed_port, tcp, 64 * 1024)).await;
+    let udp_res = timeout(PATIENCE, socks_udp(mixed_port, udp)).await;
+    engine.shutdown().await;
+    assert!(
+        matches!(tcp_res, Ok(Ok(_))),
+        "realm TCP failed: {tcp_res:?}\n--- mihomo ---\n{}",
+        mihomo.log()
+    );
+    assert!(
+        matches!(udp_res, Ok(Ok(()))),
+        "realm UDP failed: {udp_res:?}\n--- mihomo ---\n{}",
+        mihomo.log()
+    );
 }

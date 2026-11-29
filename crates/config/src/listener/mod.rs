@@ -74,6 +74,7 @@ pub enum ListenerKind {
     Trojan(TrojanServer),
     Tuic(TuicServer),
     Hysteria2(Hysteria2Server),
+    Hysteria2Realm(Hysteria2RealmServer),
     AnyTls(AnyTlsServer),
 }
 
@@ -93,6 +94,7 @@ impl ListenerKind {
             ListenerKind::Trojan(_) => "trojan",
             ListenerKind::Tuic(_) => "tuic",
             ListenerKind::Hysteria2(_) => "hysteria2",
+            ListenerKind::Hysteria2Realm(_) => "hysteria2-realm",
             ListenerKind::AnyTls(_) => "anytls",
         }
     }
@@ -309,6 +311,18 @@ pub struct TrojanServer {
     pub ss: Option<TrojanSsServer>,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
+}
+
+/// mihomo's `listener/inbound/hysteria2_realm.go`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hysteria2RealmServer {
+    pub token: String,
+    pub max_realms: usize,
+    pub max_realms_per_ip: usize,
+    pub trusted_proxy_header: String,
+    pub realm_name_pattern: String,
+    pub tls: Option<ServerTls>,
+    pub alpn: Vec<String>,
 }
 
 /// mihomo's `listener/inbound/anytls.go`.

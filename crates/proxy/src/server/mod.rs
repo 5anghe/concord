@@ -13,6 +13,7 @@ mod quic;
 #[cfg(test)]
 mod quic_testing;
 mod reality;
+mod realm;
 mod salt;
 mod shadowtls;
 mod snell;
@@ -92,6 +93,7 @@ struct Kept {
     ss: Arc<ss::Kept>,
     snell: snell::Kept,
     trojan_ss: trojan::Kept,
+    realm: realm::Kept,
     self_signed: certs::SelfSigned,
     reality: Arc<RealityReplays>,
 }
@@ -200,6 +202,11 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
                 stream: None,
                 udp: Some(OnUdp::Endpoint(Arc::new(service))),
             }));
+        }
+        ListenerKind::Hysteria2Realm(server) => {
+            let kept = env.carried.of(env.keep);
+            let service: Arc<dyn StreamService> = realm::Realm::new(server, &kept.realm, env)?;
+            (InboundKind::Hysteria2Realm, service)
         }
         _ => return Ok(None),
     };

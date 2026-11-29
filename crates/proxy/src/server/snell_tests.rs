@@ -388,7 +388,8 @@ async fn pre_auth_random_probe_reads_only_needed_bytes_and_resets_tcp() {
     let psk = "0123456789abcdef";
     let profile = V6Profile::new(psk.as_bytes());
     let expected_v6_default = profile.salt_len + profile.prefix_len(0) + 7 + 16;
-    let probe = [0xA5u8; 600];
+    let mut probe = [0u8; 600];
+    rand::fill(&mut probe[..]);
 
     for (version, mode, expected) in [
         (1, "", 16 + 2 + 16),
@@ -457,16 +458,13 @@ impl FlowHandler for PartialWriteDropHandler {
     fn handle_tcp(&self, _meta: FlowMeta, mut stream: BoxStream) {
         let done_payload = vec![b'Z'; 4096];
         tokio::spawn(async move {
-            // Drain peer payload + zero chunk so peer_zero becomes true.
             let mut buf = [0u8; 64];
             while let Ok(n) = stream.read(&mut buf).await {
                 if n == 0 {
                     break;
                 }
             }
-            // Write 4 KiB into a 64 B duplex without flushing/draining, leaving `out` non-empty.
             let _ = stream.write(&done_payload).await;
-            // Drop immediately without flush or shutdown.
             drop(stream);
         });
     }
@@ -479,7 +477,6 @@ async fn dropped_flow_with_unflushed_out_does_not_reuse_or_write_zero() {
     let psk = "secret";
     let server = build(&snell_cfg(4, psk, "", true), &Kept::default(), None).unwrap();
     let (cx, peer) = test_cx(Arc::new(PartialWriteDropHandler));
-    // Tiny 64 B duplex ensures the 4 KiB sealed frame cannot finish draining in one poll_write.
     let (mut client, server_io) = tokio::io::duplex(64);
     let srv = tokio::spawn(server.serve_stream(Box::new(server_io), None, peer, cx));
 
@@ -490,8 +487,6 @@ async fn dropped_flow_with_unflushed_out_does_not_reuse_or_write_zero() {
     head.extend_from_slice(&80u16.to_be_bytes());
     sealer.seal_stream(&mut wire, &head).unwrap();
     sealer.seal_zero(&mut wire).unwrap();
-    // Write request + zero chunk in background while not reading from client yet,
-    // so server's 4 KiB reply fills the 64 B duplex and leaves `out` unflushed on drop.
     let writer = tokio::spawn(async move {
         client.write_all(&wire).await.unwrap();
         client.flush().await.unwrap();
@@ -499,13 +494,11 @@ async fn dropped_flow_with_unflushed_out_does_not_reuse_or_write_zero() {
     });
     let mut client = writer.await.unwrap();
 
-    // Server must mark `failed = true` on drop and terminate instead of blocking on write_zero.
     tokio::time::timeout(std::time::Duration::from_secs(5), srv)
         .await
         .expect("server hung trying to write zero chunk after partial frame drop")
         .unwrap();
 
-    // Whatever partial bytes were buffered before drop must NOT form a valid complete tunnel + zero frame.
     let mut got = Vec::new();
     client.read_to_end(&mut got).await.unwrap();
     assert!(
@@ -513,6 +506,16 @@ async fn dropped_flow_with_unflushed_out_does_not_reuse_or_write_zero() {
         "unexpected extra bytes written after drop: {}",
         got.len()
     );
+    let mut opener = Opener::new(Scheme::V4, psk.as_bytes());
+    let mut input = BytesMut::from(got.as_slice());
+    let mut plain = BytesMut::new();
+    while let Some(chunk) = opener.open(&mut input, &mut plain).unwrap() {
+        assert!(
+            !matches!(chunk, Chunk::Zero),
+            "connection must not append a zero chunk after partial frame drop"
+        );
+    }
+    assert!(!opener.at_chunk_boundary());
 }
 
 #[tokio::test]

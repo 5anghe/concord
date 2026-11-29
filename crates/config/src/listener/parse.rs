@@ -10,7 +10,7 @@ mod reality;
 mod shadow_tls;
 mod snell;
 
-use self::quic::{hysteria2_server, quic_tls, tuic_server};
+use self::quic::{hysteria2_realm_server, hysteria2_server, quic_tls, tuic_server};
 use self::reality::reality;
 use self::shadow_tls::shadow_tls;
 use self::snell::snell_server;
@@ -337,6 +337,7 @@ fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<String>)> {
         "vless" => ListenerKind::Vless(vless_server(&mut f)?),
         "trojan" => ListenerKind::Trojan(trojan_server(&mut f)?),
         "hysteria2" => ListenerKind::Hysteria2(hysteria2_server(&mut f)?),
+        "hysteria2-realm" => ListenerKind::Hysteria2Realm(hysteria2_realm_server(&mut f)?),
         "anytls" => ListenerKind::AnyTls(anytls_server(&mut f)?),
         "tuic" => {
             let tls = quic_tls(&mut f)?;

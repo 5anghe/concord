@@ -308,6 +308,12 @@ struct V4Header {
     payload: usize,
 }
 
+impl V4Header {
+    fn body_len(&self) -> usize {
+        self.padding + self.payload + TAG
+    }
+}
+
 impl Opener {
     pub(crate) fn new(scheme: Scheme, psk: &[u8]) -> Self {
         Opener {
@@ -317,6 +323,14 @@ impl Opener {
             #[cfg(feature = "server")]
             salt: None,
             pending: None,
+        }
+    }
+
+    fn header_len(&self) -> usize {
+        if self.scheme == Scheme::V4 {
+            V4_HEADER + TAG
+        } else {
+            2 + TAG
         }
     }
 
@@ -330,11 +344,9 @@ impl Opener {
         let need = if self.state.is_none() {
             SALT
         } else if let Some(head) = &self.pending {
-            head.padding + head.payload + TAG
-        } else if self.scheme == Scheme::V4 {
-            V4_HEADER + TAG
+            head.body_len()
         } else {
-            2 + TAG
+            self.header_len()
         };
         need.saturating_sub(buffered).max(1)
     }
@@ -359,17 +371,18 @@ impl Opener {
             }
             self.state = Some(Aead::new(self.scheme, &self.psk, &salt)?);
         }
+        let header_len = self.header_len();
         let Some(aead) = self.state.as_mut() else {
             return Ok(None);
         };
         if self.scheme == Scheme::V4 {
-            return Self::open_v4(aead, &mut self.pending, input, plain);
+            return Self::open_v4(aead, header_len, &mut self.pending, input, plain);
         }
         if self.pending.is_none() {
-            if input.len() < 2 + TAG {
+            if input.len() < header_len {
                 return Ok(None);
             }
-            let mut head = input.split_to(2 + TAG);
+            let mut head = input.split_to(header_len);
             let opened = aead.open(&mut head)?;
             let len = (usize::from(*opened.first().unwrap_or(&0)) << 8
                 | usize::from(*opened.get(1).unwrap_or(&0)))
@@ -382,7 +395,7 @@ impl Opener {
                 payload: len,
             });
         }
-        let Some(wanted) = self.pending.as_ref().map(|head| head.payload + TAG) else {
+        let Some(wanted) = self.pending.as_ref().map(V4Header::body_len) else {
             return Ok(None);
         };
         if input.len() < wanted {
@@ -396,15 +409,16 @@ impl Opener {
 
     fn open_v4(
         aead: &mut Aead,
+        header_len: usize,
         pending: &mut Option<V4Header>,
         input: &mut BytesMut,
         plain: &mut BytesMut,
     ) -> io::Result<Option<Chunk>> {
         if pending.is_none() {
-            if input.len() < V4_HEADER + TAG {
+            if input.len() < header_len {
                 return Ok(None);
             }
-            let mut head = input.split_to(V4_HEADER + TAG);
+            let mut head = input.split_to(header_len);
             let opened = aead.open(&mut head)?;
             if opened.len() != V4_HEADER || opened.first() != Some(&4) {
                 return Err(invalid_data("snell v4 invalid frame header"));
@@ -427,9 +441,7 @@ impl Opener {
             }
             *pending = Some(V4Header { padding, payload });
         }
-        let Some((padding, wanted)) = pending
-            .as_ref()
-            .map(|head| (head.padding, head.padding + head.payload + TAG))
+        let Some((padding, wanted)) = pending.as_ref().map(|head| (head.padding, head.body_len()))
         else {
             return Ok(None);
         };

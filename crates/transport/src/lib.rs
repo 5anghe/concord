@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 mod ended;
+mod go_request;
 mod gost_plugin;
 mod gun;
 mod h2_transport;

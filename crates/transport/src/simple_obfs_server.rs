@@ -8,6 +8,7 @@ use concord_common::BoxStream;
 use concord_common::layered::Layered;
 use rand::RngExt;
 
+use crate::go_request::{GoRequestCheck, parse_request_head};
 use crate::http_obfs::{FirstRequest, HeadStrip};
 use crate::http1::HeadReader;
 use crate::server::MAX_REQUEST_HEAD;
@@ -22,7 +23,10 @@ pub fn wrap_simple_obfs_server(io: BoxStream, mode: ObfsMode) -> BoxStream {
     match mode {
         ObfsMode::Http => Box::new(Layered::new(
             io,
-            HeadStrip::validated(HeadReader::with_limit(MAX_REQUEST_HEAD), validate_http_head),
+            HeadStrip::validated(
+                HeadReader::with_limit(MAX_REQUEST_HEAD).with_line_check(GoRequestCheck::default()),
+                validate_http_head,
+            ),
             FirstRequest::new(Box::new(http_response)),
         )),
         ObfsMode::Tls => Box::new(Layered::new(
@@ -37,46 +41,14 @@ fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
 fn validate_http_head(head: &[u8]) -> io::Result<()> {
-    let mut lines = head
-        .split(|&b| b == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
-    let request_line = lines
-        .next()
-        .ok_or_else(|| invalid("empty simple-obfs HTTP request"))?;
-    let mut parts = request_line.split(|&b| b == b' ');
-    let method = parts.next().unwrap_or_default();
-    let target = parts.next().unwrap_or_default();
-    let version = parts.next().unwrap_or_default();
-    if method != b"GET" || target.is_empty() || !version.starts_with(b"HTTP/1.") {
-        return Err(invalid("invalid simple-obfs HTTP request line"));
+    let parsed = parse_request_head(head)?;
+    if parsed.chunked_te {
+        return Err(invalid("chunked simple-obfs request is not supported"));
     }
-    let mut first_connection: Option<&[u8]> = None;
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            return Err(invalid("malformed simple-obfs HTTP header"));
-        };
-        let (name, rest) = line.split_at(colon);
-        let value = rest.get(1..).unwrap_or_default().trim_ascii();
-        if name.eq_ignore_ascii_case(b"connection") && first_connection.is_none() {
-            first_connection = Some(value);
-        }
-        if name.eq_ignore_ascii_case(b"transfer-encoding") && contains_ascii_ci(value, b"chunked") {
-            return Err(invalid("chunked simple-obfs request is not supported"));
-        }
-    }
-    if first_connection != Some(b"Upgrade") {
+    if parsed.method != b"GET" || parsed.first_connection.as_deref() != Some(b"Upgrade") {
         return Err(invalid(
-            "simple-obfs HTTP request missing Connection: Upgrade",
+            "simple-obfs HTTP request must be GET with Connection: Upgrade",
         ));
     }
     Ok(())
@@ -240,6 +212,11 @@ mod tests {
         for ok in [
             &b"GET / HTTP/1.1\nConnection: Upgrade\n\nhello"[..],
             &b"GET / HTTP/1.1\r\nX-Raw: \xff\xfe\r\nconnection: Upgrade\r\n\r\nhello"[..],
+            &b"GET / HTTP/1.1\r\nConnection:\r\n Upgrade\r\n\r\nhello"[..],
+            &b"GET http://a]b/ HTTP/1.1\r\nConnection: Upgrade\r\n\r\nhello"[..],
+            &b"GET http://[::1]:80/ HTTP/1.1\r\nConnection: Upgrade\r\n\r\nhello"[..],
+            &b"GET http://[fe80::1%25en0]:80/ HTTP/1.1\r\nConnection: Upgrade\r\n\r\nhello"[..],
+            &b"GET http://[fe80::1%25\xff]/ HTTP/1.1\r\nConnection: Upgrade\r\n\r\nhello"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
             let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
@@ -263,6 +240,58 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         drop(server);
         let _ = flood.await;
+
+        for early_reject in [
+            &b"NOT_HTTP_GARBAGE\nmore-bytes"[..],
+            &b"GET foo HTTP/1.1\r\n"[..],
+            &b"GET / HTTP/1.1junk\r\n"[..],
+            &b"GET / HTTP/1.1 x\r\n"[..],
+            &b"GET http://a^b/ HTTP/1.1\r\n"[..],
+            &b"GET http://a%41b/ HTTP/1.1\r\n"[..],
+            &b"GET http://[1.2.3.4]/ HTTP/1.1\r\n"[..],
+            &b"GET http://[x]/ HTTP/1.1\r\n"[..],
+            &b"GET http://[a[b]/ HTTP/1.1\r\n"[..],
+            &b"GET http://[fe80::1%25%C3%A9]/ HTTP/1.1\r\n"[..],
+            &b"GET http://a:1:bad/ HTTP/1.1\r\n"[..],
+            &b"GET / HTTP/1.1\r\nmalformed-header\r\n"[..],
+            &b"GET / HTTP/1.1\r\n leading-space: 1\r\n"[..],
+            &b"GET / HTTP/1.1\r\nBad\x01: v\r\nX"[..],
+            &b"GET / HTTP/1.1\r\nHost: a\x01\r\nX"[..],
+        ] {
+            let (mut peer, server_io) = duplex(1024);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            peer.write_all(early_reject).await.unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(2), server.read(&mut [0u8; 16]))
+                .await
+                .unwrap_or_else(|_| panic!("expected immediate reject for {early_reject:?}"))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            drop(peer);
+        }
+
+        for wait_for_head in [
+            &b"POST / HTTP/1.1\r\n"[..],
+            &b"get / HTTP/1.1\r\n"[..],
+            &b"GET / HTTP/2.0\r\n"[..],
+            &b"GET http://a]b/ HTTP/1.1\r\n"[..],
+            &b"GET http://a:1:2/ HTTP/1.1\r\n"[..],
+            &b"GET http://[::1]:80/ HTTP/1.1\r\n"[..],
+            &b"GET http://[fe80::1%25en0]/ HTTP/1.1\r\n"[..],
+            &b"GET http://[fe80::1%25\xff]/ HTTP/1.1\r\n"[..],
+            &b"GET / HTTP/1.1\r\nBad\x01: v\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: a\x01\r\n"[..],
+        ] {
+            let (mut peer, server_io) = duplex(1024);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            peer.write_all(wait_for_head).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), server.read(&mut [0u8; 16]))
+                    .await
+                    .is_err(),
+                "expected server to wait for headers after {wait_for_head:?}"
+            );
+            drop(peer);
+        }
     }
 
     #[tokio::test]

@@ -21,12 +21,13 @@ pub enum InboundKind {
     Trojan,
     Tuic,
     Hysteria2,
+    Hysteria2Realm,
     AnyTls,
     Tunnel,
 }
 
 impl InboundKind {
-    pub const ALL: [InboundKind; 17] = [
+    pub const ALL: [InboundKind; 18] = [
         InboundKind::Http,
         InboundKind::Https,
         InboundKind::Socks4,
@@ -42,6 +43,7 @@ impl InboundKind {
         InboundKind::Trojan,
         InboundKind::Tuic,
         InboundKind::Hysteria2,
+        InboundKind::Hysteria2Realm,
         InboundKind::AnyTls,
         InboundKind::Tunnel,
     ];
@@ -64,6 +66,7 @@ impl InboundKind {
             InboundKind::Trojan => "Trojan",
             InboundKind::Tuic => "Tuic",
             InboundKind::Hysteria2 => "Hysteria2",
+            InboundKind::Hysteria2Realm => "Hysteria2Realm",
             InboundKind::AnyTls => "AnyTLS",
             InboundKind::Tunnel => "Tunnel",
         }
@@ -87,6 +90,7 @@ impl InboundKind {
             InboundKind::Trojan => "TROJAN",
             InboundKind::Tuic => "TUIC",
             InboundKind::Hysteria2 => "HYSTERIA2",
+            InboundKind::Hysteria2Realm => "HYSTERIA2-REALM",
             InboundKind::AnyTls => "ANYTLS",
             InboundKind::Tunnel => "TUNNEL",
         }
@@ -198,6 +202,7 @@ impl FlowMeta {
             | InboundKind::Trojan
             | InboundKind::Tuic
             | InboundKind::Hysteria2
+            | InboundKind::Hysteria2Realm
             | InboundKind::AnyTls
             | InboundKind::Tunnel => self.inbound.addr,
             InboundKind::Tun | InboundKind::Redir | InboundKind::TProxy => match &self.dst {
