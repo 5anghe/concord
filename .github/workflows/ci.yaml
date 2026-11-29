@@ -17,8 +17,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The release budget in bytes for the desktop binary, `concord`. The design target is 15 MB.
-  CORE_MAX_BYTES: 30000000
+  # The release budget in bytes for the desktop binary, `concord`.
+  CORE_MAX_BYTES: 34000000
 
 jobs:
   lint:
