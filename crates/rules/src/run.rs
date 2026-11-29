@@ -43,6 +43,10 @@ enum Outcome<'p> {
 
 /// The execution cursor over a program. It allocates only when `SUB-RULE`
 /// nesting goes deeper than four lists.
+///
+/// Callers that accept a `Step::Candidate` must call [`Run::take_observed`] so
+/// any pending top-level `SUB-RULE` hit is flushed (`Run` intentionally omits
+/// `Drop` so the inactive-stats path carries no drop glue).
 pub struct Run<'p> {
     program: &'p RouteProgram,
     frames: SmallVec<[Frame; 4]>,
@@ -135,7 +139,8 @@ impl<'p> Run<'p> {
         self.seg_start = 0;
     }
 
-    /// Leaves an empty record behind.
+    /// Leaves an empty record behind and flushes any pending top-level `SUB-RULE` hit.
+    /// Callers accepting a `Step::Candidate` must invoke this method.
     pub fn take_observed(&mut self) -> Observed {
         if self.pending_sub_hit != 0 {
             self.flush_sub_hit();

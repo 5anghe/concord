@@ -139,8 +139,9 @@ pub struct Engine {
     /// Whether the profile's `external-controller` and `secret` count, as they do
     /// when the core runs on its own; a host sets them through `config.patch`.
     profile_controller: AtomicBool,
-    /// True while the external controller is configured; gates per-rule stats allocation.
-    rule_stats_enabled: AtomicBool,
+    /// True while the external controller is configured; gates per-rule stats allocation
+    /// and serializes controller toggles against `tunnel.install` during reload.
+    rule_stats_enabled: StdMutex<bool>,
     /// The credential the host's own requests carry through the proxy listeners. A host
     /// sets it through `config.patch` and an apply keeps it, as with the controller.
     host_credential: StdMutex<Option<(String, String)>>,
@@ -246,7 +247,7 @@ impl Engine {
             tasks,
             intent: Arc::new(AsyncMutex::new(0)),
             profile_controller: AtomicBool::new(false),
-            rule_stats_enabled: AtomicBool::new(false),
+            rule_stats_enabled: StdMutex::new(false),
             host_credential: StdMutex::new(None),
             answered: StdMutex::new(released()),
         })
@@ -423,9 +424,10 @@ impl Engine {
         }
         {
             let mut seq = self.intent.lock().await;
+            let stats_enabled = lock(&self.rule_stats_enabled);
             self.shared.tunnel.install(runtime.clone());
-            let stats_enabled = self.rule_stats_enabled.load(Ordering::SeqCst);
-            runtime.program.set_stats_enabled(stats_enabled);
+            runtime.program.set_stats_enabled(*stats_enabled);
+            drop(stats_enabled);
             self.publish_change(&mut seq, origin, Change::Applied);
         }
         self.shared.tunnel.set_status(TunnelStatus::Running);

@@ -1,3 +1,4 @@
+use concord_common::sync::lock;
 use concord_common::{LogLevel, RouteView};
 use concord_config::general::ControllerCors;
 use concord_tun::Congestion;
@@ -145,11 +146,13 @@ impl Engine {
     }
 
     pub fn set_rule_stats_enabled(&self, enabled: bool) {
-        self.rule_stats_enabled
-            .store(enabled, std::sync::atomic::Ordering::SeqCst);
-        if let Some(runtime) = self.runtime()
-            && runtime.program.set_stats_enabled(enabled)
-        {
+        let mut flag = lock(&self.rule_stats_enabled);
+        *flag = enabled;
+        let moved = self
+            .runtime()
+            .is_some_and(|runtime| runtime.program.set_stats_enabled(enabled));
+        drop(flag);
+        if moved {
             self.route.moved();
         }
     }

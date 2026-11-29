@@ -494,3 +494,63 @@ async fn shutdown_closes_a_connection_still_in_its_handshake() {
         "the connection stayed open: {read:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = Engine::new(EngineConfig {
+        sink: Arc::new(NoEvents),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    let write_cfg = |round: usize| {
+        let config = format!("rules:\n  - DOMAIN,r{round}.example.test,DIRECT\n  - MATCH,DIRECT\n");
+        std::fs::write(home.path().join("config.yaml"), config).unwrap();
+    };
+    write_cfg(0);
+    engine
+        .setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+
+    for expected_end in [true, false] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let eng_bg = engine.clone();
+        let toggler = std::thread::spawn(move || {
+            let mut next = !expected_end;
+            while !stop_bg.load(Ordering::Relaxed) {
+                eng_bg.set_rule_stats_enabled(next);
+                next = !next;
+            }
+            eng_bg.set_rule_stats_enabled(expected_end);
+        });
+        for round in 1..=8 {
+            write_cfg(round);
+            engine
+                .setup(SetupRequest {
+                    base: None,
+                    selected: BTreeMap::new(),
+                    options: CoreOptions::default(),
+                })
+                .await
+                .unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        toggler.join().unwrap();
+
+        let flag = *lock(&engine.rule_stats_enabled);
+        assert_eq!(flag, expected_end);
+        assert_eq!(
+            engine.runtime().unwrap().program.stats_enabled(),
+            expected_end
+        );
+    }
+
+    shuts_down_promptly(&engine).await;
+}
