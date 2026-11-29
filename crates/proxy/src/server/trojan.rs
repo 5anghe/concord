@@ -2,20 +2,41 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
-use concord_common::{Address, BoxStream, InboundKind};
-use concord_config::listener::TrojanUser;
+use concord_common::{Address, BoxStream, InboundKind, PeekedStream};
+use concord_config::listener::{TrojanSsServer, TrojanUser};
+use shadowsocks::config::ServerType;
+use shadowsocks::context::{Context as SsContext, SharedContext};
 use tokio::io::{AsyncReadExt, BufReader};
 
 use super::front::Conn;
 use super::mux::{Mux, MuxServe};
-use super::{bounded, flows, packets, unread, user};
+use super::salt::SaltFilter;
+use super::{ServerError, bounded, flows, packets, unread, user};
 use crate::addr_codec::SOCKS;
-use crate::trojan::{CMD_TCP, CMD_UDP, TrojanFrames, password_key};
+use crate::trojan::{CMD_TCP, CMD_UDP, SsLayer, TrojanFrames, build_ss_layer, password_key};
+
+/// What a Trojan listener hands across reloads when `ss-option` is enabled: the server
+/// shadowsocks context and the bounded AEAD salt replay filter.
+pub(super) struct Kept {
+    context: SharedContext,
+    salts: Arc<SaltFilter>,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Kept {
+            context: SsContext::new_shared(ServerType::Server),
+            salts: Arc::default(),
+        }
+    }
+}
 
 /// mihomo's trojan listener (`listener/trojan/server.go`): a key it does not know closes
 /// the connection.
 pub(super) struct Trojan {
     users: HashMap<[u8; 56], Option<Arc<str>>>,
+    ss: Option<SsLayer>,
+    salts: Option<Arc<SaltFilter>>,
     mux: Arc<MuxServe>,
 }
 
@@ -26,8 +47,22 @@ impl Trojan {
                 .iter()
                 .map(|entry| (password_key(&entry.password), user(&entry.username)))
                 .collect(),
+            ss: None,
+            salts: None,
             mux: Arc::default(),
         }
+    }
+
+    pub(super) fn with_ss(
+        mut self,
+        ss: Option<&TrojanSsServer>,
+        kept: &Kept,
+    ) -> Result<Self, ServerError> {
+        self.ss = ss
+            .map(|ss| build_ss_layer(&ss.method, &ss.password, kept.context.clone()))
+            .transpose()?;
+        self.salts = self.ss.as_ref().map(|_| kept.salts.clone());
+        Ok(self)
     }
 
     /// The listener's `mux-option`; without it, sing-mux sessions neither pad nor run Brutal.
@@ -38,6 +73,39 @@ impl Trojan {
 }
 
 impl Trojan {
+    async fn open_request(
+        &self,
+        mut stream: BoxStream,
+    ) -> Option<(Option<Arc<str>>, u8, Address, BoxStream)> {
+        let mut salt = None;
+        let stream = match &self.ss {
+            Some(ss) => {
+                let salt_len = ss.salt_len();
+                let stream = if salt_len > 0 {
+                    let mut buf = vec![0u8; salt_len];
+                    stream.read_exact(&mut buf).await.ok()?;
+                    if self.salts.as_ref().is_some_and(|filter| filter.seen(&buf)) {
+                        return None;
+                    }
+                    salt = Some(buf.clone());
+                    Box::new(PeekedStream::new(buf, stream)) as BoxStream
+                } else {
+                    stream
+                };
+                ss.wrap_server(stream).ok()?
+            }
+            None => stream,
+        };
+        let mut buffered = BufReader::with_capacity(512, stream);
+        let (user, command, dst) = self.request(&mut buffered).await?;
+        if let (Some(salt), Some(filter)) = (salt, &self.salts)
+            && !filter.record(&salt)
+        {
+            return None;
+        }
+        Some((user, command, dst, unread(buffered)))
+    }
+
     /// The key, command and address of a request, and the user the key names.
     async fn request(
         &self,
@@ -67,11 +135,10 @@ impl Conn for Trojan {
         mux: Mux,
     ) -> ServeFuture {
         Box::pin(async move {
-            let mut buffered = BufReader::with_capacity(512, stream);
-            let Some((user, command, dst)) = bounded(self.request(&mut buffered)).await else {
+            let Some((user, command, dst, stream)) = bounded(self.open_request(stream)).await
+            else {
                 return;
             };
-            let stream = unread(buffered);
             let inbound = cx.inbound(InboundKind::Trojan, peer.local, user);
             match command {
                 CMD_TCP => flows::tcp(stream, dst, inbound, peer, &cx, &mux),
@@ -134,5 +201,144 @@ mod tests {
         near.write_all(b"\r\n").await.unwrap();
         let mut buffered = BufReader::new(Box::new(far) as BoxStream);
         assert!(server.request(&mut buffered).await.is_none());
+    }
+
+    fn request_wire(password: &str, payload: &[u8]) -> Vec<u8> {
+        let mut wire = password_key(password).to_vec();
+        wire.extend_from_slice(b"\r\n");
+        wire.push(CMD_TCP);
+        SOCKS
+            .write(&Address::new("example.com", 443), &mut wire)
+            .unwrap();
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(payload);
+        wire
+    }
+
+    #[tokio::test]
+    async fn ss_option_unwraps_aead_and_stream_ciphers_and_rejects_wrong_password() {
+        let users = [TrojanUser {
+            username: "alice".into(),
+            password: "p1".into(),
+        }];
+        for method in [
+            "",
+            "AES-256-GCM",
+            "CHACHA20-IETF-POLY1305",
+            "CHACHA20",
+            "XCHACHA20",
+            "DUMMY",
+        ] {
+            let kept = Kept::default();
+            let ss_cfg = TrojanSsServer {
+                method: method.into(),
+                password: "ss-pw".into(),
+            };
+            let server = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
+            let client_layer =
+                build_ss_layer(method, "ss-pw", crate::ss::crypto::new_context()).unwrap();
+            let (near, far) = tokio::io::duplex(4096);
+            let mut client = client_layer.wrap_client(Box::new(near)).unwrap();
+            client
+                .write_all(&request_wire("p1", b"hello"))
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            let (got, command, dst, mut stream) = server.open_request(Box::new(far)).await.unwrap();
+            assert_eq!(got.as_deref(), Some("alice"), "method={method}");
+            assert_eq!(command, CMD_TCP);
+            assert_eq!(dst, Address::new("example.com", 443));
+            let mut rest = [0u8; 5];
+            stream.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, b"hello");
+        }
+
+        let kept = Kept::default();
+        let ss_cfg = TrojanSsServer {
+            method: "AES-128-GCM".into(),
+            password: "right".into(),
+        };
+        let server = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
+        let wrong =
+            build_ss_layer("AES-128-GCM", "wrong", crate::ss::crypto::new_context()).unwrap();
+        let (near, far) = tokio::io::duplex(4096);
+        let mut client = wrong.wrap_client(Box::new(near)).unwrap();
+        client.write_all(&request_wire("p1", b"hi")).await.unwrap();
+        client.flush().await.unwrap();
+        drop(client);
+        assert!(server.open_request(Box::new(far)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ss_option_rejects_replayed_aead_salt_across_reloads() {
+        let users = [TrojanUser {
+            username: "alice".into(),
+            password: "p1".into(),
+        }];
+        let ss_cfg = TrojanSsServer {
+            method: "AES-128-GCM".into(),
+            password: "ss-pw".into(),
+        };
+        let client_layer =
+            build_ss_layer("AES-128-GCM", "ss-pw", crate::ss::crypto::new_context()).unwrap();
+        let (near, mut capture) = tokio::io::duplex(4096);
+        let mut client = client_layer.wrap_client(Box::new(near)).unwrap();
+        client
+            .write_all(&request_wire("p1", b"once"))
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut captured = Vec::new();
+        capture.read_to_end(&mut captured).await.unwrap();
+
+        let kept = Kept::default();
+        let first = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
+
+        // An unauthenticated probe reusing the same salt must not poison the filter.
+        let mut forged = captured.get(..16).unwrap_or_default().to_vec();
+        forged.extend_from_slice(&[0u8; 64]);
+        let (mut near, far) = tokio::io::duplex(4096);
+        near.write_all(&forged).await.unwrap();
+        drop(near);
+        assert!(first.open_request(Box::new(far)).await.is_none());
+
+        let (mut near, far) = tokio::io::duplex(4096);
+        near.write_all(&captured).await.unwrap();
+        drop(near);
+        assert!(first.open_request(Box::new(far)).await.is_some());
+
+        // A reloaded server shares `Kept` and must reject the exact same AEAD salt.
+        let reloaded = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
+        let (mut near, far) = tokio::io::duplex(4096);
+        near.write_all(&captured).await.unwrap();
+        drop(near);
+        assert!(reloaded.open_request(Box::new(far)).await.is_none());
+    }
+
+    #[test]
+    fn ss_option_rejects_empty_password_and_unsupported_method() {
+        let kept = Kept::default();
+        assert!(
+            Trojan::new(&[])
+                .with_ss(
+                    Some(&TrojanSsServer {
+                        method: String::new(),
+                        password: String::new(),
+                    }),
+                    &kept,
+                )
+                .is_err()
+        );
+        assert!(
+            Trojan::new(&[])
+                .with_ss(
+                    Some(&TrojanSsServer {
+                        method: "AES-192-GCM".into(),
+                        password: "pw".into(),
+                    }),
+                    &kept,
+                )
+                .is_err()
+        );
     }
 }

@@ -5,9 +5,10 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 mod masquerade;
+mod quic;
 mod shadow_tls;
 
-use self::masquerade::masquerade;
+use self::quic::{hysteria2_server, quic_tls, tuic_server};
 use self::shadow_tls::shadow_tls;
 use super::tunnel::{bind_addr, parse_networks, parse_tunnel};
 use super::*;
@@ -440,20 +441,6 @@ fn server_tls(f: &mut Fields<'_>) -> R<Option<ServerTls>> {
     }))
 }
 
-/// A QUIC listener always serves TLS; with neither part named it signs its own
-/// (`component/ca/keypair.go:25-33`).
-fn quic_tls(f: &mut Fields<'_>) -> Result<ServerTls> {
-    let certificate = f.string("certificate")?;
-    let private_key = f.string("private-key")?;
-    let (client_auth, client_auth_cert) = client_auth(f)?;
-    Ok(ServerTls {
-        certificate,
-        private_key,
-        client_auth,
-        client_auth_cert,
-    })
-}
-
 fn client_auth(f: &mut Fields<'_>) -> Result<(ClientAuth, String)> {
     let kind = f.string("client-auth-type")?;
     let client_auth_cert = f.string("client-auth-cert")?;
@@ -696,12 +683,26 @@ fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
             password: user.remove(0),
         })
         .collect();
-    if asks_for(f, "ss-option") {
-        return skip("option 'ss-option' is not served yet");
-    }
+    let ss = match f.sub("ss-option")? {
+        Some(mut ss) => {
+            let enabled = ss.boolean("enabled")?;
+            let method = ss.string("method")?;
+            let password = ss.string("password")?;
+            ss.finish()?;
+            if enabled {
+                if password.is_empty() {
+                    return skip("empty password");
+                }
+                Some(TrojanSsServer { method, password })
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     let tls = server_tls(f)?;
     let shadow_tls = security(f, &tls)?;
-    if tls.is_none() && shadow_tls.is_none() && !f.boolean("allow-insecure")? {
+    if tls.is_none() && shadow_tls.is_none() && ss.is_none() && !f.boolean("allow-insecure")? {
         return skip(
             "disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config",
         );
@@ -711,6 +712,7 @@ fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
         users,
         tls,
         shadow_tls,
+        ss,
         carriers: carriers(f)?,
         mux,
     })
@@ -733,67 +735,5 @@ fn anytls_server(f: &mut Fields<'_>) -> R<AnyTlsServer> {
         padding_scheme,
         tls,
         shadow_tls,
-    })
-}
-
-fn tuic_server(
-    f: &mut Fields<'_>,
-    tls: ServerTls,
-    bbr_profile: String,
-    mux: MuxServer,
-) -> Result<TuicServer> {
-    Ok(TuicServer {
-        tokens: f.strings("token")?,
-        users: f.string_map("users")?,
-        tls,
-        alpn: f.strings("alpn")?,
-        congestion: f.string("congestion-controller")?,
-        cwnd: f.loose("cwnd", 0)?,
-        bbr_profile,
-        max_idle_ms: f.loose("max-idle-time", 0)?,
-        auth_timeout_ms: f.loose("authentication-timeout", 0)?,
-        max_udp_relay_packet: f.loose("max-udp-relay-packet-size", 0)?,
-        mux,
-    })
-}
-
-/// `realm-opts` and the Gecko obfuscation wait for a later batch, and `max-idle-time`, which
-/// mihomo reads but never applies, is not read.
-fn hysteria2_server(f: &mut Fields<'_>) -> R<Hysteria2Server> {
-    if asks_for(f, "realm-opts") {
-        return skip("option 'realm-opts' is not served yet");
-    }
-    let salamander = match f.string("obfs")?.as_str() {
-        "" => None,
-        "salamander" => {
-            let password = f.string("obfs-password")?;
-            if password.is_empty() {
-                return skip("missing obfs password");
-            }
-            Some(password)
-        }
-        "gecko" => return skip("obfs 'gecko' is not served yet"),
-        other => return skip(format!("unknown obfs type: {other}")),
-    };
-    let masquerade = masquerade(&f.string("masquerade")?)?;
-    let tls = quic_tls(f)?;
-    let mux = mux_option(f)?;
-    Ok(Hysteria2Server {
-        users: f.string_map("users")?,
-        salamander,
-        up: f.string("up")?,
-        down: f.string("down")?,
-        ignore_client_bandwidth: f.boolean("ignore-client-bandwidth")?,
-        tls,
-        alpn: f.strings("alpn")?,
-        udp_mtu: f.loose("udp-mtu", 0)?,
-        cwnd: f.loose("cwnd", 0)?,
-        bbr_profile: f.string("bbr-profile")?,
-        initial_stream_window: f.u64("initial-stream-receive-window")?,
-        max_stream_window: f.u64("max-stream-receive-window")?,
-        initial_conn_window: f.u64("initial-connection-receive-window")?,
-        max_conn_window: f.u64("max-connection-receive-window")?,
-        masquerade,
-        mux,
     })
 }

@@ -248,10 +248,17 @@ pub struct TrojanUser {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrojanSsServer {
+    pub method: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrojanServer {
     pub users: Vec<TrojanUser>,
     pub tls: Option<ServerTls>,
     pub shadow_tls: Option<ShadowTlsServer>,
+    pub ss: Option<TrojanSsServer>,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
 }

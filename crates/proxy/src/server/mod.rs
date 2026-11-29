@@ -12,6 +12,7 @@ mod packets;
 mod quic;
 #[cfg(test)]
 mod quic_testing;
+mod salt;
 mod shadowtls;
 mod ss;
 mod trojan;
@@ -83,6 +84,7 @@ pub struct Carried(Mutex<HashMap<Keep, Arc<Kept>>>);
 struct Kept {
     vmess: Arc<vmess::AuthIds>,
     ss: Arc<ss::Kept>,
+    trojan_ss: trojan::Kept,
     self_signed: certs::SelfSigned,
 }
 
@@ -106,7 +108,10 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
                 &server.carriers,
                 env,
             )?;
-            let conn = trojan::Trojan::new(&server.users).with_mux(MuxServe::new(&server.mux));
+            let kept = env.carried.of(env.keep);
+            let conn = trojan::Trojan::new(&server.users)
+                .with_ss(server.ss.as_ref(), &kept.trojan_ss)?
+                .with_mux(MuxServe::new(&server.mux));
             (InboundKind::Trojan, Fronted::service(front, conn))
         }
         ListenerKind::Vless(server) => {

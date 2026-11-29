@@ -88,20 +88,23 @@ pub(crate) struct CryptoIo<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> CryptoIo<S> {
-    pub(crate) fn new(stream: S, key: &SsKey, context: SharedContext) -> Self {
+    fn with_type(stream: S, stream_type: StreamType, key: &SsKey, context: SharedContext) -> Self {
         let requirements = buffer_requirements(key.kind);
         CryptoIo {
-            inner: CryptoStream::from_stream(
-                &context,
-                stream,
-                StreamType::Client,
-                key.kind,
-                key.key(),
-            ),
+            inner: CryptoStream::from_stream(&context, stream, stream_type, key.kind, key.key()),
             context,
             tail: Tail::new(requirements.mtu),
             requirements,
         }
+    }
+
+    pub(crate) fn new(stream: S, key: &SsKey, context: SharedContext) -> Self {
+        Self::with_type(stream, StreamType::Client, key, context)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn server(stream: S, key: &SsKey, context: SharedContext) -> Self {
+        Self::with_type(stream, StreamType::Server, key, context)
     }
 }
 

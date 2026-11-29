@@ -172,6 +172,19 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
         format!("{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, flow: xtls-rprx-vision, tls: true, skip-cert-verify: true, udp: true}}"),
         Some("erin"),
     ));
+    for method in ["AES-256-GCM", "CHACHA20"] {
+        cases.push((
+            format!(
+                "{{name: in, type: trojan, listen: 127.0.0.1, port: {port}, certificate: {:?}, private-key: {:?}, users: [{{username: frank, password: secret}}], ss-option: {{enabled: true, method: {method}, password: ss-pw}}}}",
+                made.cert.pem(),
+                made.signing_key.serialize_pem()
+            ),
+            format!(
+                "{{name: out, type: trojan, server: 127.0.0.1, port: {port}, password: secret, sni: localhost, skip-cert-verify: true, udp: true, ss-opts: {{enabled: true, method: {method}, password: ss-pw}}}}"
+            ),
+            Some("frank"),
+        ));
+    }
     cases
 }
 

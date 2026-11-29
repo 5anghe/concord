@@ -755,3 +755,34 @@ fn a_shadowsocks_listener_reads_simple_obfs_and_skips_unknown_modes() {
         );
     }
 }
+
+#[test]
+fn a_trojan_listener_reads_ss_option_and_accepts_it_as_security_layer() {
+    let def = one(json!({
+        "name": "tr", "type": "trojan", "users": [{"password": "pw"}],
+        "ss-option": {"enabled": true, "method": "AES-256-GCM", "password": "ss-pw"},
+    }));
+    let ListenerKind::Trojan(server) = def.kind else {
+        panic!("trojan")
+    };
+    assert_eq!(
+        server.ss,
+        Some(TrojanSsServer {
+            method: "AES-256-GCM".into(),
+            password: "ss-pw".into(),
+        })
+    );
+    assert!(server.tls.is_none());
+
+    let msg = skipped(json!({
+        "name": "tr", "type": "trojan", "users": [{"password": "pw"}],
+        "ss-option": {"enabled": true, "method": "AES-128-GCM"},
+    }));
+    assert!(msg.contains("empty password"), "{msg}");
+
+    let msg = skipped(json!({
+        "name": "tr", "type": "trojan", "users": [{"password": "pw"}],
+        "ss-option": {"enabled": false, "password": "ss-pw"},
+    }));
+    assert!(msg.contains("disallow using Trojan"), "{msg}");
+}

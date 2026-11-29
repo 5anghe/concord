@@ -194,6 +194,22 @@ fn cases() -> Vec<Case> {
             Some("frank"),
         ),
         case(
+            "trojan-ss-option",
+            &format!(
+                "type: trojan, {tls}, users: [{{username: frank, password: pw}}], ss-option: {{enabled: true, method: AES-256-GCM, password: ss-pw}}"
+            ),
+            "type: trojan, password: pw, udp: true, sni: localhost, skip-cert-verify: true, ss-opts: {enabled: true, method: AES-256-GCM, password: ss-pw}",
+            Some("frank"),
+        ),
+        case(
+            "trojan-ss-chacha20",
+            &format!(
+                "type: trojan, {tls}, users: [{{username: frank, password: pw}}], ss-option: {{enabled: true, method: CHACHA20, password: ss-pw}}"
+            ),
+            "type: trojan, password: pw, udp: true, sni: localhost, skip-cert-verify: true, ss-opts: {enabled: true, method: CHACHA20, password: ss-pw}",
+            Some("frank"),
+        ),
+        case(
             "trojan-grpc",
             &format!("type: trojan, {tls}, grpc-service-name: tg, users: [{{password: pw}}]"),
             "type: trojan, password: pw, udp: true, sni: localhost, skip-cert-verify: true, network: grpc, grpc-opts: {grpc-service-name: tg}",

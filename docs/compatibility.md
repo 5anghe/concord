@@ -219,7 +219,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ws-path` and `grpc-service-name`.
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
   that asks for something not served (`reality-config`, `res-tls`, `jls`, `tlsmirror-config`,
-  `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`, VLESS `decryption`, Trojan `ss-option`,
+  `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`, VLESS `decryption`,
   TLS on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
   the rest of the profile loads. `shadow-tls` in front of `shadowsocks`, `vmess`, `vless`, `trojan` and `anytls`
   is served in v1, v2 and v3 as in mihomo, with `handshake-for-server-name`, `strict-mode` and `wildcard-sni` (`all` lets anyone have the server relay them to port 443 of any host, as in mihomo, so `authed` is the one to use); on
@@ -238,7 +238,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `allow-insecure`; a password it does not know closes the connection, as in mihomo. VMess takes AEAD requests only,
   so a client with `alterId`
   above 0 cannot connect; mihomo also takes the legacy header. A Trojan request with an unknown key is closed, with no
-  fallback, and one with the trojan-go mux command (`0x7f`) is closed too. A Shadowsocks server takes the ciphers its
+  fallback, and one with the trojan-go mux command (`0x7f`) is closed too; `ss-option` supports the same ciphers as the
+  Trojan outbound and counts as a security layer on its own. A Shadowsocks server takes the ciphers its
   node does (`aes-192-gcm`, which mihomo's server also takes, is not served) and serves TCP `simple-obfs` (`http` and
   `tls` modes). A `hysteria2` listener serves
   Salamander but not Gecko obfuscation nor `realm-opts`, which skip it. A request other than a client's authentication
