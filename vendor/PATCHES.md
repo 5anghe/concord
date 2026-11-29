@@ -161,11 +161,14 @@ Upstream tests run through `cargo xtask test-h2` (passing `--target-dir` explici
 is never created): `vendor/h2` unit and doc tests run `--locked` using `vendor/h2-tests/h2-unit.Cargo.lock`
 patched onto Concord's vendored `tokio` and `mio`, and the `hyperium/h2` `v0.4.20` integration suite in
 `vendor/h2-tests/` runs `--locked` in both stock and `--features split-client` modes (all 11 client targets
-plus Concord's `concord_split_order` wire-order test). The 12 upstream test files under
-`vendor/h2-tests/h2-tests/tests/` are kept verbatim; harness changes under `vendor/h2-tests/` to replay on a
-0.4.x upgrade are `Cargo.toml`, `Cargo.lock`, `h2-unit.Cargo.lock`, `h2-support/Cargo.toml`,
+plus Concord's `concord_split_order` wire-order test). 11 of the 12 upstream test files under
+`vendor/h2-tests/h2-tests/tests/` are kept verbatim; `h2-tests/tests/hammer.rs` connects over an
+in-memory `tokio::io::duplex` stream instead of 5,000 loopback TCP dials per mode so concurrent
+runs do not fill macOS's 16,384 ephemeral ports with `TIME_WAIT` sockets (`EADDRNOTAVAIL`), while
+keeping `N = 5000` and all assertions unchanged. Harness changes under `vendor/h2-tests/` to replay
+on a 0.4.x upgrade are `Cargo.toml`, `Cargo.lock`, `h2-unit.Cargo.lock`, `h2-support/Cargo.toml`,
 `h2-support/src/lib.rs`, `h2-support/src/prelude.rs`, `h2-support/src/split_client.rs`, `h2-tests/Cargo.toml`,
-and Concord's `h2-tests/tests/concord_split_order.rs` (which pins `SplitConnection`'s `SETTINGS ACK`-before-`HEADERS`
+`h2-tests/tests/hammer.rs`, and Concord's `h2-tests/tests/concord_split_order.rs` (which pins `SplitConnection`'s `SETTINGS ACK`-before-`HEADERS`
 wire order byte-for-byte). `test-h2` skips only known intentional divergences and missing registry fixtures:
 - 382 unit tests (`hpack::test::fixture::*`): crates.io omits the 58 MB `fixtures/hpack/` directory.
 - 6 unit tests (`test_encode_method_patch`, `test_encode_indexed_name_literal_value`,
