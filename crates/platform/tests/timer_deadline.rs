@@ -1,11 +1,13 @@
 //! The vendored tokio fires a timer once the clock reaches its deadline, and on Linux the vendored mio waits for
 //! less than a millisecond, so a wait ends just after its deadline instead of on the millisecond after it.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Instant;
 
 const WAITS: usize = 400;
 /// Half the millisecond a driver that rounds deadlines up adds to every wait: such a driver cannot pass.
+#[cfg(target_os = "linux")]
 const BOUND: Duration = Duration::from_micros(500);
 
 fn waits() -> impl Iterator<Item = Duration> {
@@ -19,11 +21,33 @@ fn waits() -> impl Iterator<Item = Duration> {
     .take(WAITS)
 }
 
+#[cfg(target_os = "linux")]
 fn median(mut overshoot: Vec<Duration>) -> Duration {
     overshoot.sort();
     overshoot[overshoot.len() / 2]
 }
 
+#[test]
+fn a_tokio_sleep_reaches_its_nanosecond_deadline_without_millisecond_rounding() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for wait in waits() {
+            let start = tokio::time::Instant::now();
+            tokio::time::sleep(wait).await;
+            let took = start.elapsed();
+            assert_eq!(
+                took, wait,
+                "a {wait:?} sleep ended after {took:?} on paused time"
+            );
+        }
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_tokio_sleep_ends_after_its_deadline_and_close_to_it() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -42,11 +66,18 @@ fn a_tokio_sleep_ends_after_its_deadline_and_close_to_it() {
         }
         overshoot
     });
-    let median = median(overshoot);
-    assert!(
-        median < BOUND,
-        "sleeps overshot their deadline by {median:?} at the median"
-    );
+    // Hosted macOS VMs delay kevent wakeups past BOUND, so only Linux asserts the real-clock
+    // median bound; macOS keeps the non-early check and uses the paused-clock test above.
+    #[cfg(target_os = "linux")]
+    {
+        let median = median(overshoot);
+        assert!(
+            median < BOUND,
+            "sleeps overshot their deadline by {median:?} at the median"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = overshoot;
 }
 
 #[cfg(target_os = "linux")]

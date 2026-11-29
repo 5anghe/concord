@@ -44,7 +44,7 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 concord-test-support = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
 mio = { workspace = true }
