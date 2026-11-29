@@ -76,6 +76,10 @@ impl Tcb {
                         self.ack_pending = true;
                         self.ack_at.get_or_insert(now + DELAYED_ACK);
                     }
+                    debug_assert_eq!(
+                        self.delivered_total,
+                        state.recv_consumed + state.recv.len() as u64 + gather.bytes() as u64
+                    );
                     self.measure_receive(now, state);
                 } else {
                     if !self.ooo.insert(seq, data) {
@@ -170,13 +174,13 @@ impl Tcb {
         if now.saturating_sub(self.drs_time) < base {
             return;
         }
-        let copied_total = self.delivered_total - state.recv.len() as u64;
+        let copied_total = state.recv_consumed;
         let copied = copied_total - self.drs_copied;
         self.drs_copied = copied_total;
         self.drs_time = now;
         if copied > self.drs_space {
             self.drs_space = copied;
-            let want = (2 * copied).min(u64::from(self.rcv_cap_max())) as u32;
+            let want = copied.saturating_mul(2).min(u64::from(self.rcv_cap_max())) as u32;
             if want > self.rcv_cap {
                 self.rcv_cap = want;
             }

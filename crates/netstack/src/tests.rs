@@ -1620,3 +1620,121 @@ async fn flows_waiting_for_egress_room_share_it() {
     );
     assert!(least * 2 > most, "bytes per flow {got:?}");
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_partially_written_gather_does_not_underflow_receive_tuning() {
+    use concord_common::DirectIo;
+
+    let mut link = Link::new(0, 0);
+    let (client_addr, server_addr) = addrs();
+    let mut client = link
+        .client
+        .connect(client_addr, server_addr, Congestion::Cubic)
+        .unwrap();
+    drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
+    let mut server = link.accepted.pop().unwrap();
+    while link.step() {}
+
+    let (near, mut far) = small_buffer_pair(4096).await;
+    let fill = [0xAAu8; 4096];
+    let mut prefilled = 0usize;
+    loop {
+        match near.try_write(&fill) {
+            Ok(0) => break,
+            Ok(n) => prefilled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("prefill write failed: {err}"),
+        }
+    }
+    let _attached = server.attach_owned(&mut Some(near.into())).unwrap();
+    link.server.poll(&mut link.to_client);
+
+    let first = pattern(48_000, 1);
+    let second = pattern(1_024, 2);
+
+    client.write_all(&first).await.unwrap();
+    link.client.poll(&mut link.to_server);
+    let batch1 = std::mem::take(&mut link.to_server.packets);
+    assert!(
+        batch1.len() >= 2,
+        "expected multi-segment batch, got {}",
+        batch1.len()
+    );
+
+    let mut gather = crate::Gather::default();
+    let (head, last) = batch1.split_at(batch1.len() - 1);
+    for packet in head {
+        let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+            panic!("stack emitted a bad packet");
+        };
+        let result = link.server.input_gathered(
+            view.src,
+            view.dst,
+            view.l4,
+            &mut link.to_client,
+            |_, _| Admit::Accept(7),
+            &mut gather,
+        );
+        assert!(!matches!(result, TcpInput::Dropped(_)), "{result:?}");
+    }
+    tokio::time::advance(Duration::from_millis(200)).await;
+    for packet in last {
+        let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+            panic!("stack emitted a bad packet");
+        };
+        let result = link.server.input_gathered(
+            view.src,
+            view.dst,
+            view.l4,
+            &mut link.to_client,
+            |_, _| Admit::Accept(7),
+            &mut gather,
+        );
+        assert!(!matches!(result, TcpInput::Dropped(_)), "{result:?}");
+    }
+    link.server.flush(&mut gather);
+    link.server.poll(&mut link.to_client);
+    hand_over(&mut link, false);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    client.write_all(&second).await.unwrap();
+    link.client.poll(&mut link.to_server);
+    let batch2 = std::mem::take(&mut link.to_server.packets);
+    assert!(!batch2.is_empty());
+    link.deliver_batch(&batch2);
+    link.server.poll(&mut link.to_client);
+
+    let mut rcv_shift = 0u8;
+    while (StackConfig::default().tcp.recv_buffer_max >> rcv_shift) > 65_535 && rcv_shift < 14 {
+        rcv_shift += 1;
+    }
+    let max_advertised = link
+        .to_client
+        .packets
+        .iter()
+        .filter_map(|packet| match parse_packet(packet) {
+            Ok(Parsed::Packet(view)) => parse_tcp(view.l4).ok(),
+            _ => None,
+        })
+        .map(|seg| u32::from(seg.window) << rcv_shift)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_advertised <= StackConfig::default().tcp.recv_buffer as u32,
+        "receive window grew to {max_advertised} without bytes being consumed"
+    );
+
+    client.shutdown().await.unwrap();
+    let reader = tokio::spawn(async move {
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.unwrap();
+        got
+    });
+    drive(&mut link, |_| reader.is_finished(), 10).await;
+    let got = reader.await.unwrap();
+    assert_eq!(&got[..prefilled], &vec![0xAAu8; prefilled]);
+    let mut expected = first;
+    expected.extend_from_slice(&second);
+    assert_eq!(&got[prefilled..], &expected);
+    drop(server);
+}

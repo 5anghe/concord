@@ -58,6 +58,8 @@ pub(crate) struct SharedState {
     pub write_closed: bool,
     /// In-order bytes the application has not read.
     pub recv: ByteQueue,
+    /// In-order bytes already read by the application or written to an attached socket.
+    pub recv_consumed: u64,
     pub recv_eof: bool,
     pub error: Option<io::ErrorKind>,
     pub dropped: bool,
@@ -81,6 +83,23 @@ impl SharedState {
         self.send_cap
             .saturating_sub(self.send.len())
             .min(UNSENT_LIMIT.saturating_sub(unsent))
+    }
+
+    pub fn read_recv(&mut self, pool: &ChunkPool, out: &mut [u8]) -> usize {
+        let n = self.recv.read(pool, out);
+        self.recv_consumed += n as u64;
+        n
+    }
+
+    pub fn consume_recv(&mut self, pool: &ChunkPool, n: usize) {
+        let n = n.min(self.recv.len());
+        self.recv.consume(pool, n);
+        self.recv_consumed += n as u64;
+    }
+
+    pub fn record_passed(&mut self, n: usize) {
+        self.passed += n as u64;
+        self.recv_consumed += n as u64;
     }
 
     pub fn wake_reader(&mut self) -> Option<Waker> {
@@ -227,7 +246,7 @@ fn poll_read_from(
         state.read_waker = Some(cx.waker().clone());
         return Poll::Pending;
     }
-    let n = state.recv.read(&shared.pool, buf.initialize_unfilled());
+    let n = state.read_recv(&shared.pool, buf.initialize_unfilled());
     buf.advance(n);
     state.unannounced_read += n;
     let notify = state.unannounced_read >= WINDOW_NOTIFY || state.recv.is_empty();
@@ -381,7 +400,7 @@ impl DirectIo for NetStream {
                 result => break result?,
             }
         };
-        state.recv.consume(&shared.pool, written);
+        state.consume_recv(&shared.pool, written);
         state.unannounced_read += written;
         let notify = state.unannounced_read >= WINDOW_NOTIFY || state.recv.is_empty();
         if notify {

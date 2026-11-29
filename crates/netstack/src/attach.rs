@@ -311,7 +311,7 @@ impl Attachment {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => {
                     self.write_blocked = false;
-                    state.recv.consume(pool, written);
+                    state.consume_recv(pool, written);
                     self.link.up.fetch_add(written as u64, Ordering::Relaxed);
                     wrote = true;
                 }
@@ -433,6 +433,10 @@ impl<'a> Gather<'a> {
         self.count == 0
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn owned_by(&self, shared: &Arc<Shared>) -> bool {
         self.owner
             .as_ref()
@@ -481,7 +485,7 @@ impl<'a> Gather<'a> {
             Some(socket) if state.recv.is_empty() => try_write(socket, gathered).unwrap_or(0),
             _ => 0,
         };
-        state.passed += written as u64;
+        state.record_passed(written);
         let mut queued = false;
         for slice in gathered {
             let skip = written.min(slice.len());
