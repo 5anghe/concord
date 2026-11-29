@@ -234,13 +234,16 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `mixed`, `redir`, `tproxy`, `tunnel`, `shadowsocks`, `snell`, `vmess`, `vless`, `trojan`, `tuic`, `hysteria2` and `anytls` types are served, with `users`, `rule`, `proxy`,
   `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ws-path` and `grpc-service-name`.
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
-  that asks for something not served (`reality-config`, `res-tls`, `jls`, `tlsmirror-config`,
+  that asks for something not served (`res-tls`, `jls`, `tlsmirror-config`,
   `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`, VLESS `decryption`,
-  TLS on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
+  TLS or `reality-config` on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
   the rest of the profile loads. `shadow-tls` in front of `shadowsocks`, `snell`, `vmess`, `vless`, `trojan` and `anytls`
   is served in v1, v2 and v3 as in mihomo, with `handshake-for-server-name`, `strict-mode` and `wildcard-sni` (`all` lets anyone have the server relay them to port 443 of any host, as in mihomo, so `authed` is the one to use); on
   `shadowsocks` the v3 user names the flow unless the listener's own `users` name it, and the listener's UDP has no
-  ShadowTLS in front. Over v2, session tickets a TLS 1.3 handshake server sends that reach the client after its
+  ShadowTLS in front. `reality-config` in front of `vmess`, `vless` and `trojan` is served as metacubex/utls
+  `v1.9.0-alpha.1` serves it, `limit-fallback-upload` and `-download` included, and its `dest` is dialed through the
+  rules, or the `proxy` it names; a value of 2^63 or more in a limit, which Go turns negative, skips the listener, as
+  does a negative `max-time-difference`, under which mihomo lets no client in. Over v2, session tickets a TLS 1.3 handshake server sends that reach the client after its
   handshake are taken by the client as data, by mihomo's client as by Concord's: v2 has nothing to tell them apart
   by, so a v2 listener is best given a handshake server that speaks TLS 1.2 or sends no tickets. sing-mux (smux, yamux and h2mux, with `mux-option` padding and Brutal) and Mux.Cool,
   its TCP sessions and XUDP alike, are served as in mihomo. A sing-mux stream whose destination cannot be reached

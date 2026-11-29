@@ -45,6 +45,7 @@ fn setup() -> Setup {
         cert: reality_cert(),
         upload: Default::default(),
         download: Default::default(),
+        clock: Arc::default(),
     });
     Setup {
         server,

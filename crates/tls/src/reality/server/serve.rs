@@ -1,7 +1,8 @@
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
-use concord_common::BoxStream;
+use concord_common::{BoxStream, ClockOffset};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
 
 use super::super::schedule::Suite;
@@ -28,11 +29,14 @@ enum First {
 }
 
 /// A listener's REALITY settings, as `RealityConfig` holds them (`reality.go:97-116`).
-pub(crate) struct RealityServer {
+pub struct RealityServer {
     pub(crate) auth: RealityAuth,
     pub(crate) cert: RealityCert,
     pub(crate) upload: FallbackLimit,
     pub(crate) download: FallbackLimit,
+    /// mihomo's `ntp.Now` (`listener/reality/reality.go:42`), which the client's time is
+    /// checked against.
+    pub(crate) clock: Arc<ClockOffset>,
 }
 
 /// Go's `RealityServer` (`reality.go:345-596`) on a client and the `dest` dialed for it.
@@ -94,7 +98,7 @@ async fn authenticate(
     let Ok(hello) = ClientHello::parse(&mirrored.message) else {
         return fall_back(client, dest, Vec::new(), server).await;
     };
-    let Some(authenticated) = server.auth.authenticate(&hello, unix_now) else {
+    let Some(authenticated) = server.auth.authenticate(&hello, || unix(&server.clock)) else {
         return fall_back(client, dest, Vec::new(), server).await;
     };
     let mut reader = DestReader::default();
@@ -173,10 +177,8 @@ fn established(
     Ok(RealityStream::new(records.serving(), group))
 }
 
-fn unix_now() -> std::time::Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+fn unix(clock: &ClockOffset) -> Duration {
+    clock.now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
 fn fell_back() -> io::Error {
@@ -214,6 +216,10 @@ mod tests {
     }
 
     fn served() -> Served {
+        served_by(Duration::ZERO, ClockOffset::default())
+    }
+
+    fn served_by(max_time_diff: Duration, clock: ClockOffset) -> Served {
         let mut key = [0; 32];
         aws_lc_rs::rand::fill(&mut key).unwrap();
         let public = agreement::PrivateKey::from_private_key(&X25519, &key)
@@ -227,7 +233,7 @@ mod tests {
             &key,
             HashSet::from([NAME.to_owned()]),
             HashSet::from([SHORT_ID]),
-            Duration::ZERO,
+            max_time_diff,
             Arc::default(),
         )
         .unwrap();
@@ -236,6 +242,7 @@ mod tests {
             cert: reality_cert(),
             upload: FallbackLimit::default(),
             download: FallbackLimit::default(),
+            clock: Arc::new(clock),
         };
         let (near_client, client) = duplex(1 << 16);
         let (near_dest, dest) = duplex(1 << 16);
@@ -244,7 +251,13 @@ mod tests {
         });
         let hello = record(
             CT_HANDSHAKE,
-            &sealed_hello(public, [7; 32], NAME, SHORT_ID, unix_now().as_secs()),
+            &sealed_hello(
+                public,
+                [7; 32],
+                NAME,
+                SHORT_ID,
+                unix(&ClockOffset::default()).as_secs(),
+            ),
         );
         Served {
             serve,
@@ -360,6 +373,25 @@ mod tests {
         assert_eq!(read_len(&mut client, refused.len()).await, refused);
         client.write_all(b"more").await.unwrap();
         assert_eq!(read_len(&mut dest, 4).await, b"more");
+    }
+
+    /// mihomo checks the client's time against `ntp.Now` (`listener/reality/reality.go:42`),
+    /// so a hello stamped by a clock an hour behind the engine's goes to dest.
+    #[tokio::test]
+    async fn the_clients_time_is_checked_against_the_engines_clock() {
+        let clock = ClockOffset::default();
+        clock.set(3_600_000_000_000);
+        let Served {
+            serve: _serve,
+            mut client,
+            mut dest,
+            hello,
+        } = served_by(Duration::from_secs(60), clock);
+        client.write_all(&hello).await.unwrap();
+        read_len(&mut dest, hello.len()).await;
+        let opening = opening();
+        dest.write_all(&opening).await.unwrap();
+        assert_eq!(read_len(&mut client, opening.len()).await, opening);
     }
 
     /// `reality.go:562`: once dest's ServerHello is taken, a bad answer ends the connection.

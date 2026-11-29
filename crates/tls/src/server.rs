@@ -2,6 +2,9 @@
 //! reload of their files replaces under live listeners, ALPN, and the client certificate
 //! modes of Go's `tls.ClientAuthType`.
 
+pub use crate::reality::server::{
+    FallbackLimit, RealityReplays, RealityServer, RealityServerOptions,
+};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;

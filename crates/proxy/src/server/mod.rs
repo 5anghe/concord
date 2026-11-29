@@ -12,6 +12,7 @@ mod packets;
 mod quic;
 #[cfg(test)]
 mod quic_testing;
+mod reality;
 mod salt;
 mod shadowtls;
 mod snell;
@@ -26,19 +27,20 @@ use std::sync::{Arc, Mutex};
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
 use concord_common::{BoxStream, ClockOffset, InboundKind, Tasks};
-use concord_config::listener::{
-    ClientAuth, ListenerKind, ServerTls, ShadowTlsServer, SimpleObfsMode,
-};
+use concord_config::listener::{ClientAuth, ListenerKind, Security, ServerTls, SimpleObfsMode};
 use concord_platform::HomeDir;
-use concord_tls::server::{ClientAuth as TlsClientAuth, ServerOptions, ServerTlsError, TlsServer};
+use concord_tls::server::{
+    ClientAuth as TlsClientAuth, RealityReplays, ServerOptions, ServerTlsError, TlsServer,
+};
 use concord_transport::ObfsMode;
 
 use self::certs::ServerCerts;
 use concord_transport::server::HttpCarriers;
 use tokio::io::BufReader;
 
-use self::front::{Front, Fronted};
+use self::front::{Front, Fronted, Wrap};
 use self::mux::MuxServe;
+use self::reality::RealityFront;
 use self::shadowtls::ShadowFront;
 use crate::BuildError;
 use crate::util::lock;
@@ -91,6 +93,7 @@ struct Kept {
     snell: snell::Kept,
     trojan_ss: trojan::Kept,
     self_signed: certs::SelfSigned,
+    reality: Arc<RealityReplays>,
 }
 
 impl Carried {
@@ -109,7 +112,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         ListenerKind::Trojan(server) => {
             let front = front(
                 server.tls.as_ref(),
-                server.shadow_tls.as_ref(),
+                server.security.as_ref(),
                 &server.carriers,
                 env,
             )?;
@@ -122,7 +125,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         ListenerKind::Vless(server) => {
             let front = front(
                 server.tls.as_ref(),
-                server.shadow_tls.as_ref(),
+                server.security.as_ref(),
                 &server.carriers,
                 env,
             )?;
@@ -130,9 +133,10 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             (InboundKind::Vless, Fronted::service(front, conn))
         }
         ListenerKind::AnyTls(server) => {
+            let shadow_tls = server.shadow_tls.clone().map(Security::ShadowTls);
             let front = front(
                 server.tls.as_ref(),
-                server.shadow_tls.as_ref(),
+                shadow_tls.as_ref(),
                 &Default::default(),
                 env,
             )?;
@@ -144,7 +148,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         ListenerKind::Vmess(server) => {
             let front = front(
                 server.tls.as_ref(),
-                server.shadow_tls.as_ref(),
+                server.security.as_ref(),
                 &server.carriers,
                 env,
             )?;
@@ -208,7 +212,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
 
 fn front(
     tls: Option<&ServerTls>,
-    shadow_tls: Option<&ShadowTlsServer>,
+    security: Option<&Security>,
     carriers: &concord_config::listener::HttpCarriers,
     env: &ServerEnv<'_>,
 ) -> Result<Front, ServerError> {
@@ -216,11 +220,19 @@ fn front(
         ws_path: carriers.ws_path.clone(),
         grpc_service_name: carriers.grpc_service_name.clone(),
     };
-    let shadow_tls = shadow_tls.map(ShadowFront::new);
+    let wrap = match security {
+        Some(Security::ShadowTls(shadow)) => Some(Wrap::ShadowTls(ShadowFront::new(shadow))),
+        Some(Security::Reality(reality)) => Some(Wrap::Reality(RealityFront::new(
+            reality,
+            env.carried.of(env.keep).reality.clone(),
+            env.clock.clone(),
+        )?)),
+        None => None,
+    };
     let Some(tls) = tls else {
         return Ok(Front {
             tls: None,
-            shadow_tls,
+            wrap,
             carriers,
         });
     };
@@ -228,7 +240,7 @@ fn front(
     let server = TlsServer::new(&setup.options(carriers.alpn()))?;
     Ok(Front {
         tls: Some((server, setup.certs)),
-        shadow_tls,
+        wrap,
         carriers,
     })
 }

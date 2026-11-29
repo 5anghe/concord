@@ -10,10 +10,10 @@ const NANOS_PER_SEC: f64 = 1e9;
 
 /// Go's `RealityLimitFallback` (`reality.go:91-95`), one for each direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FallbackLimit {
-    pub(crate) after_bytes: u64,
-    pub(crate) bytes_per_sec: u64,
-    pub(crate) burst_bytes_per_sec: u64,
+pub struct FallbackLimit {
+    pub after_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub burst_bytes_per_sec: u64,
 }
 
 /// Go's `rateLimitedConn` (`reality.go:137-170`): a read is charged once `after_bytes` are

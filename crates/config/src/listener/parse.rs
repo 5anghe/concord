@@ -6,10 +6,12 @@ use serde_json::Value;
 
 mod masquerade;
 mod quic;
+mod reality;
 mod shadow_tls;
 mod snell;
 
 use self::quic::{hysteria2_server, quic_tls, tuic_server};
+use self::reality::reality;
 use self::shadow_tls::shadow_tls;
 use self::snell::snell_server;
 use super::tunnel::{bind_addr, parse_networks, parse_tunnel};
@@ -56,8 +58,8 @@ const SECURITY_KEYS: &[&str] = &[
     "tlsmirror-config",
 ];
 
-/// `listener/anytls/server.go:86-97`.
-const ANYTLS_SECURITY_KEYS: &[&str] = &["shadow-tls", "res-tls", "jls-config"];
+/// `listener/anytls/server.go:86-97`, `listener/sing_shadowsocks/server.go:88-100`.
+const SHADOW_TLS_SECURITY_KEYS: &[&str] = &["shadow-tls", "res-tls", "jls-config"];
 
 const UNSUPPORTED_KEYS: &[&str] = &[
     "res-tls",
@@ -253,7 +255,7 @@ fn global_vmess(username: String, uuid: String) -> ListenerKind {
             alter_id: 1,
         }],
         tls: None,
-        shadow_tls: None,
+        security: None,
         carriers: HttpCarriers::default(),
         mux: MuxServer::default(),
     })
@@ -387,21 +389,47 @@ fn asks_for(f: &Fields<'_>, key: &str) -> bool {
     }
 }
 
-/// `securityModes` (`sing_vmess/server.go:138-163`): ShadowTLS is the one served besides TLS.
-fn security(f: &mut Fields<'_>, tls: &Option<ServerTls>) -> R<Option<ShadowTlsServer>> {
-    security_among(f, tls, SECURITY_KEYS)
+/// `securityModes` (`sing_vmess/server.go:138-163`), of which ShadowTLS and REALITY are served.
+fn security(f: &mut Fields<'_>, tls: &Option<ServerTls>) -> R<Option<Security>> {
+    let reality = reality(f)?;
+    let shadow_tls = shadow_tls(f)?;
+    match chosen_security(f, tls, SECURITY_KEYS, reality.is_some())? {
+        Some("reality-config") => Ok(reality.transpose()?.map(Security::Reality)),
+        chosen => Ok(served_shadow_tls(chosen, shadow_tls)?.map(Security::ShadowTls)),
+    }
 }
 
-fn security_among(
-    f: &mut Fields<'_>,
-    tls: &Option<ServerTls>,
-    keys: &[&str],
-) -> R<Option<ShadowTlsServer>> {
+fn shadow_tls_security(f: &mut Fields<'_>, tls: &Option<ServerTls>) -> R<Option<ShadowTlsServer>> {
     let shadow_tls = shadow_tls(f)?;
+    let chosen = chosen_security(f, tls, SHADOW_TLS_SECURITY_KEYS, false)?;
+    served_shadow_tls(chosen, shadow_tls)
+}
+
+fn served_shadow_tls(
+    chosen: Option<&str>,
+    shadow_tls: Option<R<ShadowTlsServer>>,
+) -> R<Option<ShadowTlsServer>> {
+    match chosen {
+        Some("shadow-tls") => shadow_tls.transpose(),
+        Some(key) => skip(format!("option '{key}' is not served yet")),
+        None => Ok(None),
+    }
+}
+
+/// REALITY is asked for by its private key alone (`sing_vless/server.go:131`).
+fn chosen_security<'k>(
+    f: &Fields<'_>,
+    tls: &Option<ServerTls>,
+    keys: &[&'k str],
+    reality: bool,
+) -> R<Option<&'k str>> {
     let mut chosen: Vec<&str> = keys
         .iter()
         .copied()
-        .filter(|key| asks_for(f, key))
+        .filter(|&key| match key {
+            "reality-config" => reality,
+            key => asks_for(f, key),
+        })
         .collect();
     if tls.is_some() {
         chosen.insert(0, "certificate");
@@ -409,15 +437,15 @@ fn security_among(
     if chosen.len() > 1 {
         return Err(ConfigError::new(format!(
             "security modes are mutually exclusive: {}",
-            chosen.join(", ")
+            chosen
+                .iter()
+                .map(|key| key.trim_end_matches("-config"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ))
         .into());
     }
-    match chosen.first() {
-        Some(&"shadow-tls") => shadow_tls.transpose(),
-        Some(&key) if key != "certificate" => skip(format!("option '{key}' is not served yet")),
-        _ => Ok(None),
-    }
+    Ok(chosen.first().copied().filter(|&key| key != "certificate"))
 }
 
 fn server_tls(f: &mut Fields<'_>) -> R<Option<ServerTls>> {
@@ -512,7 +540,7 @@ fn proxy_server(f: &mut Fields<'_>, has_udp: bool) -> R<ProxyServer> {
     };
     let udp = has_udp && f.opt_bool("udp")?.unwrap_or(true);
     let tls = server_tls(f)?;
-    if asks_for(f, "reality-config") {
+    if reality(f)?.is_some() {
         if tls.is_some() {
             return Err(ConfigError::new("certificate is unavailable in reality").into());
         }
@@ -598,7 +626,7 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
         }
         None => None,
     };
-    let shadow_tls = security(f, &None)?;
+    let shadow_tls = shadow_tls_security(f, &None)?;
     let mux = mux_option(f)?;
     Ok(SsServer {
         cipher,
@@ -632,12 +660,12 @@ fn vmess_server(f: &mut Fields<'_>) -> R<VmessServer> {
         })
         .collect::<Result<Vec<_>>>()?;
     let tls = server_tls(f)?;
-    let shadow_tls = security(f, &tls)?;
+    let security = security(f, &tls)?;
     let mux = mux_option(f)?;
     Ok(VmessServer {
         users,
         tls,
-        shadow_tls,
+        security,
         carriers: carriers(f)?,
         mux,
     })
@@ -661,8 +689,8 @@ fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
         return skip("option 'xhttp-config' is not served yet");
     }
     let tls = server_tls(f)?;
-    let shadow_tls = security(f, &tls)?;
-    if tls.is_none() && shadow_tls.is_none() && !f.boolean("allow-insecure")? {
+    let security = security(f, &tls)?;
+    if tls.is_none() && security.is_none() && !f.boolean("allow-insecure")? {
         return skip(
             "disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config",
         );
@@ -671,7 +699,7 @@ fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
     Ok(VlessServer {
         users,
         tls,
-        shadow_tls,
+        security,
         carriers: carriers(f)?,
         mux,
     })
@@ -704,8 +732,8 @@ fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
         None => None,
     };
     let tls = server_tls(f)?;
-    let shadow_tls = security(f, &tls)?;
-    if tls.is_none() && shadow_tls.is_none() && ss.is_none() && !f.boolean("allow-insecure")? {
+    let security = security(f, &tls)?;
+    if tls.is_none() && security.is_none() && ss.is_none() && !f.boolean("allow-insecure")? {
         return skip(
             "disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config",
         );
@@ -714,7 +742,7 @@ fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
     Ok(TrojanServer {
         users,
         tls,
-        shadow_tls,
+        security,
         ss,
         carriers: carriers(f)?,
         mux,
@@ -727,7 +755,7 @@ fn anytls_server(f: &mut Fields<'_>) -> R<AnyTlsServer> {
     let users = f.string_map("users")?;
     let padding_scheme = f.string("padding-scheme")?;
     let tls = server_tls(f)?;
-    let shadow_tls = security_among(f, &tls, ANYTLS_SECURITY_KEYS)?;
+    let shadow_tls = shadow_tls_security(f, &tls)?;
     if tls.is_none() && shadow_tls.is_none() && !f.boolean("allow-insecure")? {
         return skip(
             "disallow using AnyTLS without certificates/shadow-tls/res-tls/jls/allow-insecure config",

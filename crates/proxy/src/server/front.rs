@@ -2,21 +2,28 @@ use std::sync::Arc;
 
 use concord_common::BoxStream;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
-use concord_tls::TlsConn;
 use concord_tls::server::TlsServer;
+use concord_tls::{RealityStream, TlsConn};
 use concord_transport::server::{self, HttpCarriers, OnStream};
 
 use super::certs::ServerCerts;
 use super::mux::{Mux, MuxServe};
+use super::reality::RealityFront;
 use super::shadowtls::ShadowFront;
 use tokio::net::TcpStream;
 
-/// What lies between an accepted connection and the protocol: TLS or ShadowTLS, then a
-/// websocket or gun streams, as the listener's options ask.
+/// What lies between an accepted connection and the protocol: TLS, ShadowTLS or REALITY,
+/// then a websocket or gun streams, as the listener's options ask.
 pub(super) struct Front {
     pub(super) tls: Option<(TlsServer, ServerCerts)>,
-    pub(super) shadow_tls: Option<Arc<ShadowFront>>,
+    pub(super) wrap: Option<Wrap>,
     pub(super) carriers: HttpCarriers,
+}
+
+/// A layer in place of the listener's TLS that runs its own handshake against a `dest`.
+pub(super) enum Wrap {
+    ShadowTls(Arc<ShadowFront>),
+    Reality(Arc<RealityFront>),
 }
 
 /// One protocol connection over a stream the front opened. It reads the request under its
@@ -67,15 +74,28 @@ impl<C: Conn> Fronted<C> {
 impl<C: Conn> StreamService for Fronted<C> {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         Box::pin(async move {
-            if let Some(shadow) = self.front.shadow_tls.clone() {
+            if let Some(wrap) = &self.front.wrap {
                 let mux = if self.front.carriers.is_empty() {
                     Mux::over(self.conn.mux(), &stream)
                 } else {
                     Mux::new(self.conn.mux())
                 };
-                shadow.serve(stream, peer.src, cx, move |stream, _, cx| {
-                    self.carry(stream, peer, cx, mux)
-                });
+                match wrap {
+                    Wrap::ShadowTls(shadow) => {
+                        shadow
+                            .clone()
+                            .serve(stream, peer.src, cx, move |stream, _, cx| {
+                                self.carry(stream, peer, cx, mux)
+                            });
+                    }
+                    Wrap::Reality(reality) => {
+                        reality
+                            .clone()
+                            .serve(stream, peer.src, cx, move |stream, cx| {
+                                self.reality(stream, peer, cx, mux)
+                            });
+                    }
+                }
                 return;
             }
             let bare = self.front.tls.is_none() && self.front.carriers.is_empty();
@@ -103,6 +123,21 @@ impl<C: Conn> StreamService for Fronted<C> {
 }
 
 impl<C: Conn> Fronted<C> {
+    async fn reality(
+        self: Arc<Self>,
+        stream: RealityStream,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) {
+        if self.front.carriers.is_empty() && self.conn.takes_records() {
+            let tls = TlsConn::Reality(Box::new(stream));
+            self.conn.clone().handle_tls(tls, peer, cx, mux).await;
+        } else {
+            self.carry(Box::new(stream), peer, cx, mux).await;
+        }
+    }
+
     async fn carry(self: Arc<Self>, stream: BoxStream, peer: Peer, cx: Arc<InboundCx>, mux: Mux) {
         if self.front.carriers.is_empty() {
             self.conn.clone().handle(stream, peer, cx, mux).await;
@@ -259,7 +294,7 @@ mod tests {
         };
         let front = Front {
             tls: front_tls,
-            shadow_tls: None,
+            wrap: None,
             carriers: HttpCarriers::default(),
         };
         let service = Fronted::service(front, conn);
@@ -311,7 +346,7 @@ mod tests {
         };
         let front = Front {
             tls: None,
-            shadow_tls: Some(shadow_tls),
+            wrap: Some(Wrap::ShadowTls(shadow_tls)),
             carriers: HttpCarriers::default(),
         };
         let flows = Arc::new(Flows::default());

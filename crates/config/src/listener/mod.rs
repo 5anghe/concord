@@ -178,6 +178,42 @@ pub struct ShadowTlsServer {
     pub wildcard_sni: WildcardSni,
 }
 
+/// The one layer besides TLS mihomo lets a listener take (`sing_vless/server.go:127-145`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Security {
+    ShadowTls(ShadowTlsServer),
+    Reality(RealityServer),
+}
+
+impl Security {
+    pub fn shadow_tls(&self) -> Option<&ShadowTlsServer> {
+        match self {
+            Security::ShadowTls(server) => Some(server),
+            Security::Reality(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RealityServer {
+    pub dest: String,
+    pub private_key: [u8; 32],
+    pub short_ids: Vec<[u8; 8]>,
+    pub server_names: Vec<String>,
+    /// 0 leaves the client's time unchecked.
+    pub max_time_difference_us: u64,
+    pub proxy: String,
+    pub limit_fallback_upload: RealityLimit,
+    pub limit_fallback_download: RealityLimit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RealityLimit {
+    pub after_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub burst_bytes_per_sec: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShadowTlsHandshake {
     pub dest: String,
@@ -232,7 +268,7 @@ pub struct VmessUser {
 pub struct VmessServer {
     pub users: Vec<VmessUser>,
     pub tls: Option<ServerTls>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: Option<Security>,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
 }
@@ -248,7 +284,7 @@ pub struct VlessUser {
 pub struct VlessServer {
     pub users: Vec<VlessUser>,
     pub tls: Option<ServerTls>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: Option<Security>,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
 }
@@ -269,7 +305,7 @@ pub struct TrojanSsServer {
 pub struct TrojanServer {
     pub users: Vec<TrojanUser>,
     pub tls: Option<ServerTls>,
-    pub shadow_tls: Option<ShadowTlsServer>,
+    pub security: Option<Security>,
     pub ss: Option<TrojanSsServer>,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,

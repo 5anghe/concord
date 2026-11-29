@@ -63,6 +63,7 @@ const RECORDED: &[(&str, &str)] = &[
     ),
 ];
 const BANNER: &[u8] = b"220 dest speaks first\r\n";
+const BANNER_LIFE: Duration = Duration::from_millis(200);
 const LIMIT: FallbackLimit = FallbackLimit {
     after_bytes: 0,
     bytes_per_sec: 1000,
@@ -70,9 +71,12 @@ const LIMIT: FallbackLimit = FallbackLimit {
 };
 static DEST_TRUST: OnceLock<Arc<TrustStore>> = OnceLock::new();
 /// Which listener a probe goes to: 0 to the TLS server, 1 to [`banner_dest`], 2 to
-/// [`closing_dest`], 3 to the TLS server with [`LIMIT`] each way.
+/// [`closing_dest`], 3 to the TLS server with [`LIMIT`] each way, 4 to
+/// [`banner_then_closing_dest`] with [`LIMIT`].
 fn dest_of(probe: &str) -> usize {
-    if probe.starts_with("limited-") {
+    if probe.starts_with("limited-banner-") {
+        4
+    } else if probe.starts_with("limited-") {
         3
     } else if probe.starts_with("banner-") {
         1
@@ -87,8 +91,9 @@ const CT_ALERT: u8 = 21;
 
 const PROBES: &[&str] = &[
     "silent",
-    "limited-dest-closes-while-the-upload-waits",
+    "limited-more-after-dest-closed",
     "limited-stranger-echo",
+    "limited-banner-ends-while-the-upload-waits",
     "banner-silent",
     "banner-then-hello",
     "banner-hello-at-once",
@@ -203,6 +208,7 @@ async fn concord(keys: &Keys, dest: SocketAddr, limit: FallbackLimit) -> SocketA
         cert: reality_cert(),
         upload: limit,
         download: limit,
+        clock: Arc::default(),
     });
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -230,22 +236,24 @@ async fn concord(keys: &Keys, dest: SocketAddr, limit: FallbackLimit) -> SocketA
     addr
 }
 
-struct Mihomo(Child);
+struct Peer(Child);
 
-impl Drop for Mihomo {
+impl Drop for Peer {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-/// One mihomo with a REALITY listener per dest, in the order of `dests`.
-async fn mihomo(
+/// mihomo, or Concord's own binary with `run` first, with a REALITY listener per dest in the
+/// order of `dests`.
+async fn listening(
     binary: &str,
+    first: &[&str],
     dir: &Path,
     keys: &Keys,
     dests: &[(SocketAddr, FallbackLimit)],
-) -> (Mihomo, Vec<SocketAddr>) {
+) -> (Peer, Vec<SocketAddr>) {
     let level = std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "warning".to_owned());
     let mut config = format!("log-level: {level}\nipv6: false\nlisteners:\n");
     let mut addrs = Vec::new();
@@ -272,9 +280,10 @@ async fn mihomo(
     }
     config.push_str("rules:\n  - MATCH,DIRECT\n");
     std::fs::write(dir.join("config.yaml"), config).unwrap();
-    let log = std::fs::File::create(dir.join("mihomo.log")).unwrap();
+    let log = std::fs::File::create(dir.join("peer.log")).unwrap();
     let mut child = Command::new(binary)
         .env("DISABLE_LOOPBACK_DETECTOR", "true")
+        .args(first)
         .arg("-d")
         .arg(dir)
         .arg("-f")
@@ -288,8 +297,8 @@ async fn mihomo(
         for _ in 0..300 {
             if let Ok(Some(status)) = child.try_wait() {
                 panic!(
-                    "mihomo exited ({status}):\n{}",
-                    std::fs::read_to_string(dir.join("mihomo.log")).unwrap_or_default()
+                    "{binary} exited ({status}):\n{}",
+                    std::fs::read_to_string(dir.join("peer.log")).unwrap_or_default()
                 );
             }
             if TcpStream::connect(addr).await.is_ok() {
@@ -298,9 +307,9 @@ async fn mihomo(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(listening, "mihomo never listened on {addr}");
+        assert!(listening, "{binary} never listened on {addr}");
     }
-    (Mihomo(child), addrs)
+    (Peer(child), addrs)
 }
 
 fn yaml_limit(limit: &FallbackLimit) -> String {
@@ -366,6 +375,21 @@ async fn banner_dest() -> SocketAddr {
                 }
                 let (mut read, mut write) = stream.split();
                 let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    addr
+}
+
+/// A dest that greets first and closes [`BANNER_LIFE`] later.
+async fn banner_then_closing_dest() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.write_all(BANNER).await;
+                tokio::time::sleep(BANNER_LIFE).await;
             });
         }
     });
@@ -995,7 +1019,7 @@ async fn probe(probe: &str, addr: SocketAddr, public: [u8; 32]) -> Seen {
             }
             seen
         }
-        "limited-dest-closes-while-the-upload-waits" => {
+        "limited-more-after-dest-closed" => {
             let mut io = TcpStream::connect(addr).await.unwrap();
             let hello = hello_record(other, SHORT_ID, NAME, unix());
             io.write_all(&hello).await.unwrap();
@@ -1008,6 +1032,27 @@ async fn probe(probe: &str, addr: SocketAddr, public: [u8; 32]) -> Seen {
             let after = Seen::of(&hear(&mut io, QUIET).await, None).sending(&garbage);
             flight.then(&after.sending(&more))
         }
+        "limited-banner-ends-while-the-upload-waits" => {
+            let mut io = TcpStream::connect(addr).await.unwrap();
+            let mut banner = vec![0; BANNER.len()];
+            io.read_exact(&mut banner).await.unwrap();
+            let hello = hello_record(other, SHORT_ID, NAME, unix());
+            io.write_all(&hello).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let held = vec![1; 1500];
+            io.write_all(&held).await.unwrap();
+            let after = Seen::of(&hear(&mut io, QUIET).await, None)
+                .sending(&hello)
+                .sending(&held);
+            Seen {
+                heard: format!(
+                    "{} / {}",
+                    if banner == BANNER { "banner" } else { "other" },
+                    after.heard
+                ),
+                ..after
+            }
+        }
         "limited-stranger-echo" => {
             let connector = TlsConnector::new(
                 TlsOptions {
@@ -1017,18 +1062,22 @@ async fn probe(probe: &str, addr: SocketAddr, public: [u8; 32]) -> Seen {
                 DEST_TRUST.get().unwrap().clone(),
             )
             .unwrap();
+            let (via, sent) = tap(addr).await;
             let start = Instant::now();
-            let io = TcpStream::connect(addr).await.unwrap();
+            let io = TcpStream::connect(via).await.unwrap();
             let mut conn = connector.connect(Box::new(io), "").await.unwrap();
             let text = vec![7; 3000];
             conn.write_all(&text).await.unwrap();
             let mut back = vec![0; text.len()];
             conn.read_exact(&mut back).await.unwrap();
+            let after = start.elapsed();
+            drop(conn);
+            tokio::time::sleep(Duration::from_millis(100)).await;
             Seen {
                 heard: format!("echo:{}", if back == text { "same" } else { "other" }),
                 end: End::Open,
-                after: start.elapsed(),
-                sent: Vec::new(),
+                after,
+                sent: lock(&sent).concat(),
                 dest: String::new(),
             }
         }
@@ -1068,9 +1117,10 @@ async fn mihomo_and_concord_answer_reality_probes_alike() {
         (banner_dest().await, FallbackLimit::default()),
         (closing_dest().await, FallbackLimit::default()),
         (tls, LIMIT),
+        (banner_then_closing_dest().await, LIMIT),
     ];
-    let (mut ours, mut theirs) = (Arm::default(), Arm::default());
-    let mut tapped = Vec::new();
+    let (mut ours, mut theirs, mut engine) = (Arm::default(), Arm::default(), Arm::default());
+    let (mut tapped, mut engine_tapped) = (Vec::new(), Vec::new());
     for (dest, limit) in dests {
         let (addr, received) = tap(dest).await;
         ours.addrs.push(self::concord(&keys, addr, limit).await);
@@ -1078,30 +1128,52 @@ async fn mihomo_and_concord_answer_reality_probes_alike() {
         let (addr, received) = tap(dest).await;
         tapped.push((addr, limit));
         theirs.received.push(received);
+        let (addr, received) = tap(dest).await;
+        engine_tapped.push((addr, limit));
+        engine.received.push(received);
     }
-    let (_mihomo, addrs) = mihomo(&binary, dir.path(), &keys, &tapped).await;
+    let (_mihomo, addrs) = listening(&binary, &[], dir.path(), &keys, &tapped).await;
     theirs.addrs = addrs;
-    // mihomo dials dest for each check that it listens; those land before the counting starts.
+    let desktop = std::env::var("CONCORD_DESKTOP").ok();
+    let engine_dir = tempfile::tempdir().unwrap();
+    let mut _desktop = None;
+    if let Some(desktop) = &desktop {
+        let (peer, addrs) =
+            listening(desktop, &["run"], engine_dir.path(), &keys, &engine_tapped).await;
+        _desktop = Some(peer);
+        engine.addrs = addrs;
+    }
+    // Each peer dials dest for each check that it listens; those land before the counting starts.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let chosen: Vec<String> = match std::env::var("CONCORD_CASE") {
         Ok(names) => names.split(',').map(str::to_owned).collect(),
         Err(_) => PROBES.iter().map(|name| (*name).to_owned()).collect(),
     };
-    let mut table = String::from("| probe | mihomo | Concord | same |\n|---|---|---|---|\n");
+    let mut table = String::from(
+        "| probe | mihomo | Concord | Concord listener | same |\n|---|---|---|---|---|\n",
+    );
     let mut differ = Vec::new();
     for name in &chosen {
-        let (theirs, ours) = tokio::join!(
+        let through_engine = async {
+            match desktop {
+                Some(_) => Some(engine.probe(name, keys.public).await),
+                None => None,
+            }
+        };
+        let (theirs, ours, listener) = tokio::join!(
             theirs.probe(name, keys.public),
-            ours.probe(name, keys.public)
+            ours.probe(name, keys.public),
+            through_engine
         );
-        let same = theirs.agrees(&ours);
+        let same = theirs.agrees(&ours) && listener.as_ref().is_none_or(|seen| theirs.agrees(seen));
         let recorded = RECORDED.iter().find(|(probe, _)| probe == name);
         if !same && recorded.is_none() {
             differ.push(name.clone());
         }
+        let listener = listener.map_or_else(|| "-".to_owned(), |seen| seen.show());
         let _ = writeln!(
             table,
-            "| {name} | {} | {} | {} |",
+            "| {name} | {} | {} | {listener} | {} |",
             theirs.show(),
             ours.show(),
             match (same, recorded) {
@@ -1110,7 +1182,11 @@ async fn mihomo_and_concord_answer_reality_probes_alike() {
                 (false, None) => "NO".to_owned(),
             }
         );
-        eprintln!("{name}: mihomo {} / concord {}", theirs.show(), ours.show());
+        eprintln!(
+            "{name}: mihomo {} / concord {} / listener {listener}",
+            theirs.show(),
+            ours.show()
+        );
     }
     println!("{table}");
     if let Ok(out) = std::env::var("CONCORD_PROBE_TABLE") {

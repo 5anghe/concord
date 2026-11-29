@@ -70,10 +70,11 @@ const REPLAY_CAPACITY: usize = 16_384;
 
 /// Outlives the `RealityAuth` a reload replaces (reference-choices `Server replay state`).
 #[derive(Default)]
-pub(crate) struct RealityReplays(Mutex<Seen>);
+pub struct RealityReplays(Mutex<Seen>);
 
 impl RealityReplays {
-    /// Reads the clock under the lock, so of two equal hellos the later is refused.
+    /// Reads the clock under the lock, so of two equal hellos the later is refused; a new
+    /// `max_time_diff` keeps what is held for as long as it would, so no replay reopens.
     fn first_in_time(
         &self,
         random: [u8; 32],
@@ -83,14 +84,25 @@ impl RealityReplays {
     ) -> bool {
         let mut seen = lock(&self.0);
         let now = unix_now();
-        let until = if max_time_diff.is_zero() {
-            now.saturating_add(UNCHECKED_TIME_WINDOW)
-        } else if now.abs_diff(sent) <= max_time_diff {
-            sent.saturating_add(max_time_diff)
-        } else {
+        if seen
+            .window
+            .replace(max_time_diff)
+            .is_some_and(|window| window != max_time_diff)
+        {
+            seen.keep_until(|sent| kept_until(sent, now, max_time_diff));
+        }
+        if !max_time_diff.is_zero() && now.abs_diff(sent) > max_time_diff {
             return false;
-        };
-        seen.first(random, until, now)
+        }
+        seen.first(random, sent, kept_until(sent, now, max_time_diff), now)
+    }
+}
+
+fn kept_until(sent: Duration, now: Duration, max_time_diff: Duration) -> Duration {
+    if max_time_diff.is_zero() {
+        now.saturating_add(UNCHECKED_TIME_WINDOW)
+    } else {
+        sent.saturating_add(max_time_diff)
     }
 }
 
@@ -98,7 +110,9 @@ impl RealityReplays {
 struct Seen {
     capacity: usize,
     order: VecDeque<([u8; 32], Duration)>,
-    until: HashMap<[u8; 32], Duration>,
+    /// By random, the time its hello carried and when it may come again.
+    until: HashMap<[u8; 32], (Duration, Duration)>,
+    window: Option<Duration>,
 }
 
 impl Default for Seen {
@@ -113,17 +127,34 @@ impl Seen {
             capacity,
             order: VecDeque::new(),
             until: HashMap::new(),
+            window: None,
         }
     }
 
-    fn first(&mut self, random: [u8; 32], until: Duration, now: Duration) -> bool {
+    /// Keeps each random at least until `until` of its hello's time.
+    fn keep_until(&mut self, until: impl Fn(Duration) -> Duration) {
+        for (random, kept) in &mut self.order {
+            if let Some((sent, live)) = self.until.get_mut(random)
+                && live == kept
+            {
+                *live = (*live).max(until(*sent));
+                *kept = *live;
+            }
+        }
+    }
+
+    fn first(&mut self, random: [u8; 32], sent: Duration, until: Duration, now: Duration) -> bool {
         while let Some((old, kept)) = self.order.front().copied()
             && kept < now
         {
             self.order.pop_front();
             self.forget(old, kept);
         }
-        if self.until.get(&random).is_some_and(|kept| *kept >= now) {
+        if self
+            .until
+            .get(&random)
+            .is_some_and(|(_, kept)| *kept >= now)
+        {
             return false;
         }
         if self.order.len() >= self.capacity
@@ -131,13 +162,17 @@ impl Seen {
         {
             self.forget(old, kept);
         }
-        self.until.insert(random, until);
+        self.until.insert(random, (sent, until));
         self.order.push_back((random, until));
         true
     }
 
     fn forget(&mut self, random: [u8; 32], kept: Duration) {
-        if self.until.get(&random) == Some(&kept) {
+        if self
+            .until
+            .get(&random)
+            .is_some_and(|(_, live)| *live == kept)
+        {
             self.until.remove(&random);
         }
     }
@@ -273,19 +308,41 @@ mod tests {
     }
 
     #[test]
+    fn a_listener_built_again_with_a_wider_window_refuses_a_replay_for_all_of_it() {
+        let mut private_key = [0; 32];
+        fill(&mut private_key).unwrap();
+        let seen = Arc::<RealityReplays>::default();
+        let build = |window| {
+            let names = HashSet::from(["reality.test".to_owned()]);
+            let ids = HashSet::from([SHORT_ID]);
+            RealityAuth::new(&private_key, names, ids, window, seen.clone()).unwrap()
+        };
+        let narrow = build(Duration::from_secs(30));
+        let public = narrow.private.compute_public_key().unwrap();
+        let server = public.as_ref().try_into().unwrap();
+        let message = sealed_hello(server, [1; 32], "reality.test", SHORT_ID, NOW);
+        let unchecked = sealed_hello(server, [2; 32], "reality.test", SHORT_ID, NOW);
+        assert!(lets_in(&narrow, &message, NOW));
+        assert!(lets_in(&build(Duration::ZERO), &unchecked, NOW));
+        let wide = build(Duration::from_secs(300));
+        assert!(!lets_in(&wide, &message, NOW + 299));
+        assert!(!lets_in(&wide, &unchecked, NOW + 299));
+    }
+
+    #[test]
     fn randoms_are_kept_until_their_time_and_the_oldest_give_way_to_new_ones() {
         let at = Duration::from_secs;
         let mut seen = Seen::new(3);
-        assert!(seen.first([1; 32], at(10), at(0)));
-        assert!(!seen.first([1; 32], at(20), at(10)));
-        assert!(seen.first([1; 32], at(20), at(11)));
+        assert!(seen.first([1; 32], at(0), at(10), at(0)));
+        assert!(!seen.first([1; 32], at(0), at(20), at(10)));
+        assert!(seen.first([1; 32], at(0), at(20), at(11)));
         for n in 2..=4 {
-            assert!(seen.first([n; 32], at(20), at(11)));
+            assert!(seen.first([n; 32], at(0), at(20), at(11)));
         }
         assert_eq!(seen.order.len(), 3);
-        assert!(seen.first([1; 32], at(20), at(11)));
-        assert!(!seen.first([4; 32], at(20), at(11)));
-        assert!(seen.first([5; 32], at(30), at(21)));
+        assert!(seen.first([1; 32], at(0), at(20), at(11)));
+        assert!(!seen.first([4; 32], at(0), at(20), at(11)));
+        assert!(seen.first([5; 32], at(0), at(30), at(21)));
         assert_eq!((seen.order.len(), seen.until.len()), (1, 1));
     }
 }

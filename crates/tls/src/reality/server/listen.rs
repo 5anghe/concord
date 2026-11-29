@@ -1,0 +1,54 @@
+use std::collections::HashSet;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use concord_common::{BoxStream, ClockOffset};
+
+use super::auth::{RealityAuth, RealityReplays};
+use super::cert::RealityCert;
+use super::limit::FallbackLimit;
+use super::serve::{RealityServer, serve};
+use crate::reality::RealityStream;
+
+/// What a listener's `reality-config` builds (`listener/reality/reality.go:37-86`).
+pub struct RealityServerOptions {
+    pub private_key: [u8; 32],
+    pub server_names: HashSet<String>,
+    pub short_ids: HashSet<[u8; 8]>,
+    /// Zero leaves the client's time unchecked.
+    pub max_time_diff: Duration,
+    pub upload: FallbackLimit,
+    pub download: FallbackLimit,
+    /// A certificate for an Ed25519 key, and the key as PKCS#8; each client gets a copy
+    /// signed for it (`reality.go:200-205`).
+    pub cert_der: Vec<u8>,
+    pub cert_key: Vec<u8>,
+}
+
+impl RealityServer {
+    pub fn new(
+        options: RealityServerOptions,
+        replays: Arc<RealityReplays>,
+        clock: Arc<ClockOffset>,
+    ) -> io::Result<Self> {
+        Ok(RealityServer {
+            auth: RealityAuth::new(
+                &options.private_key,
+                options.server_names,
+                options.short_ids,
+                options.max_time_diff,
+                replays,
+            )?,
+            cert: RealityCert::new(options.cert_der, &options.cert_key)?,
+            upload: options.upload,
+            download: options.download,
+            clock,
+        })
+    }
+
+    /// `Err` once the connection fell back to `dest` and that ended, or failed.
+    pub async fn serve(&self, client: BoxStream, dest: BoxStream) -> io::Result<RealityStream> {
+        serve(client, dest, self).await
+    }
+}

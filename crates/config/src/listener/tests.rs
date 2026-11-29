@@ -4,6 +4,8 @@ use super::*;
 use crate::Map;
 use crate::report::LoadReport;
 
+mod reality;
+
 fn maps(items: Value) -> Vec<Map> {
     items
         .as_array()
@@ -120,11 +122,6 @@ fn listeners_this_core_does_not_serve_are_skipped_with_a_warning() {
             "mkcp-config",
         ),
         (
-            json!({"name": "r", "type": "vless", "users": [{"uuid": "u"}],
-            "reality-config": {"dest": "a:443", "private-key": "k", "short-id": [""], "server-names": ["a"]}}),
-            "reality-config",
-        ),
-        (
             json!({"name": "p", "type": "vless", "users": [{"uuid": "u"}]}),
             "disallow using Vless",
         ),
@@ -170,7 +167,11 @@ fn a_shadow_tls_block_is_read_as_mihomo_decodes_it() {
     let ListenerKind::Vless(server) = &listener.kind else {
         panic!("vless")
     };
-    let shadow = server.shadow_tls.as_ref().unwrap();
+    let shadow = server
+        .security
+        .as_ref()
+        .and_then(Security::shadow_tls)
+        .unwrap();
     assert_eq!(shadow.version, 3);
     assert_eq!(
         shadow.users,
@@ -197,7 +198,12 @@ fn a_shadow_tls_block_is_read_as_mihomo_decodes_it() {
         let ListenerKind::Vless(server) = listener.kind else {
             panic!("vless")
         };
-        server.shadow_tls.unwrap()
+        server
+            .security
+            .as_ref()
+            .and_then(Security::shadow_tls)
+            .unwrap()
+            .clone()
     };
     let wildcard = all(
         json!({"enable": true, "version": 3, "users": [{"password": "p"}],

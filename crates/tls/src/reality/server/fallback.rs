@@ -1,6 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use super::dest::REALITY_SIZE;
 use super::limit::{FallbackLimit, Limiter};
@@ -31,8 +30,9 @@ pub(crate) async fn relay<CR, CW, DR, DW>(
 }
 
 /// The client's half of [`relay`] beside `dest`'s, `answered`. mihomo dials `dest` through a
-/// pipe its tunnel closes whole when `dest` ends (`listener/inner/tcp.go:26`), so what the
-/// client sends after that fails to be written and ends the copy.
+/// pipe its tunnel closes whole when `dest` ends (`listener/inner/tcp.go:26`), so a write the
+/// client's copy starts after that, or is blocked in then, fails and ends the copy
+/// (`common/net/deadline/pipe_sing.go:115-140`).
 pub(crate) async fn upload_beside<CR, DW>(
     client: &mut CR,
     dest: &mut DW,
@@ -42,13 +42,13 @@ pub(crate) async fn upload_beside<CR, DW>(
     CR: AsyncRead + Unpin + ?Sized,
     DW: AsyncWrite + Unpin + ?Sized,
 {
-    let ended = AtomicBool::new(false);
+    let ended = CancellationToken::new();
     let down = async {
         let spoke = answered.await;
-        ended.store(true, Ordering::Relaxed);
+        ended.cancel();
         spoke
     };
-    let up = copy(client, dest, Limiter::new(upload), &ended);
+    let up = copy(client, dest, Limiter::new(upload), Some(&ended));
     tokio::pin!(up, down);
     tokio::select! {
         () = &mut up => {
@@ -82,24 +82,21 @@ where
     }
     let _ = client.write_all(&saved).await;
     let _ = client.flush().await;
-    copy(
-        dest,
-        client,
-        Limiter::new(download),
-        &AtomicBool::new(false),
-    )
-    .await;
+    copy(dest, client, Limiter::new(download), None).await;
     true
 }
 
-/// Go's `io.Copy` until `from` ends or a write fails, where a write fails once `to` is `gone`:
+/// Go's `io.Copy` until `from` ends or a write fails, where a write fails once `ended`:
 /// read, wait out the limit (`reality.go:143-153`), then write.
-async fn copy<R, W>(from: &mut R, to: &mut W, mut limit: Option<Limiter>, gone: &AtomicBool)
-where
+async fn copy<R, W>(
+    from: &mut R,
+    to: &mut W,
+    mut limit: Option<Limiter>,
+    ended: Option<&CancellationToken>,
+) where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
-    let gone = || gone.load(Ordering::Relaxed);
     let mut buf = vec![0; COPY_BUFFER];
     loop {
         let read = match from.read(&mut buf).await {
@@ -109,10 +106,17 @@ where
         if let Some(limit) = limit.as_mut() {
             limit.charge(read).await;
         }
-        let Some(chunk) = buf.get(..read).filter(|_| !gone()) else {
-            return;
+        let chunk = buf.get(..read).unwrap_or_default();
+        let write = async { to.write_all(chunk).await.is_ok() && to.flush().await.is_ok() };
+        let written = match ended {
+            None => write.await,
+            Some(ended) => tokio::select! {
+                biased;
+                () = ended.cancelled() => false,
+                written = write => written,
+            },
         };
-        if to.write_all(chunk).await.is_err() || to.flush().await.is_err() || gone() {
+        if !written {
             return;
         }
     }
@@ -245,6 +249,36 @@ mod tests {
         let finished = timeout(Duration::from_secs(60), async { tokio::join!(relay, talk) });
         finished.await.expect("relay left open");
         assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
+
+    /// A dest that stopped reading and then ended: mihomo's blocked write into the pipe
+    /// fails on `remoteDone` (`common/net/deadline/pipe_sing.go:127-138`).
+    #[tokio::test(start_paused = true)]
+    async fn a_write_blocked_on_a_dest_that_stopped_reading_ends_when_dest_does() {
+        let (client, mut far_client) = duplex(1 << 16);
+        let (mut client_read, mut client_write) = split(client);
+        let (dest, mut far_dest) = duplex(1 << 10);
+        let (mut dest_read, mut dest_write) = split(dest);
+        let start = Instant::now();
+        let relay = relay(
+            (&mut client_read, &mut client_write),
+            (&mut dest_read, &mut dest_write),
+            Vec::new(),
+            &OPEN,
+            &OPEN,
+        );
+        let talk = async {
+            far_dest.write_all(b"reply").await.unwrap();
+            assert_eq!(read_some(&mut far_client, 5).await, b"reply");
+            far_client.write_all(&[0; 8000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            far_dest.shutdown().await.unwrap();
+            far_dest
+        };
+        let finished = timeout(Duration::from_secs(60), async { tokio::join!(relay, talk) });
+        let ((), far_dest) = finished.await.expect("relay left open");
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        drop(far_dest);
     }
 
     #[tokio::test(start_paused = true)]

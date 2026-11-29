@@ -32,6 +32,12 @@ const KEY: &str = "AAECAwQFBgcICQoLDA0ODw==";
 const USER_KEY: &str = "EBESExQVFhcYGRobHB0eHw==";
 /// Stands in a listener for the address of the handshake server ShadowTLS dials.
 const HANDSHAKE: &str = "HANDSHAKE_SERVER";
+/// A TLS 1.3 server that takes only X25519, for a REALITY dest whose ServerHello carries it
+/// where [`HANDSHAKE`] answers a Chrome hello with X25519MLKEM768.
+const HANDSHAKE_X25519: &str = "HANDSHAKE_X25519_SERVER";
+/// RFC 7748 §6.1, Alice's: the REALITY listener's key and the public key its clients take.
+const REALITY_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+const REALITY_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
 
 struct Quiet;
 
@@ -326,6 +332,7 @@ fn cases() -> Vec<Case> {
     ];
     all.extend(mux_cases());
     all.extend(shadow_tls_cases());
+    all.extend(reality_cases());
     all.push(Case {
         udp: false,
         ..case(
@@ -404,6 +411,66 @@ fn shadow_tls_cases() -> Vec<Case> {
             &format!("type: snell, psk: secret, version: 4, udp: true, {v3}"),
             "type: snell, psk: secret, version: 4, udp: true, obfs-opts: {mode: shadow-tls, host: decoy.example, password: st, version: 3, skip-cert-verify: true}",
             Some("sam"),
+        ),
+    ]
+}
+
+/// REALITY in front of each protocol that takes it, with a dest of each group.
+fn reality_cases() -> Vec<Case> {
+    let server = |dest| {
+        format!(
+            "reality-config: {{dest: '{dest}', private-key: {REALITY_PRIVATE}, short-id: ['', 0123abcd], \
+             server-names: [inner.test], max-time-difference: 60000000, proxy: DIRECT}}"
+        )
+    };
+    let client = format!(
+        "servername: inner.test, sni: inner.test, client-fingerprint: chrome, \
+         reality-opts: {{public-key: {REALITY_PUBLIC}, short-id: 0123abcd}}"
+    );
+    let vless = |name, dest, flow: &str| {
+        let user_flow = if flow.is_empty() {
+            String::new()
+        } else {
+            format!(", flow: {flow}")
+        };
+        case(
+            name,
+            &format!(
+                "type: vless, users: [{{username: rita, uuid: {UUID}{user_flow}}}], {}",
+                server(dest)
+            ),
+            &format!("type: vless, uuid: {UUID}, udp: true, tls: true, {client}{user_flow}"),
+            Some("rita"),
+        )
+    };
+    vec![
+        vless("vless-reality", HANDSHAKE, ""),
+        vless("vless-reality-x25519", HANDSHAKE_X25519, ""),
+        vless("vless-vision-reality", HANDSHAKE, "xtls-rprx-vision"),
+        vless(
+            "vless-vision-reality-x25519",
+            HANDSHAKE_X25519,
+            "xtls-rprx-vision",
+        ),
+        case(
+            "trojan-reality",
+            &format!(
+                "type: trojan, users: [{{username: tom, password: pw}}], {}",
+                server(HANDSHAKE)
+            ),
+            &format!("type: trojan, password: pw, udp: true, {client}"),
+            Some("tom"),
+        ),
+        case(
+            "vmess-reality-x25519",
+            &format!(
+                "type: vmess, users: [{{uuid: {UUID}, alterId: 0}}], {}",
+                server(HANDSHAKE_X25519)
+            ),
+            &format!(
+                "type: vmess, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, {client}"
+            ),
+            None,
         ),
     ]
 }
@@ -599,7 +666,7 @@ async fn start_concord(
     home: &Path,
     cases: &[Case],
     ports: &[(u16, u16)],
-    handshake: SocketAddr,
+    [handshake, x25519]: [SocketAddr; 2],
 ) -> Arc<Engine> {
     let mut config = format!("mixed-port: {}\nlisteners:\n", port_to_bind_later());
     for (case, (server, _)) in cases.iter().zip(ports) {
@@ -607,7 +674,9 @@ async fn start_concord(
             config,
             "  - {{name: {}, listen: 127.0.0.1, port: {server}, {}}}",
             case.name,
-            case.server.replace(HANDSHAKE, &handshake.to_string())
+            case.server
+                .replace(HANDSHAKE_X25519, &x25519.to_string())
+                .replace(HANDSHAKE, &handshake.to_string())
         );
     }
     config.push_str("rules:\n  - MATCH,DIRECT\n");
@@ -671,9 +740,24 @@ async fn socks_tcp(
 /// A TLS 1.3 echo server that keeps the records it read and wrote: through Vision both
 /// directions of it leave the outer TLS for the socket.
 async fn tls13_echo() -> (SocketAddr, rustls_pki_types::CertificateDer<'static>, Seen) {
+    tls13_echo_over(rustls::crypto::aws_lc_rs::default_provider()).await
+}
+
+fn x25519_only() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+}
+
+async fn tls13_echo_over(
+    provider: rustls::crypto::CryptoProvider,
+) -> (SocketAddr, rustls_pki_types::CertificateDer<'static>, Seen) {
     let made = rcgen::generate_simple_self_signed(vec!["inner.test".to_owned()]).unwrap();
     let key = rustls_pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
-    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![made.cert.der().clone()], key)
         .unwrap();
@@ -752,15 +836,17 @@ async fn socks_inner_tls(
 
 /// Whether the middle of what the echo read and of what it wrote crossed the outer
 /// connection as it is, which only a Vision flow that went to the socket both ways does.
-fn went_direct(echo: &Seen, outer: &Seen) -> Result<(), String> {
-    let middle = |bytes: Vec<u8>| {
-        let start = bytes.len() / 2;
-        bytes[start..(start + 1024).min(bytes.len())].to_vec()
+/// `echo` holds every case's inner connection, so only what came past `since` is this one's.
+fn went_direct(echo: &Seen, since: (usize, usize), outer: &Seen) -> Result<(), String> {
+    let middle = |bytes: Vec<u8>, since: usize| {
+        let ours = &bytes[since.min(bytes.len())..];
+        let start = ours.len() / 2;
+        ours[start..(start + 1024).min(ours.len())].to_vec()
     };
-    if !carries(&outer.read(), &middle(echo.read())) {
+    if !carries(&outer.read(), &middle(echo.read(), since.0)) {
         return Err("the client's inner records did not reach the server as they are".into());
     }
-    if !carries(&outer.written(), &middle(echo.written())) {
+    if !carries(&outer.written(), &middle(echo.written(), since.1)) {
         return Err("the server's inner records did not reach the client as they are".into());
     }
     Ok(())
@@ -890,7 +976,8 @@ async fn mihomo_clients_reach_every_concord_server() {
     write_certificate(home.path());
     let logged = Logged::install();
     let (handshake, _, _) = tls13_echo().await;
-    let engine = start_concord(home.path(), &cases, &ports, handshake).await;
+    let (x25519, _, _) = tls13_echo_over(x25519_only()).await;
+    let engine = start_concord(home.path(), &cases, &ports, [handshake, x25519]).await;
     assert_eq!(engine.faults(), []);
     let started = logged.text();
     assert!(
@@ -924,9 +1011,10 @@ async fn mihomo_clients_reach_every_concord_server() {
             Err(_) => failures.push(format!("{} tcp: timed out", case.name)),
         }
         if let Some(outer) = taps.get(case.name) {
+            let since = (echoed.read().len(), echoed.written().len());
             match timeout(PATIENCE, socks_inner_tls(*client, inner, trusted.clone())).await {
                 Ok(Ok(())) => {
-                    if let Err(err) = went_direct(&echoed, outer) {
+                    if let Err(err) = went_direct(&echoed, since, outer) {
                         failures.push(format!("{} inner tls: {err}", case.name));
                     }
                 }
