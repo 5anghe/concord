@@ -39,6 +39,7 @@ use concord_tls::server::{
     TlsServer,
 };
 use concord_transport::ObfsMode;
+use concord_transport::{XhttpServer, XhttpServerOptions};
 
 use self::certs::ServerCerts;
 use concord_transport::server::HttpCarriers;
@@ -249,9 +250,11 @@ fn front(
     carriers: &concord_config::listener::HttpCarriers,
     env: &ServerEnv<'_>,
 ) -> Result<Front, ServerError> {
+    let xhttp = carriers.xhttp.as_ref().map(build_xhttp).transpose()?;
     let carriers = HttpCarriers {
         ws_path: carriers.ws_path.clone(),
         grpc_service_name: carriers.grpc_service_name.clone(),
+        xhttp,
     };
     let wrap = match security {
         Some(Security::ShadowTls(shadow)) => Some(Wrap::ShadowTls(ShadowFront::new(shadow))),
@@ -280,6 +283,35 @@ fn front(
         wrap,
         carriers,
     })
+}
+
+fn build_xhttp(
+    cfg: &concord_config::listener::XhttpServer,
+) -> Result<Arc<XhttpServer>, ServerError> {
+    XhttpServer::new(XhttpServerOptions {
+        path: cfg.path.clone(),
+        host: cfg.host.clone(),
+        mode: cfg.mode.clone(),
+        x_padding_bytes: cfg.x_padding_bytes.clone(),
+        x_padding_obfs_mode: cfg.x_padding_obfs_mode,
+        x_padding_key: cfg.x_padding_key.clone(),
+        x_padding_header: cfg.x_padding_header.clone(),
+        x_padding_placement: cfg.x_padding_placement.clone(),
+        x_padding_method: cfg.x_padding_method.clone(),
+        uplink_http_method: cfg.uplink_http_method.clone(),
+        session_placement: cfg.session_placement.clone(),
+        session_key: cfg.session_key.clone(),
+        seq_placement: cfg.seq_placement.clone(),
+        seq_key: cfg.seq_key.clone(),
+        uplink_data_placement: cfg.uplink_data_placement.clone(),
+        uplink_data_key: cfg.uplink_data_key.clone(),
+        uplink_chunk_size: cfg.uplink_chunk_size.clone(),
+        no_sse_header: cfg.no_sse_header,
+        sc_stream_up_server_secs: cfg.sc_stream_up_server_secs.clone(),
+        sc_max_buffered_posts: cfg.sc_max_buffered_posts.clone(),
+        sc_max_each_post_bytes: cfg.sc_max_each_post_bytes.clone(),
+    })
+    .map_err(|err| ServerError::Invalid(err.to_string()))
 }
 
 /// A listener's certificate and how it asks clients for theirs.

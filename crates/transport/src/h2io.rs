@@ -470,6 +470,20 @@ impl H2Writer {
         }
     }
 
+    pub(crate) fn poll_reset(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<h2::Reason, h2::Error>> {
+        self.send.poll_reset(cx)
+    }
+
+    pub(crate) fn send_reset(&mut self, reason: h2::Reason) {
+        if !self.ended {
+            self.ended = true;
+            self.send.send_reset(reason);
+        }
+    }
+
     fn poll_owned_data(
         &mut self,
         cx: &mut Context<'_>,

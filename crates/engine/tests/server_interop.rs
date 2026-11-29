@@ -389,6 +389,7 @@ fn cases() -> Vec<Case> {
     all.extend(vless_decryption_cases());
     all.extend(ech_cases());
     all.extend(shadowquic_cases());
+    all.extend(xhttp_cases());
     all.push(Case {
         udp: false,
         ..case(
@@ -744,6 +745,117 @@ fn shadowquic_cases() -> Vec<Case> {
             ),
             &format!("{base_client}, congestion-controller: brutal, up: 100, down: 100"),
             Some("sq-user"),
+        ),
+    ]
+}
+
+/// VLESS over xhttp: packet-up (H2 & H1), stream-up, stream-one, REALITY, obfs header/cookie
+/// placements, and `no-sse-header`.
+fn xhttp_cases() -> Vec<Case> {
+    let tls = "certificate: server.crt, private-key: server.key";
+    let trust = "servername: localhost, skip-cert-verify: true";
+    let reality_srv = format!(
+        "reality-config: {{dest: '{HANDSHAKE}', private-key: {REALITY_PRIVATE}, short-id: ['', 0123abcd], \
+         server-names: [inner.test], max-time-difference: 60000000, proxy: DIRECT}}"
+    );
+    let reality_cli = format!(
+        "servername: inner.test, sni: inner.test, client-fingerprint: chrome, \
+         reality-opts: {{public-key: {REALITY_PUBLIC}, short-id: 0123abcd}}"
+    );
+    vec![
+        case(
+            "vless-xhttp-packet-up",
+            &format!(
+                "type: vless, {tls}, users: [{{username: xena, uuid: {UUID}}}], \
+                 xhttp-config: {{path: /xh, host: localhost, mode: packet-up}}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, network: xhttp, \
+                 xhttp-opts: {{path: /xh, host: localhost, mode: packet-up}}"
+            ),
+            Some("xena"),
+        ),
+        case(
+            "vless-xhttp-packet-up-h1",
+            &format!(
+                "type: vless, {tls}, users: [{{username: xena, uuid: {UUID}}}], \
+                 xhttp-config: {{path: /xh, host: localhost, mode: packet-up}}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, alpn: [http/1.1], \
+                 network: xhttp, xhttp-opts: {{path: /xh, host: localhost, mode: packet-up}}"
+            ),
+            Some("xena"),
+        ),
+        case(
+            "vless-xhttp-stream-up",
+            &format!(
+                "type: vless, {tls}, users: [{{username: xena, uuid: {UUID}}}], \
+                 xhttp-config: {{path: /xh, host: localhost, mode: stream-up, sc-stream-up-server-secs: '1'}}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, network: xhttp, \
+                 xhttp-opts: {{path: /xh, host: localhost, mode: stream-up}}"
+            ),
+            Some("xena"),
+        ),
+        case(
+            "vless-xhttp-stream-one",
+            &format!(
+                "type: vless, {tls}, users: [{{username: xena, uuid: {UUID}}}], \
+                 xhttp-config: {{path: /xh, host: localhost, mode: stream-one}}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, network: xhttp, \
+                 xhttp-opts: {{path: /xh, host: localhost, mode: stream-one}}"
+            ),
+            Some("xena"),
+        ),
+        case(
+            "vless-xhttp-reality-stream-one",
+            &format!(
+                "type: vless, users: [{{username: rita, uuid: {UUID}}}], {reality_srv}, \
+                 xhttp-config: {{path: /xh, host: inner.test, mode: stream-one}}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {reality_cli}, network: xhttp, \
+                 xhttp-opts: {{path: /xh, host: inner.test, mode: stream-one}}"
+            ),
+            Some("rita"),
+        ),
+        case(
+            "vless-xhttp-obfs-header-cookie",
+            &format!(
+                "type: vless, {tls}, users: [{{username: xena, uuid: {UUID}}}], \
+                 xhttp-config: {{path: /xh, host: localhost, mode: packet-up, \
+                  x-padding-bytes: '40-80', x-padding-obfs-mode: true, x-padding-placement: header, \
+                  x-padding-header: X-Pad, x-padding-method: tokenish, \
+                  session-placement: header, session-key: X-Sid, \
+                  seq-placement: cookie, seq-key: seq_k, \
+                  uplink-data-placement: header, uplink-data-key: X-Chunk}}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, network: xhttp, \
+                 xhttp-opts: {{path: /xh, host: localhost, mode: packet-up, \
+                  x-padding-bytes: '40-80', x-padding-obfs-mode: true, x-padding-placement: header, \
+                  x-padding-header: X-Pad, x-padding-method: tokenish, \
+                  session-placement: header, session-key: X-Sid, \
+                  seq-placement: cookie, seq-key: seq_k, \
+                  uplink-data-placement: header, uplink-data-key: X-Chunk}}"
+            ),
+            Some("xena"),
+        ),
+        case(
+            "vless-xhttp-no-sse",
+            &format!(
+                "type: vless, {tls}, users: [{{username: xena, uuid: {UUID}}}], \
+                 xhttp-config: {{path: /xh, host: localhost, mode: stream-up, no-sse-header: true}}"
+            ),
+            &format!(
+                "type: vless, uuid: {UUID}, udp: true, tls: true, {trust}, network: xhttp, \
+                 xhttp-opts: {{path: /xh, host: localhost, mode: stream-up}}"
+            ),
+            Some("xena"),
         ),
     ]
 }
@@ -2927,6 +3039,247 @@ async fn mihomo_generated_ech_keypair_and_negative_control() {
             .map_or(true, |res| res.is_err()),
         "mismatched ech config must fail"
     );
+
+    engine.shutdown().await;
+}
+
+async fn send_h1_probe(port: u16, req: &[u8]) -> (u16, BTreeMap<String, String>) {
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    s.write_all(req).await.unwrap();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let head_end = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                return pos + 4;
+            }
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(
+                n > 0,
+                "eof before head: {:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            raw.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .expect("probe response head timed out");
+    let text = String::from_utf8_lossy(&raw[..head_end]);
+    let mut lines = text.lines();
+    let status: u16 = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    (status, headers)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs CONCORD_MIHOMO"]
+async fn xhttp_http_probe_matches_mihomo() {
+    let binary = std::env::var("CONCORD_MIHOMO")
+        .expect("set CONCORD_MIHOMO to the mihomo binary to run this test");
+    let home = tempfile::tempdir().unwrap();
+    let c_port = port_to_bind_later();
+    let m_port = port_to_bind_later();
+
+    let listener = |port: u16| {
+        format!(
+            "listeners:\n\
+             \x20 - name: xh\n\
+             \x20   type: vless\n\
+             \x20   listen: 127.0.0.1\n\
+             \x20   port: {port}\n\
+             \x20   allow-insecure: true\n\
+             \x20   users:\n\
+             \x20     - username: xena\n\
+             \x20       uuid: {UUID}\n\
+             \x20   xhttp-config:\n\
+             \x20     path: /xh\n\
+             \x20     host: probe.test\n\
+             \x20     mode: packet-up\n\
+             \x20     x-padding-bytes: '20-40'\n\
+             \x20     sc-max-each-post-bytes: '16'\n\
+             rules:\n\
+             \x20 - MATCH,DIRECT\n"
+        )
+    };
+
+    std::fs::write(home.path().join("config.yaml"), listener(c_port)).unwrap();
+    let engine = Engine::without_loopback_guard(EngineConfig {
+        sink: Arc::new(Quiet),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .setup(SetupRequest {
+            base: None,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+    engine.start_listeners().await;
+
+    let m_home = tempfile::tempdir().unwrap();
+    std::fs::write(m_home.path().join("config.yaml"), listener(m_port)).unwrap();
+    let log = m_home.path().join("mihomo.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let child = Command::new(&binary)
+        .env("DISABLE_LOOPBACK_DETECTOR", "true")
+        .arg("-d")
+        .arg(m_home.path())
+        .arg("-f")
+        .arg(m_home.path().join("config.yaml"))
+        .stdout(Stdio::from(out.try_clone().unwrap()))
+        .stderr(Stdio::from(out))
+        .spawn()
+        .unwrap();
+    let mut mihomo = Mihomo { child, log };
+    wait_listening(&mut mihomo, std::iter::once(m_port)).await;
+
+    let pad = "X".repeat(25);
+    let probes: [(&str, String, &[&str]); 12] = [
+        (
+            "missing-host",
+            "GET /xh/ HTTP/1.1\r\nConnection: close\r\n\r\n".into(),
+            &["content-type"],
+        ),
+        (
+            "non-chunked-te",
+            "POST /xh/ HTTP/1.1\r\nHost: probe.test\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n".into(),
+            &[],
+        ),
+        (
+            "absolute-form-missing-host",
+            "OPTIONS http://probe.test/xh/ HTTP/1.1\r\nConnection: close\r\n\r\n".into(),
+            &["content-type"],
+        ),
+        (
+            "absolute-form-url-host",
+            "OPTIONS http://probe.test/xh/ HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n".into(),
+            &["access-control-allow-origin", "x-padding", "date"],
+        ),
+        (
+            "wrong-path",
+            "GET /other/ HTTP/1.1\r\nHost: probe.test\r\nConnection: close\r\n\r\n".into(),
+            &["content-type", "x-content-type-options", "date"],
+        ),
+        (
+            "wrong-host",
+            "GET /xh/ HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n".into(),
+            &["content-type", "x-content-type-options", "date"],
+        ),
+        (
+            "options-cors",
+            "OPTIONS /xh/ HTTP/1.1\r\nHost: probe.test\r\nOrigin: https://app.test\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: X-Foo\r\nConnection: close\r\n\r\n".into(),
+            &[
+                "access-control-allow-origin",
+                "access-control-allow-methods",
+                "access-control-allow-headers",
+                "x-padding",
+                "date",
+            ],
+        ),
+        (
+            "bad-padding",
+            "GET /xh/sess1 HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding=XXX\r\nConnection: close\r\n\r\n".into(),
+            &[
+                "access-control-allow-origin",
+                "x-padding",
+                "content-type",
+                "x-content-type-options",
+                "date",
+            ],
+        ),
+        (
+            "mode-reject-stream-one",
+            format!("POST /xh/ HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding={pad}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            &[
+                "access-control-allow-origin",
+                "x-padding",
+                "content-type",
+                "x-content-type-options",
+                "date",
+            ],
+        ),
+        (
+            "oversized-post",
+            format!("POST /xh/sess1/0 HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding={pad}\r\nContent-Length: 32\r\nConnection: close\r\n\r\n0123456789abcdef0123456789abcdef"),
+            &[
+                "access-control-allow-origin",
+                "x-padding",
+                "content-type",
+                "x-content-type-options",
+                "date",
+            ],
+        ),
+        (
+            "valid-packet-up-post",
+            format!("POST /xh/sess2/0 HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding={pad}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"),
+            &["access-control-allow-origin", "x-padding", "date"],
+        ),
+        (
+            "valid-download-get",
+            format!("GET /xh/sess2 HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding={pad}\r\nConnection: close\r\n\r\n"),
+            &[
+                "access-control-allow-origin",
+                "x-accel-buffering",
+                "cache-control",
+                "content-type",
+                "x-padding",
+            ],
+        ),
+    ];
+
+    for (name, req, check_headers) in probes {
+        let (c_st, c_hdrs) = send_h1_probe(c_port, req.as_bytes()).await;
+        let (m_st, m_hdrs) = send_h1_probe(m_port, req.as_bytes()).await;
+        assert_eq!(
+            c_st,
+            m_st,
+            "probe {name}: Concord status {c_st} != mihomo {m_st}\n{}",
+            mihomo.log()
+        );
+        for &h in check_headers {
+            if h == "x-padding" {
+                let cl = c_hdrs.get(h).map_or(0, String::len);
+                let ml = m_hdrs.get(h).map_or(0, String::len);
+                assert!(
+                    (20..=40).contains(&cl) && (20..=40).contains(&ml),
+                    "probe {name}: x-padding lengths Concord={cl} mihomo={ml}"
+                );
+            } else if h == "date" {
+                assert!(
+                    c_hdrs.get(h).is_some_and(|v| v.ends_with(" GMT"))
+                        && m_hdrs.get(h).is_some_and(|v| v.ends_with(" GMT")),
+                    "probe {name}: date header Concord={:?} mihomo={:?}",
+                    c_hdrs.get(h),
+                    m_hdrs.get(h)
+                );
+            } else {
+                assert_eq!(
+                    c_hdrs.get(h),
+                    m_hdrs.get(h),
+                    "probe {name}: header {h} Concord={:?} != mihomo={:?}",
+                    c_hdrs.get(h),
+                    m_hdrs.get(h)
+                );
+            }
+        }
+    }
 
     engine.shutdown().await;
 }

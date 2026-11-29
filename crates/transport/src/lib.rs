@@ -43,7 +43,17 @@ pub use singmux::{
 };
 pub use v2ray_plugin::V2rayPluginOptions;
 pub use ws::WsOptions;
-pub use xhttp::{QuicDialFn, XhttpClient, XhttpDial, XhttpDownload, XhttpOptions, XhttpReuse};
+pub use xhttp::{
+    QuicDialFn, XhttpClient, XhttpDial, XhttpDownload, XhttpOptions, XhttpReuse, XhttpServer,
+    XhttpServerOptions,
+};
+
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing {
+    pub fn xhttp_server_parse(data: &[u8]) {
+        crate::xhttp::server::parse::fuzz_parse(data);
+    }
+}
 
 /// How long a tunnel that ends with a reset rather than a half close waits for its writes first:
 /// over HTTP/2 for its queued DATA to go out, over HTTP/3 for every byte to be acknowledged.

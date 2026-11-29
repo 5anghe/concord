@@ -7,7 +7,7 @@ use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
 use concord_config::listener::Security;
 use concord_tls::server::{JlsReplays, TlsServer};
 use concord_tls::{Tls13Stream, TlsConn};
-use concord_transport::server::{self, HttpCarriers, OnStream};
+use concord_transport::server::{self, AuthHandle, HttpCarriers, OnStream};
 
 use super::ServerError;
 use super::certs::ServerCerts;
@@ -91,6 +91,17 @@ pub(super) trait Conn: Send + Sync + 'static {
         cx: Arc<InboundCx>,
         mux: Mux,
     ) -> ServeFuture;
+
+    fn handle_carried(
+        self: Arc<Self>,
+        stream: BoxStream,
+        _auth: AuthHandle,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) -> ServeFuture {
+        self.handle(stream, peer, cx, mux)
+    }
 
     /// Whether the listener's TLS, when nothing is carried over it, comes to
     /// [`Conn::handle_tls`] with its own record layer, for a protocol that may take the
@@ -200,11 +211,14 @@ impl<C: Conn> Fronted<C> {
         }
         let conn = self.conn.clone();
         let carried = cx.clone();
-        let on_stream: OnStream = Arc::new(move |stream| {
-            carried.tasks.spawn(
-                conn.clone()
-                    .handle(stream, peer, carried.clone(), mux.clone()),
-            );
+        let on_stream: OnStream = Arc::new(move |stream, auth| {
+            carried.tasks.spawn(conn.clone().handle_carried(
+                stream,
+                auth,
+                peer,
+                carried.clone(),
+                mux.clone(),
+            ));
         });
         let _ = server::accept(stream, &self.front.carriers, &cx.tasks, on_stream).await;
     }

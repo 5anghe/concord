@@ -106,13 +106,41 @@ pub(crate) fn parse_range(text: &str, fallback: &str) -> io::Result<Range> {
     }
 }
 
-fn nonzero(range: Range, name: &str) -> io::Result<Range> {
+pub(crate) fn nonzero(range: Range, name: &str) -> io::Result<Range> {
     if range.max == 0 {
         return Err(invalid(format!(
             "invalid {name}: must be greater than zero"
         )));
     }
     Ok(range)
+}
+
+pub(crate) fn normalize_key(explicit: &str, placement: &str, default_header: &str) -> String {
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    match placement {
+        PLACEMENT_HEADER => default_header.to_string(),
+        PLACEMENT_COOKIE | PLACEMENT_QUERY => default_header.replace("X-", "x_").to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn normalize_path(raw: &str, session_placement: &str, seq_placement: &str) -> String {
+    let mut path = if raw.is_empty() {
+        "/".to_string()
+    } else {
+        raw.to_string()
+    };
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    if (session_placement == PLACEMENT_PATH || seq_placement == PLACEMENT_PATH)
+        && !path.ends_with('/')
+    {
+        path.push('/');
+    }
+    path
 }
 
 /// `xhttp.Config` after its `GetNormalized*` helpers.
@@ -150,18 +178,8 @@ impl Settings {
         let session_placement = or(&opts.session_placement, PLACEMENT_PATH);
         let seq_placement = or(&opts.seq_placement, PLACEMENT_PATH);
         let data_placement = or(&opts.uplink_data_placement, PLACEMENT_BODY);
-        let key_for = |explicit: &str, placement: &str, header: &str| {
-            if !explicit.is_empty() {
-                return explicit.to_string();
-            }
-            match placement {
-                PLACEMENT_HEADER => header.to_string(),
-                PLACEMENT_COOKIE | PLACEMENT_QUERY => header.replace("X-", "x_").to_lowercase(),
-                _ => String::new(),
-            }
-        };
-        let session_key = key_for(&opts.session_key, &session_placement, "X-Session");
-        let seq_key = key_for(&opts.seq_key, &seq_placement, "X-Seq");
+        let session_key = normalize_key(&opts.session_key, &session_placement, "X-Session");
+        let seq_key = normalize_key(&opts.seq_key, &seq_placement, "X-Seq");
         let uplink_chunk_size = {
             let range = parse_range(&opts.uplink_chunk_size, "0")
                 .map_err(|e| invalid(format!("invalid uplink-chunk-size: {e}")))?;
@@ -220,20 +238,11 @@ pub(crate) fn effective_mode(opts: &XhttpOptions, has_download: bool) -> &str {
 }
 
 pub(crate) fn normalized_path(opts: &XhttpOptions, settings: &Settings) -> String {
-    let mut path = if opts.path.is_empty() {
-        "/".to_string()
-    } else {
-        opts.path.clone()
-    };
-    if !path.starts_with('/') {
-        path.insert(0, '/');
-    }
-    if (settings.session_placement == PLACEMENT_PATH || settings.seq_placement == PLACEMENT_PATH)
-        && !path.ends_with('/')
-    {
-        path.push('/');
-    }
-    path
+    normalize_path(
+        &opts.path,
+        &settings.session_placement,
+        &settings.seq_placement,
+    )
 }
 
 const PREDEFINED_TABLES: [(&str, &str); 9] = [

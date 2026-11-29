@@ -5,6 +5,7 @@ mod h3;
 mod packet_up;
 mod padding;
 mod request;
+pub(crate) mod server;
 mod transport;
 
 use std::io;
@@ -21,6 +22,7 @@ use config::{SessionIds, Settings, effective_mode, session_id_generator};
 pub use config::{XhttpOptions, XhttpReuse};
 use packet_up::PacketUp;
 use request::RequestFactory;
+pub use server::{XhttpServer, XhttpServerOptions};
 use transport::{Lease, Maker, Pending, ReuseManager, Transport};
 
 use crate::DialFn;

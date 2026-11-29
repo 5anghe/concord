@@ -5,7 +5,7 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, ReadBuf};
 
 const MAX_HEAD: usize = 10 << 20;
-const READ_CHUNK: usize = 4096;
+pub(crate) const READ_CHUNK: usize = 4096;
 
 pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -172,6 +172,11 @@ impl HeadReader {
             limit,
             line_check: None,
         }
+    }
+
+    pub fn with_initial(mut self, rest: Vec<u8>) -> Self {
+        self.buf = rest;
+        self
     }
 
     pub fn with_line_check(mut self, check: impl HeadLineCheck + 'static) -> Self {

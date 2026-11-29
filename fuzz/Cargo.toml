@@ -15,6 +15,7 @@ libfuzzer-sys = "0.4"
 concord-config = { path = "../crates/config" }
 concord-rules = { path = "../crates/rules" }
 concord-tls = { path = "../crates/tls", features = ["fuzzing"] }
+concord-transport = { path = "../crates/transport", features = ["fuzzing"] }
 
 [workspace]
 
@@ -22,8 +23,13 @@ concord-tls = { path = "../crates/tls", features = ["fuzzing"] }
 [patch.crates-io]
 boring = { path = "../vendor/boring" }
 h2 = { path = "../vendor/h2" }
+h3 = { path = "../vendor/h3" }
+h3-quinn = { path = "../vendor/h3-quinn" }
 mio = { path = "../vendor/mio" }
+quinn = { path = "../vendor/quinn" }
+quinn-proto = { path = "../vendor/quinn-proto" }
 rustls = { path = "../vendor/rustls" }
+tokio = { path = "../vendor/tokio" }
 
 [[bin]]
 name = "config_raw"
@@ -58,5 +64,11 @@ doc = false
 [[bin]]
 name = "tls_record_read"
 path = "fuzz_targets/tls_record_read.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "xhttp_server_parse"
+path = "fuzz_targets/xhttp_server_parse.rs"
 test = false
 doc = false

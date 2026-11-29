@@ -1188,3 +1188,102 @@ fn ech_key_is_read_on_tls_listeners_and_skipped_where_unsupported() {
         "{report:?}"
     );
 }
+
+#[test]
+fn vless_xhttp_config_reads_all_fields_and_validates_mode_and_ranges() {
+    let def = one(json!({
+        "name": "vx",
+        "type": "vless",
+        "allow-insecure": true,
+        "ws-path": "/ws",
+        "grpc-service-name": "gun",
+        "users": [{"username": "alice", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+        "xhttp-config": {
+            "path": "/xh",
+            "host": "cdn.example.com",
+            "mode": "packet-up",
+            "x-padding-bytes": "120-240",
+            "x-padding-obfs-mode": true,
+            "x-padding-key": "pad",
+            "x-padding-header": "X-Pad",
+            "x-padding-placement": "header",
+            "x-padding-method": "tokenish",
+            "uplink-http-method": "PUT",
+            "session-placement": "header",
+            "session-key": "X-Sid",
+            "seq-placement": "cookie",
+            "seq-key": "seq_k",
+            "uplink-data-placement": "cookie",
+            "uplink-data-key": "data",
+            "uplink-chunk-size": "1024-2048",
+            "no-sse-header": true,
+            "sc-stream-up-server-secs": "10-30",
+            "sc-max-buffered-posts": 16,
+            "sc-max-each-post-bytes": "500000",
+        }
+    }));
+    let ListenerKind::Vless(vless) = def.kind else {
+        panic!("vless");
+    };
+    assert_eq!(vless.carriers.ws_path.as_deref(), Some("/ws"));
+    assert_eq!(vless.carriers.grpc_service_name.as_deref(), Some("gun"));
+    let xh = vless.carriers.xhttp.expect("xhttp enabled");
+    assert_eq!(xh.path, "/xh");
+    assert_eq!(xh.host, "cdn.example.com");
+    assert_eq!(xh.mode, "packet-up");
+    assert_eq!(xh.x_padding_bytes, "120-240");
+    assert!(xh.x_padding_obfs_mode);
+    assert_eq!(xh.x_padding_key, "pad");
+    assert_eq!(xh.x_padding_header, "X-Pad");
+    assert_eq!(xh.x_padding_placement, "header");
+    assert_eq!(xh.x_padding_method, "tokenish");
+    assert_eq!(xh.uplink_http_method, "PUT");
+    assert_eq!(xh.session_placement, "header");
+    assert_eq!(xh.session_key, "X-Sid");
+    assert_eq!(xh.seq_placement, "cookie");
+    assert_eq!(xh.seq_key, "seq_k");
+    assert_eq!(xh.uplink_data_placement, "cookie");
+    assert_eq!(xh.uplink_data_key, "data");
+    assert_eq!(xh.uplink_chunk_size, "1024-2048");
+    assert!(xh.no_sse_header);
+    assert_eq!(xh.sc_stream_up_server_secs, "10-30");
+    assert_eq!(xh.sc_max_buffered_posts, "16");
+    assert_eq!(xh.sc_max_each_post_bytes, "500000");
+
+    let inactive = one(json!({
+        "name": "vx0",
+        "type": "vless",
+        "allow-insecure": true,
+        "users": [{"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+        "xhttp-config": {"no-sse-header": true}
+    }));
+    let ListenerKind::Vless(vless0) = inactive.kind else {
+        panic!("vless");
+    };
+    assert!(vless0.carriers.xhttp.is_none());
+
+    assert!(
+        skipped(json!({
+            "name": "vx1", "type": "vless", "allow-insecure": true,
+            "users": [{"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+            "xhttp-config": {"mode": "bogus"}
+        }))
+        .contains("unsupported xhttp mode")
+    );
+    for (field, value) in [
+        ("x-padding-bytes", "50-10"),
+        ("sc-max-buffered-posts", "0"),
+        ("sc-max-each-post-bytes", "0"),
+        ("sc-stream-up-server-secs", "bad"),
+    ] {
+        assert!(
+            skipped(json!({
+                "name": "vx2", "type": "vless", "allow-insecure": true,
+                "users": [{"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+                "xhttp-config": {"path": "/xh", field: value}
+            }))
+            .contains(field),
+            "expected {field} rejection"
+        );
+    }
+}

@@ -5,6 +5,7 @@ use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_common::{Address, BoxStream, InboundKind};
 use concord_config::listener::VlessUser;
 use concord_tls::TlsConn;
+use concord_transport::server::AuthHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 use super::front::Conn;
@@ -148,14 +149,11 @@ fn addon_flow(mut addons: &[u8]) -> &[u8] {
     &[]
 }
 
-impl Conn for Vless {
-    fn mux(&self) -> &Arc<MuxServe> {
-        &self.mux
-    }
-
-    fn handle(
+impl Vless {
+    fn serve_stream(
         self: Arc<Self>,
         stream: BoxStream,
+        auth: Option<AuthHandle>,
         peer: Peer,
         cx: Arc<InboundCx>,
         mux: Mux,
@@ -171,6 +169,9 @@ impl Conn for Vless {
                 else {
                     return;
                 };
+                if let Some(auth) = &auth {
+                    auth.mark_authenticated();
+                }
                 let stream: BoxStream = match request.flow {
                     Flow::Plain => Box::new(HeadFirst::new(encrypted, RESPONSE.to_vec())),
                     Flow::Vision => Box::new(Vision::serve_encrypted(
@@ -193,9 +194,39 @@ impl Conn for Vless {
                 );
                 return;
             }
+            if let Some(auth) = &auth {
+                auth.mark_authenticated();
+            }
             let stream: BoxStream = Box::new(HeadFirst::new(unread(buffered), RESPONSE.to_vec()));
             relay(stream, request, peer, &cx, &mux);
         })
+    }
+}
+
+impl Conn for Vless {
+    fn mux(&self) -> &Arc<MuxServe> {
+        &self.mux
+    }
+
+    fn handle(
+        self: Arc<Self>,
+        stream: BoxStream,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) -> ServeFuture {
+        self.serve_stream(stream, None, peer, cx, mux)
+    }
+
+    fn handle_carried(
+        self: Arc<Self>,
+        stream: BoxStream,
+        auth: AuthHandle,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) -> ServeFuture {
+        self.serve_stream(stream, Some(auth), peer, cx, mux)
     }
 
     fn takes_records(&self) -> bool {

@@ -75,6 +75,26 @@ pub(crate) fn generate(method: &str, length: usize) -> String {
     }
 }
 
+pub(crate) fn is_valid(value: &str, min: usize, max: usize, method: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if method == "tokenish" {
+        let len = huffman_encode_length(value);
+        let lo = i64::try_from(min)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(VALIDATION_TOLERANCE)
+            .max(0);
+        let hi = i64::try_from(max)
+            .unwrap_or(i64::MAX)
+            .saturating_add(VALIDATION_TOLERANCE);
+        len >= lo && len <= hi
+    } else {
+        let len = value.len();
+        len >= min && len <= max
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

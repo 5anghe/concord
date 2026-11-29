@@ -12,6 +12,7 @@ mod reality;
 mod shadow_tls;
 mod shadowquic;
 mod snell;
+mod xhttp;
 
 use self::jls::jls;
 use self::mieru::mieru_server;
@@ -517,6 +518,7 @@ fn carriers(f: &mut Fields<'_>) -> Result<HttpCarriers> {
     Ok(HttpCarriers {
         ws_path: some(f.string("ws-path")?),
         grpc_service_name: some(f.string("grpc-service-name")?),
+        xhttp: None,
     })
 }
 
@@ -707,9 +709,7 @@ fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
         .collect();
     let decryption = f.string("decryption")?;
     let decryption = (!decryption.is_empty() && decryption != "none").then_some(decryption);
-    if asks_for(f, "xhttp-config") {
-        return skip("option 'xhttp-config' is not served yet");
-    }
+    let xhttp = xhttp::xhttp(f)?;
     let tls = server_tls(f)?;
     let security = security(f, &tls)?;
     if tls.is_none()
@@ -722,12 +722,14 @@ fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
         );
     }
     let mux = mux_option(f)?;
+    let mut carriers = carriers(f)?;
+    carriers.xhttp = xhttp;
     Ok(VlessServer {
         users,
         decryption,
         tls,
         security,
-        carriers: carriers(f)?,
+        carriers,
         mux,
     })
 }

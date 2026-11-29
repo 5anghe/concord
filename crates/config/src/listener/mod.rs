@@ -156,6 +156,33 @@ pub enum ClientAuth {
 pub struct HttpCarriers {
     pub ws_path: Option<String>,
     pub grpc_service_name: Option<String>,
+    pub xhttp: Option<XhttpServer>,
+}
+
+/// mihomo's `listener/inbound/vless.go` `XHTTPConfig`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XhttpServer {
+    pub path: String,
+    pub host: String,
+    pub mode: String,
+    pub x_padding_bytes: String,
+    pub x_padding_obfs_mode: bool,
+    pub x_padding_key: String,
+    pub x_padding_header: String,
+    pub x_padding_placement: String,
+    pub x_padding_method: String,
+    pub uplink_http_method: String,
+    pub session_placement: String,
+    pub session_key: String,
+    pub seq_placement: String,
+    pub seq_key: String,
+    pub uplink_data_placement: String,
+    pub uplink_data_key: String,
+    pub uplink_chunk_size: String,
+    pub no_sse_header: bool,
+    pub sc_stream_up_server_secs: String,
+    pub sc_max_buffered_posts: String,
+    pub sc_max_each_post_bytes: String,
 }
 
 /// `mux-option` (`listener/inbound/mux.go`). A listener that takes it serves sing-mux

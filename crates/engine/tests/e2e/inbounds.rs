@@ -1777,3 +1777,91 @@ async fn shadowquic_multi_port_fallback_nat_rebinding_and_bulk_upload() {
     }
     fallback_task.abort();
 }
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vless_xhttp_listeners_serve_all_modes_and_rebind_after_stop() {
+    let tcp = tcp_echo().await;
+    let udp = udp_echo().await;
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let tls = format!(
+        "certificate: {:?}, private-key: {:?}",
+        made.cert.pem(),
+        made.signing_key.serialize_pem()
+    );
+    let port = port_to_bind_later();
+    let cases = [
+        (
+            format!(
+                "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, {tls}, \
+                  users: [{{username: xena, uuid: {UUID}}}], \
+                  xhttp-config: {{path: /xh, host: localhost, mode: stream-one}}}}"
+            ),
+            format!(
+                "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, \
+                  tls: true, servername: localhost, skip-cert-verify: true, udp: true, \
+                  network: xhttp, xhttp-opts: {{path: /xh, host: localhost, mode: stream-one}}}}"
+            ),
+        ),
+        (
+            format!(
+                "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, {tls}, \
+                  users: [{{username: xena, uuid: {UUID}}}], \
+                  xhttp-config: {{path: /xh, host: localhost, mode: stream-up, sc-stream-up-server-secs: '1'}}}}"
+            ),
+            format!(
+                "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, \
+                  tls: true, servername: localhost, skip-cert-verify: true, udp: true, \
+                  network: xhttp, xhttp-opts: {{path: /xh, host: localhost, mode: stream-up}}}}"
+            ),
+        ),
+        (
+            format!(
+                "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, {tls}, \
+                  users: [{{username: xena, uuid: {UUID}}}], \
+                  xhttp-config: {{path: /xh, host: localhost, mode: packet-up}}}}"
+            ),
+            format!(
+                "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, \
+                  tls: true, servername: localhost, skip-cert-verify: true, udp: true, \
+                  network: xhttp, xhttp-opts: {{path: /xh, host: localhost, mode: packet-up}}}}"
+            ),
+        ),
+        (
+            format!(
+                "{{name: in, type: vless, listen: 127.0.0.1, port: {port}, {tls}, \
+                  users: [{{username: xena, uuid: {UUID}}}], \
+                  xhttp-config: {{path: /xh, host: localhost, mode: packet-up}}}}"
+            ),
+            format!(
+                "{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, \
+                  tls: true, servername: localhost, skip-cert-verify: true, udp: true, \
+                  alpn: [http/1.1], network: xhttp, xhttp-opts: {{path: /xh, host: localhost, mode: packet-up}}}}"
+            ),
+        ),
+    ];
+    for (listener, client) in &cases {
+        timeout(
+            Duration::from_secs(30),
+            serves_a_concord_client(listener, client, [Some("xena"), Some("xena")], tcp, udp),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{listener}: timed out"));
+    }
+
+    // Stop and rebind on the exact same port.
+    let rebind_port = port_to_bind_later();
+    let rig = Rig::new();
+    let yaml = format!(
+        "listeners:\n  - {{name: xh, type: vless, listen: 127.0.0.1, port: {rebind_port}, \
+         allow-insecure: true, users: [{{uuid: {UUID}}}], xhttp-config: {{path: /xh, mode: auto}}}}\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    rig.apply(&yaml).await.unwrap();
+    rig.engine.start_listeners().await;
+    rig.engine.stop_listeners().await;
+    let bound = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, rebind_port)).await;
+    assert!(bound.is_ok(), "xhttp port was not released after stop");
+    drop(bound);
+    rig.engine.shutdown().await;
+}
