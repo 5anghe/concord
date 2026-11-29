@@ -12,6 +12,7 @@ pub(crate) enum HostMatch {
 }
 
 impl HostMatch {
+    #[inline]
     pub(crate) fn matches(self, host: &str, payload: &str) -> bool {
         match self {
             HostMatch::Exact => host == payload,
@@ -135,6 +136,7 @@ impl Prog {
 
 /// Whether a lone domain rule holds for the flow's name, or for any of its names when the
 /// rule asks for `extended-matching`.
+#[inline]
 pub(crate) fn host_holds(ev: &Ev<'_>, how: HostMatch, extended: bool, payload: &str) -> bool {
     how.matches(ev.host, payload)
         || extended

@@ -126,15 +126,40 @@ impl Engine {
         let Some(runtime) = self.runtime() else {
             return Vec::new();
         };
+        let activity = runtime.program.rules_activity();
         runtime
             .program
             .rules()
-            .map(|(rule, target)| RuleView {
+            .zip(activity)
+            .map(|((rule, target), stats)| RuleView {
                 kind: rule.type_name.to_string(),
                 payload: rule.payload.to_string(),
                 target: target.to_string(),
+                disabled: stats.disabled,
+                hit_count: stats.hit_count,
+                hit_at: stats.hit_at,
+                miss_count: stats.miss_count,
+                miss_at: stats.miss_at,
             })
             .collect()
+    }
+
+    pub fn set_rule_stats_enabled(&self, enabled: bool) {
+        self.rule_stats_enabled
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        if let Some(runtime) = self.runtime()
+            && runtime.program.set_stats_enabled(enabled)
+        {
+            self.route.moved();
+        }
+    }
+
+    pub fn disable_rules(&self, updates: &[(usize, bool)]) {
+        if let Some(runtime) = self.runtime()
+            && runtime.program.set_disabled(updates.iter().copied())
+        {
+            self.route.moved();
+        }
     }
 
     pub fn warnings(&self) -> Vec<WarningView> {

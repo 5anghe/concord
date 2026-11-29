@@ -278,7 +278,11 @@ async fn match_rules(
         dscp: flow.dscp,
     };
     let mut state = flow.route_state();
-    let mut run = runtime.program.start();
+    let mut run = if touch == Touch::Yes {
+        runtime.program.start()
+    } else {
+        runtime.program.start_uncounted()
+    };
     if state.special_rules.is_some() {
         run.restart(state.special_rules.as_deref());
     }

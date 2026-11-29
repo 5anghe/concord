@@ -108,6 +108,7 @@ impl Control {
     }
 
     fn set_external_controller(&self, next: ControllerSettings) {
+        self.engine.set_rule_stats_enabled(!next.address.is_empty());
         self.controller.send_if_modified(|current| {
             if *current == next {
                 return false;

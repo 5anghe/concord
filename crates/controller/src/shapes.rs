@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 
+use concord_api::RuleView;
 use concord_platform::local_utc_offset;
 use concord_proto::types::{
     ConnectionInfo, DelayRecord, DnsQueryResult, DnsRecord, GeneralState, GroupInfo, LogLevel,
-    Network, NodeInfo, ProviderInfo, ProxyGroups, ProxyState, RuleEntry,
+    Network, NodeInfo, ProviderInfo, ProxyGroups, ProxyState,
 };
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
@@ -259,7 +260,29 @@ pub fn rule_provider(info: &ProviderInfo) -> Value {
     })
 }
 
-pub fn rules(rules: &[RuleEntry]) -> Value {
+pub fn rule_disables(body: Value) -> Option<Vec<(usize, bool)>> {
+    match body {
+        Value::Null => Some(Vec::new()),
+        Value::Object(map) => {
+            let mut updates = Vec::with_capacity(map.len());
+            for (key, value) in map {
+                let index = key.parse::<isize>().ok()?;
+                let disabled = match value {
+                    Value::Bool(b) => b,
+                    Value::Null => false,
+                    _ => return None,
+                };
+                if let Ok(index) = usize::try_from(index) {
+                    updates.push((index, disabled));
+                }
+            }
+            Some(updates)
+        }
+        _ => None,
+    }
+}
+
+pub fn rules(rules: &[RuleView]) -> Value {
     let list: Vec<Value> = rules
         .iter()
         .enumerate()
@@ -270,6 +293,13 @@ pub fn rules(rules: &[RuleEntry]) -> Value {
                 "payload": rule.payload,
                 "proxy": rule.target,
                 "size": -1,
+                "extra": {
+                    "disabled": rule.disabled,
+                    "hitCount": rule.hit_count,
+                    "hitAt": time(rule.hit_at.saturating_mul(1000)),
+                    "missCount": rule.miss_count,
+                    "missAt": time(rule.miss_at.saturating_mul(1000)),
+                },
             })
         })
         .collect();

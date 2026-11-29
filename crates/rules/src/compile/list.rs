@@ -244,7 +244,11 @@ pub(super) fn compile_list<D: Borrow<RuleDef>>(
             target,
             &rule_payload(rule),
         );
-        let class = class_of(rule);
+        let class = if rule.target == "PASS" {
+            Class::Other
+        } else {
+            class_of(rule)
+        };
         if let Some(run) = open.take_if(|run| run.class != class) {
             list.close(cx, run, merge_min, section)?;
         }

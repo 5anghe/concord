@@ -172,6 +172,11 @@ fn compile_from<D: Borrow<RuleDef>>(
         })?,
         None => UrlSet::empty(),
     };
+    let pass_target = cx
+        .targets
+        .iter()
+        .position(|name| &**name == "PASS")
+        .map(|i| i as u16);
     Ok(RouteProgram {
         progs: progs.into_boxed_slice(),
         sub_rule_names: sub_rules.keys().map(|name| name.as_str().into()).collect(),
@@ -182,6 +187,10 @@ fn compile_from<D: Borrow<RuleDef>>(
         deferred_geo: cx.deferred_geo.into_boxed_slice(),
         scripts: cx.scripts.into_boxed_slice(),
         url_set,
+        pass_target,
+        stats_active: std::sync::atomic::AtomicBool::new(false),
+        stats: arc_swap::ArcSwapOption::empty(),
+        stats_toggle: std::sync::Mutex::new(()),
     })
 }
 

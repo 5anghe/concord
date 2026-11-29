@@ -55,7 +55,8 @@ impl Routes {
             (_, ["configs", ..]) => self.configs(request, &method, &path[1..]).await,
             (_, ["proxies", rest @ ..]) => self.proxies(request, &method, rest).await,
             (&Method::GET, ["group", rest @ ..]) => self.groups(request, rest).await,
-            (&Method::GET, ["rules"]) => self.rules().await,
+            (&Method::GET, ["rules"]) => self.rules(),
+            (&Method::PATCH, ["rules", "disable"]) => self.disable_rules(request).await,
             (_, ["connections", rest @ ..]) => self.connections(request, &method, rest).await,
             (_, ["providers", "proxies", rest @ ..]) => {
                 self.proxy_providers(request, &method, rest).await
@@ -72,8 +73,7 @@ impl Routes {
                 empty(StatusCode::NO_CONTENT)
             }
             (&Method::GET, ["dns", "query"]) => self.dns_query(&request).await,
-            (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..])
-            | (&Method::PATCH, ["rules", "disable"]) => unsupported(),
+            (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..]) => unsupported(),
             (
                 _,
                 []
@@ -302,11 +302,20 @@ impl Routes {
         json(&delays)
     }
 
-    async fn rules(&self) -> Response<Body> {
-        match self.control.rule_list(Empty {}).await {
-            Ok(list) => json(&shapes::rules(&list.rules)),
-            Err(_) => json(&json!({ "rules": [] })),
+    fn rules(&self) -> Response<Body> {
+        json(&shapes::rules(&self.control.rule_views()))
+    }
+
+    /// `hub/route/rules.go:75-99`: `{ "<index>": true/false }`, ignoring negative or
+    /// out-of-range indices and resetting on config reload or restart.
+    async fn disable_rules(&self, request: Request<Incoming>) -> Response<Body> {
+        let Some(updates) = read_json(request).await.and_then(shapes::rule_disables) else {
+            return bad_request();
+        };
+        if !updates.is_empty() {
+            self.control.rule_disable(&updates);
         }
+        empty(StatusCode::NO_CONTENT)
     }
 
     async fn connections(

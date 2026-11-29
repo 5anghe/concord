@@ -194,6 +194,7 @@ impl<'a> Ev<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn reset_op(&mut self) {
         self.budget = 0;
         self.counted = 0;

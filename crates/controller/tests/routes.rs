@@ -1426,3 +1426,228 @@ async fn group_delay_timeout_applies_per_probe_after_queueing() {
     fast_task.abort();
     rig.control.shutdown().await;
 }
+
+async fn expect_rejected_via_proxy(proxy: u16, target: &str) {
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+        .await
+        .unwrap();
+    client
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut ok = [0u8; 39];
+    timeout(PATIENCE, client.read_exact(&mut ok))
+        .await
+        .expect("CONNECT reply timed out")
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let n = timeout(PATIENCE, client.read(&mut buf))
+        .await
+        .expect("rejected stream did not close")
+        .unwrap();
+    assert_eq!(n, 0, "expected rejected connection to close with EOF");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_extra_counts_hits_and_misses_and_patch_disable_toggles_until_reload() {
+    let proxy = port_to_bind_later();
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let profile = format!(
+        "mixed-port: {proxy}\n\
+         rules:\n\
+           - DST-PORT,{target_port},REJECT\n\
+           - MATCH,DIRECT\n"
+    );
+    let rig = Rig::with_profile(true, &profile).await;
+    rig.control.engine_start(Empty {}).await.unwrap();
+
+    let initial = rig.call("GET", "/rules", None).await.json();
+    let r0 = &initial["rules"][0]["extra"];
+    let r1 = &initial["rules"][1]["extra"];
+    assert_eq!(
+        r0,
+        &json!({
+            "disabled": false,
+            "hitCount": 0,
+            "hitAt": "1970-01-01T00:00:00Z",
+            "missCount": 0,
+            "missAt": "1970-01-01T00:00:00Z",
+        })
+    );
+    assert_eq!(r1, r0);
+
+    // First connection hits rule 0 (REJECT); rule 1 is not evaluated.
+    let target_addr = format!("127.0.0.1:{target_port}");
+    expect_rejected_via_proxy(proxy, &target_addr).await;
+
+    let after_hit = rig.call("GET", "/rules", None).await.json();
+    assert_eq!(after_hit["rules"][0]["extra"]["hitCount"], 1);
+    assert_eq!(after_hit["rules"][0]["extra"]["missCount"], 0);
+    assert_ne!(
+        after_hit["rules"][0]["extra"]["hitAt"],
+        "1970-01-01T00:00:00Z"
+    );
+    assert_eq!(after_hit["rules"][1]["extra"]["hitCount"], 0);
+    assert_eq!(after_hit["rules"][1]["extra"]["missCount"], 0);
+
+    // Disable rule 0 via PATCH /rules/disable; traffic now falls through to rule 1 (DIRECT).
+    let disable = rig
+        .call("PATCH", "/rules/disable", Some(json!({ "0": true })))
+        .await;
+    assert_eq!(disable.status, 204, "{}", disable.body);
+
+    let (client, far) = open_proxied(proxy, &target).await;
+    drop((client, far));
+
+    let after_disable = rig.call("GET", "/rules", None).await.json();
+    assert_eq!(after_disable["rules"][0]["extra"]["disabled"], true);
+    assert_eq!(after_disable["rules"][0]["extra"]["hitCount"], 1);
+    assert_eq!(after_disable["rules"][0]["extra"]["missCount"], 0);
+    assert_eq!(after_disable["rules"][1]["extra"]["hitCount"], 1);
+    assert_ne!(
+        after_disable["rules"][1]["extra"]["hitAt"],
+        "1970-01-01T00:00:00Z"
+    );
+
+    // Re-enable rule 0: traffic is rejected again and hitCount increments.
+    let enable = rig
+        .call("PATCH", "/rules/disable", Some(json!({ "0": false })))
+        .await;
+    assert_eq!(enable.status, 204, "{}", enable.body);
+    expect_rejected_via_proxy(proxy, &target_addr).await;
+    let after_reenable = rig.call("GET", "/rules", None).await.json();
+    assert_eq!(after_reenable["rules"][0]["extra"]["disabled"], false);
+    assert_eq!(after_reenable["rules"][0]["extra"]["hitCount"], 2);
+
+    // Out-of-range / negative / empty payloads succeed with 204; malformed payloads get 400.
+    assert_eq!(
+        rig.call(
+            "PATCH",
+            "/rules/disable",
+            Some(json!({ "-1": true, "99": true }))
+        )
+        .await
+        .status,
+        204
+    );
+    assert_eq!(
+        rig.call("PATCH", "/rules/disable", Some(json!({})))
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        rig.call("PATCH", "/rules/disable", Some(json!({ "abc": true })))
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        rig.call("PATCH", "/rules/disable", Some(json!({ "0": "yes" })))
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        rig.call("PATCH", "/rules/disable", Some(json!([true])))
+            .await
+            .status,
+        400
+    );
+
+    // Disable rule 0, then clear it via null (Go encoding/json map[int]bool treats null as false).
+    assert_eq!(
+        rig.call("PATCH", "/rules/disable", Some(json!({ "0": true })))
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        rig.call("PATCH", "/rules/disable", Some(json!({ "0": null })))
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        rig.call("GET", "/rules", None).await.json()["rules"][0]["extra"]["disabled"],
+        false
+    );
+
+    // Disable rule 0 again, then reload via PUT /configs: disabled and counters reset.
+    assert_eq!(
+        rig.call("PATCH", "/rules/disable", Some(json!({ "0": true })))
+            .await
+            .status,
+        204
+    );
+    let reload = rig
+        .call("PUT", "/configs", Some(json!({ "payload": profile })))
+        .await;
+    assert_eq!(reload.status, 204, "{}", reload.body);
+    let after_reload = rig.call("GET", "/rules", None).await.json();
+    assert_eq!(after_reload["rules"][0]["extra"]["disabled"], false);
+    assert_eq!(after_reload["rules"][0]["extra"]["hitCount"], 0);
+    assert_eq!(after_reload["rules"][1]["extra"]["hitCount"], 0);
+
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_controller_allows_patch_rules_disable() {
+    let proxy = port_to_bind_later();
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let profile = format!(
+        "mixed-port: {proxy}\n\
+         rules:\n\
+           - DST-PORT,{target_port},REJECT\n\
+           - MATCH,DIRECT\n"
+    );
+    let rig = Rig::with_profile(false, &profile).await;
+    rig.control.engine_start(Empty {}).await.unwrap();
+
+    let disable = rig
+        .call("PATCH", "/rules/disable", Some(json!({ "0": true })))
+        .await;
+    assert_eq!(disable.status, 204, "{}", disable.body);
+
+    let (client, far) = open_proxied(proxy, &target).await;
+    drop((client, far));
+
+    let rules = rig.call("GET", "/rules", None).await.json();
+    assert_eq!(rules["rules"][0]["extra"]["disabled"], true);
+    assert_eq!(rules["rules"][1]["extra"]["hitCount"], 1);
+
+    // Non-PATCH methods on /rules/disable return 405; route.check respects disabled rules
+    // without incrementing hit/miss counters.
+    assert_eq!(rig.call("GET", "/rules/disable", None).await.status, 405);
+    let direct_hit = concord_engine::RouteHit {
+        host: format!("127.0.0.1:{target_port}"),
+        proxy: String::new(),
+        exit: "\"DIRECT\" Direct ".to_string(),
+    };
+    let (_, held) = rig
+        .control
+        .engine()
+        .check_routes(vec![vec![direct_hit.clone()]])
+        .await;
+    assert_eq!(held, [true]);
+    assert_eq!(
+        rig.call("PATCH", "/rules/disable", Some(json!({ "0": false })))
+            .await
+            .status,
+        204
+    );
+    let (_, held) = rig
+        .control
+        .engine()
+        .check_routes(vec![vec![direct_hit]])
+        .await;
+    assert_eq!(held, [false]);
+    let after_check = rig.call("GET", "/rules", None).await.json();
+    assert_eq!(after_check["rules"][0]["extra"]["hitCount"], 0);
+    assert_eq!(after_check["rules"][1]["extra"]["hitCount"], 1);
+
+    rig.control.shutdown().await;
+}

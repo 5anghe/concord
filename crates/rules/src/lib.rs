@@ -16,6 +16,7 @@ mod program;
 mod ruleset;
 mod run;
 mod runs;
+mod stats;
 mod table;
 mod text;
 
@@ -30,6 +31,7 @@ pub use ruleset::{
     RuleSetError, RuleSetHandle, RuleSetStore, SetInfo, compile_rule_set, dump_mrs,
 };
 pub use run::Run;
+pub use stats::RuleActivity;
 
 #[cfg(test)]
 mod bench;

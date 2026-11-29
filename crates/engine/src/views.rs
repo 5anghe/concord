@@ -99,6 +99,11 @@ pub struct RuleView {
     pub kind: String,
     pub payload: String,
     pub target: String,
+    pub disabled: bool,
+    pub hit_count: u64,
+    pub hit_at: i64,
+    pub miss_count: u64,
+    pub miss_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]

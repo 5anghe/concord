@@ -1,6 +1,9 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use arc_swap::ArcSwapOption;
+use concord_common::sync::lock;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
 
@@ -10,6 +13,7 @@ use crate::prog::Prog;
 use crate::ruleset::{RuleSetHandle, RuleSetStore};
 use crate::run::{Frame, Run};
 use crate::runs::UrlSet;
+use crate::stats::{RuleActivity, RuleStats};
 
 pub use concord_config::rule::{Cond, RuleDef, RuleLines};
 
@@ -241,6 +245,10 @@ pub struct RouteProgram {
     /// The rule scripts by the index `Node::Script` names them with.
     pub(crate) scripts: Box<[Box<str>]>,
     pub(crate) url_set: UrlSet,
+    pub(crate) pass_target: Option<u16>,
+    pub(crate) stats_active: AtomicBool,
+    pub(crate) stats: ArcSwapOption<RuleStats>,
+    pub(crate) stats_toggle: Mutex<()>,
 }
 
 impl RouteProgram {
@@ -262,7 +270,50 @@ impl RouteProgram {
     }
 
     pub fn start(&self) -> Run<'_> {
-        Run::new(self, SmallVec::from_elem(Frame::default(), 1))
+        Run::new(self, SmallVec::from_elem(Frame::default(), 1), true)
+    }
+
+    /// Evaluates with disabled rules honoured but without updating hit/miss counters.
+    pub fn start_uncounted(&self) -> Run<'_> {
+        Run::new(self, SmallVec::from_elem(Frame::default(), 1), false)
+    }
+
+    /// Allocates or releases per-rule counters and disable flags. Returns `true` if
+    /// disabling stats cleared any currently disabled rule.
+    pub fn set_stats_enabled(&self, enabled: bool) -> bool {
+        let _guard = lock(&self.stats_toggle);
+        if enabled {
+            if self.stats.load().is_none() {
+                self.stats.store(Some(Arc::new(RuleStats::new(self.len()))));
+            }
+            self.stats_active.store(true, Ordering::Release);
+            false
+        } else {
+            self.stats_active.store(false, Ordering::Release);
+            self.stats.swap(None).is_some_and(|old| old.has_disabled())
+        }
+    }
+
+    pub fn stats_enabled(&self) -> bool {
+        self.stats_active.load(Ordering::Relaxed)
+    }
+
+    /// Toggles temporary disable state for top-level rules by index. Out-of-range indices
+    /// are ignored; returns `true` if any rule's state changed.
+    pub fn set_disabled(&self, updates: impl IntoIterator<Item = (usize, bool)>) -> bool {
+        let guard = self.stats.load();
+        match (guard.as_deref(), self.progs.first()) {
+            (Some(stats), Some(main)) => stats.set_disabled(main, self.pass_target, updates),
+            _ => false,
+        }
+    }
+
+    pub fn rules_activity(&self) -> Vec<RuleActivity> {
+        let guard = self.stats.load();
+        match (guard.as_deref(), self.progs.first()) {
+            (Some(stats), Some(main)) => stats.snapshot(main, self.pass_target),
+            _ => vec![RuleActivity::default(); self.len()],
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -333,6 +384,11 @@ impl RouteProgram {
                 .map(|t| t.len() + 16)
                 .sum::<usize>()
             + self.url_set.heap_bytes()
+            + self
+                .stats
+                .load()
+                .as_deref()
+                .map_or(0, RuleStats::heap_bytes)
     }
 
     pub(crate) fn target_name(&self, id: u16) -> &str {
