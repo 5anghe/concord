@@ -24,7 +24,7 @@ use quinn::{AsyncUdpSocket, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use self::bbr::{BbrProfile, factory as bbr_factory};
-pub use self::congestion::{Brutal, Switch, SwitchFactory};
+pub use self::congestion::{Brutal, SwitchFactory};
 pub use self::datagram::CappedFrame;
 pub use self::obfs::GeckoRange;
 use self::obfs::{Gecko, Salamander, WeChat, XPlus};
@@ -86,6 +86,7 @@ pub struct QuicConn {
     pub conn: quinn::Connection,
     endpoint: Endpoint,
     pub tasks: Tasks,
+    congestion: Option<Arc<SwitchFactory>>,
 }
 
 impl QuicConn {
@@ -94,7 +95,17 @@ impl QuicConn {
             conn,
             endpoint,
             tasks,
+            congestion: None,
         }
+    }
+
+    pub fn with_congestion(mut self, congestion: Arc<SwitchFactory>) -> Self {
+        self.congestion = Some(congestion);
+        self
+    }
+
+    pub fn congestion(&self) -> Option<&Arc<SwitchFactory>> {
+        self.congestion.as_ref()
     }
 }
 

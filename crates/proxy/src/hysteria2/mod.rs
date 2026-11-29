@@ -14,10 +14,9 @@ use concord_common::{
 };
 use concord_config::proxy::{Hysteria2Opts, ProxyDef};
 use concord_quic::{
-    BbrProfile, Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, SwitchFactory, Transport,
-    bbr_factory, bbr_window, io_error, or_default,
+    BbrProfile, Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_factory,
+    bbr_window, io_error, or_default,
 };
-use quinn::TransportConfig;
 use quinn::congestion::ControllerFactory;
 
 use self::realm::Realm;
@@ -26,7 +25,7 @@ use self::udp::{Hub, Hy2Packets};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::{Egress, info_for};
-use crate::quic::{QuicLink, node_crypto};
+use crate::quic::{LinkTransport, QuicLink, node_crypto};
 use crate::session_slot::{Dial, SessionSlot};
 use crate::util::{parse_bps, parse_ports};
 
@@ -72,7 +71,6 @@ struct Hysteria2 {
     down: u64,
     udp_mtu: usize,
     handshake_timeout: Option<Duration>,
-    controllers: Arc<SwitchFactory>,
     current: SessionSlot<Hy2Conn>,
     connecting: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -154,9 +152,9 @@ impl Hysteria2 {
         }
         if !reply.rx_auto
             && rate > 0
-            && let Some(switch) = self.controllers.handle()
+            && let Some(controllers) = quic.congestion()
         {
-            switch.replace_brutal(Brutal::hysteria2(rate, quic.conn.rtt(), Instant::now()));
+            controllers.replace_brutal(Brutal::hysteria2(rate, quic.conn.rtt(), Instant::now()));
         }
         Ok(Arc::new(Hy2Conn {
             shared: SharedConn::new(quic, Hub::default()),
@@ -309,8 +307,8 @@ pub(crate) fn transport(
     stream_window: u64,
     conn_window: u64,
     side: Side,
-    controllers: Arc<SwitchFactory>,
-) -> Arc<TransportConfig> {
+    congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
+) -> Transport {
     let (peer_bounded_send, streams) = match side {
         Side::Client => (true, None),
         #[cfg(feature = "server")]
@@ -325,9 +323,8 @@ pub(crate) fn transport(
         datagram_frame: DATAGRAM_FRAME,
         streams,
         mtu_discovery: true,
-        congestion: Some(controllers),
+        congestion,
     }
-    .build()
 }
 
 fn initial_controller(opts: &Hysteria2Opts) -> Arc<dyn ControllerFactory + Send + Sync> {
@@ -394,7 +391,6 @@ fn build_hy2(
         Some(Hop { ports, min, max })
     };
     let (server_name, tls) = node_crypto(&opts.tls, &opts.server, "h3", ctx)?;
-    let controllers = SwitchFactory::new(initial_controller(opts));
     let port = if opts.port == 0 {
         hop.as_ref()
             .and_then(|hop| hop.ports.first().copied())
@@ -407,20 +403,23 @@ fn build_hy2(
         server: Address::new(&opts.server, port),
         server_name: Some(server_name),
         crypto: tls,
-        transport: transport(
-            window(
-                opts.initial_stream_receive_window,
-                opts.max_stream_receive_window,
-                DEFAULT_STREAM_WINDOW,
+        transport: LinkTransport::Switchable {
+            transport: transport(
+                window(
+                    opts.initial_stream_receive_window,
+                    opts.max_stream_receive_window,
+                    DEFAULT_STREAM_WINDOW,
+                ),
+                window(
+                    opts.initial_connection_receive_window,
+                    opts.max_connection_receive_window,
+                    DEFAULT_CONN_WINDOW,
+                ),
+                Side::Client,
+                None,
             ),
-            window(
-                opts.initial_connection_receive_window,
-                opts.max_connection_receive_window,
-                DEFAULT_CONN_WINDOW,
-            ),
-            Side::Client,
-            controllers.clone(),
-        ),
+            initial: initial_controller(opts),
+        },
         obfs: obfs_spec(opts)?,
         hop,
         datagram_frame: Some(DATAGRAM_FRAME),
@@ -441,7 +440,6 @@ fn build_hy2(
         },
         handshake_timeout: (opts.handshake_timeout > 0)
             .then(|| Duration::from_secs(u64::from(opts.handshake_timeout))),
-        controllers,
         current: SessionSlot::default(),
         connecting: tokio::sync::Mutex::new(()),
         #[cfg(test)]
@@ -1031,5 +1029,85 @@ mod tests {
             "a caller timeout waiting for stream credit must not forget a live session"
         );
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dual_stack_happy_eyeballs_applies_brutal_to_winning_connection() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let (v4_ep, v6_ep, port, env) = crate::testing::dual_stack_quic_servers(b"h3");
+        let v6_started = Arc::new(tokio::sync::Notify::new());
+
+        let v4_task = {
+            let ep = v4_ep.clone();
+            let v6_started = v6_started.clone();
+            tokio::spawn(async move {
+                let incoming = ep.accept().await.unwrap();
+                v6_started.notified().await;
+                let conn = incoming.await.unwrap();
+                let mut server = h3::server::Connection::<_, bytes::Bytes>::new(
+                    h3_quinn::Connection::new(conn.clone()),
+                )
+                .await
+                .unwrap();
+                let request = server.accept().await.unwrap().unwrap();
+                let (_, mut stream) = request.resolve_request().await.unwrap();
+                let reply = http::Response::builder()
+                    .status(AUTH_OK)
+                    .header("Hysteria-UDP", "false")
+                    .header("Hysteria-CC-RX", "10000")
+                    .body(())
+                    .unwrap();
+                stream.send_response(reply).await.unwrap();
+                stream.finish().await.unwrap();
+                conn.closed().await;
+                drop(server);
+            })
+        };
+
+        let v6_task = {
+            let ep = v6_ep.clone();
+            let v6_started = v6_started.clone();
+            tokio::spawn(async move {
+                let _held_incoming = ep.accept().await.unwrap();
+                v6_started.notify_one();
+                std::future::pending::<()>().await;
+            })
+        };
+
+        let built = loopback_hy2(
+            port,
+            serde_json::json!({"server": "hy2.test", "up": "10 Mbps", "down": "10 Mbps"}),
+        );
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        let conn = tokio::time::timeout(Duration::from_secs(5), built.offer(&cx))
+            .await
+            .expect("dual-stack offer timed out")
+            .unwrap();
+        assert_eq!(
+            conn.shared.quic.conn.remote_address(),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            "IPv4 attempt must win the Happy Eyeballs race"
+        );
+        let cwnd = conn.shared.quic.conn.stats().path.cwnd;
+        assert!(
+            cwnd < 20_000,
+            "winning IPv4 connection kept initial BBR cwnd ({cwnd}) instead of negotiated Brutal"
+        );
+        let metrics = conn
+            .shared
+            .quic
+            .congestion()
+            .expect("switchable hysteria2 connection carries its own factory")
+            .metrics()
+            .expect("winning connection built its controller");
+        assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
+        assert!(metrics.send_quantum.is_some());
+
+        drop(conn);
+        v4_ep.close(0u32.into(), b"");
+        v6_ep.close(0u32.into(), b"");
+        v4_task.abort();
+        v6_task.abort();
     }
 }

@@ -122,14 +122,20 @@ impl Hysteria2 {
 
     /// A connection runs on quic-go's default controller until it authenticates, then on
     /// the one its authentication picks.
-    fn connection_config(&self, controllers: Arc<SwitchFactory>) -> quinn::ServerConfig {
+    fn connection_config(
+        &self,
+        congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
+    ) -> quinn::ServerConfig {
         let mut config = quinn::ServerConfig::with_crypto(self.crypto.clone());
-        config.transport_config(transport(
-            self.stream_window,
-            self.conn_window,
-            Side::Server,
-            controllers,
-        ));
+        config.transport_config(
+            transport(
+                self.stream_window,
+                self.conn_window,
+                Side::Server,
+                congestion,
+            )
+            .build(),
+        );
         config
     }
 
@@ -176,7 +182,7 @@ impl EndpointService for Hysteria2 {
 
 impl QuicServer for Hysteria2 {
     fn config(&self) -> quinn::ServerConfig {
-        self.connection_config(SwitchFactory::new(Arc::new(concord_quic::cubic())))
+        self.connection_config(None)
     }
 
     fn obfs(&self) -> &ObfsSpec {
@@ -191,7 +197,7 @@ impl QuicServer for Hysteria2 {
     ) -> ServeFuture {
         Box::pin(async move {
             let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic()));
-            let config = Arc::new(self.connection_config(controllers.clone()));
+            let config = Arc::new(self.connection_config(Some(controllers.clone())));
             let Ok(connecting) = incoming.accept_with(config) else {
                 return;
             };
@@ -325,13 +331,15 @@ impl Conn {
             .and_then(|rx| rx.parse::<u64>().ok())
             .unwrap_or(0);
         let pace = server.pace(rx)?;
-        if let Some(switch) = self.controllers.handle() {
-            match pace {
-                Pace::Brutal(rate) => {
-                    switch.replace_brutal(Brutal::hysteria2(rate, self.conn.rtt(), Instant::now()));
-                }
-                Pace::Bbr => switch.rebuild(server.bbr.clone()),
+        match pace {
+            Pace::Brutal(rate) => {
+                self.controllers.replace_brutal(Brutal::hysteria2(
+                    rate,
+                    self.conn.rtt(),
+                    Instant::now(),
+                ));
             }
+            Pace::Bbr => self.controllers.rebuild(server.bbr.clone()),
         }
         Some(server.rx_header(pace == Pace::Bbr))
     }

@@ -373,6 +373,65 @@ pub(crate) fn quic_server_tuned(
     }
 }
 
+/// Matching IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) QUIC servers on one port, paired with a
+/// [`DialEnv`] whose resolver returns both loopback families for any host.
+pub(crate) fn dual_stack_quic_servers(
+    alpn: &[u8],
+) -> (quinn::Endpoint, quinn::Endpoint, u16, DialEnv) {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use quinn::Runtime;
+
+    struct DualLoopback;
+
+    #[async_trait]
+    impl HostResolver for DualLoopback {
+        async fn lookup(
+            &self,
+            _host: &str,
+            _version: IpVersion,
+            _initiator: Initiator,
+        ) -> io::Result<LookupIps> {
+            Ok(LookupIps {
+                v4: vec![Ipv4Addr::LOCALHOST.into()],
+                v6: vec![Ipv6Addr::LOCALHOST.into()],
+            })
+        }
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
+    {
+        let (v4_sock, v6_sock, port) = (0..16)
+            .find_map(|_| {
+                let v4 = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let port = v4.local_addr().ok()?.port();
+                let v6 = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).ok()?;
+                Some((v4, v6, port))
+            })
+            .expect("bind matching IPv4 and IPv6 loopback UDP ports");
+        let make = |std_sock: std::net::UdpSocket| {
+            let (mut tls, _) = concord_test_support::localhost_tls(&[&rustls::version::TLS13]);
+            tls.alpn_protocols = vec![alpn.to_vec()];
+            let config = quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls)).unwrap(),
+            ));
+            let socket = quinn::TokioRuntime.wrap_udp_socket(std_sock).unwrap();
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap()
+        };
+        let env = DialEnv {
+            resolver: Arc::new(DualLoopback),
+            ..test_env()
+        };
+        (make(v4_sock), make(v6_sock), port, env)
+    }
+}
+
 #[derive(Default)]
 struct MessageVisitor(String);
 

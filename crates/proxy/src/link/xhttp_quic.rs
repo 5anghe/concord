@@ -9,7 +9,7 @@ use concord_transport::QuicDialFn;
 use super::{EnvSlot, POOL_DIALS, pool_chain};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::quic::{QuicLink, quic_crypto};
+use crate::quic::{LinkTransport, QuicLink, quic_crypto};
 use crate::tlsmap::{TlsSpec, tls_options};
 
 pub(super) fn dial(
@@ -57,7 +57,7 @@ pub(super) fn dial(
         server: Address::new(server, port),
         server_name: Some(sni),
         crypto: quic_crypto(&options, ctx.trust.clone(), &["h3"], slot.clone())?,
-        transport: Arc::new(h3_transport(period)?),
+        transport: LinkTransport::Fixed(Arc::new(h3_transport(period)?)),
         obfs: ObfsSpec::None,
         hop: None,
         datagram_frame: None,

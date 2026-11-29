@@ -171,26 +171,30 @@ impl Running {
     }
 
     pub(super) async fn connect(&self, alpn: &[u8]) -> quinn::Connection {
-        let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Unchecked))
-        .with_no_client_auth();
-        crypto.alpn_protocols = vec![alpn.to_vec()];
-        let config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
-        ));
-        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(config);
-        endpoint
+        client_endpoint("127.0.0.1:0".parse().unwrap(), alpn)
             .connect(self.addr, "localhost")
             .unwrap()
             .await
             .unwrap()
     }
+}
+
+pub(super) fn client_endpoint(bind: SocketAddr, alpn: &[u8]) -> quinn::Endpoint {
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(Unchecked))
+    .with_no_client_auth();
+    crypto.alpn_protocols = vec![alpn.to_vec()];
+    let config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
+    ));
+    let mut endpoint = quinn::Endpoint::client(bind).unwrap();
+    endpoint.set_default_client_config(config);
+    endpoint
 }
 
 /// Closes `conn` and waits out the server's drain, three PTOs on loopback, so the server's

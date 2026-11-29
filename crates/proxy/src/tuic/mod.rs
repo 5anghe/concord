@@ -26,7 +26,7 @@ use self::wire::Version;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::{Egress, info_for};
-use crate::quic::{QuicLink, node_crypto};
+use crate::quic::{LinkTransport, QuicLink, node_crypto};
 use crate::uot;
 
 const MAX_FRAME: usize = 1400;
@@ -259,7 +259,7 @@ pub(crate) fn build(
         server: Address::new(host, opts.port),
         server_name: (!opts.disable_sni).then_some(server_name),
         crypto: tls,
-        transport: transport(opts, heartbeat, client_max_open, frame),
+        transport: LinkTransport::Fixed(transport(opts, heartbeat, client_max_open, frame)),
         obfs: ObfsSpec::None,
         hop: None,
         datagram_frame: u64::try_from(frame).ok(),

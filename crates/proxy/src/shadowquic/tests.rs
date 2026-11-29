@@ -16,7 +16,7 @@ use concord_common::sync::lock;
 use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
-use concord_quic::{BbrProfile, DatagramHub, ObfsSpec, SwitchFactory};
+use concord_quic::{BbrProfile, DatagramHub, ObfsSpec};
 use concord_test_support::udp_echo;
 use concord_tls::{TlsOptions, TrustStore};
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ use super::{Settings, ShadowQuic, Shared, controller};
 use crate::addr_codec::SOCKS;
 use crate::ctx::BuildCtx;
 use crate::node::Egress;
-use crate::quic::{Crypto, QuicLink};
+use crate::quic::{Crypto, LinkTransport, QuicLink};
 use crate::testing::{HeldLookup, quic_server, quic_server_tuned, test_env};
 
 struct RouteTable {
@@ -256,7 +256,10 @@ async fn associate(
     replies.abort();
 }
 
-fn client_link(port: u16, controllers: Arc<SwitchFactory>) -> QuicLink {
+fn client_link(
+    port: u16,
+    initial: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
+) -> QuicLink {
     let options = TlsOptions {
         server_name: Some("localhost".to_string()),
         alpn: vec!["h3".to_string()],
@@ -265,25 +268,26 @@ fn client_link(port: u16, controllers: Arc<SwitchFactory>) -> QuicLink {
     };
     let tls = concord_tls::quic_client_config(&options, TrustStore::new(b"", Vec::new()), &["h3"])
         .unwrap();
-    let mut link = QuicLink {
+    QuicLink {
         tasks: Default::default(),
         egress: Egress::new("sq", &Default::default()),
         server: Address::new("127.0.0.1", port),
         server_name: Some("localhost".to_string()),
         crypto: Crypto::Rustls(tls),
-        transport: Default::default(),
+        transport: LinkTransport::Switchable {
+            transport: super::transport(&Default::default()),
+            initial,
+        },
         obfs: ObfsSpec::None,
         hop: None,
         datagram_frame: None,
-    };
-    link.transport = super::transport(&Default::default(), controllers);
-    link
+    }
 }
 
-fn outbound_with_controllers(
+fn outbound_with_controller(
     port: u16,
     settings: Settings,
-    controllers: Arc<SwitchFactory>,
+    initial: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
 ) -> ShadowQuic {
     ShadowQuic {
         info: crate::node::info(
@@ -293,21 +297,19 @@ fn outbound_with_controllers(
             port,
             true,
         ),
-        link: client_link(port, controllers.clone()),
+        link: client_link(port, initial),
         settings,
-        controllers,
         current: crate::session_slot::SessionSlot::default(),
         connecting: tokio::sync::Mutex::new(()),
     }
 }
 
 fn outbound(port: u16, settings: Settings) -> ShadowQuic {
-    let controllers = SwitchFactory::new(controller(
-        "",
-        concord_quic::bbr_window(0),
-        BbrProfile::Standard,
-    ));
-    outbound_with_controllers(port, settings, controllers)
+    outbound_with_controller(
+        port,
+        settings,
+        controller("", concord_quic::bbr_window(0), BbrProfile::Standard),
+    )
 }
 
 fn plain() -> Settings {
@@ -714,8 +716,6 @@ async fn stream_open_failure_does_not_retry_on_a_new_connection() {
 
 #[tokio::test]
 async fn brutal_negotiation_installs_shadowquic_pacer_and_auto_falls_back_to_bbr() {
-    use quinn::congestion::Controller as _;
-
     let (port, _seen, _server) = running(Quirks {
         brutal_reply: Some((500_000, false)),
         ..Quirks::default()
@@ -731,22 +731,18 @@ async fn brutal_negotiation_installs_shadowquic_pacer_and_auto_falls_back_to_bbr
             ..plain()
         },
     );
-    let target = udp_echo().await;
-    let _session = node.associate(&cx, &address(target)).await.unwrap();
-    let mut metrics = None;
-    for _ in 0..50 {
-        if let Some(switch) = node.controllers.handle() {
-            let current = switch.metrics();
-            if current.send_quantum.is_some() {
-                metrics = Some(current);
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let metrics = metrics.expect("shadowquic brutal pacer was not installed");
+    let conn = node.offer(&cx).await.unwrap();
+    wait_task_finished(&conn.tasks[1]).await;
+    let metrics = conn
+        .shared
+        .quic
+        .congestion()
+        .unwrap()
+        .metrics()
+        .expect("shadowquic brutal pacer was not installed");
     assert_eq!(metrics.pacing_rate, Some(500_000 * 8));
     assert_eq!(metrics.min_pacing_delay, Some(Duration::from_millis(1)));
+    assert!(metrics.send_quantum.is_some());
 
     struct SeedBrutalFactory;
 
@@ -769,29 +765,208 @@ async fn brutal_negotiation_installs_shadowquic_pacer_and_auto_falls_back_to_bbr
         ..Quirks::default()
     })
     .await;
-    let auto_node = outbound_with_controllers(
+    let auto_node = outbound_with_controller(
         auto_port,
         Settings {
             up: 1_000_000,
             down: 2_000_000,
             ..plain()
         },
-        SwitchFactory::new(Arc::new(SeedBrutalFactory)),
+        Arc::new(SeedBrutalFactory),
     );
-    let _auto_session = auto_node.associate(&cx, &address(target)).await.unwrap();
-    let mut fallback = None;
-    for _ in 0..50 {
-        if let Some(switch) = auto_node.controllers.handle() {
-            let current = switch.metrics();
-            if current.send_quantum.is_none() && current.pacing_rate.is_some() {
-                fallback = Some(current);
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let fallback = fallback.expect("shadowquic auto reply did not rebuild BBR controller");
+    let auto_conn = auto_node.offer(&cx).await.unwrap();
+    wait_task_finished(&auto_conn.tasks[1]).await;
+    let fallback = auto_conn
+        .shared
+        .quic
+        .congestion()
+        .unwrap()
+        .metrics()
+        .expect("shadowquic auto reply did not rebuild BBR controller");
     assert_eq!(*lock(&auto_seen.brutal_rx), Some(2_000_000));
     assert!(fallback.send_quantum.is_none());
     assert!(fallback.pacing_rate.is_some());
+}
+
+async fn wait_task_finished(task: &tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background negotiate task did not finish");
+}
+
+#[tokio::test]
+async fn dual_stack_happy_eyeballs_applies_brutal_to_winning_connection() {
+    use std::net::Ipv4Addr;
+
+    let (v4_ep, v6_ep, port, env) = crate::testing::dual_stack_quic_servers(b"h3");
+    let v6_started = Arc::new(tokio::sync::Notify::new());
+
+    let v4_task = {
+        let ep = v4_ep.clone();
+        let v6_started = v6_started.clone();
+        tokio::spawn(async move {
+            let incoming = ep.accept().await.unwrap();
+            v6_started.notified().await;
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert_eq!(recv.read_u8().await.unwrap(), 0xff);
+            let mut rest = [0u8; 20];
+            recv.read_exact(&mut rest).await.unwrap();
+            let mut reply = vec![1u8, 0, 0, 8];
+            reply.extend_from_slice(&10_000u64.to_be_bytes());
+            send.write_all(&reply).await.unwrap();
+            let _ = send.finish();
+            conn.closed().await;
+        })
+    };
+
+    let v6_task = {
+        let ep = v6_ep.clone();
+        let v6_started = v6_started.clone();
+        tokio::spawn(async move {
+            let _held = ep.accept().await.unwrap();
+            v6_started.notify_one();
+            std::future::pending::<()>().await;
+        })
+    };
+
+    let mut node = outbound(
+        port,
+        Settings {
+            up: 1_000_000,
+            down: 1_000_000,
+            ..plain()
+        },
+    );
+    node.link.server = Address::new("sq.test", port);
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let conn = tokio::time::timeout(Duration::from_secs(5), node.offer(&cx))
+        .await
+        .expect("dual-stack shadowquic offer timed out")
+        .unwrap();
+    assert_eq!(
+        conn.shared.quic.conn.remote_address(),
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)
+    );
+    wait_task_finished(&conn.tasks[1]).await;
+    let cwnd = conn.shared.quic.conn.stats().path.cwnd;
+    assert!(
+        cwnd < 20_000,
+        "winning IPv4 shadowquic connection kept initial cwnd ({cwnd}) instead of Brutal"
+    );
+    let metrics = conn
+        .shared
+        .quic
+        .congestion()
+        .unwrap()
+        .metrics()
+        .expect("winning shadowquic connection built its controller");
+    assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
+    assert!(metrics.send_quantum.is_some());
+
+    drop(conn);
+    v4_ep.close(0u32.into(), b"");
+    v6_ep.close(0u32.into(), b"");
+    v4_task.abort();
+    v6_task.abort();
+}
+
+#[tokio::test]
+async fn delayed_negotiate_on_replaced_connection_does_not_overwrite_newer_connection() {
+    let (endpoint, port) = quic_server(b"h3", |socket| socket);
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+
+    let server_task = {
+        let endpoint = endpoint.clone();
+        let first_entered = first_entered.clone();
+        let release_first = release_first.clone();
+        tokio::spawn(async move {
+            let mut conn_num = 0usize;
+            while let Some(incoming) = endpoint.accept().await {
+                conn_num += 1;
+                let first_entered = first_entered.clone();
+                let release_first = release_first.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        return;
+                    };
+                    assert_eq!(recv.read_u8().await.unwrap(), 0xff);
+                    let mut rest = [0u8; 20];
+                    recv.read_exact(&mut rest).await.unwrap();
+                    let reply = if conn_num == 1 {
+                        first_entered.notify_one();
+                        release_first.notified().await;
+                        let mut bytes = vec![1u8, 0, 0, 8];
+                        bytes.extend_from_slice(&10_000u64.to_be_bytes());
+                        bytes
+                    } else {
+                        let mut bytes = vec![1u8, 1, 0, 8];
+                        bytes.extend_from_slice(&0u64.to_be_bytes());
+                        bytes
+                    };
+                    let _ = send.write_all(&reply).await;
+                    let _ = send.finish();
+                    conn.closed().await;
+                });
+            }
+        })
+    };
+
+    let node = outbound(
+        port,
+        Settings {
+            up: 1_000_000,
+            down: 1_000_000,
+            ..plain()
+        },
+    );
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+
+    let first = node.offer(&cx).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first_entered.notified())
+        .await
+        .expect("first connection never started bandwidth negotiation");
+
+    // Replace the cached session while the first connection (and its negotiate task) is still alive.
+    node.forget(&first);
+    let second = node.offer(&cx).await.unwrap();
+    wait_task_finished(&second.tasks[1]).await;
+    assert!(
+        second.shared.quic.conn.stats().path.cwnd >= 40_960,
+        "second connection should be on BBR"
+    );
+
+    release_first.notify_one();
+    wait_task_finished(&first.tasks[1]).await;
+
+    let first_cwnd = first.shared.quic.conn.stats().path.cwnd;
+    let second_cwnd = second.shared.quic.conn.stats().path.cwnd;
+    assert!(
+        first_cwnd < 20_000,
+        "first connection did not receive its own Brutal controller (cwnd={first_cwnd})"
+    );
+    assert!(
+        second_cwnd >= 40_960,
+        "first connection's delayed negotiate overwrote second connection's BBR (cwnd={second_cwnd})"
+    );
+    let first_metrics = first.shared.quic.congestion().unwrap().metrics().unwrap();
+    assert_eq!(first_metrics.pacing_rate, Some(10_000 * 8));
+    assert!(first_metrics.send_quantum.is_some());
+    let second_metrics = second.shared.quic.congestion().unwrap().metrics().unwrap();
+    assert!(second_metrics.send_quantum.is_none());
+    assert!(second_metrics.pacing_rate.is_some());
+
+    drop(first);
+    drop(second);
+    endpoint.close(0u32.into(), b"");
+    server_task.abort();
 }

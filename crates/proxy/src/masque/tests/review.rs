@@ -87,9 +87,10 @@ async fn masque_initial_path_mtu_drops_large_udp_without_shrinking_the_ip_stack(
     let server = fixture::h3_server(false, 200).await;
     let mut config = config(&server, "h3");
     // Hold Quinn at its initial 1242-byte path; a 1200-byte UDP payload plus IP headers cannot fit.
-    Arc::get_mut(&mut config.link.transport)
-        .unwrap()
-        .mtu_discovery_config(None);
+    let crate::quic::LinkTransport::Fixed(ref mut transport) = config.link.transport else {
+        panic!("masque link uses a fixed transport");
+    };
+    Arc::get_mut(transport).unwrap().mtu_discovery_config(None);
     let env = test_env();
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let tunnel = Tunnel::connect(&config, &cx).await.unwrap();

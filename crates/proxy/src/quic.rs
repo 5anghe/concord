@@ -11,8 +11,8 @@ use rand::RngExt;
 
 use concord_config::proxy::TlsOpts;
 use concord_quic::{
-    CappedFrame, Hop, ObfsSpec, QuicConn, SessionSocket, SocketOpener, TrackedRuntime,
-    close_on_stop, io_error, wrap_socket,
+    CappedFrame, Hop, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory,
+    TrackedRuntime, Transport, close_on_stop, io_error, wrap_socket,
 };
 use concord_tls::{QuicTls, TlsOptions, TrustStore};
 
@@ -46,13 +46,37 @@ pub(crate) enum Crypto {
     Custom(Arc<dyn quinn::crypto::ClientConfig>),
 }
 
+pub(crate) enum LinkTransport {
+    Fixed(Arc<quinn::TransportConfig>),
+    /// Builds a fresh per-attempt [`SwitchFactory`] seeded with `initial` so concurrent dials
+    /// never share a controller slot.
+    Switchable {
+        transport: Transport,
+        initial: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
+    },
+}
+
+impl LinkTransport {
+    fn build(&self) -> (Arc<quinn::TransportConfig>, Option<Arc<SwitchFactory>>) {
+        match self {
+            LinkTransport::Fixed(config) => (config.clone(), None),
+            LinkTransport::Switchable { transport, initial } => {
+                let controllers = SwitchFactory::new(initial.clone());
+                let mut config = transport.clone();
+                config.congestion = Some(controllers.clone());
+                (config.build(), Some(controllers))
+            }
+        }
+    }
+}
+
 pub(crate) struct QuicLink {
     pub(crate) egress: Egress,
     pub(crate) server: Address,
     /// `None` sends no SNI and names the server by its address.
     pub(crate) server_name: Option<String>,
     pub(crate) crypto: Crypto,
-    pub(crate) transport: Arc<quinn::TransportConfig>,
+    pub(crate) transport: LinkTransport,
     pub(crate) obfs: ObfsSpec,
     pub(crate) hop: Option<Hop>,
     /// The `max_datagram_frame_size` to advertise instead of the one quinn derives.
@@ -274,8 +298,9 @@ impl QuicLink {
             }
             other => other,
         };
-        let config = client_config(crypto, &self.transport, self.datagram_frame)
-            .map_err(io::Error::other)?;
+        let (transport, controllers) = self.transport.build();
+        let config =
+            client_config(crypto, &transport, self.datagram_frame).map_err(io::Error::other)?;
         let connecting = endpoint
             .connect_with(config, remote, &name)
             .map_err(io_error)?;
@@ -286,7 +311,11 @@ impl QuicLink {
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         cx.mark(ConnStep::Tls);
         close_on_stop(&self.tasks, conn.clone());
-        Ok(QuicConn::new(conn, endpoint, self.tasks.clone()))
+        let mut quic = QuicConn::new(conn, endpoint, self.tasks.clone());
+        if let Some(controllers) = controllers {
+            quic = quic.with_congestion(controllers);
+        }
+        Ok(quic)
     }
 }
 
@@ -450,7 +479,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            transport: Arc::new(transport_config()),
+            transport: LinkTransport::Fixed(Arc::new(transport_config())),
             obfs: ObfsSpec::None,
             hop: None,
             datagram_frame: None,

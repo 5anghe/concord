@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use concord_common::sync::lock;
@@ -249,41 +249,29 @@ impl Controller for Brutal {
 
 /// A controller that can be replaced while the connection runs: Hysteria2
 /// learns which one to use only from the server's reply to the auth request.
-#[derive(Clone)]
-pub struct Switch(Arc<Mutex<SwitchState>>);
+struct Switch {
+    state: Arc<Mutex<SwitchState>>,
+    factory: Weak<SwitchFactory>,
+}
 
 struct SwitchState {
     controller: Box<dyn Controller>,
     mtu: u16,
 }
 
-impl Switch {
-    /// Puts in what `factory` builds for the path as it stands.
-    pub fn rebuild(&self, factory: Arc<dyn ControllerFactory + Send + Sync>) {
-        let mut state = lock(&self.0);
-        state.controller = factory.build(Instant::now(), state.mtu);
-    }
-
-    pub fn replace_brutal(&self, mut controller: Brutal) {
-        let mut state = lock(&self.0);
-        controller.on_mtu_update(state.mtu);
-        state.controller = Box::new(controller);
-    }
-}
-
 impl Controller for Switch {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        lock(&self.0)
+        lock(&self.state)
             .controller
             .on_sent(now, bytes, last_packet_number);
     }
 
     fn on_packet_lost(&mut self, bytes: u16, pn: u64, now: Instant) {
-        lock(&self.0).controller.on_packet_lost(bytes, pn, now);
+        lock(&self.state).controller.on_packet_lost(bytes, pn, now);
     }
 
     fn metrics(&self) -> ControllerMetrics {
-        lock(&self.0).controller.metrics()
+        lock(&self.state).controller.metrics()
     }
 
     fn on_ack(
@@ -294,7 +282,7 @@ impl Controller for Switch {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        lock(&self.0)
+        lock(&self.state)
             .controller
             .on_ack(now, sent, bytes, app_limited, rtt);
     }
@@ -306,7 +294,7 @@ impl Controller for Switch {
         app_limited: bool,
         largest_acked: Option<u64>,
     ) {
-        lock(&self.0)
+        lock(&self.state)
             .controller
             .on_end_acks(now, in_flight, app_limited, largest_acked);
     }
@@ -318,27 +306,49 @@ impl Controller for Switch {
         persistent: bool,
         lost_bytes: u64,
     ) {
-        lock(&self.0)
+        lock(&self.state)
             .controller
             .on_congestion_event(now, sent, persistent, lost_bytes);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.state);
         state.mtu = new_mtu;
         state.controller.on_mtu_update(new_mtu);
     }
 
     fn window(&self) -> u64 {
-        lock(&self.0).controller.window()
+        lock(&self.state).controller.window()
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(self.clone())
+        if let Some(factory) = self.factory.upgrade() {
+            let mut fstate = lock(&factory.0);
+            let (controller, mtu) = {
+                let current = lock(&self.state);
+                (current.controller.clone_box(), current.mtu)
+            };
+            let state = Arc::new(Mutex::new(SwitchState { controller, mtu }));
+            fstate.active.retain(|weak| weak.strong_count() > 0);
+            fstate.active.push(Arc::downgrade(&state));
+            return Box::new(Switch {
+                state,
+                factory: self.factory.clone(),
+            });
+        }
+        let current = lock(&self.state);
+        let state = Arc::new(Mutex::new(SwitchState {
+            controller: current.controller.clone_box(),
+            mtu: current.mtu,
+        }));
+        Box::new(Switch {
+            state,
+            factory: Weak::new(),
+        })
     }
 
     fn initial_window(&self) -> u64 {
-        lock(&self.0).controller.initial_window()
+        lock(&self.state).controller.initial_window()
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -346,34 +356,115 @@ impl Controller for Switch {
     }
 }
 
-/// Builds the starting controller and keeps the handle that replaces it.
-pub struct SwitchFactory {
-    initial: Arc<dyn ControllerFactory + Send + Sync>,
-    handle: Mutex<Option<Switch>>,
+enum Policy {
+    Factory(Arc<dyn ControllerFactory + Send + Sync>),
+    Brutal {
+        bytes_per_sec: u64,
+        profile: BrutalProfile,
+    },
 }
+
+impl Policy {
+    fn build(&self, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        match self {
+            Policy::Factory(factory) => factory.clone().build(now, current_mtu),
+            Policy::Brutal {
+                bytes_per_sec,
+                profile,
+            } => Box::new(Brutal::with_profile(
+                *bytes_per_sec,
+                *profile,
+                u64::from(current_mtu),
+                Duration::ZERO,
+                now,
+            )),
+        }
+    }
+}
+
+struct FactoryState {
+    policy: Policy,
+    active: Vec<Weak<Mutex<SwitchState>>>,
+}
+
+/// Per-connection controller factory that replaces every live path's controller
+/// and carries the active controller state onto paths created on migration.
+pub struct SwitchFactory(Mutex<FactoryState>);
 
 impl SwitchFactory {
     pub fn new(initial: Arc<dyn ControllerFactory + Send + Sync>) -> Arc<Self> {
-        Arc::new(SwitchFactory {
-            initial,
-            handle: Mutex::new(None),
-        })
+        Arc::new(SwitchFactory(Mutex::new(FactoryState {
+            policy: Policy::Factory(initial),
+            active: Vec::new(),
+        })))
     }
 
-    pub fn handle(&self) -> Option<Switch> {
-        lock(&self.handle).clone()
+    fn apply_all(&self, policy: Policy, mut build: impl FnMut(u16) -> Box<dyn Controller>) {
+        let mut state = lock(&self.0);
+        state.policy = policy;
+        state.active.retain(|weak| {
+            let Some(switch) = weak.upgrade() else {
+                return false;
+            };
+            let mut slot = lock(&switch);
+            slot.controller = build(slot.mtu);
+            true
+        });
+    }
+
+    /// Replaces the connection's congestion choice with `factory` on every live
+    /// path and for any path created after migration.
+    pub fn rebuild(&self, factory: Arc<dyn ControllerFactory + Send + Sync>) {
+        let now = Instant::now();
+        self.apply_all(Policy::Factory(factory.clone()), |mtu| {
+            factory.clone().build(now, mtu)
+        });
+    }
+
+    /// Replaces the connection's congestion choice with `controller` on every
+    /// live path and for any path created after migration.
+    pub fn replace_brutal(&self, controller: Brutal) {
+        let policy = Policy::Brutal {
+            bytes_per_sec: controller.bytes_per_sec,
+            profile: controller.profile,
+        };
+        self.apply_all(policy, |mtu| {
+            let mut next = controller.clone();
+            next.on_mtu_update(mtu);
+            Box::new(next)
+        });
+    }
+
+    /// Metrics from the newest live path's controller, if any (for cross-crate tests).
+    #[doc(hidden)]
+    pub fn metrics(&self) -> Option<ControllerMetrics> {
+        let state = lock(&self.0);
+        let switch = state.active.iter().rev().find_map(Weak::upgrade)?;
+        Some(lock(&switch).controller.metrics())
     }
 }
 
 impl ControllerFactory for SwitchFactory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        let inner = self.initial.clone().build(now, current_mtu);
-        let switch = Switch(Arc::new(Mutex::new(SwitchState {
+        let mut state = lock(&self.0);
+        state.active.retain(|weak| weak.strong_count() > 0);
+        let inner = match state.active.last().and_then(Weak::upgrade) {
+            Some(prev) => {
+                let mut cloned = lock(&prev).controller.clone_box();
+                cloned.on_mtu_update(current_mtu);
+                cloned
+            }
+            None => state.policy.build(now, current_mtu),
+        };
+        let switch = Arc::new(Mutex::new(SwitchState {
             controller: inner,
             mtu: current_mtu,
-        })));
-        *lock(&self.handle) = Some(switch.clone());
-        Box::new(switch)
+        }));
+        state.active.push(Arc::downgrade(&switch));
+        Box::new(Switch {
+            state: switch,
+            factory: Arc::downgrade(&self),
+        })
     }
 }
 
@@ -483,18 +574,16 @@ mod tests {
     fn switching_forwards_pacing_and_loss_notifications() {
         let start = Instant::now();
         let cubic_factory = Arc::new(quinn::congestion::CubicConfig::default());
-        let mut switch = Switch(Arc::new(Mutex::new(SwitchState {
-            controller: cubic_factory.clone().build(start, 1200),
-            mtu: 1200,
-        })));
+        let factory = SwitchFactory::new(cubic_factory.clone());
+        let mut switch = factory.clone().build(start, 1200);
         assert!(switch.metrics().send_quantum.is_none());
-        switch.replace_brutal(Brutal::hysteria2(1_000_000, Duration::ZERO, start));
+        factory.replace_brutal(Brutal::hysteria2(1_000_000, Duration::ZERO, start));
         for pn in 0..50 {
             switch.on_packet_lost(100, pn, start);
         }
         assert_eq!(switch.metrics().pacing_rate, Some(10_000_000));
         assert_eq!(switch.metrics().send_quantum, Some(12_000));
-        switch.rebuild(cubic_factory);
+        factory.rebuild(cubic_factory);
         assert!(switch.metrics().send_quantum.is_none());
     }
 
@@ -504,8 +593,7 @@ mod tests {
         let factory = SwitchFactory::new(Arc::new(quinn::congestion::CubicConfig::default()));
         let mut controller = factory.clone().build(now, 1200);
         controller.on_mtu_update(9000);
-        let switch = factory.handle().unwrap();
-        switch.replace_brutal(Brutal::hysteria2(1_000, Duration::from_millis(1), now));
+        factory.replace_brutal(Brutal::hysteria2(1_000, Duration::from_millis(1), now));
         assert!(controller.window() > 9000);
         assert_eq!(controller.metrics().send_quantum, Some(90_000));
         controller.on_mtu_update(1400);
@@ -545,5 +633,221 @@ mod tests {
         assert!((brutal.ack_rate - 0.8).abs() < f64::EPSILON);
         brutal.on_congestion_event(start, start, false, 1280 * 50);
         assert_eq!(brutal.slot_mut(0).unwrap().losses, 20);
+    }
+
+    #[test]
+    fn new_path_build_inherits_negotiated_brutal_and_bbr() {
+        let now = Instant::now();
+        let factory = SwitchFactory::new(Arc::new(quinn::congestion::CubicConfig::default()));
+        let _first = factory.clone().build(now, 1200);
+        factory.replace_brutal(Brutal::hysteria2(10_000, Duration::from_millis(10), now));
+
+        let migrated_brutal = factory.clone().build(now, 1280);
+        let metrics = migrated_brutal.metrics();
+        assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
+        assert_eq!(metrics.send_quantum, Some(12_800));
+
+        let bbr = crate::bbr_factory(crate::BbrProfile::Standard, crate::bbr_window(0));
+        factory.rebuild(bbr);
+
+        let migrated_bbr = factory.clone().build(now, 1280);
+        let bbr_metrics = migrated_bbr.metrics();
+        assert!(bbr_metrics.send_quantum.is_none());
+        assert!(bbr_metrics.pacing_rate.is_some());
+    }
+
+    #[test]
+    fn replacement_updates_all_live_paths_and_prunes_dropped_paths() {
+        let now = Instant::now();
+        let factory = SwitchFactory::new(Arc::new(quinn::congestion::CubicConfig::default()));
+        let mut prev_path = factory.clone().build(now, 1200);
+        prev_path.on_mtu_update(1400);
+        let current_path = factory.clone().build(now, 1200);
+
+        factory.replace_brutal(Brutal::hysteria2(10_000, Duration::from_millis(10), now));
+        assert_eq!(prev_path.metrics().pacing_rate, Some(10_000 * 8));
+        assert_eq!(prev_path.metrics().send_quantum, Some(14_000));
+        assert_eq!(current_path.metrics().pacing_rate, Some(10_000 * 8));
+        assert_eq!(current_path.metrics().send_quantum, Some(12_000));
+        assert_eq!(lock(&factory.0).active.len(), 2);
+
+        drop(prev_path);
+        let third_path = factory.clone().build(now, 1280);
+        assert_eq!(third_path.metrics().pacing_rate, Some(10_000 * 8));
+        assert_eq!(lock(&factory.0).active.len(), 2);
+        drop(current_path);
+        factory.rebuild(crate::bbr_factory(
+            crate::BbrProfile::Standard,
+            crate::bbr_window(0),
+        ));
+        assert_eq!(lock(&factory.0).active.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_replacement_and_path_build_never_leave_old_policy() {
+        use std::sync::{Barrier, Condvar};
+
+        struct GatedInitial {
+            entered: Mutex<bool>,
+            entered_cv: Condvar,
+            released: Mutex<bool>,
+            released_cv: Condvar,
+        }
+
+        impl ControllerFactory for GatedInitial {
+            fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+                *lock(&self.entered) = true;
+                self.entered_cv.notify_all();
+                let mut released = lock(&self.released);
+                while !*released {
+                    released = self
+                        .released_cv
+                        .wait(released)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                Arc::new(quinn::congestion::CubicConfig::default()).build(now, current_mtu)
+            }
+        }
+
+        let now = Instant::now();
+        let gate = Arc::new(GatedInitial {
+            entered: Mutex::new(false),
+            entered_cv: Condvar::new(),
+            released: Mutex::new(false),
+            released_cv: Condvar::new(),
+        });
+        let factory = SwitchFactory::new(gate.clone());
+
+        let build_thread = {
+            let factory = factory.clone();
+            std::thread::spawn(move || factory.build(now, 1200))
+        };
+        {
+            let mut entered = lock(&gate.entered);
+            while !*entered {
+                entered = gate
+                    .entered_cv
+                    .wait(entered)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let replace_started = Arc::new(Barrier::new(2));
+        let replace_thread = {
+            let factory = factory.clone();
+            let replace_started = replace_started.clone();
+            std::thread::spawn(move || {
+                replace_started.wait();
+                factory.replace_brutal(Brutal::hysteria2(10_000, Duration::from_millis(10), now));
+            })
+        };
+        replace_started.wait();
+        *lock(&gate.released) = true;
+        gate.released_cv.notify_all();
+
+        let built = build_thread.join().unwrap();
+        replace_thread.join().unwrap();
+        assert_eq!(built.metrics().pacing_rate, Some(10_000 * 8));
+        assert_eq!(built.metrics().send_quantum, Some(12_000));
+
+        for _ in 0..32 {
+            let factory = SwitchFactory::new(Arc::new(quinn::congestion::CubicConfig::default()));
+            let start = Arc::new(Barrier::new(2));
+            let t_build = {
+                let (factory, start) = (factory.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    factory.build(now, 1200)
+                })
+            };
+            let t_replace = {
+                let (factory, start) = (factory.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    factory.replace_brutal(Brutal::hysteria2(
+                        10_000,
+                        Duration::from_millis(10),
+                        now,
+                    ));
+                })
+            };
+            let path = t_build.join().unwrap();
+            t_replace.join().unwrap();
+            assert_eq!(path.metrics().pacing_rate, Some(10_000 * 8));
+            assert_eq!(path.metrics().send_quantum, Some(12_000));
+        }
+    }
+
+    #[test]
+    fn migration_preserves_brutal_loss_state_and_bbr_state_without_sharing_prev_path() {
+        let now = Instant::now();
+        let factory = SwitchFactory::new(Arc::new(quinn::congestion::CubicConfig::default()));
+        let mut p1 = factory.clone().build(now, 1200);
+        factory.replace_brutal(Brutal::hysteria2(1_000_000, Duration::from_millis(20), now));
+        for pn in 0..50 {
+            p1.on_packet_lost(100, pn, now);
+        }
+        assert_eq!(p1.metrics().pacing_rate, Some(10_000_000));
+
+        // PathData::new migration must inherit Brutal's 5s loss state and update only MTU.
+        let mut p2 = factory.clone().build(now, 1280);
+        assert_eq!(
+            p2.metrics().pacing_rate,
+            Some(10_000_000),
+            "PathData::new migration lost Brutal ack_rate loss history"
+        );
+        assert_eq!(p2.metrics().send_quantum, Some(12_800));
+
+        // Mutating p2 must not affect p1 (prev_path).
+        p2.on_mtu_update(1400);
+        assert_eq!(p1.metrics().send_quantum, Some(12_000));
+        assert_eq!(p2.metrics().send_quantum, Some(14_000));
+
+        // PathData::from_previous migration (clone_box) must also isolate SwitchState.
+        let mut p3 = p2.clone_box();
+        assert_eq!(p3.metrics().pacing_rate, Some(10_000_000));
+        assert_eq!(p3.metrics().send_quantum, Some(14_000));
+        p3.on_mtu_update(1500);
+        assert_eq!(
+            p2.metrics().send_quantum,
+            Some(14_000),
+            "clone_box shared SwitchState with previous path"
+        );
+        assert_eq!(p3.metrics().send_quantum, Some(15_000));
+
+        // A later policy switch must still reach cloned paths.
+        factory.replace_brutal(Brutal::hysteria2(500_000, Duration::from_millis(10), now));
+        assert_eq!(p3.metrics().pacing_rate, Some(4_000_000));
+        assert_eq!(p3.metrics().send_quantum, Some(15_000));
+
+        // BBR state continuity across PathData::new migration (must not restart fresh).
+        for profile in [crate::BbrProfile::Standard, crate::BbrProfile::Aggressive] {
+            let bbr_factory =
+                SwitchFactory::new(Arc::new(quinn::congestion::CubicConfig::default()));
+            let mut b1 = bbr_factory.clone().build(now, 1200);
+            let bbr_cfg = crate::bbr_factory(profile, crate::bbr_window(0));
+            let fresh_window = bbr_cfg.clone().build(now, 1200).window();
+            bbr_factory.rebuild(bbr_cfg);
+
+            // Advance BBR's cwnd above initial_window; on_mtu_update(1200) on the migrated
+            // path must preserve the grown cwnd rather than rebuilding a fresh initial_window.
+            b1.on_mtu_update(12_000);
+            let grown_window = b1.window();
+            assert!(
+                grown_window > fresh_window,
+                "expected BBR cwnd to grow above initial window ({grown_window} vs {fresh_window})"
+            );
+
+            let mut b2 = bbr_factory.clone().build(now, 1200);
+            assert_eq!(
+                b2.window(),
+                grown_window,
+                "PathData::new migration reset BBR cwnd back to fresh initial state"
+            );
+
+            // Mutating b2 must not mutate b1 (prev_path isolation).
+            b2.on_mtu_update(16_000);
+            assert_eq!(b1.window(), grown_window);
+            assert!(b2.window() > grown_window);
+        }
     }
 }

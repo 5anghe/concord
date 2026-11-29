@@ -18,8 +18,8 @@ use concord_quic::{
     BbrProfile, Brutal, CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, SharedConn,
     SwitchFactory, Transport, bbr_factory, bbr_window, io_error, or_default,
 };
+use quinn::VarInt;
 use quinn::congestion::ControllerFactory;
-use quinn::{TransportConfig, VarInt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
@@ -31,7 +31,7 @@ use self::wire::{
 };
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, info_for};
-use crate::quic::{Crypto, QuicLink};
+use crate::quic::{Crypto, LinkTransport, QuicLink};
 use crate::session_slot::SessionSlot;
 use crate::util::parse_bps;
 
@@ -71,7 +71,6 @@ struct ShadowQuic {
     info: OutboundInfo,
     link: QuicLink,
     settings: Settings,
-    controllers: Arc<SwitchFactory>,
     current: SessionSlot<SqConn>,
     connecting: tokio::sync::Mutex<()>,
 }
@@ -113,13 +112,10 @@ async fn negotiate(
     } else {
         rx
     };
-    let Some(switch) = controllers.handle() else {
-        return;
-    };
     if !auto && rate > 0 {
-        switch.replace_brutal(Brutal::shadowquic(rate, conn.rtt(), Instant::now()));
+        controllers.replace_brutal(Brutal::shadowquic(rate, conn.rtt(), Instant::now()));
     } else {
-        switch.rebuild(bbr_factory(settings.profile, settings.bbr_window));
+        controllers.rebuild(bbr_factory(settings.profile, settings.bbr_window));
     }
 }
 
@@ -141,11 +137,13 @@ impl ShadowQuic {
             }));
         }
         let Settings { up, down, .. } = self.settings;
-        if up > 0 || down > 0 {
+        if (up > 0 || down > 0)
+            && let Some(controllers) = shared.quic.congestion().cloned()
+        {
             let settings = Arc::new(self.settings);
             tasks.push(shared.quic.tasks.spawn(negotiate(
                 shared.quic.conn.clone(),
-                self.controllers.clone(),
+                controllers,
                 settings,
             )));
         }
@@ -247,7 +245,7 @@ fn datagram_frame(opts: &ShadowQuicOpts) -> u64 {
     or_default(opts.max_datagram_frame_size, DEFAULT_FRAME)
 }
 
-fn transport(opts: &ShadowQuicOpts, controllers: Arc<SwitchFactory>) -> Arc<TransportConfig> {
+fn transport(opts: &ShadowQuicOpts) -> Transport {
     Transport {
         stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
         conn_window: or_default(opts.recv_window, CONN_WINDOW),
@@ -258,9 +256,8 @@ fn transport(opts: &ShadowQuicOpts, controllers: Arc<SwitchFactory>) -> Arc<Tran
         datagram_frame: datagram_frame(opts),
         streams: Some(or_default(opts.max_open_streams, DEFAULT_STREAMS)),
         mtu_discovery: !opts.disable_mtu_discovery,
-        congestion: Some(controllers),
+        congestion: None,
     }
-    .build()
 }
 
 /// `Ok(true)` when QUIC version 1 is among the requested ones.
@@ -306,11 +303,11 @@ pub(crate) fn build(
     let jls = JlsClient::new(user, &alpn)
         .map_err(|err| BuildError::invalid(format!("shadowquic tls: {err}")))?;
     let window = bbr_window(opts.cwnd);
-    let controllers = SwitchFactory::new(controller(
+    let initial = controller(
         &opts.congestion_controller,
         window,
         BbrProfile::parse(&opts.bbr_profile),
-    ));
+    );
     let link = QuicLink {
         egress: Egress::new(&def.name, &def.common),
         server: Address::new(&opts.server, opts.port),
@@ -320,7 +317,10 @@ pub(crate) fn build(
             opts.sni.clone()
         }),
         crypto: Crypto::Custom(Arc::new(jls)),
-        transport: transport(opts, controllers.clone()),
+        transport: LinkTransport::Switchable {
+            transport: transport(opts),
+            initial,
+        },
         obfs: ObfsSpec::None,
         hop: None,
         datagram_frame: Some(datagram_frame(opts)),
@@ -336,7 +336,6 @@ pub(crate) fn build(
             bbr_window: window,
             profile: BbrProfile::parse(&opts.bbr_profile),
         },
-        controllers,
         current: SessionSlot::default(),
         connecting: tokio::sync::Mutex::new(()),
     }))

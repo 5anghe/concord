@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use super::conn;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::quic::{QuicLink, node_crypto};
+use crate::quic::{LinkTransport, QuicLink, node_crypto};
 
 type Requests = ::h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
@@ -41,7 +41,7 @@ pub(super) fn link(
         server: concord_common::Address::new(&opts.server, opts.port),
         server_name: Some(server_name),
         crypto,
-        transport: transport(opts)?,
+        transport: LinkTransport::Fixed(transport(opts)?),
         obfs: ObfsSpec::None,
         hop: None,
         datagram_frame: Some(DATAGRAM_FRAME),

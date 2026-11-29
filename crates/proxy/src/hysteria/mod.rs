@@ -18,10 +18,9 @@ use concord_common::{
 use concord_config::proxy::{HysteriaOpts, ProxyDef};
 use concord_quic::{
     Brutal, CONN_WINDOW, Hop, MAX_IDLE, ObfsSpec, QuicConn, QuicStream, STREAM_WINDOW, SharedConn,
-    SwitchFactory, Transport, io_error,
+    Transport, io_error,
 };
-use quinn::congestion::ControllerFactory;
-use quinn::{TransportConfig, VarInt};
+use quinn::VarInt;
 use tokio::io::AsyncWriteExt;
 
 use self::stream::FastOpen;
@@ -29,7 +28,7 @@ use self::udp::{Hub, Hy1Packets};
 use self::wire::{client_hello, client_request, read_server_hello, read_server_response};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, info_for};
-use crate::quic::{QuicLink, node_crypto};
+use crate::quic::{LinkTransport, QuicLink, node_crypto};
 use crate::session_slot::SessionSlot;
 use crate::util::{parse_bps, parse_ports};
 
@@ -68,7 +67,6 @@ struct Hysteria {
     up: u64,
     down: u64,
     fast_open: bool,
-    controllers: Arc<SwitchFactory>,
     current: SessionSlot<Hy1Conn>,
     connecting: tokio::sync::Mutex<()>,
 }
@@ -94,8 +92,8 @@ impl Hysteria {
         } else {
             hello.recv_bps
         };
-        if let Some(switch) = self.controllers.handle() {
-            switch.replace_brutal(Brutal::hysteria(rate, quic.conn.rtt(), Instant::now()));
+        if let Some(controllers) = quic.congestion() {
+            controllers.replace_brutal(Brutal::hysteria(rate, quic.conn.rtt(), Instant::now()));
         }
         Ok(control)
     }
@@ -200,7 +198,7 @@ impl Outbound for Hysteria {
     }
 }
 
-fn transport(opts: &HysteriaOpts, controllers: Arc<SwitchFactory>) -> Arc<TransportConfig> {
+fn transport(opts: &HysteriaOpts) -> Transport {
     let (stream_window, conn_window) = if opts.recv_window == 0 {
         (STREAM_WINDOW, CONN_WINDOW)
     } else if opts.recv_window_conn == 0 {
@@ -220,9 +218,8 @@ fn transport(opts: &HysteriaOpts, controllers: Arc<SwitchFactory>) -> Arc<Transp
         datagram_frame: DATAGRAM_FRAME,
         streams: None,
         mtu_discovery: !opts.disable_mtu_discovery,
-        congestion: Some(controllers),
+        congestion: None,
     }
-    .build()
 }
 
 fn auth(opts: &HysteriaOpts) -> Result<Vec<u8>, BuildError> {
@@ -309,8 +306,6 @@ pub(crate) fn build(
         }
     });
     let (server_name, tls) = node_crypto(&opts.tls, &opts.server, "hysteria", ctx)?;
-    let initial: Arc<dyn ControllerFactory + Send + Sync> = Arc::new(concord_quic::cubic());
-    let controllers = SwitchFactory::new(initial);
     let port = if opts.port == 0 {
         ports.first().copied().unwrap_or(0)
     } else {
@@ -321,7 +316,10 @@ pub(crate) fn build(
         server: Address::new(&opts.server, port),
         server_name: Some(server_name),
         crypto: tls,
-        transport: transport(opts, controllers.clone()),
+        transport: LinkTransport::Switchable {
+            transport: transport(opts),
+            initial: Arc::new(concord_quic::cubic()),
+        },
         obfs,
         hop,
         datagram_frame: Some(DATAGRAM_FRAME),
@@ -334,7 +332,6 @@ pub(crate) fn build(
         up,
         down,
         fast_open: opts.fast_open,
-        controllers,
         current: SessionSlot::default(),
         connecting: tokio::sync::Mutex::new(()),
     }))

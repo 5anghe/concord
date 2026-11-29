@@ -9,7 +9,7 @@ use ipnetwork::IpNetwork;
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::quic::{Crypto, QuicLink};
+use crate::quic::{Crypto, LinkTransport, QuicLink};
 use crate::wireguard::config::{DnsServer, dns_server};
 
 const INITIAL_PACKET_SIZE: u16 = 1242;
@@ -82,7 +82,7 @@ impl Config {
                 server: concord_common::Address::new(&opts.server, opts.port),
                 server_name: Some(sni.clone()),
                 crypto: Crypto::Rustls(tls.clone()),
-                transport: Arc::new(transport),
+                transport: LinkTransport::Fixed(Arc::new(transport)),
                 obfs: ObfsSpec::None,
                 hop: None,
                 datagram_frame: Some(16_383),

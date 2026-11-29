@@ -27,6 +27,7 @@ pub fn bbr_window(cwnd: u32) -> u64 {
     or_default(cwnd, DEFAULT_CWND) * INITIAL_PACKET_SIZE
 }
 
+#[derive(Clone)]
 pub struct Transport {
     pub stream_window: u64,
     pub conn_window: u64,
