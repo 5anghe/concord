@@ -1159,6 +1159,10 @@ async fn abandoned_queued_write_waiter_does_not_stall_following_sibling_when_con
         got
     });
     tokio::task::yield_now().await;
+    assert!(
+        !c_task.is_finished(),
+        "sibling stream C must be parked before unpausing flush"
+    );
 
     // 5. Unpause flush: `SplitConnection` finishes flushing frame A and goes idle. Stream C
     //    must still wake and complete without touching `body_b` or sending any other frame.

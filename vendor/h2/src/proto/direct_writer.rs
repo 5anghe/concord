@@ -299,9 +299,9 @@ impl<B> DirectWriterState<B> {
         out
     }
 
-    /// Wakes satisfied flush waiters, gives `SplitConnection` first turn if waiting, or wakes
-    /// queued write waiters once `sink` becomes idle so an abandoned write future ahead in the
-    /// queue can never strand following sibling streams.
+    /// Wakes satisfied flush waiters and, once `sink` becomes idle, wakes any parked
+    /// `SplitConnection` along with queued write waiters so neither an abandoned write future
+    /// ahead in the queue nor an idle early-return on the connection task can strand siblings.
     pub(crate) fn release(mut state: MutexGuard<'_, Self>) {
         let seq = state.flush_seq;
         let mut wakers = Vec::new();
@@ -310,9 +310,8 @@ impl<B> DirectWriterState<B> {
             state.io_fanout.drain_waiters(&mut wakers);
             if let Some(w) = state.conn_waker.take() {
                 wakers.push(w);
-            } else {
-                state.drain_waiters_matching(|t| t == 0, &mut wakers);
             }
+            state.drain_waiters_matching(|t| t == 0, &mut wakers);
         }
         drop(state);
         wake_all(wakers);
