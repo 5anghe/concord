@@ -178,10 +178,11 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 - `/version` reports Concord's version with `meta: true`. Dashboards compare it with mihomo's releases, so they may
   offer a core update; the update itself answers 501.
 - In `/rules`, `size` is always -1; `extra.hitAt` and `extra.missAt` are whole-second UTC timestamps (stored in 4 bytes per rule to keep counters within 24 bytes per rule) rather than local-timezone `RFC3339Nano`.
-- The `tun` object of `GET /configs` carries `enable`, `device`, `dns-hijack`, `auto-route`,
-  `auto-detect-interface` and `mtu`, and no `stack`, since Concord has one TUN stack (see TUN below); a
-  `PATCH /configs` ignores any `tun.stack`. Settings Concord does not have keep mihomo's
-  zero values, and mihomo's defaults for the TUN addresses are not reported.
+- `GET /configs` omits the inert switches that only choose mihomo internals (`etag-support`, `geodata-mode`,
+  `geodata-loader`, `geosite-matcher`, `geox-url.geo-ip`, and `tun.stack`); a `PATCH /configs` ignores any
+  `tun.stack`. The `tun` object carries `enable`, `device`, `dns-hijack`, `auto-route`, `auto-detect-interface`
+  and `mtu` (omitting mihomo's default TUN addresses, `recvmsgx` and `processors-per-channel`). Other settings
+  Concord does not have keep mihomo's zero values.
 - An empty list is `[]` where mihomo writes `null` (`authentication`, `skip-auth-prefixes`, `lan-disallowed-ips`,
   `dns-hijack`, and `connections` with none open).
 - `GET /group/:name/delay` runs at most 10 member probes at a time per request (as sing-box does) where mihomo tests
