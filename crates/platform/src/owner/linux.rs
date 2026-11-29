@@ -55,14 +55,20 @@ fn parse_diag(data: &[u8]) -> Option<Diag> {
     })
 }
 
-fn dump(protocol: u8, family: u8, port: u16) -> Option<Vec<Diag>> {
+fn open_diag_socket() -> Option<Socket> {
     let socket = Socket::new(
         Domain::from(libc::AF_NETLINK),
         Type::RAW,
         Some(Protocol::from(NETLINK_SOCK_DIAG)),
     )
     .ok()?;
+    socket.set_write_timeout(Some(DIAG_TIMEOUT)).ok()?;
     socket.set_read_timeout(Some(DIAG_TIMEOUT)).ok()?;
+    Some(socket)
+}
+
+fn dump(protocol: u8, family: u8, port: u16) -> Option<Vec<Diag>> {
+    let socket = open_diag_socket()?;
     (&socket).write_all(&request(family, protocol, port)).ok()?;
 
     let mut found = Vec::new();
@@ -256,6 +262,13 @@ mod tests {
     #[test]
     fn an_unresolvable_holder_leaves_no_owner() {
         assert_eq!(socket_holder(u64::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn diag_socket_sets_read_and_write_timeouts() {
+        let socket = open_diag_socket().unwrap();
+        assert_eq!(socket.read_timeout().unwrap(), Some(DIAG_TIMEOUT));
+        assert_eq!(socket.write_timeout().unwrap(), Some(DIAG_TIMEOUT));
     }
 
     #[test]
