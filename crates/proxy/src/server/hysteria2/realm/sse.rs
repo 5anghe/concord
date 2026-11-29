@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::{
-    CONTROL_TIMEOUT, MAX_PUNCH_ADDRESSES, MAX_SSE_LINE, RealmRuntime, SSE_BACKOFF_MAX,
+    CONTROL_TIMEOUT, MAX_PUNCH_ADDRESSES, MAX_SSE_BUFFER, RealmRuntime, SSE_BACKOFF_MAX,
     SSE_BACKOFF_MIN,
 };
 use crate::hysteria2::realm::control::decode_hex;
@@ -37,7 +37,7 @@ impl SseParser {
     /// Enforces the 64 KiB cap per line and on the remaining unterminated half-line
     /// after splitting complete lines (matching Go's `bufio.Scanner` 64 KiB token limit).
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Vec<PunchEvent>, SseOverflow> {
-        let limit = MAX_SSE_LINE * 4;
+        let limit = MAX_SSE_BUFFER;
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {

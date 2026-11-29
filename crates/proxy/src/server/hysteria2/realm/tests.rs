@@ -239,9 +239,9 @@ fn sse_parser_allows_large_multi_event_chunks_caps_addresses_and_rejects_huge_ha
         "event: punch\ndata: {{\"addresses\":[\"198.51.100.1:1000\"],\"nonce\":\"{nonce}\",\"obfs\":\"{obfs}\"}}\n\n"
     );
     // Repeat complete events well past 64 KiB in a single chunk: must parse all without error.
-    let repeats = (MAX_SSE_LINE * 4 / one_event.len()) + 5;
+    let repeats = (MAX_SSE_BUFFER / one_event.len()) + 5;
     let big_chunk = one_event.repeat(repeats);
-    assert!(big_chunk.len() > MAX_SSE_LINE * 4);
+    assert!(big_chunk.len() > MAX_SSE_BUFFER);
     let parsed = parser
         .push(big_chunk.as_bytes())
         .expect("complete events over 64 KiB in one frame must succeed");
@@ -261,7 +261,7 @@ fn sse_parser_allows_large_multi_event_chunks_caps_addresses_and_rejects_huge_ha
     assert_eq!(event.addresses.len(), MAX_PUNCH_ADDRESSES);
 
     // Unterminated half-line over 64 KiB must return SseOverflow.
-    let oversized = vec![b'a'; MAX_SSE_LINE * 4 + 1];
+    let oversized = vec![b'a'; MAX_SSE_BUFFER + 1];
     assert!(matches!(parser.push(&oversized), Err(SseOverflow)));
 }
 

@@ -917,8 +917,8 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
     const COOKIE: u32 = 0x2112_A442;
     let stun_sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
     let stun_addr = stun_sock.local_addr().unwrap();
-    // Answer the first STUN probe so registration succeeds, then blackhole STUN so
-    // the in-flight punch blocks in STUN discovery while the realm hangs on DELETE/POST.
+    // Answer the first STUN probe so registration succeeds, then blackhole STUN while
+    // the mock realm hangs on POST /connects and DELETE deregister.
     let stun_blackhole = Arc::new(AtomicBool::new(false));
     let stun_flag = stun_blackhole.clone();
     let (punch_in_flight_tx, mut punch_in_flight_rx) = watch::channel(false);
@@ -977,7 +977,7 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
                 let _ = conn.write_all(resp.as_bytes()).await;
                 let _ = conn.shutdown().await;
             } else if req.starts_with("GET /v1/reload-realm/events HTTP/") {
-                // Switch STUN to blackhole before triggering punch so handle_punch blocks in STUN/POST.
+                // Switch STUN to blackhole before triggering punch so handle_punch stalls on POST /connects.
                 stun_flag_srv.store(true, Ordering::SeqCst);
                 let event = concat!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n",
@@ -1036,7 +1036,7 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
     .unwrap();
 
     // Reload changing obfs to gecko (changes socket_key -> forces rebind on same port)
-    // while realm is hung on deregister & connects and STUN is blackholed.
+    // while realm is hung on POST /connects and DELETE deregister.
     let second_yaml = format!(
         "proxies:\n\
          \x20 - name: hy2-out\n\

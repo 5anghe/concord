@@ -1626,9 +1626,10 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
     let mixed_port = port_to_bind_later();
     let stun = stun_echo().await;
 
-    // 1. Start real mihomo running `type: hysteria2-realm`.
+    // 1. Start real mihomo running `type: hysteria2-realm` with debug logging so we can
+    //    observe mihomo's real 409 conflict line before releasing the pre-registered session.
     let mihomo_cfg = format!(
-        "log-level: {}\n\
+        "log-level: debug\n\
          ipv6: false\n\
          listeners:\n\
          \x20 - name: mihomo-realm\n\
@@ -1638,7 +1639,6 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
          \x20   token: realm-secret\n\
          rules:\n\
          \x20 - MATCH,DIRECT\n",
-        std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned()),
     );
     std::fs::write(mihomo_dir.path().join("config.yaml"), mihomo_cfg).unwrap();
     let log = mihomo_dir.path().join("mihomo.log");
@@ -1738,11 +1738,44 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
         })
         .await
         .unwrap();
+    // Wait for our pre-check 409 to flush into mihomo's debug log before starting Concord.
+    let pre_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while mihomo
+        .log()
+        .matches("register conflict realm=edge-409")
+        .count()
+        < 1
+    {
+        assert!(
+            tokio::time::Instant::now() < pre_deadline,
+            "mihomo did not log pre-check 409\n--- mihomo ---\n{}",
+            mihomo.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let conflicts_before = mihomo
+        .log()
+        .matches("register conflict realm=edge-409")
+        .count();
+
     engine.start_listeners().await;
     assert_eq!(engine.faults(), []);
 
-    // Let Concord hit 409 on initial registration, then release the pre-registered session.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait until Concord actually hits HTTP 409 on mihomo's realm before releasing the pre-registered session.
+    let conflict_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while mihomo
+        .log()
+        .matches("register conflict realm=edge-409")
+        .count()
+        <= conflicts_before
+    {
+        assert!(
+            tokio::time::Instant::now() < conflict_deadline,
+            "Concord hy2 did not hit 409 on mihomo realm\n--- mihomo ---\n{}",
+            mihomo.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (del_status, del_body) =
         realm_plain_http(realm_port, "DELETE", "/v1/edge-409", &pre_sid, b"").await;
     assert_eq!(del_status, 204, "deregister failed: {del_body}");

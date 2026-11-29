@@ -78,6 +78,7 @@ pub(super) fn run<S: QuicServer>(
     let cx = current.borrow().cx.clone();
     let tasks = cx.tasks.clone();
     let stop = CancellationToken::new();
+    let stop_guard = stop.clone().drop_guard();
     let (endpoint, released) = concord_quic::server_endpoint_wrapped(
         socket,
         first.config(),
@@ -87,7 +88,7 @@ pub(super) fn run<S: QuicServer>(
     )?;
     let bound = endpoint.local_addr()?;
     Ok(Box::pin(async move {
-        let _stop_guard = stop.clone().drop_guard();
+        let _stop_guard = stop_guard;
         let closing = Closing(Some(endpoint.clone()));
         serve(first, &endpoint, bound, current).await;
         stop.cancel();
