@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use concord_common::Tasks;
 use concord_netstack::frag::Reassembler;
-use concord_netstack::wire::L4Checksum;
-use concord_netstack::{StackConfig, TcpConfig, TcpStack};
+use concord_netstack::wire::{IPV6_FRAG_HEADER, IPV6_HEADER, L4Checksum};
+use concord_netstack::{
+    MIN_FLOW_CAPACITY, POOL_LIMIT, POOL_LIMIT_MIN, StackConfig, TcpConfig, TcpStack,
+};
 use concord_platform::SparseBuf;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use tokio::sync::Semaphore;
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +26,7 @@ use super::pool::{Slot, TxPool};
 use super::queues::Queues;
 use super::replies::ReplySources;
 use super::stats::{StackStats, report};
-use super::udp::UdpTable;
+use super::udp::{TABLE_LIMIT, UdpTable};
 use super::{DnsConfig, FlowSink, StackOptions};
 use crate::device::{Device, MAX_BATCH};
 use tx::PoolEgress;
@@ -35,13 +36,29 @@ const RX_BATCH_START: usize = 8;
 /// Bytes a round reads before the stack answers them, as sing-tun ends a read burst: an
 /// upload's ACKs go out while the sender still has window, not after the device runs dry.
 const ROUND_READ_BYTES: usize = 1 << 20;
-const SWEEP_INTERVAL: u64 = 15_000_000;
-const RX_BUFFER: usize = 65_536 + 16;
-const DNS_CONCURRENCY: usize = 256;
-const TX_POOL_BYTES: usize = 1 << 20;
-/// Slots start at the MTU and grow to a frame's size the first time they carry one.
-const SEGMENTED_SLOTS: usize = 64;
+const SWEEP_INTERVAL: u64 = 30_000_000;
+const RX_BUFFER: usize = 65_536 + 10;
 const MAX_FRAME: usize = 65_535;
+
+fn tx_pool_slots(mtu: usize) -> usize {
+    let step = mtu.saturating_sub(IPV6_HEADER + IPV6_FRAG_HEADER) & !7;
+    let max_fragments = if step == 0 {
+        0
+    } else {
+        MAX_FRAME.div_ceil(step)
+    };
+    MAX_BATCH.max(max_fragments)
+}
+
+fn udp_table_limit(queue: &QueueRole) -> usize {
+    match queue {
+        QueueRole::Single => TABLE_LIMIT,
+        QueueRole::Multi { index, queues } => {
+            let count = queues.len().max(1);
+            (TABLE_LIMIT / count + usize::from(*index < TABLE_LIMIT % count)).max(1)
+        }
+    }
+}
 
 enum QueueRole {
     Single,
@@ -99,8 +116,8 @@ pub(super) async fn run_prepared<D: Device>(
     let mut running = FuturesUnordered::new();
     for (index, dev) in devs.into_iter().enumerate() {
         let options = StackOptions {
-            max_tcp_flows: options.max_tcp_flows.div_ceil(count),
-            max_half_open_tcp: options.max_half_open_tcp.div_ceil(count),
+            max_tcp_flows: (options.max_tcp_flows / count)
+                .max(MIN_FLOW_CAPACITY.min(options.max_tcp_flows)),
             ..options.clone()
         };
         running.push(options.tasks.clone().spawn_returning(run_queue(
@@ -198,7 +215,6 @@ struct Driver<D: Device> {
     sink: Arc<dyn FlowSink>,
     handlers: Tasks,
     dns: Option<Arc<DnsConfig>>,
-    dns_slots: Arc<Semaphore>,
     udp: UdpTable,
     replies: ReplySources,
     fragments: Reassembler,
@@ -237,15 +253,15 @@ impl<D: Device> Driver<D> {
         } else {
             (L4Checksum::Full, 0)
         };
-        let slots = if segment_limit > 0 {
-            SEGMENTED_SLOTS
-        } else {
-            (TX_POOL_BYTES / mtu).clamp(32, 256)
-        };
+        let slots = tx_pool_slots(mtu);
         let pool = TxPool::new(slots, mtu);
         let pool = Arc::new(pool.with_offload(checksum, segment_limit));
         let stats = Arc::clone(&options.stats);
         let udp_timeout = i64::try_from(options.udp_timeout.as_micros()).unwrap_or(i64::MAX);
+        let pool_limit = match &queue {
+            QueueRole::Single => POOL_LIMIT,
+            QueueRole::Multi { queues, .. } => (POOL_LIMIT / queues.len()).max(POOL_LIMIT_MIN),
+        };
         let mut tcp = TcpStack::new(StackConfig {
             tcp: TcpConfig {
                 mtu,
@@ -253,7 +269,7 @@ impl<D: Device> Driver<D> {
                 ..TcpConfig::default()
             },
             max_connections: options.max_tcp_flows,
-            max_half_open: options.max_half_open_tcp,
+            pool_limit,
         })
         .with_socket_owner(dev.socket_owner());
         if let QueueRole::Multi { index, queues } = &queue {
@@ -261,6 +277,7 @@ impl<D: Device> Driver<D> {
         }
         let mut replies = ReplySources::new(Arc::clone(&pool), mtu, Arc::clone(&stats));
         replies.watch_with(dev.socket_watcher());
+        let udp_limit = udp_table_limit(&queue);
         Driver {
             dev,
             tcp,
@@ -270,14 +287,14 @@ impl<D: Device> Driver<D> {
                 replies.queue(),
                 mtu,
                 Arc::clone(&stats),
-            ),
+            )
+            .with_limit(udp_limit),
             replies,
             pool,
             stats,
             sink,
             handlers: options.tasks.clone(),
             dns: options.dns.clone(),
-            dns_slots: Arc::new(Semaphore::new(DNS_CONCURRENCY)),
             fragments: Reassembler::default(),
             reassembled: Vec::new(),
             inflight: VecDeque::with_capacity(device_batch),
@@ -672,5 +689,23 @@ mod owner_tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn tx_pool_slots_follow_batch_and_fragment_bounds() {
+        assert_eq!(tx_pool_slots(1500), MAX_BATCH);
+        assert_eq!(tx_pool_slots(9000), MAX_BATCH);
+        assert_eq!(tx_pool_slots(576), 125);
+        let queues = Arc::new(Queues::new(6));
+        let sum: usize = (0..6)
+            .map(|index| {
+                udp_table_limit(&QueueRole::Multi {
+                    index,
+                    queues: Arc::clone(&queues),
+                })
+            })
+            .sum();
+        assert_eq!(sum, TABLE_LIMIT);
+        assert_eq!(udp_table_limit(&QueueRole::Single), TABLE_LIMIT);
     }
 }

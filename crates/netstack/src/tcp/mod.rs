@@ -130,16 +130,23 @@ impl Default for TcpConfig {
         TcpConfig {
             mtu: 1500,
             congestion: Congestion::Cubic,
-            recv_buffer: 128 * 1024,
-            recv_buffer_max: 4 << 20,
-            send_buffer_max: 4 << 20,
+            recv_buffer: RECV_BUFFER,
+            recv_buffer_max: RECV_BUFFER_MAX,
+            send_buffer_max: SEND_BUFFER_MAX,
         }
     }
 }
 
-const KEEP_ALIVE: u64 = 120_000_000;
-const TIME_WAIT: u64 = 2_000_000;
+const RECV_BUFFER: usize = 64 * 1024;
+pub(crate) const RECV_BUFFER_MAX: usize = 4 << 20;
+const SEND_BUFFER_MAX: usize = 2 << 20;
+const KEEPALIVE_IDLE: u64 = 7_440_000_000;
+const KEEPALIVE_INTERVAL: u64 = 75_000_000;
+const KEEPALIVE_PROBES: u32 = 9;
+const TIME_WAIT: u64 = 5_000_000;
 const ORPHAN_TIMEOUT: u64 = 60_000_000;
+const DEFAULT_MSS: u32 = 536;
+const MIN_MSS: u32 = 48;
 
 /// What `input` did that the engine has to act on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -237,6 +244,7 @@ pub(crate) struct Tcb {
     persist_at: Option<u64>,
     close_at: Option<u64>,
     keepalive_at: Option<u64>,
+    keepalive_probes: u32,
     last_recv: u64,
     backoff: u32,
     retries: u32,
@@ -250,7 +258,7 @@ fn mss_for(mtu: usize, remote: SocketAddr) -> u32 {
     } else {
         IPV6_HEADER
     };
-    mtu.saturating_sub(ip + TCP_HEADER).max(536) as u32
+    (mtu.saturating_sub(ip + TCP_HEADER) as u32).max(MIN_MSS)
 }
 
 fn window_shift(max: usize) -> u8 {
@@ -339,6 +347,7 @@ impl Tcb {
             persist_at: None,
             close_at: None,
             keepalive_at: None,
+            keepalive_probes: 0,
             last_recv: now,
             backoff: 0,
             retries: 0,
@@ -361,7 +370,7 @@ impl Tcb {
         tcb.snd_wnd = u32::from(syn.window);
         tcb.snd_wl1 = Seq(syn.seq);
         tcb.negotiate(&syn.options);
-        tcb.rto_at = Some(now + tcb.rtt.rto);
+        tcb.rto_at = Some(now + tcb.handshake_timeout());
         tcb
     }
 
@@ -375,7 +384,7 @@ impl Tcb {
     ) -> Tcb {
         let mut tcb = Tcb::blank(local, remote, State::SynSent, config, iss, now);
         tcb.rcv_shift = window_shift(config.recv_buffer_max);
-        tcb.rto_at = Some(now + tcb.rtt.rto);
+        tcb.rto_at = Some(now + tcb.handshake_timeout());
         tcb
     }
 
@@ -398,8 +407,8 @@ impl Tcb {
             self.ts_ok = false;
         }
         let own = mss_for(self.config.mtu, self.remote);
-        let peer = options.mss.map_or(536, u32::from);
-        let mss = own.min(peer).max(64) - if self.ts_ok { 12 } else { 0 };
+        let peer = options.mss.map_or(DEFAULT_MSS, u32::from);
+        let mss = own.min(peer).max(MIN_MSS) - if self.ts_ok { 12 } else { 0 };
         self.mss = mss;
         self.cc.set_mss(mss);
     }
@@ -417,7 +426,11 @@ impl Tcb {
         self.state == State::Closed
     }
 
-    pub fn is_half_open(&self) -> bool {
+    pub fn is_time_wait(&self) -> bool {
+        self.state == State::TimeWait
+    }
+
+    pub fn is_syn_received(&self) -> bool {
         self.state == State::SynReceived
     }
 
@@ -570,13 +583,13 @@ impl Tcb {
 
     fn on_established(&mut self, now: u64, state: &mut SharedState) {
         state.established = true;
+        state.send_cap = self.config.send_buffer_max;
         self.rto_at = None;
         self.backoff = 0;
         self.retries = 0;
         self.drs_time = now;
         self.last_recv = now;
-        self.keepalive_at = Some(now + KEEP_ALIVE);
-        self.update_send_cap(state);
+        self.keepalive_at = Some(now + KEEPALIVE_IDLE);
     }
 
     fn input_syn_sent(

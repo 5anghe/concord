@@ -2,9 +2,9 @@ use std::net::IpAddr;
 
 use crate::wire::{FragmentView, IPV4_HEADER, IPV6_HEADER, finish, put16, sum_bytes};
 
-const MAX_ENTRIES: usize = 32;
+const MAX_ENTRIES: usize = 8;
 const MAX_PAYLOAD: usize = 65_535 - IPV4_HEADER;
-const TIMEOUT: u64 = 15_000_000;
+const TIMEOUT: u64 = 3_000_000;
 
 type Key = (IpAddr, IpAddr, u32, u8);
 

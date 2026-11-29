@@ -12,11 +12,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::attach::{Handle, PendingAttachment, Socket};
-use crate::buffer::{ByteQueue, ChunkPool};
+use crate::buffer::{ByteQueue, CHUNK, ChunkPool};
 
-/// Below this much freed receive space the application's reads do not wake the engine; the
-/// next segment's ACK carries the window anyway.
-const WINDOW_NOTIFY: usize = 16 * 1024;
+/// Below a whole freed chunk the application's reads do not wake the engine; the next
+/// segment's ACK carries the window anyway.
+const WINDOW_NOTIFY: usize = CHUNK;
 const DIRECT_SLICES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

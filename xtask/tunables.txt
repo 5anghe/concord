@@ -36,28 +36,7 @@ mitm::script::MAX_TASK_TIMEOUT 3600 s  # The Surge manual states no maximum; rem
 mitm::session::IDLE_TIMEOUT 300 s  # Keep-alive wait of a decrypted client session; the references set none, and without it idle sessions would hold Android's 256 MITM session slots. Needs a requirement for how long a slot may idle.
 mitm::task::MAX_OUTPUT_LINES 200  # No host, Surge or reference limit found; removing it lets a looping console.log grow memory. Needs a host display limit.
 mitm::task::SCHEDULE_CHECK 60 s  # Bounds how late a cron fire is after the device wakes (monotonic timers stop in suspend); no cron step or reference fixes 60 s. Needs a wall-clock wake event.
-netstack::attach::GATHER_SLICES 64  # Iovecs per attached-socket upload writev. reference-choices: Concord's bound on sing-tun's single writeVector of all it holds, no count limit (`stack_go_splice.go:329-339`); 64 is Concord's own.
-netstack::attach::SLICES 8  # Iovecs per attached-socket download read (8 x 16 KiB chunks). sing-tun reads at most goSpliceReadChunk = 2 slabs = 64 KiB per readVector (`stack_go_splice.go:20`, `:399-412`). No matching reference.
-netstack::buffer::CHUNK 16384  # Chunk size of the netstack byte queues, 16 KiB. sing-tun slabs are goSlabSize = 32 KiB (`stack_go_ring.go:13`).
-netstack::buffer::MAX_RANGES 64  # Cap on out-of-order ranges kept per connection, 64. sing-tun goMaxOOORanges = 32 (`stack_go_ring.go:597`).
-netstack::buffer::POOL_LIMIT 512  # Free chunks kept in the pool, 512 x 16 KiB. sing-tun keeps goSlabPoolLowWater = 128 slabs of 32 KiB, split per engine (`stack_go_profile_default.go:18`, `stack_go_engine.go:221`).
-netstack::cc::MAX_CWND 67108864  # Congestion window clamp, 64 MiB. sing-tun goMaxCongestionSize = 4 MiB (`stack_go_tcp_input.go:39`, clamp at `stack_go_tcp_cong.go:147`).
-netstack::cc::MIN_RTT_WINDOW 10000000  # Window of the min-RTT filter, 10 s. sing-tun goMinRoundTripWindow = 300 s (`stack_go_tcp_cong.go:29`).
-netstack::frag::MAX_ENTRIES 32  # Concurrent IP reassembly entries, 32. sing-tun goReassemblyEntries = 8 (`stack_go_profile_default.go:17`).
-netstack::frag::TIMEOUT 15000000  # IP reassembly timeout, 15 s. sing-tun goReassemblyTimeout = 3 s (`stack_go_engine.go:848`).
-netstack::stream::DIRECT_SLICES 8  # Iovecs per DirectIo vectored read/write on the TUN stream (`stream.rs:379`, `:419`); no reference found.
-netstack::stream::UNSENT_LIMIT 524288  # Bytes taken from the app ahead of what the connection has sent, 512 KiB; comment names a direction only. No sing-tun counterpart found (transmit capacity 2 MiB, `stack_go_profile_default.go:10`).
-netstack::stream::WINDOW_NOTIFY 16384  # Freed receive space below which app reads do not wake the engine, 16 KiB; no reference found.
-netstack::tcp::KEEP_ALIVE 120000000  # Keepalive idle/probe interval, 120 s. sing-tun keepalive defaults idle 5 min, interval 75 s, count 9 (`stack_go_conn_options.go:9-11`); established conns idle 2h4m (`stack_go_conn.go:319`, `flow_dispatch.go:21`).
-netstack::tcp::TIME_WAIT 2000000  # TIME_WAIT hold, 2 s, far below RFC 9293 2 MSL; sing-tun has no TIME_WAIT timer, only goFinLinger = 5 s (`stack_go_tcp_input.go:26`).
-netstack::tcp::recovery::MAX_REO_MULT 16  # Cap of the RACK reordering-window multiplier, 16. sing-tun caps reorderWindowSteps at 0xff (`stack_go_tcp_ack.go:711`).
-netstack::tcp::recv::DELAYED_ACK 10000  # Delayed-ACK timer, 10 ms; comment gives a direction. sing-tun goDelayedAckInterval = 25 ms (`stack_go_tcp_input.go:37`).
-netstack::tcp::send::MIN_SEND_BUFFER 65536  # Floor of the autotuned send buffer, 64 KiB. sing-tun uses a fixed transmit capacity goTransmitCapacityMax = 2 MiB (`stack_go_conn.go:318`), user minimum goSlabSize 32 KiB (`stack_go_conn_options.go:84`).
-netstack::tcp::send::PAYLOAD_SLICES 8  # Iovecs for one emitted segment's payload; no reference found.
-netstack::tcp::timers::IDLE_TIMEOUT 360000000  # Abort after 360 s without receiving; sing-tun aborts after keepalive probes (75 s x 9 after idle, `stack_go_conn_options.go:9-11`). No matching reference.
-netstack::tcp::timers::MAX_RETRIES 15  # RTO retries before abort, 15. sing-tun goRetransmitLimit = 8 (`stack_go_tcp_input.go:28`).
-netstack::tcp::timers::MAX_SYN_RETRIES 4  # SYN/SYN-ACK retries before giving up, 4. sing-tun goSynAckAttempts = 5 (`stack_go_tcp_input.go:25`, `:1286`).
-netstack::tcp::timers::PROBE_FLOOR 10000  # Floor of the tail-loss probe timeout, 10 ms. sing-tun goProbeFloorMicros = 50000 (`stack_go_tcp_input.go:29`).
+netstack::stream::UNSENT_LIMIT 524288  # Bytes taken ahead of Tcb::output, 512 KiB; removing it lets 8 TUN download flows fill 16 MiB and overflow L2 (tcp-multi -21.1% on Linux arm64 5-round ABAB), while 256 KiB splits short GSO tail frames (+11.1% writes/MB, tcp-down -5.59%, CPU +12.29% on Linux arm64 5-round ABAB). Resolves when send_new holds sub-frame tails like sing-tun (`stack_go_tcp_output.go:386-421`) so download can transmit per read without splitting GSO frames.
 platform::watch::POLL 2 s  # mihomo and sing-box use fsnotify events, which needs a watcher crate and a standing thread the design avoids (`crates/platform/src/watch.rs:16-17`). Needs that design decision.
 proto::DEFAULT_BATCH_MS 16  # sing-box's daemon sends each batch as soon as one entry arrives (`daemon/started_service.go:414-445`); 0 would change the host's frame rate. Needs a host-side measurement.
 proto::DEFAULT_CREDIT 4  # equals the FlClash host's `_initialCredit` and Kotlin `INITIAL_CREDIT` (FlClash rs `lib/core/api/core_client.dart:18`, `android/core/src/main/java/com/follow/clash/core/CoreClient.kt:23`); equality is a coupling, not a basis, and neither side derives 4 (no reference has batch credit).
@@ -69,12 +48,4 @@ proxy::mieru::underlay::OUT_QUEUE 32  # Stream underlay outgoing frame queue 32;
 quic::congestion::HYSTERIA_BURST_INTERVAL 4 ms  # Hysteria v1 burst bucket; mihomo uses 2 ms (`transport/hysteria/congestion/pacer.go:11-13`), 3 ms regressed -8.56% [-9.10%, -7.88%] on 6-round OrbStack VM (2 vCPU, shared host, --cpus off) WAN tcp-up ABAB; needs a measured timer late-wake distribution under Quinn's deficit pacer to derive a basis
 rpc::server::OUTBOX_DEPTH 16  # mihomo writes push frames inline with no queue (`hub/route/server.go:530-561`); depth one with backpressure changes how replies wait on each other. Needs a host-side measurement.
 rules::runs::KEYWORD_AUTOMATON_FROM 16  # Either drop is possible (always automaton, as aho-corasick advises, or always linear, as mihomo and sing-box do); needs a rule-matching measurement.
-tun::stack::driver::DNS_CONCURRENCY 256  # In-flight hijacked DNS queries. Concord's own value with no reference or measurement behind it; sing-tun has no DNS in-flight cap.
-tun::stack::driver::RX_BUFFER 65552  # sing-tun slot is virtioNetHdrLen(10) + gsoMaxSize + headroom (stack_go_io_linux.go:275); Concord 64 KiB + 16
-tun::stack::driver::SEGMENTED_SLOTS 64  # TX slots that grow to a GSO frame. Concord's own value with no reference or measurement behind it.
-tun::stack::driver::SWEEP_INTERVAL 15000000  # Driver sweep period, 15 s. Concord's own value with no reference or measurement behind it; sing-tun drives timers from a wheel.
-tun::stack::driver::TX_POOL_BYTES 1048576  # TX buffer pool bound, 1 MiB. Concord's own value with no reference or measurement behind it; sing-tun goEngineBurstBytes is also 1 MiB but bounds a different thing (`stack_go_profile_default.go:11`).
-tun::stack::queues::INBOX_LIMIT 256  # Cross-queue hand-off inbox bound. Concord's own value with no reference or measurement behind it; sing-tun has no cross-queue hand-off.
-tun::stack::udp::TABLE_LIMIT 65536  # TUN UDP reply table cap, 65536; sing-tun bounds flows at goFlowCapacity = 16384 split per engine (`stack_go_profile_default.go:12`, `stack_go_engine.go:220`).
-tun::vnet::SEGMENT_LIMIT 61440  # TCP payload per GSO frame, 61440. Concord's own margin under the 65535-byte IP length that sing-tun enforces (`stack_go_io_linux.go:543`).
 tunnel::udp::sweep::TICK 1 s  # Coarse clock tick and table sweep period for UDP NAT idle expiry; mihomo uses per-session 60 s read deadlines with no sweep. Resolves when replaced by an expiry heap/wheel or a derived sweep bound.

@@ -12,7 +12,7 @@ use futures_util::task::AtomicWaker;
 
 use super::udp::FxBuild;
 
-const INBOX_LIMIT: usize = 256;
+const INBOX_LIMIT: usize = 512;
 
 type Key = (SocketAddr, SocketAddr);
 
@@ -111,6 +111,10 @@ impl Queues {
                 })
                 .collect(),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inboxes.len()
     }
 
     /// Keeps existing owners. New SYNs rotate independently of older idle connections;

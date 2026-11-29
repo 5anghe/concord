@@ -1,16 +1,22 @@
 use std::io;
 
-use crate::cc::MAX_RTO;
+use crate::cc::{CLOCK_GRANULARITY, MAX_RTO};
 use crate::stream::SharedState;
 use crate::wire::{FLAG_ACK, FLAG_FIN};
 
-use super::{Egress, Event, KEEP_ALIVE, Phase, Probe, Sent, State, Tcb, Wakes};
+use super::{
+    Egress, Event, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES, Phase, Probe, Sent, State,
+    Tcb, Wakes,
+};
 
-const MAX_RETRIES: u32 = 15;
-const MAX_SYN_RETRIES: u32 = 4;
-const IDLE_TIMEOUT: u64 = 360_000_000;
+const RETRANSMIT_LIMIT: u32 = 8;
+const SYN_RETRANSMIT: u64 = 1_000_000;
+const SYN_ATTEMPTS: u32 = 6;
+const SYNACK_RETRANSMIT: u64 = 500_000;
+const SYNACK_ATTEMPTS: u32 = 5;
 const DELAYED_ACK_WORST: u64 = 200_000;
-const PROBE_FLOOR: u64 = 10_000;
+const PROBE_FLOOR: u64 = 50_000;
+const PROBE_NO_SAMPLE: u64 = 1_000_000;
 
 impl Tcb {
     pub fn next_deadline(&self) -> Option<u64> {
@@ -30,7 +36,19 @@ impl Tcb {
     }
 
     pub(super) fn rto(&self) -> u64 {
-        (self.rtt.rto << self.backoff.min(16)).min(MAX_RTO)
+        self.rtt
+            .rto
+            .saturating_mul(2u64.saturating_pow(self.backoff))
+            .min(MAX_RTO)
+    }
+
+    pub(super) fn handshake_timeout(&self) -> u64 {
+        let base = if self.state == State::SynSent {
+            SYN_RETRANSMIT
+        } else {
+            SYNACK_RETRANSMIT
+        };
+        base.saturating_mul(2u64.saturating_pow(self.retries))
     }
 
     pub(super) fn arm_probe(&mut self, now: u64) {
@@ -43,14 +61,14 @@ impl Tcb {
             return;
         }
         let mut pto = if self.rtt.sampled {
-            2 * self.rtt.srtt
+            (2 * self.rtt.srtt).max(PROBE_FLOOR)
         } else {
-            1_000_000
+            PROBE_NO_SAMPLE
         };
-        if self.snd_nxt.since(self.snd_una) <= self.mss {
+        if self.snd_nxt.since(self.snd_una) <= 2 * self.mss {
             pto += DELAYED_ACK_WORST;
         }
-        let at = now + pto.max(PROBE_FLOOR);
+        let at = now + pto;
         if self.rto_at.is_some_and(|rto| at >= rto) {
             return;
         }
@@ -84,16 +102,19 @@ impl Tcb {
         }
         if self.keepalive_at.is_some_and(|at| at <= now) {
             let idle = now.saturating_sub(self.last_recv);
-            if idle >= IDLE_TIMEOUT {
+            if idle + CLOCK_GRANULARITY < KEEPALIVE_IDLE {
+                self.keepalive_probes = 0;
+                self.keepalive_at = Some(self.last_recv + KEEPALIVE_IDLE);
+            } else if self.snd_una != self.snd_nxt {
+                self.keepalive_at = Some(now + KEEPALIVE_IDLE);
+            } else if self.keepalive_probes >= KEEPALIVE_PROBES {
                 self.abort(state, wakes, io::ErrorKind::TimedOut);
                 event.closed = true;
                 return event;
-            }
-            if idle + 1_000 >= KEEP_ALIVE {
-                self.emit(egress, state, self.snd_una - 1, 0, FLAG_ACK, now);
-                self.keepalive_at = Some(now + KEEP_ALIVE);
             } else {
-                self.keepalive_at = Some(self.last_recv + KEEP_ALIVE);
+                self.keepalive_probes += 1;
+                self.emit(egress, state, self.snd_una - 1, 0, FLAG_ACK, now);
+                self.keepalive_at = Some(now + KEEPALIVE_INTERVAL);
             }
         }
         if self.persist_at.is_some_and(|at| at <= now) {
@@ -177,13 +198,18 @@ impl Tcb {
         self.backoff += 1;
         match self.state {
             State::SynSent | State::SynReceived => {
-                if self.retries > MAX_SYN_RETRIES {
+                let attempts = if self.state == State::SynSent {
+                    SYN_ATTEMPTS
+                } else {
+                    SYNACK_ATTEMPTS
+                };
+                if self.retries >= attempts {
                     self.close(state, wakes, Some(io::ErrorKind::TimedOut));
                     event.closed = true;
                     return;
                 }
                 self.syn_pending = true;
-                self.rto_at = Some(now + self.rto());
+                self.rto_at = Some(now + self.handshake_timeout());
                 return;
             }
             _ => {}
@@ -191,7 +217,7 @@ impl Tcb {
         if self.snd_una == self.snd_nxt {
             return;
         }
-        if self.retries > MAX_RETRIES {
+        if self.retries >= RETRANSMIT_LIMIT {
             self.abort(state, wakes, io::ErrorKind::TimedOut);
             event.closed = true;
             return;

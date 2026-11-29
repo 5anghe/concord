@@ -13,10 +13,10 @@ use concord_platform::{TRY_SEND_VECTORED, try_send_vectored};
 use futures_util::task::AtomicWaker;
 use tokio::net::TcpStream;
 
-use crate::buffer::ChunkPool;
+use crate::buffer::{CHUNK, ChunkPool};
 use crate::readiness::{SocketOwner, SocketReady};
 use crate::stream::{Shared, SharedState};
-use crate::tcp::{Tcb, Wakes};
+use crate::tcp::{RECV_BUFFER_MAX, Tcb, Wakes};
 
 const SLICES: usize = 8;
 
@@ -294,7 +294,7 @@ impl Attachment {
             }
             // All that is queued in one write: a write cut short of it leaves a tail the socket
             // sends as its own short TSO packet while the link is the bottleneck.
-            let mut slices = [IoSlice::new(&[]); GATHER_SLICES];
+            let mut slices = [IoSlice::new(&[]); QUEUED_SLICES];
             let count = state.recv.front_slices(&mut slices);
             let slices = slices.get(..count).unwrap_or_default();
             let result = try_write(&self.socket, slices).or_else(|error| {
@@ -404,6 +404,7 @@ impl Drop for Handle {
 }
 
 const GATHER_SLICES: usize = 64;
+const QUEUED_SLICES: usize = RECV_BUFFER_MAX.div_ceil(CHUNK) + 1;
 
 /// In-order payload of one connection, borrowed from the host's receive buffers, that goes to
 /// its attached socket in one vectored write when the host's batch of reads ends.

@@ -127,7 +127,6 @@ pub struct DnsConfig {
 pub struct StackOptions {
     pub mtu: usize,
     pub max_tcp_flows: usize,
-    pub max_half_open_tcp: usize,
     pub broadcast: Option<IpAddr>,
     pub udp_timeout: Duration,
     pub disable_icmp_forwarding: bool,
@@ -144,7 +143,6 @@ impl Default for StackOptions {
         StackOptions {
             mtu: 1500,
             max_tcp_flows: stack.max_connections,
-            max_half_open_tcp: stack.max_half_open,
             broadcast: None,
             udp_timeout: crate::options::UDP_TIMEOUT,
             disable_icmp_forwarding: false,

@@ -6,17 +6,31 @@ use concord_common::sync::lock;
 
 use crate::seq::Seq;
 
-pub(crate) const CHUNK: usize = 16 * 1024;
-const POOL_LIMIT: usize = 512;
+pub(crate) const CHUNK: usize = 32 * 1024;
+pub const POOL_LIMIT: usize = 128;
+pub const POOL_LIMIT_MIN: usize = 8;
 
 /// Fixed-size chunks recycled between connections, so a busy stack does not allocate per
 /// segment and an idle one returns its memory.
-#[derive(Default)]
 pub struct ChunkPool {
     free: Mutex<Vec<Box<[u8]>>>,
+    limit: usize,
+}
+
+impl Default for ChunkPool {
+    fn default() -> Self {
+        Self::with_limit(POOL_LIMIT)
+    }
 }
 
 impl ChunkPool {
+    pub fn with_limit(limit: usize) -> Self {
+        ChunkPool {
+            free: Mutex::new(Vec::new()),
+            limit,
+        }
+    }
+
     fn take(&self) -> Box<[u8]> {
         lock(&self.free)
             .pop()
@@ -25,7 +39,7 @@ impl ChunkPool {
 
     fn give(&self, chunk: Box<[u8]>) {
         let mut free = lock(&self.free);
-        if free.len() < POOL_LIMIT {
+        if free.len() < self.limit {
             free.push(chunk);
         }
     }
@@ -241,7 +255,7 @@ pub(crate) struct Reassembly {
     latest: Option<Seq>,
 }
 
-pub(crate) const MAX_RANGES: usize = 64;
+pub(crate) const MAX_RANGES: usize = 32;
 
 impl Reassembly {
     pub fn bytes(&self) -> usize {
@@ -523,6 +537,16 @@ mod tests {
             }
             assert!(ooo.is_empty());
         }
+    }
+
+    #[test]
+    fn pool_respects_custom_limit() {
+        let pool = ChunkPool::with_limit(POOL_LIMIT_MIN);
+        let chunks: Vec<_> = (0..POOL_LIMIT_MIN + 4).map(|_| pool.take()).collect();
+        for chunk in chunks {
+            pool.give(chunk);
+        }
+        assert_eq!(pool.cached(), POOL_LIMIT_MIN);
     }
 
     fn runs_of(held: &[bool]) -> Vec<(u32, u32)> {

@@ -10,6 +10,7 @@ use crate::wire::{
 };
 use crate::{Admit, Congestion, Egress, NetStream, StackConfig, TcpInput, TcpStack};
 
+mod timers;
 mod zero_window;
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1229,7 +1230,7 @@ fn hand_over(link: &mut Link, to_server: bool) {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_reply_carries_the_ack_and_a_quiet_receiver_acks_late() {
+async fn acks_end_the_pass_until_the_ramp_and_then_wait_for_a_reply() {
     let mut link = Link::new(0, 0);
     let (client_addr, server_addr) = addrs();
     let mut client = link
@@ -1244,12 +1245,41 @@ async fn a_reply_carries_the_ack_and_a_quiet_receiver_acks_late() {
     link.client.poll(&mut link.to_server);
     hand_over(&mut link, true);
     link.server.poll(&mut link.to_client);
+    assert_eq!(
+        payloads(&link.to_client),
+        [0],
+        "before the ramp the pass ends with an ACK"
+    );
+    let mut got = [0u8; 4];
+    server.read_exact(&mut got).await.unwrap();
+    while link.step() {}
+
+    let bulk = pattern(256 << 10, 3);
+    client.write_all(&bulk).await.unwrap();
+    let mut received = vec![0u8; bulk.len()];
+    let mut filled = 0;
+    while filled < received.len() {
+        tokio::select! {
+            read = server.read(&mut received[filled..]) => filled += read.unwrap(),
+            () = async {
+                link.step();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            } => {}
+        }
+    }
+    assert_eq!(received, bulk);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while link.step() {}
+
+    client.write_all(b"ping").await.unwrap();
+    link.client.poll(&mut link.to_server);
+    hand_over(&mut link, true);
+    link.server.poll(&mut link.to_client);
     assert!(
         link.to_client.packets.is_empty(),
-        "the ACK waits for a reply"
+        "after the ramp the ACK waits for a reply"
     );
 
-    let mut got = [0u8; 4];
     server.read_exact(&mut got).await.unwrap();
     server.write_all(b"pong").await.unwrap();
     link.server.poll(&mut link.to_client);
@@ -1261,13 +1291,24 @@ async fn a_reply_carries_the_ack_and_a_quiet_receiver_acks_late() {
 
     hand_over(&mut link, false);
     link.client.poll(&mut link.to_server);
-    assert!(link.to_server.packets.is_empty());
-    tokio::time::sleep(Duration::from_millis(11)).await;
-    link.client.poll(&mut link.to_server);
     assert_eq!(
         payloads(&link.to_server),
         [0],
-        "a quiet receiver still acknowledges"
+        "the client is before its ramp"
+    );
+    link.to_server.packets.clear();
+
+    client.write_all(b"ping").await.unwrap();
+    link.client.poll(&mut link.to_server);
+    hand_over(&mut link, true);
+    link.server.poll(&mut link.to_client);
+    assert!(link.to_client.packets.is_empty());
+    tokio::time::sleep(Duration::from_millis(26)).await;
+    link.server.poll(&mut link.to_client);
+    assert_eq!(
+        payloads(&link.to_client),
+        [0],
+        "a quiet receiver acknowledges within the delayed-ACK interval"
     );
 }
 

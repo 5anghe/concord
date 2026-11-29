@@ -197,7 +197,6 @@ impl TunRunner {
             dns,
             stats: Arc::clone(&stats),
             tasks: tasks.clone(),
-            ..StackOptions::default()
         };
         let stop = CancellationToken::new();
         let startup = stop.clone().drop_guard();

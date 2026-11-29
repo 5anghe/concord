@@ -401,7 +401,7 @@ pub fn build_udp(
 }
 
 const FRAG_MORE: u16 = 0x2000;
-const IPV6_FRAG_HEADER: usize = 8;
+pub const IPV6_FRAG_HEADER: usize = 8;
 
 fn fragment_layout(packet: &[u8], mtu: usize) -> Option<(usize, usize, usize)> {
     let (base, header) = match packet.first()? >> 4 {

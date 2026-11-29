@@ -140,15 +140,11 @@ impl<D: Device> Driver<D> {
         let reply = self.udp.reply_for(src);
         if Self::hijacks(self.dns.as_deref(), dst) {
             self.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
-            if let (Some(dns), Ok(permit)) = (
-                self.dns.as_ref(),
-                Arc::clone(&self.dns_slots).try_acquire_owned(),
-            ) {
+            if let Some(dns) = self.dns.as_ref() {
                 let handler = Arc::clone(&dns.handler);
                 let query = payload.to_vec();
                 let reply = Arc::clone(reply);
                 self.handlers.spawn(async move {
-                    let _permit = permit;
                     dns::answer_udp(handler, reply, dst, query).await;
                 });
             }

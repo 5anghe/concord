@@ -13,8 +13,11 @@ mod tcp;
 pub mod wire;
 
 pub use attach::Gather;
+pub use buffer::{POOL_LIMIT, POOL_LIMIT_MIN};
 pub use cc::Congestion;
-pub use engine::{Accepted, Admit, FlowOwner, StackConfig, TcpArrival, TcpInput, TcpStack};
+pub use engine::{
+    Accepted, Admit, FlowOwner, MIN_FLOW_CAPACITY, StackConfig, TcpArrival, TcpInput, TcpStack,
+};
 pub use readiness::{SocketOwner, SocketReady};
 pub use stream::{NetReadHalf, NetStream, NetWriteHalf};
 pub use tcp::{Egress, PAYLOAD_SLICES, TcpConfig};

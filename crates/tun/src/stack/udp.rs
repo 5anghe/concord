@@ -13,7 +13,7 @@ use super::replies::ReplyQueue;
 use super::reply_packet::ReplyPacket;
 use super::stats::StackStats;
 
-const TABLE_LIMIT: usize = 65_536;
+pub(super) const TABLE_LIMIT: usize = 16_384;
 
 #[derive(Default)]
 pub(crate) struct FxHasher(u64);
@@ -158,7 +158,6 @@ struct Recent {
 pub(crate) struct UdpTable {
     entries: HashMap<SocketAddr, Entry, FxBuild>,
     recency: VecDeque<Recent>,
-    #[cfg(test)]
     limit: usize,
     timeout_micros: i64,
     /// Set once a driver round: a flow's last use only needs the sweep's precision.
@@ -182,7 +181,6 @@ impl UdpTable {
         UdpTable {
             entries: HashMap::with_capacity_and_hasher(256, FxBuild::default()),
             recency: VecDeque::with_capacity(256),
-            #[cfg(test)]
             limit: TABLE_LIMIT,
             timeout_micros,
             now: 0,
@@ -195,22 +193,13 @@ impl UdpTable {
         }
     }
 
-    #[cfg(test)]
-    fn with_limit(mut self, limit: usize) -> Self {
-        assert!(limit > 0);
-        self.limit = limit;
+    pub(super) fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit.max(1);
         self
     }
 
     fn limit(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.limit
-        }
-        #[cfg(not(test))]
-        {
-            TABLE_LIMIT
-        }
+        self.limit
     }
 
     pub fn len(&self) -> usize {

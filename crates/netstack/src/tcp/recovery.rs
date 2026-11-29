@@ -1,4 +1,5 @@
 use crate::buffer::ChunkPool;
+use crate::cc::CLOCK_GRANULARITY;
 use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{FLAG_FIN, TcpSegment};
@@ -7,7 +8,7 @@ use super::rate::Acked;
 use super::{Event, ORPHAN_TIMEOUT, Phase, Sent, State, TIME_WAIT, Tcb, Wakes};
 
 const REO_PERSIST: u32 = 16;
-const MAX_REO_MULT: u32 = 16;
+const MAX_REO_MULT: u32 = 255;
 
 impl Tcb {
     fn update_window(&mut self, seq: Seq, ack: Seq, window: u32) -> bool {
@@ -129,7 +130,6 @@ impl Tcb {
         self.cwnd_blocked = false;
         self.max_inflight = self.inflight();
         if advanced || delivered > 0 {
-            self.update_send_cap(state);
             wakes.add(state.wake_writer());
         }
         if self.snd_una == self.snd_nxt {
@@ -418,7 +418,7 @@ impl Tcb {
             self.mark_lost_at(i);
         }
         if let Some(wait) = wait {
-            self.reorder_at = Some(now + wait.max(1_000));
+            self.reorder_at = Some(now + wait.max(CLOCK_GRANULARITY));
         }
     }
 

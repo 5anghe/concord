@@ -467,34 +467,57 @@ async fn syns_past_the_flow_limit_are_refused() {
 }
 
 #[tokio::test]
-async fn syns_past_the_half_open_limit_are_refused_until_a_handshake_completes() {
-    let h = start(StackOptions {
-        max_half_open_tcp: 1,
+async fn a_full_table_evicts_time_wait_before_syn_received() {
+    let mut h = start(StackOptions {
+        max_tcp_flows: 2,
         ..StackOptions::default()
     });
-    let mut first = TcpPeer::new("10.0.0.2:40030", "1.1.1.1:443");
-    h.net.inject(&first.syn());
-    let synack = next_seg(&h.net, &first).await;
+    let mut closing = TcpPeer::new("10.0.0.2:40030", "1.1.1.1:443");
+    handshake(&h.net, &mut closing).await;
+    let (_, mut stream) = h.tcp.recv().await.unwrap();
+    stream.shutdown().await.unwrap();
+    let fin = loop {
+        let seg = next_seg(&h.net, &closing).await;
+        if seg.fin {
+            break seg;
+        }
+    };
+    closing.absorb(&fin);
+    h.net.inject(&closing.ack());
+    h.net.inject(&closing.fin());
+    loop {
+        let seg = next_seg(&h.net, &closing).await;
+        if seg.ack == Some(closing.seq) && seg.ack != fin.ack {
+            break;
+        }
+    }
+    drop(stream);
+
+    let mut half_open = TcpPeer::new("10.0.0.2:40031", "1.1.1.1:443");
+    h.net.inject(&half_open.syn());
+    let synack = next_seg(&h.net, &half_open).await;
     assert!(synack.syn);
 
-    let mut second = TcpPeer::new("10.0.0.2:40031", "1.1.1.1:443");
-    h.net.inject(&second.syn());
+    let mut third = TcpPeer::new("10.0.0.2:40032", "1.1.1.1:443");
+    handshake(&h.net, &mut third).await;
+    let _third_stream = h.tcp.recv().await.unwrap();
+
+    let mut fourth = TcpPeer::new("10.0.0.2:40033", "1.1.1.1:443");
+    handshake(&h.net, &mut fourth).await;
+    let _fourth_stream = h.tcp.recv().await.unwrap();
+
+    let mut fifth = TcpPeer::new("10.0.0.2:40034", "1.1.1.1:443");
+    h.net.inject(&fifth.syn());
     let reply = timeout(Duration::from_millis(200), async {
         loop {
             let raw = h.net.take_vec().await;
-            if second.parse(&raw).is_some() {
+            if fifth.parse(&raw).is_some() {
                 return;
             }
         }
     })
     .await;
     assert!(reply.is_err());
-    assert_eq!(h.stats.snapshot().tcp_refused, 1);
-
-    first.absorb(&synack);
-    h.net.inject(&first.ack());
-    let mut third = TcpPeer::new("10.0.0.2:40032", "1.1.1.1:443");
-    handshake(&h.net, &mut third).await;
     assert_eq!(h.stats.snapshot().tcp_refused, 1);
     h.shutdown().await;
 }
@@ -663,6 +686,54 @@ async fn udp_dns_is_answered_without_reaching_the_sink() {
     assert_eq!(udp.payload, b"yreuq");
     assert!(h.udp.try_recv().is_err());
     assert_eq!(h.stats.snapshot().dns_hijacked, 1);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn burst_of_udp_dns_queries_is_answered_and_bounded() {
+    const BURST: u16 = 512;
+    let tracker = tokio_util::task::TaskTracker::new();
+    let owner = CancellationToken::new();
+    let (device, net) = fake_device(usize::from(BURST), 2048);
+    let h = start_with(
+        StackOptions {
+            dns: Some(Arc::new(DnsConfig {
+                matcher: DnsMatcher::parse(["any:53"]).unwrap(),
+                handler: Arc::new(Reverse),
+            })),
+            tasks: concord_common::Tasks::current(tracker.clone(), owner.clone()),
+            ..StackOptions::default()
+        },
+        device,
+        net,
+    );
+    let server: SocketAddr = "9.9.9.9:53".parse().unwrap();
+    for i in 0..BURST {
+        let client = SocketAddr::from(([10, 0, 0, 2], 20_000 + i));
+        let query = i.to_be_bytes();
+        assert!(h.net.inject(&udp_packet(client, server, &query)));
+    }
+    let mut answered = 0u16;
+    timeout(Duration::from_secs(5), async {
+        while answered < BURST {
+            let raw = h.net.take_vec().await;
+            let udp = parse_udp(&raw).unwrap();
+            assert_eq!(udp.src, server);
+            let port = udp.dst.port() - 20_000;
+            let mut expected = port.to_be_bytes();
+            expected.reverse();
+            assert_eq!(udp.payload, &expected);
+            answered += 1;
+        }
+    })
+    .await
+    .expect("every DNS query in the burst gets answered");
+    assert_eq!(h.stats.snapshot().dns_hijacked, u64::from(BURST));
+    assert!(h.stats.snapshot().udp_sessions <= usize::from(BURST));
+    tracker.close();
+    timeout(Duration::from_secs(2), tracker.wait())
+        .await
+        .expect("all DNS tasks finished and released");
     h.shutdown().await;
 }
 
@@ -855,7 +926,10 @@ async fn an_idle_established_flow_outlives_the_handshake_timeout() {
             .await
             .is_err()
     );
-    tokio::time::sleep(Duration::from_secs(400)).await;
+    let keepalive_gives_up = 2 * 3600 + 4 * 60 + 9 * 75;
+    tokio::time::sleep(Duration::from_secs(keepalive_gives_up - 200 - 1)).await;
+    assert_eq!(h.stats.snapshot().tcp_active, 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(h.stats.snapshot().tcp_active, 0);
     h.shutdown().await;
 }

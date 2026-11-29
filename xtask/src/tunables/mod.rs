@@ -24,9 +24,7 @@ const TUNABLE_COLUMNS: &[&str] = &["Item", "Value", "Basis", "Citation or deriva
 const WIRE_COLUMNS: &[&str] = &["Item or module", "Spec"];
 /// Entries in `xtask/tunables.txt`. Only shrinks, except when retracting an unsupported basis
 /// (values unchanged, naming the retracted items in the same change).
-/// unchanged at 78: removed `proxy::shadowquic::BRUTAL_MTU` (aligned ShadowQUIC Brutal),
-/// added `quic::congestion::HYSTERIA_BURST_INTERVAL` (named from an existing 4 ms literal without a derived basis yet).
-const RATCHET_CEILING: usize = 78;
+const RATCHET_CEILING: usize = 49;
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let items = scan(root)?;

@@ -26,7 +26,7 @@ impl Congestion {
 
 const CUBIC_C: f64 = 0.4;
 const CUBIC_BETA: f64 = 0.7;
-const MAX_CWND: u32 = 64 << 20;
+const MAX_CWND: u32 = 4 << 20;
 
 /// RFC 6928's initial window.
 pub(crate) fn initial_window(mss: u32) -> u32 {
@@ -259,7 +259,8 @@ pub(crate) const INITIAL_RTO: u64 = 1_000_000;
 /// segment's ACK for 40 ms, Darwin for 100 ms and Windows for 200 ms.
 pub(crate) const MIN_RTO: u64 = 300_000;
 pub(crate) const MAX_RTO: u64 = 60_000_000;
-const MIN_RTT_WINDOW: u64 = 10_000_000;
+const MIN_RTT_WINDOW: u64 = 300_000_000;
+pub(crate) const CLOCK_GRANULARITY: u64 = 1_000;
 
 impl Default for Rtt {
     fn default() -> Self {
@@ -286,7 +287,7 @@ impl Rtt {
             self.rttvar = rtt / 2;
             self.sampled = true;
         }
-        self.rto = (self.srtt + (4 * self.rttvar).max(1_000)).clamp(MIN_RTO, MAX_RTO);
+        self.rto = (self.srtt + (4 * self.rttvar).max(CLOCK_GRANULARITY)).clamp(MIN_RTO, MAX_RTO);
         if rtt <= self.min_rtt || now.saturating_sub(self.min_stamp) > MIN_RTT_WINDOW {
             self.min_rtt = rtt;
             self.min_stamp = now;
