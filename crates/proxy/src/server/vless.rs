@@ -13,8 +13,8 @@ use super::mux::{Mux, MuxServe};
 use super::{ServerError, bounded, flows, unread, user};
 use crate::addr_codec::VMESS;
 use crate::lazy::HeadFirst;
+use crate::v2ray::user_id;
 use crate::vless::{CMD_MUX, CMD_TCP, CMD_UDP, Decryption, FLOW_VISION, Vision};
-use crate::vmess::crypto::user_id;
 
 const VERSION: u8 = 0;
 /// The response header: the version and no addons, sent with the first reply bytes.

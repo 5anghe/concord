@@ -161,6 +161,20 @@ fn cases() -> Vec<Case> {
             None,
         ),
         case(
+            "vmess-none",
+            &format!("type: vmess, users: [{{uuid: {UUID}, alterId: 0}}]"),
+            &format!("type: vmess, uuid: {UUID}, alterId: 0, cipher: none, udp: true"),
+            None,
+        ),
+        case(
+            "vmess-padding-authlen",
+            &format!("type: vmess, users: [{{uuid: {UUID}, alterId: 0}}]"),
+            &format!(
+                "type: vmess, uuid: {UUID}, alterId: 0, cipher: aes-128-gcm, udp: true, global-padding: true, authenticated-length: true"
+            ),
+            None,
+        ),
+        case(
             "vmess-tls-grpc",
             &format!(
                 "type: vmess, {tls}, grpc-service-name: gun, users: [{{uuid: {UUID}, alterId: 0}}]"
@@ -1487,6 +1501,8 @@ async fn mihomo_clients_reach_every_concord_server() {
             .any(|record| record.meta.inbound.user.as_deref() != case.user)
         {
             failures.push(format!("{}: the user is not {:?}", case.name, case.user));
+        } else {
+            println!("{:<28} ok ({} conns)", case.name, served.len());
         }
         drop(held);
     }

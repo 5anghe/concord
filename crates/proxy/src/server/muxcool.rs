@@ -24,15 +24,12 @@ use super::packets;
 use crate::addr_codec::{MAX_ADDR_LEN, VMESS};
 use crate::uot::AddrFrames;
 use crate::util::{invalid_data, lock};
+use crate::v2ray::{
+    MUX_META_MIN_LEN, NETWORK_UDP, OPTION_DATA, OPTION_ERROR, STATUS_END, STATUS_KEEP,
+    STATUS_KEEP_ALIVE, STATUS_NEW, mux_min_frame_header, udp_meta_len,
+};
 
-const STATUS_NEW: u8 = 1;
-const STATUS_KEEP: u8 = 2;
-const STATUS_END: u8 = 3;
-const STATUS_KEEP_ALIVE: u8 = 4;
-const OPTION_DATA: u8 = 1;
-const OPTION_ERROR: u8 = 2;
 const NETWORK_TCP: u8 = 1;
-const NETWORK_UDP: u8 = 2;
 /// One frame's data each way between the connection and a session's flow.
 const PIPE: usize = 65535;
 /// What the client's frames may hold between the connection and all its sessions' flows:
@@ -116,13 +113,13 @@ impl Conn {
                 Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(err) => return Err(err),
             };
-            if len < 4 {
+            if len < MUX_META_MIN_LEN {
                 return Err(invalid_data("short mux.cool frame"));
             }
             let id = self.reader.read_u16().await?;
             let status = self.reader.read_u8().await?;
             let option = self.reader.read_u8().await?;
-            meta.resize(len - 4, 0);
+            meta.resize(len - MUX_META_MIN_LEN, 0);
             self.reader.read_exact(&mut meta).await?;
             let (network, destination) = match meta.split_first() {
                 None => (0, None),
@@ -138,7 +135,7 @@ impl Conn {
                 STATUS_KEEP => {
                     let session = self.pipe_of(id);
                     if session.is_none() {
-                        write(&self.writer, &close_frame(id, true)).await?;
+                        write(&self.writer, &close_frame(id, CloseKind::Error)).await?;
                     }
                     session
                 }
@@ -173,7 +170,7 @@ impl Conn {
                 }
             };
             if delivered.is_err() && lock(&self.sessions).remove(&id).is_some() {
-                write(&self.writer, &close_frame(id, true)).await?;
+                write(&self.writer, &close_frame(id, CloseKind::Error)).await?;
             }
         }
     }
@@ -362,7 +359,6 @@ impl Pump {
             writer,
             sessions,
         } = self;
-        let [hi, lo] = id.to_be_bytes();
         let run = async {
             let mut chunk = vec![0; CHUNK];
             let mut frame = Vec::with_capacity(8 + CHUNK);
@@ -372,7 +368,7 @@ impl Pump {
                     Ok(n) => chunk.get(..n).unwrap_or_default(),
                 };
                 frame.clear();
-                frame.extend_from_slice(&[0, 4, hi, lo, STATUS_KEEP, OPTION_DATA]);
+                frame.extend_from_slice(&mux_min_frame_header(id, STATUS_KEEP, OPTION_DATA));
                 frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
                 frame.extend_from_slice(data);
                 if write(&writer, &frame).await.is_err() {
@@ -410,7 +406,7 @@ impl Pump {
                 if VMESS.write_into(&to, &mut addr).is_err() {
                     return;
                 }
-                let Ok(meta) = u16::try_from(5 + addr.len()) else {
+                let Some(meta) = udp_meta_len(addr.len(), 0) else {
                     return;
                 };
                 let mut frame = meta.to_be_bytes().to_vec();
@@ -452,7 +448,7 @@ async fn finish(
         own
     };
     if was_open {
-        let _ = write(writer, &close_frame(id, false)).await;
+        let _ = write(writer, &close_frame(id, CloseKind::Normal)).await;
     }
 }
 
@@ -462,11 +458,19 @@ async fn write(writer: &Writer, frame: &[u8]) -> std::io::Result<()> {
     writer.flush().await
 }
 
+#[derive(Clone, Copy)]
+enum CloseKind {
+    Normal,
+    Error,
+}
+
 /// `writeCloseFrame` (`mux.go:368-387`).
-fn close_frame(id: u16, error: bool) -> [u8; 6] {
-    let [hi, lo] = id.to_be_bytes();
-    let option = if error { OPTION_ERROR } else { 0 };
-    [0, 4, hi, lo, STATUS_END, option]
+fn close_frame(id: u16, kind: CloseKind) -> [u8; 2 + MUX_META_MIN_LEN] {
+    let option = match kind {
+        CloseKind::Normal => 0,
+        CloseKind::Error => OPTION_ERROR,
+    };
+    mux_min_frame_header(id, STATUS_END, option)
 }
 
 #[cfg(test)]

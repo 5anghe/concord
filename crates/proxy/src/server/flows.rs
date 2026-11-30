@@ -13,12 +13,12 @@ use super::muxcool;
 use super::packets::{self, LengthFrames};
 use crate::addr_codec::{SOCKS, UOT};
 use crate::uot::AddrFrames;
+use crate::v2ray::PACKET_ADDR_MAGIC;
 
 const UOT_MAGIC: &str = "sp.v2.udp-over-tcp.arpa";
 const UOT_LEGACY_MAGIC: &str = "sp.udp-over-tcp.arpa";
 const SING_MUX: &str = "sp.mux.sing-box.arpa";
 const MUX_COOL: &str = "v1.mux.cool";
-pub(super) const PACKET_ADDR_MAGIC: &str = "sp.packet-addr.v2fly.arpa";
 
 /// One request for `dst` over `stream`. What carries datagrams runs on `cx.tasks` for as
 /// long as the stream lasts.

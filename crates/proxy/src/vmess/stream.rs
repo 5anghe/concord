@@ -10,10 +10,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::cfb::CfbDecryptor;
 use super::crypto::{
-    BodyDecoder, BodyEncoder, CHUNK, Chunk, Frame, Request, ResponseOpener, Security, alter_key,
-    command_key, legacy_response_decryptor, user_id,
+    BodyDecoder, BodyEncoder, CHUNK, Chunk, Frame, OVERHEAD, Security, alter_key, command_key,
+    legacy_response_decryptor,
 };
+use super::header::{Request, ResponseOpener, SEALED_LENGTH};
 use crate::ctx::Clock;
+use crate::v2ray::user_id;
 
 const MIN_BUFFER: usize = 16 * 1024;
 
@@ -52,12 +54,33 @@ impl VmessCfg {
             .map_or(0, |elapsed| elapsed.as_secs())
     }
 
-    fn handshake(&self, request: &Request, dst: &Address) -> io::Result<Vec<u8>> {
+    pub(super) fn request_with_rng(&self, command: u8, rng: &mut impl rand::Rng) -> Request {
+        Request::new_with_rng(
+            self.security,
+            command,
+            self.global_padding,
+            self.authenticated_length,
+            rng,
+        )
+    }
+
+    pub(super) fn handshake_with_rng(
+        &self,
+        request: &Request,
+        dst: &Address,
+        rng: &mut impl rand::Rng,
+    ) -> io::Result<Vec<u8>> {
         let now = self.seconds();
         match &self.alter {
-            Some(alter) => request.seal_legacy(&self.user, alter, now, dst),
-            None => request.seal_aead(&self.user, i64::try_from(now).unwrap_or(0), dst),
+            Some(alter) => request.seal_legacy_with_rng(&self.user, alter, now, dst, rng),
+            None => {
+                request.seal_aead_with_rng(&self.user, i64::try_from(now).unwrap_or(0), dst, rng)
+            }
         }
+    }
+
+    fn handshake(&self, request: &Request, dst: &Address) -> io::Result<Vec<u8>> {
+        self.handshake_with_rng(request, dst, &mut rand::rng())
     }
 }
 
@@ -193,13 +216,13 @@ impl Reader {
             let total = if let ReadStage::HeaderBody(total) = self.stage {
                 total
             } else {
-                ready!(self.poll_fill(cx, io, 18, false))?;
+                ready!(self.poll_fill(cx, io, SEALED_LENGTH, false))?;
                 let region = self
                     .buf
-                    .get_mut(self.start..self.start + 18)
+                    .get_mut(self.start..self.start + SEALED_LENGTH)
                     .ok_or_else(eof)?;
-                let total = opener.open_length(region)? + 16;
-                self.pending = 18;
+                let total = opener.open_length(region)? + OVERHEAD;
+                self.pending = SEALED_LENGTH;
                 self.release();
                 self.stage = ReadStage::HeaderBody(total);
                 total

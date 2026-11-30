@@ -40,6 +40,7 @@ mod trojan;
 mod tuic;
 mod uot;
 mod util;
+mod v2ray;
 mod vless;
 mod vmess;
 mod wireguard;
