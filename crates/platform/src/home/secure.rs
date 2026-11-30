@@ -348,7 +348,7 @@ impl DirStream {
                         libc::AT_SYMLINK_NOFOLLOW,
                     )
                 };
-                rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                rc == 0 && (st.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR
             } else {
                 false
             };

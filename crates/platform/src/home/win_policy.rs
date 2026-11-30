@@ -162,7 +162,7 @@ mod tests {
         ] {
             assert_eq!(parse_owner_sid(bad), None, "{bad:?}");
         }
-        let too_many = format!("S-1-5-{}", vec!["1"; 16].join("-"));
+        let too_many = format!("S-1-5-{}", ["1"; 16].join("-"));
         assert_eq!(parse_owner_sid(&too_many), None);
     }
 
