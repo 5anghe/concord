@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read};
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
+use concord_platform::HomeDir;
 use http::HeaderMap;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
@@ -13,19 +16,23 @@ use crate::rules::LOCAL_PIECE;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
 
-/// The file at `path` read in [LOCAL_PIECE] pieces as it is sent, and its length.
-pub(crate) async fn file_body(path: &std::path::Path) -> io::Result<(Body, u64)> {
+/// The file at `path` opened through `home` (handle-relative when elevated) and streamed in
+/// [LOCAL_PIECE] pieces, together with its length.
+pub(crate) async fn file_body(home: Arc<HomeDir>, path: PathBuf) -> io::Result<(Body, u64)> {
     use futures_util::TryStreamExt;
 
-    let meta = tokio::fs::symlink_metadata(path).await?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let std_file = tokio::task::spawn_blocking(move || home.open_read(&path))
+        .await
+        .map_err(io::Error::other)??;
+    let file = tokio::fs::File::from_std(std_file);
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "not a regular file",
         ));
     }
-    let file = tokio::fs::File::open(path).await?;
-    let len = file.metadata().await?.len();
+    let len = meta.len();
     let pieces = tokio_util::io::ReaderStream::with_capacity(file, LOCAL_PIECE).map_ok(Frame::data);
     Ok((http_body_util::StreamBody::new(pieces).boxed_unsync(), len))
 }
@@ -630,5 +637,45 @@ mod tests {
             (seen.load(Ordering::SeqCst), ended.load(Ordering::SeqCst)),
             (4, 1)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn elevated_file_body_refuses_post_compile_symlink_parent_swap_and_hard_link() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("mitm/resources/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_path = sub.join("big.bin");
+        let payload = vec![b'a'; LOCAL_PIECE + 16];
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
+
+        let (body, len) = file_body(home.clone(), file_path.clone()).await.unwrap();
+        assert_eq!(len as usize, payload.len());
+        assert_eq!(drain(body).await, payload);
+
+        // Replace target with a hard link after compile.
+        std::fs::remove_file(&file_path).unwrap();
+        let secret = dir.path().join("secret.bin");
+        std::fs::write(&secret, b"secret-bytes").unwrap();
+        std::fs::hard_link(&secret, &file_path).unwrap();
+        let Err(err) = file_body(home.clone(), file_path.clone()).await else {
+            panic!("hard-linked file_body must be rejected when elevated");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Replace parent directory with a symlink to outside after compile.
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::fs::write(outside.path().join("big.bin"), b"outside-secret").unwrap();
+        symlink(outside.path(), &sub).unwrap();
+        let Err(err) = file_body(home, file_path).await else {
+            panic!("symlink-parent file_body must be rejected");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

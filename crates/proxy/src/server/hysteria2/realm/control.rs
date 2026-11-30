@@ -287,8 +287,28 @@ pub(super) fn build_tls(
         ..TlsOptions::default()
     };
     if !opts.certificate.is_empty() && !opts.private_key.is_empty() {
-        tls_opts.certificate = Some(resolve_pem_or_file(home, &opts.certificate)?);
-        tls_opts.private_key = Some(resolve_pem_or_file(home, &opts.private_key)?);
+        tls_opts.certificate = Some(
+            crate::ctx::read_pem_or_file(
+                Some(home),
+                &opts.certificate,
+                concord_tls::has_certificate_pem,
+            )
+            .map_err(|source| ServerError::File {
+                path: opts.certificate.clone(),
+                source,
+            })?,
+        );
+        tls_opts.private_key = Some(
+            crate::ctx::read_pem_or_file(
+                Some(home),
+                &opts.private_key,
+                concord_tls::has_private_key_pem,
+            )
+            .map_err(|source| ServerError::File {
+                path: opts.private_key.clone(),
+                source,
+            })?,
+        );
     }
     let store = trust
         .cloned()
@@ -297,15 +317,52 @@ pub(super) fn build_tls(
         .map_err(|err| ServerError::Invalid(format!("realm-opts TLS: {err}")))
 }
 
-fn resolve_pem_or_file(home: &HomeDir, value: &str) -> Result<String, ServerError> {
-    if value.contains("-----BEGIN") {
-        return Ok(value.to_owned());
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn elevated_realm_resolve_pem_refuses_hard_links_and_symlink_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let made = rcgen::generate_simple_self_signed(vec!["realm.test".into()]).unwrap();
+        let pem = made.cert.pem();
+        let key_pem = made.signing_key.serialize_pem();
+        std::fs::write(dir.path().join("cert.pem"), &pem).unwrap();
+        std::fs::write(dir.path().join("origin.pem"), &pem).unwrap();
+        std::fs::hard_link(dir.path().join("origin.pem"), dir.path().join("hard.pem")).unwrap();
+        std::fs::hard_link(
+            dir.path().join("origin.pem"),
+            dir.path().join("-----BEGIN-hard.pem"),
+        )
+        .unwrap();
+        std::fs::write(outside.path().join("ext.pem"), &pem).unwrap();
+        symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+        symlink(outside.path(), dir.path().join("-----BEGIN")).unwrap();
+
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
+        let opts = |cert: &str, key: &str| concord_config::proxy::Hysteria2Realm {
+            certificate: cert.into(),
+            private_key: key.into(),
+            ..Default::default()
+        };
+
+        assert!(build_tls(&opts("cert.pem", &key_pem), &home, None).is_ok());
+        assert!(build_tls(&opts(&pem, &key_pem), &home, None).is_ok());
+        for bad in [
+            "hard.pem",
+            "-----BEGIN-hard.pem",
+            "linkdir/ext.pem",
+            "-----BEGIN/ext.pem",
+            &outside.path().join("ext.pem").to_string_lossy(),
+        ] {
+            assert!(
+                build_tls(&opts(bad, &key_pem), &home, None).is_err(),
+                "{bad} must be rejected when elevated"
+            );
+        }
     }
-    let resolved = home
-        .confine_profile_file(value)
-        .map_err(|source| ServerError::File {
-            path: value.to_owned(),
-            source,
-        })?;
-    Ok(resolved.to_string_lossy().into_owned())
 }

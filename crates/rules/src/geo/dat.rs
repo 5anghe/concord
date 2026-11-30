@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 
 use aho_corasick::AhoCorasick;
 use prost::Message;
@@ -42,8 +41,7 @@ const READ_BUFFER: usize = 16 * 1024;
 
 /// Finds the entry whose country code equals `code` ignoring case and returns
 /// its message bytes.
-pub(crate) fn find_entry(path: &Path, code: &str) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|err| format!("failed to open file: {err}"))?;
+pub(crate) fn find_entry_file(file: File, code: &str) -> Result<Vec<u8>, String> {
     find_entry_in(BufReader::with_capacity(READ_BUFFER, file), code)
 }
 
@@ -268,10 +266,13 @@ mod tests {
         data.extend(site("google", &[(KIND_FULL, "www.google.com", &[])]));
         data.extend(site("ads", &[(KIND_PLAIN, "adservice", &["ads"])]));
         std::fs::write(&path, &data).unwrap();
-        let bytes = find_entry(&path, "GOOGLE").unwrap();
+        let bytes = find_entry_file(File::open(&path).unwrap(), "GOOGLE").unwrap();
         let entry = GeoSiteEntry::decode(bytes.as_slice()).unwrap();
         assert_eq!(entry.domain.len(), 1);
-        assert_eq!(find_entry(&path, "nope").unwrap_err(), "code not found");
+        assert_eq!(
+            find_entry_file(File::open(&path).unwrap(), "nope").unwrap_err(),
+            "code not found"
+        );
     }
 
     #[test]

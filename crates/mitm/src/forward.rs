@@ -386,7 +386,7 @@ impl Session {
 async fn mock_body(out: &mut OutRequest, header: &HeaderMap, body: &LocalBody) {
     let (body, len) = match body {
         LocalBody::Bytes(bytes) => (full(bytes.clone()), bytes.len() as u64),
-        LocalBody::File(path) => match file_body(path).await {
+        LocalBody::File { home, path } => match file_body(home.clone(), path.clone()).await {
             Ok(opened) => opened,
             Err(err) => {
                 tracing::warn!(

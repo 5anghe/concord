@@ -131,7 +131,10 @@ impl Mitm {
 
     fn parse_env(&self) -> ParseEnv {
         ParseEnv {
-            resources: self.shared.authority.resources_dir(),
+            resources: crate::rules::ResourceDir::new(
+                self.shared.authority.home().clone(),
+                self.shared.authority.resources_dir(),
+            ),
             scripts: self.shared.scripts.clone(),
         }
     }

@@ -90,10 +90,15 @@ impl SiteSlot {
 }
 
 /// Opens a database file's bytes.
-pub type Opener = fn(&Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>>;
+pub type Opener =
+    Arc<dyn Fn(&Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> + Send + Sync>;
+
+/// Opens a database file handle for streaming reads (such as `GeoSite.dat`).
+pub type FileOpener = Arc<dyn Fn(&Path) -> std::io::Result<std::fs::File> + Send + Sync>;
 
 pub struct GeoStore {
-    open: Opener,
+    open: ArcSwap<Opener>,
+    open_file: ArcSwap<FileOpener>,
     dir: ArcSwap<PathBuf>,
     mmdb: ArcSwapOption<IpDb>,
     asn: ArcSwapOption<AsnDb>,
@@ -102,8 +107,11 @@ pub struct GeoStore {
 
 impl GeoStore {
     pub fn new(dir: impl Into<PathBuf>) -> GeoStore {
+        let default_open: Opener = Arc::new(read_to_heap);
+        let default_file: FileOpener = Arc::new(|path: &Path| std::fs::File::open(path));
         GeoStore {
-            open: read_to_heap,
+            open: ArcSwap::from_pointee(default_open),
+            open_file: ArcSwap::from_pointee(default_file),
             dir: ArcSwap::from_pointee(dir.into()),
             mmdb: ArcSwapOption::empty(),
             asn: ArcSwapOption::empty(),
@@ -112,9 +120,28 @@ impl GeoStore {
     }
 
     /// How a database file is opened; the default reads it onto the heap.
-    pub fn with_opener(mut self, open: Opener) -> GeoStore {
-        self.open = open;
+    pub fn with_opener<F>(self, open: F) -> GeoStore
+    where
+        F: Fn(&Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> + Send + Sync + 'static,
+    {
+        self.set_opener(open);
         self
+    }
+
+    pub fn set_opener<F>(&self, open: F)
+    where
+        F: Fn(&Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> + Send + Sync + 'static,
+    {
+        let opener: Opener = Arc::new(open);
+        self.open.store(Arc::new(opener));
+    }
+
+    pub fn set_file_opener<F>(&self, open: F)
+    where
+        F: Fn(&Path) -> std::io::Result<std::fs::File> + Send + Sync + 'static,
+    {
+        let opener: FileOpener = Arc::new(open);
+        self.open_file.store(Arc::new(opener));
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -195,7 +222,7 @@ impl GeoStore {
     }
 
     fn open_source(&self, path: &Path, file: GeoFile) -> Result<Source, GeoError> {
-        (self.open)(path)
+        (**self.open.load())(path)
             .map(Source::new)
             .map_err(|err| mmdb::invalid(file, err.to_string()))
     }
@@ -301,7 +328,9 @@ impl GeoStore {
             return Err(GeoError::Load(format!("empty listname in rule: {spec}")));
         }
         let path = self.existing(GeoFile::GeoSite)?;
-        let bytes = dat::find_entry(&path, list).map_err(|err| decode_error(&path, &err))?;
+        let file = (**self.open_file.load())(&path)
+            .map_err(|err| decode_error(&path, &format!("failed to open file: {err}")))?;
+        let bytes = dat::find_entry_file(file, list).map_err(|err| decode_error(&path, &err))?;
         let entry = dat::GeoSiteEntry::decode(bytes.as_slice())
             .map_err(|err| decode_error(&path, &err.to_string()))?;
         drop(bytes);

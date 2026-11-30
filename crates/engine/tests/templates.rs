@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use concord_common::{CoreEvent, EventSink};
 use concord_engine::{Engine, EngineConfig, SetupRequest, ops};
-use concord_platform::NativePlatform;
+use concord_platform::{CallerScope, NativePlatform};
 use serde_json::Value;
 
 const PROFILE: &str = "\
@@ -64,7 +64,7 @@ async fn applied(engine: &Arc<Engine>, base: Option<(String, String)>) -> Vec<St
 
 /// What `config.read` gives a host, which the host writes back whole after a script.
 async fn read_whole(profile: &Path) -> Value {
-    let mut config = ops::read_config(profile.display().to_string())
+    let mut config = ops::read_config(CallerScope::Standalone, profile.display().to_string())
         .await
         .unwrap();
     let map = config.as_object_mut().unwrap();
@@ -76,12 +76,14 @@ async fn read_whole(profile: &Path) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn template_keys_warn_of_nothing_on_any_way_in() {
-    let dir = tempfile::tempdir().unwrap();
-    let profile = dir.path().join("profile.yaml");
+    let home = tempfile::tempdir().unwrap();
+    let profile = home.path().join("profile.yaml");
     std::fs::write(&profile, PROFILE).unwrap();
     let path = profile.display().to_string();
 
-    let checked = ops::check_config(path.clone(), false).await.unwrap();
+    let checked = ops::check_config(CallerScope::Standalone, path.clone(), false)
+        .await
+        .unwrap();
     assert!(checked.is_empty(), "-t warns: {checked:?}");
 
     let whole = read_whole(&profile).await;
@@ -95,7 +97,6 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
     let overlay = Value::Object(overlay).to_string();
     assert!(!names_a_template(&overlay), "{overlay}");
 
-    let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
         android: false,

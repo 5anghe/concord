@@ -461,13 +461,8 @@ impl ProxyProvider {
         let Some(path) = self.file_path().cloned() else {
             return;
         };
-        let _ = blocking(move || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .and_then(|file| file.set_modified(SystemTime::now()))
-        })
-        .await;
+        let home = self.shared.home.clone();
+        let _ = blocking(move || home.touch(&path)).await;
     }
 
     async fn pull(&self) -> Result<Refresh, ProviderError> {

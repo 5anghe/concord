@@ -79,7 +79,7 @@ impl Engine {
             return Ok(Some(Value::Object(definition)));
         }
         let path = home.join("config.yaml");
-        ops::on_parse_stack(move || ops::configured_proxy(&path, &name))
+        ops::on_parse_stack(move || ops::configured_proxy(&home, &path, &name))
             .await?
             .map(|mapping| mapping.map(Value::Object))
     }

@@ -162,7 +162,8 @@ impl Drop for Fetching<'_> {
 
 impl ModuleResources {
     pub fn open(home: Arc<HomeDir>, fetcher: Arc<dyn Fetcher>) -> ModuleResources {
-        let index = std::fs::read(home.join(index_path()))
+        let index = home
+            .read(home.join(index_path()))
             .ok()
             .and_then(|bytes| Index::read(&bytes))
             .unwrap_or_default();
@@ -345,7 +346,7 @@ impl ModuleResources {
         self.home
             .create_dir_all(RESOURCES_DIR)
             .map_err(|err| FetchFailure::local(&err))?;
-        let spilled = download_spilled(&*self.fetcher, rule_set_request(url), &dir)
+        let spilled = download_spilled(&*self.fetcher, rule_set_request(url), &self.home, &dir)
             .await
             .map_err(|err| FetchFailure::of(&err))?;
         let file = stored_name_of(url, &spilled.digest);

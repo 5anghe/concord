@@ -35,7 +35,7 @@ impl Control {
         &self,
         params: ProfileParams,
     ) -> Result<ProfileInspect, ApiError> {
-        let base = ops::profile_base(params.profile.path)
+        let base = ops::profile_base(self.read_scope(), params.profile.path)
             .await
             .map_err(data_error)?;
         Ok(convert::profile_inspect(base))
@@ -45,7 +45,7 @@ impl Control {
         &self,
         params: ProfileParams,
     ) -> Result<ProfileOutbounds, ApiError> {
-        let outbounds = ops::profile_outbounds(params.profile.path)
+        let outbounds = ops::profile_outbounds(self.read_scope(), params.profile.path)
             .await
             .map_err(data_error)?;
         Ok(convert::profile_outbounds(outbounds))
@@ -55,9 +55,13 @@ impl Control {
         &self,
         params: ProfileBuildParams,
     ) -> Result<TextResult, ApiError> {
-        let merged = ops::merge_profile(params.profile.path, params.overlay.to_string())
-            .await
-            .map_err(data_error)?;
+        let merged = ops::merge_profile(
+            self.read_scope(),
+            params.profile.path,
+            params.overlay.to_string(),
+        )
+        .await
+        .map_err(data_error)?;
         self.text_result(params.output, merged)
     }
 
@@ -94,7 +98,7 @@ impl Control {
         &self,
         params: ConvertSubscriptionParams,
     ) -> Result<ProxyList, ApiError> {
-        let proxies = ops::convert_proxies(params.profile.path)
+        let proxies = ops::convert_proxies(self.read_scope(), params.profile.path)
             .await
             .map_err(data_error)?;
         Ok(ProxyList {

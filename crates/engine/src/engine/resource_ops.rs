@@ -29,7 +29,7 @@ impl Engine {
                     .map_err(|err| request_failure(err, None))?,
             )
         } else {
-            RuleSetSource::Local(source.clone())
+            RuleSetSource::Local(home.clone(), source.clone())
         };
         let (bytes, compiled) = ops::compile_rule_set(from).await?;
         if downloaded {

@@ -4,13 +4,13 @@
 //! whole file, where Go sends `multipart/byteranges`.
 
 use std::io::{self, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
 use concord_common::Tasks;
-use concord_platform::HomeDir;
+use concord_platform::{HomeDir, HomeEntry, HomeReadDir};
 use http::{Method, Request, StatusCode, header};
 use percent_encoding::percent_decode_str;
 use time::OffsetDateTime;
@@ -55,12 +55,12 @@ impl Files {
             Ok(opened) => opened,
             Err(err) => return open_error(&err),
         };
-        if let Opened::Dir { .. } = opened {
+        if let Opened::Dir(_) = opened {
             if !url.ends_with('/') {
                 return local_redirect(request.uri().query(), format!("{}/", base(&url)));
             }
             let index = format!("{}{INDEX}", target_name(&url));
-            if let Some(Ok(index)) = self.open(tasks, index).await {
+            if let Some(Ok(index)) = self.open(tasks.clone(), index).await {
                 opened = index;
             }
         } else if url.ends_with('/') {
@@ -80,11 +80,19 @@ impl Files {
             .filter(|time| *time != SystemTime::UNIX_EPOCH);
         let (target, file, size) = match opened {
             Opened::File { path, file, meta } => (path, file, meta.len()),
-            Opened::Dir { path, .. } => {
+            Opened::Dir(dir) => {
                 if if_modified_since(request, modified) == Cond::False {
                     return Reply::new(StatusCode::NOT_MODIFIED);
                 }
-                return listing(&path, modified).await;
+                let entries = match tasks
+                    .spawn_blocking(move || dir.read_entries())
+                    .await
+                    .unwrap_or_else(|err| Err(io::Error::other(err)))
+                {
+                    Ok(entries) => entries,
+                    Err(err) => return open_error(&err),
+                };
+                return listing(entries, modified);
             }
         };
         let range = match conditions(request, modified) {
@@ -115,7 +123,7 @@ impl Files {
         let (home, root) = (self.home.clone(), self.root.clone());
         let opening = tasks.spawn_blocking(move || {
             let path = home.confine_profile_file(root.join(relative)).ok()?;
-            Some(Opened::open(path))
+            Some(Opened::open(&home, path))
         });
         opening
             .await
@@ -153,42 +161,34 @@ enum Opened {
         file: std::fs::File,
         meta: std::fs::Metadata,
     },
-    Dir {
-        path: PathBuf,
-        meta: std::fs::Metadata,
-    },
+    Dir(HomeReadDir),
 }
 
 impl Opened {
-    /// `os.Open` then `Stat` on what it opened, so a name it may not read is refused, as a
-    /// directory it may not list is.
-    fn open(path: PathBuf) -> io::Result<Self> {
-        let meta = std::fs::metadata(&path)?;
-        if meta.is_dir() {
-            std::fs::read_dir(&path)?;
-            return Ok(Opened::Dir { path, meta });
+    /// Opens `path` through `HomeDir` so elevated runs stay handle-relative and refuse
+    /// symlinks, junctions, and hard links.
+    fn open(home: &HomeDir, path: PathBuf) -> io::Result<Self> {
+        match home.open_read_entry(&path)? {
+            HomeEntry::File { file, meta } => Ok(Opened::File { path, file, meta }),
+            HomeEntry::Dir(dir) => Ok(Opened::Dir(dir)),
         }
-        let file = std::fs::File::open(&path)?;
-        let meta = file.metadata()?;
-        Ok(Opened::File { path, file, meta })
     }
 
     fn meta(&self) -> &std::fs::Metadata {
         match self {
-            Opened::File { meta, .. } | Opened::Dir { meta, .. } => meta,
+            Opened::File { meta, .. } => meta,
+            Opened::Dir(dir) => dir.metadata(),
         }
     }
 }
 
-/// `dirList` of a directory, or Go's error when reading it fails.
-async fn listing(dir: &Path, modified: Option<SystemTime>) -> Reply {
-    match list(dir).await {
-        Ok(listing) => Reply::new(StatusCode::OK)
-            .last_modified(modified)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Body::Bytes(Bytes::from(listing))),
-        Err(_) => Reply::error(StatusCode::INTERNAL_SERVER_ERROR, "Error reading directory"),
-    }
+/// `dirList` of a directory already enumerated from its verified handle.
+fn listing(entries: Vec<(String, bool)>, modified: Option<SystemTime>) -> Reply {
+    let page = format_listing(entries);
+    Reply::new(StatusCode::OK)
+        .last_modified(modified)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::Bytes(Bytes::from(page)))
 }
 
 /// `path.Clean` of a path that starts with `/`.
@@ -251,16 +251,16 @@ fn open_error(err: &io::Error) -> Reply {
 }
 
 /// `dirList`: the entries sorted by name, a directory's with a slash.
-async fn list(dir: &Path) -> io::Result<String> {
-    let mut read = tokio::fs::read_dir(dir.to_path_buf()).await?;
-    let mut names = Vec::new();
-    while let Some(entry) = read.next_entry().await? {
-        let mut name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().await?.is_dir() {
-            name.push('/');
-        }
-        names.push(name);
-    }
+fn format_listing(entries: Vec<(String, bool)>) -> String {
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .map(|(mut name, is_dir)| {
+            if is_dir {
+                name.push('/');
+            }
+            name
+        })
+        .collect();
     names.sort();
     let mut page = String::from(
         "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",
@@ -273,7 +273,7 @@ async fn list(dir: &Path) -> io::Result<String> {
         ));
     }
     page.push_str("</pre>\n");
-    Ok(page)
+    page
 }
 
 /// `url.URL{Path: name}.String()`: escaped as a path, and behind `./` when a colon comes
@@ -757,5 +757,54 @@ mod tests {
             http_date(time).as_deref(),
             Some("Sun, 06 Nov 1994 08:49:37 GMT")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn elevated_files_refuse_hard_links_and_symlink_parents() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(web.join("sub")).unwrap();
+        std::fs::write(web.join("ok.txt"), b"hello").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), b"top-secret").unwrap();
+        std::fs::hard_link(dir.path().join("secret.txt"), web.join("hard.txt")).unwrap();
+        std::fs::write(outside.path().join("out.txt"), b"escaped").unwrap();
+        symlink(outside.path(), web.join("linkdir")).unwrap();
+
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
+        let files = Files::new(web.to_str().unwrap(), &home).unwrap();
+        let tasks = Tasks::new(
+            tokio_util::task::TaskTracker::new(),
+            tokio_util::sync::CancellationToken::new(),
+            tokio::runtime::Handle::current(),
+        );
+
+        let req = |uri: &str| Request::builder().uri(uri).body(()).unwrap();
+        let ok = files.answer(&req("/ok.txt"), tasks.clone()).await;
+        assert_eq!(ok.status, StatusCode::OK);
+
+        let hard = files.answer(&req("/hard.txt"), tasks.clone()).await;
+        assert_eq!(
+            hard.status,
+            StatusCode::FORBIDDEN,
+            "hard link must be rejected when elevated"
+        );
+
+        let link_parent = files.answer(&req("/linkdir/out.txt"), tasks.clone()).await;
+        assert_eq!(
+            link_parent.status,
+            StatusCode::NOT_FOUND,
+            "symlink parent must be rejected"
+        );
+
+        let redirect = files.answer(&req("/sub"), tasks.clone()).await;
+        assert_eq!(redirect.status, StatusCode::MOVED_PERMANENTLY);
+
+        let list = files.answer(&req("/"), tasks).await;
+        assert_eq!(list.status, StatusCode::OK);
     }
 }

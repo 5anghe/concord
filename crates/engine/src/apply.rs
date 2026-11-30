@@ -408,7 +408,7 @@ pub(crate) async fn load_profile(
         let path = home.join("config.yaml");
         let raw = match base {
             Some((source, overlay)) => {
-                let source = std::fs::read(&source).map_err(|err| ApplyError::Open {
+                let source = home.read_caller(&source).map_err(|err| ApplyError::Open {
                     path: source,
                     source: err,
                 })?;
@@ -422,7 +422,7 @@ pub(crate) async fn load_profile(
                 raw
             }
             None => {
-                let bytes = std::fs::read(&path).map_err(|err| ApplyError::Open {
+                let bytes = home.read(&path).map_err(|err| ApplyError::Open {
                     path: path.display().to_string(),
                     source: err,
                 })?;
@@ -452,7 +452,11 @@ fn module_texts(home: &HomeDir, section: &concord_config::Map) -> ModuleTexts {
                 .components()
                 .all(|part| matches!(part, std::path::Component::Normal(_)));
             let text = if inside {
-                std::fs::read_to_string(dir.join(&path)).map_err(|err| Unreadable(err.to_string()))
+                home.read(dir.join(&path))
+                    .map_err(|err| Unreadable(err.to_string()))
+                    .and_then(|bytes| {
+                        String::from_utf8(bytes).map_err(|err| Unreadable(err.to_string()))
+                    })
             } else {
                 Err(Unreadable(format!(
                     "{path} is not a path inside the MITM directory"

@@ -15,7 +15,6 @@ use crate::convert;
 
 /// The working profile an apply without a `profile` reads.
 const CONFIG_FILE: &str = "config.yaml";
-const STAGED_FILE: &str = "config.reload.yaml";
 
 /// What `reload_profile_as` reads.
 pub enum Reload {
@@ -65,11 +64,11 @@ impl Control {
             .ok_or_else(|| ApiError::internal("not initialized"))?;
         let started = lock(&self.profile_source).clone();
         let working = home.join(CONFIG_FILE);
-        let staged = home.join(STAGED_FILE);
-        let (read_home, write_to) = (home.clone(), staged.clone());
+        let read_home = home.clone();
+        let read_scope = self.read_scope();
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
-            let bytes = match reload {
-                Reload::Text(text) => text.into_bytes(),
+            match reload {
+                Reload::Text(text) => Ok(text.into_bytes()),
                 Reload::Path(path) => {
                     if !Path::new(&path).is_absolute() {
                         return Err(ApiError::invalid_field(
@@ -79,28 +78,24 @@ impl Control {
                     }
                     read_home
                         .read(&path)
-                        .map_err(|err| ApiError::invalid_field("path", format!("{path}: {err}")))?
+                        .map_err(|err| ApiError::invalid_field("path", format!("{path}: {err}")))
                 }
-                Reload::Started => std::fs::read(started.as_deref().unwrap_or(&working))
-                    .map_err(|err| ApiError::internal(err.to_string()))?,
-            };
-            read_home
-                .write_atomic(&write_to, &bytes)
-                .map_err(|err| ApiError::internal(err.to_string()))?;
-            Ok(bytes)
+                Reload::Started => match started.as_deref() {
+                    Some(path) => concord_engine::HomeDir::read_scoped(&read_scope, path)
+                        .map_err(|err| ApiError::internal(err.to_string())),
+                    None => read_home
+                        .read(&working)
+                        .map_err(|err| ApiError::internal(err.to_string())),
+                },
+            }
         })
         .await
         .map_err(|err| ApiError::internal(err.to_string()))??;
-        let validated = self
-            .config_validate(ConfigValidateParams {
-                profile: ProfileRef {
-                    path: staged.to_string_lossy().into_owned(),
-                },
-            })
-            .await;
-        let _ = tokio::fs::remove_file(&staged).await;
-        if let Some(issue) = validated?.issues.into_iter().next() {
-            return Err(ApiError::invalid_field("profile", issue.message));
+        let issue = ops::validate_config_bytes(bytes.clone())
+            .await
+            .map_err(data_error)?;
+        if let Some(message) = issue {
+            return Err(ApiError::invalid_field("profile", message));
         }
         home.write_atomic(home.join(CONFIG_FILE), &bytes)
             .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -285,7 +280,7 @@ impl Control {
         &self,
         params: ConfigValidateParams,
     ) -> Result<ConfigValidateResult, ApiError> {
-        let message = ops::validate_config(params.profile.path)
+        let message = ops::validate_config(self.read_scope(), params.profile.path)
             .await
             .map_err(data_error)?;
         Ok(ConfigValidateResult {
@@ -297,7 +292,7 @@ impl Control {
         &self,
         params: ConfigDecryptParams,
     ) -> Result<TextResult, ApiError> {
-        let text = ops::decrypt_config(params.profile.path, params.key)
+        let text = ops::decrypt_config(self.read_scope(), params.profile.path, params.key)
             .await
             .map_err(data_error)?;
         self.text_result(params.output, text)
@@ -307,7 +302,7 @@ impl Control {
         &self,
         params: ConfigReadParams,
     ) -> Result<ConfigReadResult, ApiError> {
-        let mut config = ops::read_config(params.profile.path)
+        let mut config = ops::read_config(self.read_scope(), params.profile.path)
             .await
             .map_err(data_error)?;
         if let Value::Object(map) = &mut config

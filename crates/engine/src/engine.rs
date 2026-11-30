@@ -288,7 +288,10 @@ impl Engine {
     }
 
     pub fn init(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
-        let mut home = HomeDir::new(home_dir);
+        self.init_with_home(HomeDir::new(home_dir), sdk_version)
+    }
+
+    pub fn init_with_home(&self, mut home: HomeDir, sdk_version: i32) -> Result<(), Failure> {
         home.validate_root()?;
         let home = Arc::new(home);
         self.sdk_version.store(sdk_version, Ordering::SeqCst);

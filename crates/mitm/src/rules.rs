@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,11 +27,11 @@ mod index;
 mod resource;
 mod views;
 
-pub use resource::LocalBody;
 use resource::local_file;
 pub(crate) use resource::{
     FileKind, FileRecord, FileRef, ResourceSeen, read_resource, read_resource_seen,
 };
+pub use resource::{LocalBody, ResourceDir};
 #[cfg(test)]
 pub(crate) use resource::{local_file_seen, resource_digest};
 
@@ -236,7 +237,7 @@ impl HeaderRewrite {
 
 pub(crate) fn compile_body_rewrite(
     def: &BodyRewriteDef,
-    resources: &Path,
+    resources: &ResourceDir,
     files: &mut Vec<FileRecord>,
 ) -> Result<BodyRewrite, LineError> {
     let action = match &def.action {
@@ -319,7 +320,7 @@ impl BodyRewrite {
 /// directory when the line names a file.
 pub(crate) fn compile_map_local(
     def: &MapLocalDef,
-    resources: &Path,
+    resources: &ResourceDir,
     files: &mut Vec<FileRecord>,
 ) -> Result<(MapLocal, LineView), LineError> {
     let body = match &def.body {
@@ -405,7 +406,7 @@ pub(crate) fn parse_header_rewrite(line: &str) -> Result<HeaderRewrite, LineErro
 pub(crate) fn parse_body_rewrite(line: &str) -> Result<BodyRewrite, LineError> {
     compile_body_rewrite(
         &concord_config::mitm::parse_body_rewrite(line)?,
-        Path::new(""),
+        &ResourceDir::from_dir(""),
         &mut Vec::new(),
     )
 }
@@ -418,7 +419,7 @@ pub(crate) fn parse_map_local(
 ) -> Result<(MapLocal, LineView), LineError> {
     compile_map_local(
         &concord_config::mitm::parse_map_local(line, request)?,
-        resources,
+        &ResourceDir::from_dir(resources),
         &mut Vec::new(),
     )
 }
@@ -1068,7 +1069,7 @@ mod tests {
         assert_eq!(small.body.bytes().len(), LOCAL_PIECE);
         let large = local(r#"^https://a\.test/x data="large""#, dir.path()).unwrap();
         assert!(
-            matches!(&large.body, LocalBody::File(path) if *path == dir.path().join("large")),
+            matches!(&large.body, LocalBody::File { path, .. } if *path == dir.path().join("large")),
             "{:?}",
             large.body
         );
@@ -1077,6 +1078,7 @@ mod tests {
     #[test]
     fn a_file_is_hashed_piece_by_piece_and_a_large_map_local_file_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
+        let res = ResourceDir::from_dir(dir.path());
         let content: Vec<u8> = (0..LOCAL_PIECE * 3 + 7)
             .map(|at| (at % 251) as u8)
             .collect();
@@ -1084,18 +1086,18 @@ mod tests {
         std::fs::write(dir.path().join("small"), b"small").unwrap();
         let whole: [u8; 32] = Sha256::digest(&content).into();
         assert_eq!(
-            resource_digest(dir.path(), "file", "large"),
+            resource_digest(&res, "file", "large"),
             Ok(ResourceSeen::Content(whole))
         );
         assert_eq!(
-            local_file_seen(dir.path(), "large"),
+            local_file_seen(&res, "large"),
             Ok(ResourceSeen::ReadAtAnswer)
         );
         assert_eq!(
-            local_file_seen(dir.path(), "small"),
+            local_file_seen(&res, "small"),
             Ok(ResourceSeen::Content(Sha256::digest(b"small").into()))
         );
-        assert!(local_file_seen(dir.path(), "gone").is_err());
+        assert!(local_file_seen(&res, "gone").is_err());
     }
 
     #[test]
@@ -1130,21 +1132,14 @@ mod tests {
 
         #[cfg(unix)]
         {
-            std::fs::hard_link(resources.join("a.json"), resources.join("hard.json")).unwrap();
-            let hard = local(
-                r#"^https://a\.test/x data-type=file data="hard.json""#,
-                &resources,
-            )
-            .unwrap();
-            assert_eq!(hard.body.bytes(), br#"{"ok":1}"#);
-
             std::os::unix::fs::symlink(resources.join("sub"), resources.join("dirlink")).unwrap();
-            let via_link = local(
-                r#"^https://a\.test/x data-type=file data="dirlink/b""#,
-                &resources,
-            )
-            .unwrap();
-            assert_eq!(via_link.body.bytes(), b"raw");
+            assert!(
+                local(
+                    r#"^https://a\.test/x data-type=file data="dirlink/b""#,
+                    &resources,
+                )
+                .is_err()
+            );
         }
 
         let secret = home.path().join("secret.txt").display().to_string();
@@ -1196,5 +1191,81 @@ mod tests {
             .map(|v| v.to_str().unwrap())
             .collect();
         assert_eq!(vals, vec!["alpha", "beta", "bar-baz"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_mitm_resources_refuse_hard_links_and_symlink_parents() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        use concord_platform::HomeDir;
+
+        let home_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let res_path = home_dir.path().join("mitm/resources");
+        std::fs::create_dir_all(&res_path).unwrap();
+
+        std::fs::write(res_path.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(res_path.join("ok.b64"), b"aGVsbG8=").unwrap();
+        std::fs::write(res_path.join("ok.jq"), b".a = 1").unwrap();
+        std::fs::write(home_dir.path().join("secret.txt"), b"c2VjcmV0").unwrap();
+        std::fs::write(home_dir.path().join("secret.jq"), b".secret").unwrap();
+        std::fs::hard_link(
+            home_dir.path().join("secret.txt"),
+            res_path.join("hard.txt"),
+        )
+        .unwrap();
+        std::fs::hard_link(home_dir.path().join("secret.jq"), res_path.join("hard.jq")).unwrap();
+        std::fs::write(outside.path().join("ext.txt"), b"escaped").unwrap();
+        symlink(outside.path(), res_path.join("linkdir")).unwrap();
+
+        let meta = std::fs::metadata(home_dir.path()).unwrap();
+        let home = Arc::new(HomeDir::with_owner(home_dir.path(), meta.uid(), meta.gid()));
+        let res = ResourceDir::new(home, res_path);
+
+        let raw_ok = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="ok.txt""#,
+            false,
+        )
+        .unwrap();
+        assert!(compile_map_local(&raw_ok, &res, &mut Vec::new()).is_ok());
+
+        let raw_hard = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="hard.txt""#,
+            false,
+        )
+        .unwrap();
+        assert!(
+            compile_map_local(&raw_hard, &res, &mut Vec::new()).is_err(),
+            "hard-linked map-local file must be rejected when elevated"
+        );
+
+        let mut b64_hard = raw_hard.clone();
+        b64_hard.body = MapLocalBody::File { base64: true };
+        assert!(
+            compile_map_local(&b64_hard, &res, &mut Vec::new()).is_err(),
+            "hard-linked base64 map-local file must be rejected when elevated"
+        );
+
+        let raw_link_parent = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="linkdir/ext.txt""#,
+            false,
+        )
+        .unwrap();
+        assert!(compile_map_local(&raw_link_parent, &res, &mut Vec::new()).is_err());
+
+        let mut jq_def =
+            concord_config::mitm::parse_body_rewrite(r"http-response-jq ^https://a\.test/ '.'")
+                .unwrap();
+        jq_def.action = BodyActionDef::JqFile("ok.jq".into());
+        assert!(compile_body_rewrite(&jq_def, &res, &mut Vec::new()).is_ok());
+        jq_def.action = BodyActionDef::JqFile("hard.jq".into());
+        assert!(
+            compile_body_rewrite(&jq_def, &res, &mut Vec::new()).is_err(),
+            "hard-linked jq file must be rejected when elevated"
+        );
+
+        assert!(read_resource(&res, "script-path", "hard.txt").is_err());
+        assert!(read_resource(&res, "script-path", "linkdir/ext.txt").is_err());
     }
 }

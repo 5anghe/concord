@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,7 @@ use crate::cron::CronSchedule;
 use crate::heads::HeadConditions;
 use crate::limits::Limits;
 use crate::pattern::Pattern;
-use crate::rules::{FileKind, FileRecord, FileRef, ResourceSeen, read_resource};
+use crate::rules::{FileKind, FileRecord, FileRef, ResourceDir, ResourceSeen, read_resource};
 use crate::view::{LineView, ScriptView, ScriptViewKind};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -210,7 +211,7 @@ impl ScriptHost {
 
     fn compile(
         &self,
-        resources: &Path,
+        resources: &ResourceDir,
         name: &str,
         files: &mut Vec<FileRecord>,
         batch: &mut Option<Box<dyn ScriptBatch>>,
@@ -355,7 +356,7 @@ impl Script {
 /// from the resources directory and compiled by `host`.
 pub(crate) fn compile_script(
     def: &ScriptDef,
-    resources: &Path,
+    resources: &ResourceDir,
     host: &ScriptHost,
     files: &mut Vec<FileRecord>,
     batch: &mut Option<Box<dyn ScriptBatch>>,
@@ -404,7 +405,7 @@ pub(crate) fn parse_script(
 ) -> Result<Script, LineError> {
     compile_script(
         &concord_config::mitm::parse_script(line)?,
-        resources,
+        &ResourceDir::from_dir(resources),
         host,
         &mut Vec::new(),
         &mut None,
@@ -498,6 +499,7 @@ mod tests {
     #[test]
     fn a_panicked_holder_leaves_the_runtime_and_its_programs_usable() {
         let (_home, resources, host) = setup();
+        let resources = ResourceDir::from_dir(resources);
         concord_test_support::poison(&host.runtime);
         concord_test_support::poison(&host.programs);
         let (first, _) = host

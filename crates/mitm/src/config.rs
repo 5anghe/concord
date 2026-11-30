@@ -10,8 +10,8 @@ use serde::Serialize;
 use crate::hostlist::{HostList, hosts_view};
 use crate::limits::{Limits, Resolve};
 use crate::rules::{
-    FileRecord, Rules, compile_body_rewrite, compile_header_rewrite, compile_map_local,
-    compile_url_rewrite,
+    FileRecord, ResourceDir, Rules, compile_body_rewrite, compile_header_rewrite,
+    compile_map_local, compile_url_rewrite,
 };
 use crate::script::{ScriptHost, compile_script};
 use crate::sources::SourceList;
@@ -25,7 +25,7 @@ pub struct Issue {
 }
 
 pub struct ParseEnv {
-    pub resources: PathBuf,
+    pub resources: ResourceDir,
     pub scripts: Arc<ScriptHost>,
 }
 
@@ -85,7 +85,7 @@ impl Applied {
 
 impl Resources {
     pub(crate) fn still_matches(&self, env: &ParseEnv) -> bool {
-        self.dir == env.resources
+        self.dir == env.resources.path()
             && self.runtime == env.scripts.generation()
             && self
                 .files
@@ -207,7 +207,7 @@ impl Config {
         );
         let files = self.add_rules(def, env, visit);
         Resources {
-            dir: env.resources.clone(),
+            dir: env.resources.path().to_path_buf(),
             runtime,
             files,
         }
@@ -439,7 +439,7 @@ mod tests {
     fn env() -> (tempfile::TempDir, ParseEnv) {
         let home = tempfile::tempdir().unwrap();
         let env = ParseEnv {
-            resources: home.path().join("resources"),
+            resources: ResourceDir::from_dir(home.path().join("resources")),
             scripts: Arc::new(ScriptHost::default()),
         };
         (home, env)
@@ -657,17 +657,18 @@ mod tests {
         use concord_config::mitm::{BodyActionDef, MapLocalBody};
 
         let (_home, env) = env();
-        std::fs::create_dir_all(&env.resources).unwrap();
+        let res_dir = env.resources.path();
+        std::fs::create_dir_all(res_dir).unwrap();
         let small = b"small-local";
         let large = vec![b'x'; crate::rules::LOCAL_PIECE + 5];
         let large_alt = vec![b'y'; crate::rules::LOCAL_PIECE + 9];
         let b64_file = b"aGVsbG8=";
         let jq_file = b".a";
-        std::fs::write(env.resources.join("small.txt"), small).unwrap();
-        std::fs::write(env.resources.join("large.bin"), &large).unwrap();
-        std::fs::write(env.resources.join("enc.b64"), b64_file).unwrap();
-        std::fs::write(env.resources.join("f.jq"), jq_file).unwrap();
-        std::fs::write(env.resources.join("bad_cron.js"), b"AA").unwrap();
+        std::fs::write(res_dir.join("small.txt"), small).unwrap();
+        std::fs::write(res_dir.join("large.bin"), &large).unwrap();
+        std::fs::write(res_dir.join("enc.b64"), b64_file).unwrap();
+        std::fs::write(res_dir.join("f.jq"), jq_file).unwrap();
+        std::fs::write(res_dir.join("bad_cron.js"), b"AA").unwrap();
 
         let raw: RawConfig = serde_json::from_value(serde_json::json!({
             "enable": true,
@@ -694,43 +695,43 @@ mod tests {
         assert_eq!(applied.resources.files.len(), 5);
         assert!(applied.compiles_from(&def, &env));
 
-        std::fs::write(env.resources.join("f.jq"), b".b").unwrap();
+        std::fs::write(res_dir.join("f.jq"), b".b").unwrap();
         assert!(!applied.compiles_from(&def, &env));
-        std::fs::write(env.resources.join("f.jq"), jq_file).unwrap();
+        std::fs::write(res_dir.join("f.jq"), jq_file).unwrap();
         assert!(applied.compiles_from(&def, &env));
 
-        std::fs::write(env.resources.join("small.txt"), b"small-changed").unwrap();
+        std::fs::write(res_dir.join("small.txt"), b"small-changed").unwrap();
         assert!(!applied.compiles_from(&def, &env));
-        std::fs::write(env.resources.join("small.txt"), small).unwrap();
+        std::fs::write(res_dir.join("small.txt"), small).unwrap();
         assert!(applied.compiles_from(&def, &env));
 
-        std::fs::write(env.resources.join("large.bin"), &large_alt).unwrap();
+        std::fs::write(res_dir.join("large.bin"), &large_alt).unwrap();
         assert!(
             applied.compiles_from(&def, &env),
             "a large raw file read at answer stays matched when its content changes while staying large"
         );
-        std::fs::write(env.resources.join("large.bin"), b"shrunk").unwrap();
+        std::fs::write(res_dir.join("large.bin"), b"shrunk").unwrap();
         assert!(
             !applied.compiles_from(&def, &env),
             "a large raw file that shrinks into the inline threshold must recompile"
         );
-        std::fs::write(env.resources.join("large.bin"), &large).unwrap();
+        std::fs::write(res_dir.join("large.bin"), &large).unwrap();
         assert!(applied.compiles_from(&def, &env));
 
-        std::fs::write(env.resources.join("enc.b64"), b"d29ybGQ=").unwrap();
+        std::fs::write(res_dir.join("enc.b64"), b"d29ybGQ=").unwrap();
         assert!(!applied.compiles_from(&def, &env));
-        std::fs::write(env.resources.join("enc.b64"), b64_file).unwrap();
+        std::fs::write(res_dir.join("enc.b64"), b64_file).unwrap();
         assert!(applied.compiles_from(&def, &env));
 
-        std::fs::write(env.resources.join("missing.txt"), b"appeared").unwrap();
+        std::fs::write(res_dir.join("missing.txt"), b"appeared").unwrap();
         assert!(
             !applied.compiles_from(&def, &env),
             "a previously missing file appearing must recompile"
         );
-        std::fs::remove_file(env.resources.join("missing.txt")).unwrap();
+        std::fs::remove_file(res_dir.join("missing.txt")).unwrap();
         assert!(applied.compiles_from(&def, &env));
 
-        std::fs::write(env.resources.join("bad_cron.js"), b"CHANGED").unwrap();
+        std::fs::write(res_dir.join("bad_cron.js"), b"CHANGED").unwrap();
         assert!(
             applied.compiles_from(&def, &env),
             "a script that failed before reading its file stays matched"
@@ -739,9 +740,9 @@ mod tests {
         let mut reordered = (*applied.resources).clone();
         reordered.files.reverse();
         assert!(reordered.still_matches(&env));
-        std::fs::write(env.resources.join("small.txt"), b"mutated").unwrap();
+        std::fs::write(res_dir.join("small.txt"), b"mutated").unwrap();
         assert!(!reordered.still_matches(&env));
-        std::fs::write(env.resources.join("small.txt"), small).unwrap();
+        std::fs::write(res_dir.join("small.txt"), small).unwrap();
         assert!(reordered.still_matches(&env));
     }
 }

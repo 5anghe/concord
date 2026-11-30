@@ -1,18 +1,57 @@
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use concord_config::mitm::LineError;
 use concord_config::mitm::text::quote;
+use concord_platform::HomeDir;
 use sha2::{Digest, Sha256};
 
 use super::LOCAL_PIECE;
+
+/// The MITM resources directory paired with its owning [`HomeDir`], so all reads and opens stay
+/// handle-relative and refuse symlinks, junctions, and hard links when elevated.
+#[derive(Clone, Debug)]
+pub struct ResourceDir {
+    home: Arc<HomeDir>,
+    dir: PathBuf,
+}
+
+impl ResourceDir {
+    pub fn new(home: Arc<HomeDir>, dir: PathBuf) -> Self {
+        ResourceDir { home, dir }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_dir(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        ResourceDir {
+            home: Arc::new(HomeDir::new(dir.clone())),
+            dir,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn home(&self) -> &Arc<HomeDir> {
+        &self.home
+    }
+}
 
 /// A `map-local` or `request-body-mock` body.
 #[derive(Debug, Clone)]
 pub enum LocalBody {
     Bytes(Bytes),
-    /// A file in the resources directory larger than [LOCAL_PIECE], read at each answer.
-    File(PathBuf),
+    /// A file in the resources directory larger than [LOCAL_PIECE], read at each answer through
+    /// its owning [`HomeDir`].
+    File {
+        home: Arc<HomeDir>,
+        path: PathBuf,
+    },
 }
 
 #[cfg(test)]
@@ -20,7 +59,7 @@ impl LocalBody {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             LocalBody::Bytes(bytes) => bytes,
-            LocalBody::File(_) => &[],
+            LocalBody::File { .. } => &[],
         }
     }
 }
@@ -46,14 +85,20 @@ fn is_local(name: &str) -> bool {
     depth > 0
 }
 
-pub(crate) fn read_resource(dir: &Path, param: &str, name: &str) -> Result<Vec<u8>, LineError> {
-    let (path, _) = resource_file(dir, param, name)?;
-    std::fs::read(&path)
-        .map_err(|_| LineError::resource(format!("{param} {} cannot be read", quote(name))))
+pub(crate) fn read_resource(
+    dir: &ResourceDir,
+    param: &str,
+    name: &str,
+) -> Result<Vec<u8>, LineError> {
+    let (_, mut file, len) = open_resource(dir, param, name)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.read_to_end(&mut bytes)
+        .map_err(|_| LineError::resource(format!("{param} {} cannot be read", quote(name))))?;
+    Ok(bytes)
 }
 
 pub(crate) fn read_resource_seen(
-    dir: &Path,
+    dir: &ResourceDir,
     param: &str,
     name: &str,
 ) -> Result<(Vec<u8>, ResourceSeen), LineError> {
@@ -85,7 +130,7 @@ impl FileRef {
         }
     }
 
-    pub(crate) fn live(&self, dir: &Path) -> Result<ResourceSeen, LineError> {
+    pub(crate) fn live(&self, dir: &ResourceDir) -> Result<ResourceSeen, LineError> {
         match self.kind {
             FileKind::Whole => resource_digest(dir, self.param, &self.name),
             FileKind::LocalRaw => local_file_seen(dir, &self.name),
@@ -111,44 +156,34 @@ pub(crate) enum ResourceSeen {
 
 /// What [read_resource] finds of `name` now, hashed piece by piece, or why it cannot be read.
 pub(crate) fn resource_digest(
-    dir: &Path,
+    dir: &ResourceDir,
     param: &str,
     name: &str,
 ) -> Result<ResourceSeen, LineError> {
-    let (path, _) = resource_file(dir, param, name)?;
-    digest_file(&path)
+    let (_, file, _) = open_resource(dir, param, name)?;
+    digest_open_file(file)
         .map(ResourceSeen::Content)
         .map_err(|_| LineError::resource(format!("{param} {} cannot be read", quote(name))))
 }
 
-fn local_seen(
-    path: &Path,
-    len: u64,
-    load: impl FnOnce(&Path) -> std::io::Result<ResourceSeen>,
-) -> std::io::Result<ResourceSeen> {
-    if len <= LOCAL_PIECE as u64 {
-        return load(path);
-    }
-    std::fs::File::open(path)?;
-    Ok(ResourceSeen::ReadAtAnswer)
-}
-
 /// As [resource_digest] for a raw `map-local` file, whose content counts only while
 /// [local_file] keeps it in memory.
-pub(crate) fn local_file_seen(dir: &Path, name: &str) -> Result<ResourceSeen, LineError> {
-    let (path, len) = resource_file(dir, "data", name)?;
-    local_seen(&path, len, |path| {
-        digest_file(path).map(ResourceSeen::Content)
-    })
-    .map_err(|_| LineError::resource(format!("data {} cannot be read", quote(name))))
+pub(crate) fn local_file_seen(dir: &ResourceDir, name: &str) -> Result<ResourceSeen, LineError> {
+    let (_, file, len) = open_resource(dir, "data", name)?;
+    if len <= LOCAL_PIECE as u64 {
+        digest_open_file(file)
+            .map(ResourceSeen::Content)
+            .map_err(|_| LineError::resource(format!("data {} cannot be read", quote(name))))
+    } else {
+        Ok(ResourceSeen::ReadAtAnswer)
+    }
 }
 
-fn digest_file(path: &Path) -> std::io::Result<[u8; 32]> {
-    let mut file = std::fs::File::open(path)?;
+fn digest_open_file(mut file: File) -> std::io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut piece = vec![0; LOCAL_PIECE];
     loop {
-        match std::io::Read::read(&mut file, &mut piece) {
+        match file.read(&mut piece) {
             Ok(0) => return Ok(hasher.finalize().into()),
             Ok(read) => hasher.update(piece.get(..read).unwrap_or_default()),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -157,8 +192,12 @@ fn digest_file(path: &Path) -> std::io::Result<[u8; 32]> {
     }
 }
 
-/// The path and length of a regular file in the resources directory.
-fn resource_file(dir: &Path, param: &str, name: &str) -> Result<(PathBuf, u64), LineError> {
+/// Opens a regular file inside the resources directory via [`HomeDir::open_read`].
+fn open_resource(
+    dir: &ResourceDir,
+    param: &str,
+    name: &str,
+) -> Result<(PathBuf, File, u64), LineError> {
     if name.contains("://") {
         return Err(LineError::resource(format!(
             "{param} {} has not been downloaded",
@@ -179,34 +218,39 @@ fn resource_file(dir: &Path, param: &str, name: &str) -> Result<(PathBuf, u64), 
         };
         LineError::resource(format!("{param} {}: {reason}", quote(name)))
     };
-    let canonical_dir = std::fs::canonicalize(dir).map_err(map_io)?;
-    let path = dir.join(name);
-    let canonical_path = std::fs::canonicalize(&path).map_err(map_io)?;
-    if !canonical_path.starts_with(&canonical_dir) {
-        return Err(LineError::resource(format!(
-            "{param} {} is not a file in the resources directory",
-            quote(name)
-        )));
-    }
-    let info = std::fs::metadata(&canonical_path).map_err(map_io)?;
+    let path = dir.path().join(name);
+    let file = dir.home().open_read(&path).map_err(map_io)?;
+    let info = file.metadata().map_err(map_io)?;
     if !info.is_file() {
         return Err(LineError::resource(format!(
             "{param} {} is not a regular file",
             quote(name)
         )));
     }
-    Ok((path, info.len()))
+    Ok((path, file, info.len()))
 }
 
-pub(super) fn local_file(dir: &Path, name: &str) -> Result<(LocalBody, ResourceSeen), LineError> {
-    let (path, len) = resource_file(dir, "data", name)?;
-    let mut body = None;
-    let seen = local_seen(&path, len, |path| {
-        let bytes = std::fs::read(path)?;
+pub(super) fn local_file(
+    dir: &ResourceDir,
+    name: &str,
+) -> Result<(LocalBody, ResourceSeen), LineError> {
+    let (path, mut file, len) = open_resource(dir, "data", name)?;
+    if len <= LOCAL_PIECE as u64 {
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+        file.read_to_end(&mut bytes)
+            .map_err(|_| LineError::resource(format!("data {} cannot be read", quote(name))))?;
         let digest = Sha256::digest(&bytes).into();
-        body = Some(LocalBody::Bytes(bytes.into()));
-        Ok(ResourceSeen::Content(digest))
-    })
-    .map_err(|_| LineError::resource(format!("data {} cannot be read", quote(name))))?;
-    Ok((body.unwrap_or(LocalBody::File(path)), seen))
+        Ok((
+            LocalBody::Bytes(bytes.into()),
+            ResourceSeen::Content(digest),
+        ))
+    } else {
+        Ok((
+            LocalBody::File {
+                home: dir.home().clone(),
+                path,
+            },
+            ResourceSeen::ReadAtAnswer,
+        ))
+    }
 }

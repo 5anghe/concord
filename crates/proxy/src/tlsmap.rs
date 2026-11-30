@@ -155,8 +155,8 @@ pub(crate) fn tls_options(
         skip_cert_verify: tls.skip_cert_verify,
         name_cert_verify: non_empty(&tls.name_cert_verify),
         fingerprint: non_empty(&tls.fingerprint),
-        certificate: client_identity(&tls.certificate, ctx)?,
-        private_key: client_identity(&tls.private_key, ctx)?,
+        certificate: client_identity(&tls.certificate, concord_tls::has_certificate_pem, ctx)?,
+        private_key: client_identity(&tls.private_key, concord_tls::has_private_key_pem, ctx)?,
         client_fingerprint: fingerprint,
         reality,
         jls: None,
@@ -165,15 +165,17 @@ pub(crate) fn tls_options(
     })
 }
 
-/// An inline PEM block stays as written; anything else is a file, which mihomo resolves
-/// against the home directory and refuses outside it.
-fn client_identity(value: &str, ctx: &BuildCtx) -> Result<Option<String>, BuildError> {
-    if value.is_empty() || value.contains("-----BEGIN") {
-        return Ok(non_empty(value));
+fn client_identity(
+    value: &str,
+    is_valid_pem: fn(&[u8]) -> bool,
+    ctx: &BuildCtx,
+) -> Result<Option<String>, BuildError> {
+    if value.is_empty() {
+        return Ok(None);
     }
-    Ok(Some(
-        ctx.resolve_file(value)?.to_string_lossy().into_owned(),
-    ))
+    crate::ctx::read_pem_or_file(ctx.home.as_deref(), value, is_valid_pem)
+        .map(Some)
+        .map_err(|err| BuildError::invalid(format!("{value}: {err}")))
 }
 
 pub(crate) fn connector(
@@ -212,27 +214,86 @@ mod tests {
     #[test]
     fn a_client_certificate_path_resolves_inside_the_home_directory_only() {
         let dir = tempfile::tempdir().unwrap();
+        let made = rcgen::generate_simple_self_signed(vec!["client.test".into()]).unwrap();
+        let cert_pem = made.cert.pem();
+        let key_pem = made.signing_key.serialize_pem();
+        std::fs::write(dir.path().join("client.pem"), &cert_pem).unwrap();
         let ctx = test_ctx().with_home(Arc::new(concord_platform::HomeDir::new(dir.path())));
         let tls = |path: &str| TlsOpts {
             enabled: true,
             certificate: path.into(),
-            private_key: "-----BEGIN PRIVATE KEY-----".into(),
+            private_key: key_pem.clone(),
             ..TlsOpts::default()
         };
         let options = tls_options(&tls("client.pem"), spec(), &ctx, None).unwrap();
-        let resolved = options.certificate.unwrap();
-        assert!(resolved.ends_with("client.pem") && resolved.len() > "client.pem".len());
-        assert_eq!(
-            options.private_key.as_deref(),
-            Some("-----BEGIN PRIVATE KEY-----")
-        );
+        assert_eq!(options.certificate.as_deref(), Some(cert_pem.as_str()));
+        assert_eq!(options.private_key.as_deref(), Some(key_pem.as_str()));
         let outside = dir.path().parent().unwrap().join("id.pem");
         let err = tls_options(&tls(&outside.to_string_lossy()), spec(), &ctx, None).unwrap_err();
         assert!(
             err.to_string().contains("not subpath of home directory"),
             "{err}"
         );
+        // A path whose name contains "-----BEGIN" must still go through HomeDir confinement.
+        let begin_outside = dir.path().parent().unwrap().join("-----BEGIN-id.pem");
+        let err =
+            tls_options(&tls(&begin_outside.to_string_lossy()), spec(), &ctx, None).unwrap_err();
+        assert!(
+            err.to_string().contains("not subpath of home directory"),
+            "{err}"
+        );
         assert!(tls_options(&tls("mitm/ca.key"), spec(), &ctx, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_client_identity_refuses_hard_links_and_symlink_parents() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let made = rcgen::generate_simple_self_signed(vec!["client.test".into()]).unwrap();
+        let pem = made.cert.pem();
+        let key_pem = made.signing_key.serialize_pem();
+        std::fs::write(dir.path().join("client.pem"), &pem).unwrap();
+        std::fs::write(dir.path().join("origin.pem"), &pem).unwrap();
+        std::fs::hard_link(dir.path().join("origin.pem"), dir.path().join("hard.pem")).unwrap();
+        std::fs::hard_link(
+            dir.path().join("origin.pem"),
+            dir.path().join("-----BEGIN-hard.pem"),
+        )
+        .unwrap();
+        std::fs::write(outside.path().join("ext.pem"), &pem).unwrap();
+        symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+        symlink(outside.path(), dir.path().join("-----BEGIN")).unwrap();
+
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let home = Arc::new(concord_platform::HomeDir::with_owner(
+            dir.path(),
+            meta.uid(),
+            meta.gid(),
+        ));
+        let ctx = test_ctx().with_home(home);
+        let tls = |path: &str| TlsOpts {
+            enabled: true,
+            certificate: path.into(),
+            private_key: key_pem.clone(),
+            ..TlsOpts::default()
+        };
+
+        let ok = tls_options(&tls("client.pem"), spec(), &ctx, None).unwrap();
+        assert_eq!(ok.certificate.as_deref(), Some(pem.as_str()));
+        for bad in [
+            "hard.pem",
+            "-----BEGIN-hard.pem",
+            "linkdir/ext.pem",
+            "-----BEGIN/ext.pem",
+        ] {
+            assert!(
+                tls_options(&tls(bad), spec(), &ctx, None).is_err(),
+                "{bad} must be rejected when elevated"
+            );
+        }
     }
 
     #[test]

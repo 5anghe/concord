@@ -3,7 +3,6 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::SystemTime;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -374,10 +373,10 @@ impl AsyncWrite for Hashing {
 
 /// As [download], into an unnamed file in `dir` rather than memory.
 /// The SHA-256 of the file at `path`, read in pieces; none when it cannot be read.
-pub(crate) fn file_digest(path: &Path) -> Option<[u8; 32]> {
+pub(crate) fn file_digest(home: &HomeDir, path: &Path) -> Option<[u8; 32]> {
     use std::io::Read as _;
 
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = home.open_caller(path).ok()?;
     let mut hasher = Sha256::new();
     let mut piece = vec![0; concord_common::stream_buffer::COPY_BUFFER_SIZE];
     loop {
@@ -393,10 +392,11 @@ pub(crate) fn file_digest(path: &Path) -> Option<[u8; 32]> {
 pub(crate) async fn download_spilled(
     fetcher: &dyn Fetcher,
     request: FetchRequest,
+    home: &HomeDir,
     dir: &Path,
 ) -> Result<Spilled, ResourceError> {
     let local = |err: std::io::Error| ResourceError::Other(err.to_string());
-    let file = tempfile::tempfile_in(dir).map_err(local)?;
+    let file = home.create_temp_file(dir).map_err(local)?;
     let mut sink = Hashing {
         file: tokio::fs::File::from_std(file),
         hasher: Sha256::new(),
@@ -415,13 +415,6 @@ pub(crate) async fn download_spilled(
         file,
         digest: sink.hasher.finalize().into(),
     })
-}
-
-pub(super) fn touch(path: &Path) {
-    let _ = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.set_modified(SystemTime::now()));
 }
 
 #[cfg(test)]

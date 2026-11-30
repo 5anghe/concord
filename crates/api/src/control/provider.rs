@@ -92,7 +92,7 @@ impl Control {
         &self,
         params: RuleSetDumpParams,
     ) -> Result<TextResult, ApiError> {
-        let text = ops::dump_rule_set(params.profile.path)
+        let text = ops::dump_rule_set(self.read_scope(), params.profile.path)
             .await
             .map_err(data_error)?;
         self.text_result(params.output, text)

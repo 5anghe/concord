@@ -49,7 +49,8 @@ pub use clock::{local_utc_offset, set_system_time};
 pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
 pub use home::{
-    HomeDir, ReplaceError, StringMapFile, framed, is_setuid_elevated, is_setuid_elevated_for,
+    CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, framed,
+    is_setuid_elevated, is_setuid_elevated_for,
 };
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};

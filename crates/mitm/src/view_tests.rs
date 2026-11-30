@@ -10,9 +10,10 @@ fn lines(items: &[&str]) -> Vec<String> {
 
 fn env() -> (tempfile::TempDir, ParseEnv) {
     let home = tempfile::tempdir().unwrap();
-    let resources = home.path().join("resources");
+    let resources_dir = home.path().join("resources");
     let program = || sync_program(|_| Ok(ScriptResult::default()));
-    let scripts = host_with(&resources, vec![("a", program()), ("b", program())]);
+    let scripts = host_with(&resources_dir, vec![("a", program()), ("b", program())]);
+    let resources = crate::rules::ResourceDir::from_dir(resources_dir);
     (home, ParseEnv { resources, scripts })
 }
 

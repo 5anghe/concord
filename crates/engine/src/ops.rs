@@ -1,13 +1,14 @@
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use concord_config::proxy::ProxyParse;
 use concord_config::{
     LoadOptions, Map, crypt, filter, load_raw, parse_proxy, parse_raw, share_link,
 };
 pub use concord_config::{ProfileBase, ProfileOutbound, ProfileOutbounds};
-use concord_platform::HomeDir;
+use concord_platform::{CallerScope, HomeDir};
 use serde_json::Value;
 
 use crate::apply;
@@ -37,7 +38,7 @@ pub(crate) async fn on_parse_stack<T: Send + 'static>(
 
 pub(crate) enum RuleSetSource {
     Downloaded(Vec<u8>),
-    Local(PathBuf),
+    Local(Arc<HomeDir>, PathBuf),
 }
 
 pub(crate) async fn compile_rule_set(
@@ -46,7 +47,7 @@ pub(crate) async fn compile_rule_set(
     on_parse_stack(move || {
         let (bytes, allow_empty) = match source {
             RuleSetSource::Downloaded(bytes) => (bytes, false),
-            RuleSetSource::Local(path) => (std::fs::read(path).map_err(Failure::from)?, true),
+            RuleSetSource::Local(home, path) => (home.read(path).map_err(Failure::from)?, true),
         };
         let compiled =
             concord_rules::compile_rule_set(&bytes, allow_empty).map_err(Failure::RuleSet)?;
@@ -55,16 +56,20 @@ pub(crate) async fn compile_rule_set(
     .await?
 }
 
-pub(crate) fn read_file(path: &str) -> Result<Vec<u8>, Failure> {
-    std::fs::read(path).map_err(|source| Failure::Open {
+pub(crate) fn read_file(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Failure> {
+    HomeDir::read_scoped(scope, path).map_err(|source| Failure::Open {
         path: path.to_string(),
         source,
     })
 }
 
-pub async fn validate_config(path: String) -> Result<Option<String>, Failure> {
+pub async fn validate_config_bytes(bytes: Vec<u8>) -> Result<Option<String>, Failure> {
+    on_parse_stack(move || parse_raw(&bytes).err().map(|err| err.to_string())).await
+}
+
+pub async fn validate_config(scope: CallerScope, path: String) -> Result<Option<String>, Failure> {
     on_parse_stack(move || {
-        let bytes = match read_file(&path) {
+        let bytes = match read_file(&scope, &path) {
             Ok(bytes) => bytes,
             Err(failure) => return Some(failure.to_string()),
         };
@@ -75,9 +80,13 @@ pub async fn validate_config(path: String) -> Result<Option<String>, Failure> {
 
 /// Loads the profile at `path` as an apply would and returns what that apply would warn about,
 /// without running anything.
-pub async fn check_config(path: String, android: bool) -> Result<Vec<WarningView>, Failure> {
+pub async fn check_config(
+    scope: CallerScope,
+    path: String,
+    android: bool,
+) -> Result<Vec<WarningView>, Failure> {
     on_parse_stack(move || {
-        let raw = parse_raw(&read_file(&path)?).map_err(Failure::Config)?;
+        let raw = parse_raw(&read_file(&scope, &path)?).map_err(Failure::Config)?;
         let options = LoadOptions {
             capabilities: apply::capabilities(),
             android,
@@ -89,9 +98,9 @@ pub async fn check_config(path: String, android: bool) -> Result<Vec<WarningView
     .await?
 }
 
-pub async fn read_config(path: String) -> Result<Value, Failure> {
+pub async fn read_config(scope: CallerScope, path: String) -> Result<Value, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&path)?;
+        let bytes = read_file(&scope, &path)?;
         let raw = parse_raw(&bytes).map_err(Failure::Config)?;
         Ok(raw.to_json())
     })
@@ -99,8 +108,12 @@ pub async fn read_config(path: String) -> Result<Value, Failure> {
 }
 
 /// The mapping a configured node was written with, as `config.yaml` has it now.
-pub(crate) fn configured_proxy(path: &Path, name: &str) -> Result<Option<Map>, Failure> {
-    let bytes = std::fs::read(path).map_err(Failure::from)?;
+pub(crate) fn configured_proxy(
+    home: &HomeDir,
+    path: &Path,
+    name: &str,
+) -> Result<Option<Map>, Failure> {
+    let bytes = home.read(path).map_err(Failure::from)?;
     let raw = parse_raw(&bytes).map_err(Failure::Config)?;
     Ok(raw
         .proxies
@@ -108,41 +121,52 @@ pub(crate) fn configured_proxy(path: &Path, name: &str) -> Result<Option<Map>, F
         .find(|proxy| proxy.get("name").and_then(Value::as_str) == Some(name)))
 }
 
-pub async fn decrypt_config(path: String, key: String) -> Result<String, Failure> {
+pub async fn decrypt_config(
+    scope: CallerScope,
+    path: String,
+    key: String,
+) -> Result<String, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&path)?;
+        let bytes = read_file(&scope, &path)?;
         let plain = crypt::decrypt_bytes(&bytes, &[key.as_str()]).map_err(Failure::Config)?;
         Ok(String::from_utf8_lossy(&plain).into_owned())
     })
     .await?
 }
 
-pub async fn profile_base(path: String) -> Result<ProfileBase, Failure> {
+pub async fn profile_base(scope: CallerScope, path: String) -> Result<ProfileBase, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&path)?;
+        let bytes = read_file(&scope, &path)?;
         concord_config::profile_base(&bytes, None).map_err(Failure::Config)
     })
     .await?
 }
 
-pub async fn profile_outbounds(path: String) -> Result<ProfileOutbounds, Failure> {
+pub async fn profile_outbounds(
+    scope: CallerScope,
+    path: String,
+) -> Result<ProfileOutbounds, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&path)?;
+        let bytes = read_file(&scope, &path)?;
         concord_config::profile_outbounds(&bytes, None).map_err(Failure::Config)
     })
     .await?
 }
 
-pub async fn merge_profile(path: String, overlay: String) -> Result<String, Failure> {
+pub async fn merge_profile(
+    scope: CallerScope,
+    path: String,
+    overlay: String,
+) -> Result<String, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&path)?;
+        let bytes = read_file(&scope, &path)?;
         concord_config::merge_profile(&bytes, &overlay, None).map_err(Failure::Config)
     })
     .await?
 }
 
-pub async fn dump_rule_set(path: String) -> Result<String, Failure> {
-    let bytes = read_file(&path)?;
+pub async fn dump_rule_set(scope: CallerScope, path: String) -> Result<String, Failure> {
+    let bytes = read_file(&scope, &path)?;
     on_parse_stack(move || concord_rules::dump_mrs(&bytes))
         .await?
         .map_err(|errors| Failure::core(errors.join("\n")))
@@ -156,9 +180,7 @@ pub(crate) fn clear_effect(home: &HomeDir, profile_id: i64) -> Result<(), Failur
     }
     let root = std::path::Path::new("profiles").join("providers");
     home.remove_dir_confined(root.join(profile_id.to_string()))?;
-    if let Ok(confined) = home.confine(&root) {
-        let _ = std::fs::remove_dir(confined);
-    }
+    let _ = home.remove_dir(&root);
     Ok(())
 }
 
@@ -176,9 +198,9 @@ pub fn validate_proxies(proxies: &[Map]) -> Vec<ValidationIssue> {
     issues
 }
 
-pub async fn convert_proxies(path: String) -> Result<Vec<Map>, Failure> {
+pub async fn convert_proxies(scope: CallerScope, path: String) -> Result<Vec<Map>, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&path)?;
+        let bytes = read_file(&scope, &path)?;
         share_link::decode_subscription_bytes(&bytes).map_err(Failure::Config)
     })
     .await?
@@ -244,20 +266,32 @@ mod tests {
         let codes = |warnings: Vec<WarningView>| -> Vec<(String, &'static str)> {
             warnings.into_iter().map(|w| (w.path, w.code)).collect()
         };
-        let desktop = codes(check_config(path.clone(), false).await.unwrap());
+        let desktop = codes(
+            check_config(CallerScope::Standalone, path.clone(), false)
+                .await
+                .unwrap(),
+        );
         assert!(desktop.contains(&("inbound-tfo".into(), "unsupported_key")));
         assert!(desktop.contains(&("tun.congestion-controller".into(), "not_applied")));
-        let android = codes(check_config(path, true).await.unwrap());
+        let android = codes(
+            check_config(CallerScope::Standalone, path, true)
+                .await
+                .unwrap(),
+        );
         assert!(!android.iter().any(|(path, _)| path.starts_with("tun.")));
 
         std::fs::write(dir.path().join("bad.yaml"), "mode: sideways\n").unwrap();
         let bad = dir.path().join("bad.yaml").to_string_lossy().into_owned();
-        assert!(check_config(bad, false).await.is_err());
+        assert!(
+            check_config(CallerScope::Standalone, bad, false)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
     fn a_missing_file_reads_like_the_other_core() {
-        let failure = read_file("/definitely/not/here").unwrap_err();
+        let failure = read_file(&CallerScope::Standalone, "/definitely/not/here").unwrap_err();
         assert_eq!(
             failure.to_string(),
             "open /definitely/not/here: no such file or directory"
@@ -288,5 +322,159 @@ mod tests {
         let results = decode_share_links(&["not a link".to_string()]);
         assert_eq!(results.len(), 1);
         assert!(results[0].is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn elevated_ops_reject_outside_home_hard_links_and_symlink_parents() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let yaml = "mixed-port: 7890\nproxies:\n  - name: p1\n    type: socks5\n    server: 1.2.3.4\n    port: 1080\nrules:\n  - MATCH,DIRECT\n";
+        let sub_text = "socks5://1.2.3.4:1080#s1\n";
+        let mrs = concord_rules::compile_rule_set(b"payload:\n  - example.com\n", false)
+            .unwrap()
+            .mrs
+            .unwrap();
+
+        let ok_yaml = dir.path().join("ok.yaml");
+        let origin_yaml = dir.path().join("origin.yaml");
+        let hard_yaml = dir.path().join("hard.yaml");
+        let ext_yaml = outside.path().join("ext.yaml");
+        std::fs::write(&ok_yaml, yaml).unwrap();
+        std::fs::write(&origin_yaml, yaml).unwrap();
+        std::fs::hard_link(&origin_yaml, &hard_yaml).unwrap();
+        std::fs::write(&ext_yaml, yaml).unwrap();
+        symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+        let via_link = dir.path().join("linkdir/ext.yaml");
+
+        let ok_sub = dir.path().join("ok.sub");
+        let hard_sub = dir.path().join("hard.sub");
+        std::fs::write(&ok_sub, sub_text).unwrap();
+        std::fs::write(dir.path().join("origin.sub"), sub_text).unwrap();
+        std::fs::hard_link(dir.path().join("origin.sub"), &hard_sub).unwrap();
+
+        let ok_mrs = dir.path().join("ok.mrs");
+        let hard_mrs = dir.path().join("hard.mrs");
+        std::fs::write(&ok_mrs, &mrs).unwrap();
+        std::fs::write(dir.path().join("origin.mrs"), &mrs).unwrap();
+        std::fs::hard_link(dir.path().join("origin.mrs"), &hard_mrs).unwrap();
+
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let elevated_home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
+        let elevated = CallerScope::embedded(Some(elevated_home.clone()), true);
+        let unpriv = CallerScope::embedded(Some(Arc::new(HomeDir::new(dir.path()))), false);
+        let uninit_elevated = CallerScope::embedded(None, true);
+
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+
+        // Embedded elevated core fails closed before core.init (home == None).
+        assert!(
+            read_config(uninit_elevated.clone(), s(&ok_yaml))
+                .await
+                .is_err()
+        );
+        assert!(
+            decrypt_config(uninit_elevated, s(&ok_yaml), String::new())
+                .await
+                .is_err()
+        );
+
+        // Single-link files inside home succeed when elevated.
+        assert_eq!(
+            validate_config(elevated.clone(), s(&ok_yaml))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            check_config(elevated.clone(), s(&ok_yaml), false)
+                .await
+                .is_ok()
+        );
+        assert!(read_config(elevated.clone(), s(&ok_yaml)).await.is_ok());
+        assert!(
+            decrypt_config(elevated.clone(), s(&ok_yaml), String::new())
+                .await
+                .is_ok()
+        );
+        assert!(profile_base(elevated.clone(), s(&ok_yaml)).await.is_ok());
+        assert!(
+            profile_outbounds(elevated.clone(), s(&ok_yaml))
+                .await
+                .is_ok()
+        );
+        assert!(
+            merge_profile(elevated.clone(), s(&ok_yaml), "{}".into())
+                .await
+                .is_ok()
+        );
+        assert!(convert_proxies(elevated.clone(), s(&ok_sub)).await.is_ok());
+        assert!(dump_rule_set(elevated.clone(), s(&ok_mrs)).await.is_ok());
+        assert!(
+            configured_proxy(&elevated_home, &ok_yaml, "p1")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            compile_rule_set(RuleSetSource::Local(elevated_home.clone(), ok_yaml.clone()))
+                .await
+                .is_ok()
+        );
+
+        // Unprivileged embedded mode and Standalone mode keep external-path support.
+        assert!(read_config(unpriv, s(&ext_yaml)).await.is_ok());
+        assert!(
+            read_config(CallerScope::Standalone, s(&ext_yaml))
+                .await
+                .is_ok()
+        );
+
+        // Elevated mode rejects outside-home, hard-link, and symlink-parent paths across every op.
+        for bad in [&ext_yaml, &hard_yaml, &via_link] {
+            let p = s(bad);
+            assert!(
+                validate_config(elevated.clone(), p.clone())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "validate_config must reject {p}"
+            );
+            assert!(
+                check_config(elevated.clone(), p.clone(), false)
+                    .await
+                    .is_err()
+            );
+            assert!(read_config(elevated.clone(), p.clone()).await.is_err());
+            assert!(
+                decrypt_config(elevated.clone(), p.clone(), String::new())
+                    .await
+                    .is_err()
+            );
+            assert!(profile_base(elevated.clone(), p.clone()).await.is_err());
+            assert!(
+                profile_outbounds(elevated.clone(), p.clone())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                merge_profile(elevated.clone(), p.clone(), "{}".into())
+                    .await
+                    .is_err()
+            );
+            assert!(configured_proxy(&elevated_home, bad, "p1").is_err());
+            assert!(
+                compile_rule_set(RuleSetSource::Local(elevated_home.clone(), bad.clone()))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            convert_proxies(elevated.clone(), s(&hard_sub))
+                .await
+                .is_err()
+        );
+        assert!(dump_rule_set(elevated.clone(), s(&hard_mrs)).await.is_err());
     }
 }

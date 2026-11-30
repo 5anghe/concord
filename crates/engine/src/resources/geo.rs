@@ -16,7 +16,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::fetch::{download_spilled, file_digest, touch};
+use super::fetch::{download_spilled, file_digest};
 use crate::error::{GeoUpdateError, WriteError};
 use crate::route::RouteCounters;
 
@@ -160,6 +160,16 @@ impl GeoUpdater {
     }
 
     pub fn set_home(&self, home: Arc<HomeDir>) {
+        let map_home = home.clone();
+        self.store.set_opener(move |path| {
+            let file = map_home.open_caller(path)?;
+            Ok(Box::new(concord_platform::mmap::MappedFile::from_file(
+                &file,
+            )?))
+        });
+        let file_home = home.clone();
+        self.store
+            .set_file_opener(move |path| file_home.open_caller(path));
         {
             let mut slot = lock(&self.home);
             *slot = Some(home);
@@ -217,7 +227,7 @@ impl GeoUpdater {
         let name = geo_file_name(file);
         tracing::info!("Can't find {name}, start download");
         let home = self.home()?;
-        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), home.root())
+        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), &home, home.root())
             .await
             .map_err(|source| GeoUpdateError::Download {
                 what: name.to_string(),
@@ -290,7 +300,7 @@ impl GeoUpdater {
         let name = geo_file_name(file);
         tracing::warn!("{name} invalid, remove and download");
         let home = self.home()?;
-        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), home.root())
+        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), &home, home.root())
             .await
             .map_err(|source| GeoUpdateError::Download {
                 what: name.to_string(),
@@ -348,18 +358,19 @@ impl GeoUpdater {
         let path = self.store.path(file);
         let urls = self.urls.load_full();
         let home = self.home()?;
-        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), home.root())
+        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), &home, home.root())
             .await
             .map_err(|source| GeoUpdateError::Download {
                 what: format!("{label} database file"),
                 source,
             })?;
         let old = path.clone();
-        let same = tokio::task::spawn_blocking(move || file_digest(&old))
+        let digest_home = home.clone();
+        let same = tokio::task::spawn_blocking(move || file_digest(&digest_home, &old))
             .await?
             .is_some_and(|digest| digest == spilled.digest);
         if same {
-            let _ = tokio::task::spawn_blocking(move || touch(&path)).await;
+            let _ = tokio::task::spawn_blocking(move || home.touch(&path)).await;
             return Ok(Refresh::Unchanged);
         }
         let spilled = tokio::task::spawn_blocking(move || {

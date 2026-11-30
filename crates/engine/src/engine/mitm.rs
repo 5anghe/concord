@@ -20,7 +20,7 @@ use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 use serde_json::Value;
 
-use self::store::ModuleResources;
+pub(crate) use self::store::ModuleResources;
 use super::NOT_INITIALIZED;
 use crate::error::Failure;
 

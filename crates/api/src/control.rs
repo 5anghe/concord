@@ -107,6 +107,14 @@ impl Control {
         !self.options.profile_controller
     }
 
+    pub(super) fn read_scope(&self) -> concord_engine::CallerScope {
+        if self.host_owned() {
+            concord_engine::CallerScope::embedded(self.engine.home(), self.options.privileged)
+        } else {
+            concord_engine::CallerScope::Standalone
+        }
+    }
+
     fn set_external_controller(&self, next: ControllerSettings) {
         self.engine.set_rule_stats_enabled(!next.address.is_empty());
         self.controller.send_if_modified(|current| {

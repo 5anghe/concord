@@ -19,7 +19,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::fetch::{download, touch};
+use super::fetch::download;
 use super::geo::{GEO_REPARSES, GeoUpdater};
 use crate::error::{ResourceError, RuleLoadError};
 use crate::route::RouteCounters;
@@ -257,7 +257,8 @@ impl RuleProviders {
         let hash = md5_of(&bytes);
         if provider.holds(hash) {
             if let (true, Some(path)) = (update_file, provider.path.clone()) {
-                let _ = tokio::task::spawn_blocking(move || touch(&path)).await;
+                let home = self.home.clone();
+                let _ = tokio::task::spawn_blocking(move || home.touch(&path)).await;
             }
             provider.remember(None, SystemTime::now());
             return Ok(Refresh::Unchanged);
@@ -275,7 +276,7 @@ impl RuleProviders {
     }
 
     /// True means what is on disk is older than the update interval.
-    async fn initial(&self, provider: &RuleProvider) -> Result<bool, RuleLoadError> {
+    pub(crate) async fn initial(&self, provider: &RuleProvider) -> Result<bool, RuleLoadError> {
         if let RuleSource::Inline { payload } = &provider.def.source {
             let parsed = self.parse_entries(provider, payload).await;
             for warning in &parsed.warnings {
@@ -292,24 +293,31 @@ impl RuleProviders {
             }
             provider.handle.store(parsed.set);
         }
-        if let Some(path) = &provider.path
-            && let Ok(bytes) = tokio::fs::read(path).await
-        {
-            let modified = tokio::fs::metadata(path)
-                .await
-                .and_then(|meta| meta.modified())
-                .ok();
-            let loaded = self.load_buf(provider, bytes, false).await;
-            if let Some(at) = modified {
-                provider.remember(None, at);
-            }
-            match loaded {
-                Ok(_) => {
-                    let interval = Duration::from_secs(u64::from(provider.def.interval));
-                    return Ok(provider.since_update() > interval);
+        if let Some(path) = &provider.path {
+            let home = self.home.clone();
+            let path = path.clone();
+            let local = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                use std::io::Read as _;
+                let mut file = home.open_read(&path)?;
+                let modified = file.metadata().and_then(|meta| meta.modified()).ok();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok((bytes, modified))
+            })
+            .await;
+            if let Ok(Ok((bytes, modified))) = local {
+                let loaded = self.load_buf(provider, bytes, false).await;
+                if let Some(at) = modified {
+                    provider.remember(None, at);
                 }
-                Err(err) => {
-                    tracing::warn!("[Provider] {} read local file: {err}", provider.def.name);
+                match loaded {
+                    Ok(_) => {
+                        let interval = Duration::from_secs(u64::from(provider.def.interval));
+                        return Ok(provider.since_update() > interval);
+                    }
+                    Err(err) => {
+                        tracing::warn!("[Provider] {} read local file: {err}", provider.def.name);
+                    }
                 }
             }
         }
@@ -326,10 +334,12 @@ impl RuleProviders {
             RuleSource::File { .. } => {
                 let path = provider
                     .path
-                    .as_ref()
+                    .clone()
                     .ok_or_else(|| ResourceError::Other("no path".to_string()))?;
-                let bytes = tokio::fs::read(path)
+                let home = self.home.clone();
+                let bytes = tokio::task::spawn_blocking(move || home.read(&path))
                     .await
+                    .map_err(|err| ResourceError::Other(err.to_string()))?
                     .map_err(|err| ResourceError::Other(err.to_string()))?;
                 (bytes, false)
             }

@@ -77,7 +77,7 @@ fn corpus_rules(resources: &Path) -> Rules {
     let section = compose(&MitmDef::default(), &modules, |url| Some(stored_name(url)));
     let composing = started.elapsed();
     let env = ParseEnv {
-        resources: resources.to_path_buf(),
+        resources: crate::rules::ResourceDir::from_dir(resources),
         scripts: Arc::new(ScriptHost::default()),
     };
     let started = Instant::now();

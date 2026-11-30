@@ -56,7 +56,7 @@ pub struct TlsOptions {
     pub name_cert_verify: Option<String>,
     /// SHA-256 certificate pin, hex with optional colons.
     pub fingerprint: Option<String>,
-    /// Client certificate and key: PEM text or file paths.
+    /// Client certificate and key: inline PEM text.
     pub certificate: Option<String>,
     pub private_key: Option<String>,
     pub client_fingerprint: Option<ClientFingerprint>,

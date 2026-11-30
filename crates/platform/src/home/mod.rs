@@ -5,12 +5,125 @@ pub use string_map::StringMapFile;
 mod reclaim;
 #[cfg(unix)]
 mod secure;
+#[cfg(any(windows, test))]
+mod win_policy;
+#[cfg(windows)]
+mod win_secure;
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Identifies whether a caller-supplied file path crosses an embedded host boundary or comes
+/// from a standalone CLI / direct library call.
+#[derive(Clone, Debug)]
+pub enum CallerScope {
+    /// Standalone CLI (`concord -t`, `concord run`) or direct library/test call without an
+    /// embedded host boundary: always uses ordinary filesystem reads.
+    Standalone,
+    /// Embedded host core (`Control::host_owned() == true`): if `Some(home)` and elevated,
+    /// confines strictly inside `home` via handle-relative `HomeDir` I/O; if `None` while
+    /// elevated (`elevated_uninit || HomeDir::process_is_elevated()`), fails closed with
+    /// `PermissionDenied`; when unprivileged, preserves ordinary reads (external paths and
+    /// shared-store symlinks).
+    Embedded {
+        home: Option<Arc<HomeDir>>,
+        elevated_uninit: bool,
+    },
+}
+
+enum ResolvedScope<'a> {
+    Confined(&'a HomeDir),
+    Plain,
+}
+
+impl CallerScope {
+    pub fn embedded(home: Option<Arc<HomeDir>>, elevated_uninit: bool) -> Self {
+        CallerScope::Embedded {
+            home,
+            elevated_uninit,
+        }
+    }
+
+    fn resolve(&self) -> io::Result<ResolvedScope<'_>> {
+        match self {
+            CallerScope::Standalone => Ok(ResolvedScope::Plain),
+            CallerScope::Embedded {
+                home: Some(home), ..
+            } if home.is_elevated() => Ok(ResolvedScope::Confined(home)),
+            CallerScope::Embedded { home: Some(_), .. } => Ok(ResolvedScope::Plain),
+            CallerScope::Embedded {
+                home: None,
+                elevated_uninit,
+            } if *elevated_uninit || HomeDir::process_is_elevated() => Err(invalid(
+                "elevated process requires an initialized home directory",
+            )),
+            CallerScope::Embedded { home: None, .. } => Ok(ResolvedScope::Plain),
+        }
+    }
+}
+
+/// A confined entry opened for reading via [`HomeDir::open_read_entry`].
+pub enum HomeEntry {
+    File { file: File, meta: Metadata },
+    Dir(HomeReadDir),
+}
+
+/// A confined directory opened for reading via [`HomeDir::open_read_entry`].
+///
+/// Listing directory children is deferred until [`Self::read_entries`] is called so callers that
+/// only need metadata (e.g. redirects, `index.html` checks, or `304 Not Modified`) avoid walking
+/// the directory.
+pub struct HomeReadDir {
+    meta: Metadata,
+    inner: HomeReadDirInner,
+}
+
+enum HomeReadDirInner {
+    Path(PathBuf),
+    #[cfg(unix)]
+    Unix(secure::DirStream),
+    #[cfg(windows)]
+    Windows(File),
+}
+
+impl HomeReadDir {
+    pub fn metadata(&self) -> &Metadata {
+        &self.meta
+    }
+
+    pub fn read_entries(self) -> io::Result<Vec<(String, bool)>> {
+        match self.inner {
+            HomeReadDirInner::Path(path) => {
+                let mut entries = Vec::new();
+                for entry in std::fs::read_dir(path)? {
+                    let entry = entry?;
+                    let is_dir = match entry.file_type() {
+                        Ok(ft) => ft.is_dir(),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    };
+                    entries.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
+                }
+                Ok(entries)
+            }
+            #[cfg(unix)]
+            HomeReadDirInner::Unix(stream) => Ok(stream
+                .list_entries()?
+                .into_iter()
+                .map(|(name, is_dir)| (name.to_string_lossy().into_owned(), is_dir))
+                .collect()),
+            #[cfg(windows)]
+            HomeReadDirInner::Windows(file) => Ok(win_secure::list_children_with_type(&file)?
+                .into_iter()
+                .map(|(name, is_dir)| (name.to_string_lossy().into_owned(), is_dir))
+                .collect()),
+        }
+    }
+}
 
 /// Every file the core writes goes through here, so a core running with elevated
 /// privileges cannot be steered by a symlink or hard link planted in the home
@@ -21,6 +134,8 @@ pub struct HomeDir {
     alias: Option<PathBuf>,
     #[cfg(unix)]
     owner: Option<secure::Owner>,
+    #[cfg(windows)]
+    win_guard: Option<win_secure::Guard>,
     counter: AtomicU64,
 }
 
@@ -132,6 +247,8 @@ impl HomeDir {
             alias: None,
             #[cfg(unix)]
             owner: secure::Owner::detect(),
+            #[cfg(windows)]
+            win_guard: win_secure::Guard::detect(),
             counter: AtomicU64::new(0),
         }
     }
@@ -152,6 +269,10 @@ impl HomeDir {
                 self.root = resolved;
             }
         }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_mut() {
+            guard.validate_root(&self.root)?;
+        }
         Ok(())
     }
 
@@ -165,8 +286,54 @@ impl HomeDir {
         }
     }
 
+    #[cfg(windows)]
+    pub fn with_windows_guard(
+        root: impl Into<PathBuf>,
+        owner_sid: Option<&str>,
+    ) -> io::Result<Self> {
+        Ok(HomeDir {
+            root: root.into(),
+            alias: None,
+            win_guard: Some(win_secure::Guard::for_testing(owner_sid)?),
+            counter: AtomicU64::new(0),
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn unprivileged(root: impl Into<PathBuf>) -> Self {
+        HomeDir {
+            root: root.into(),
+            alias: None,
+            win_guard: None,
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn current_windows_sid() -> io::Result<String> {
+        win_secure::Guard::current_process_sid()
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Returns whether the current process itself is running with elevated desktop privileges
+    /// (Unix setuid-root / Linux Helper `euid=0` with non-root real uid, or Windows elevated /
+    /// `SYSTEM` / active Administrators token).
+    pub fn process_is_elevated() -> bool {
+        #[cfg(unix)]
+        {
+            secure::Owner::detect().is_some()
+        }
+        #[cfg(windows)]
+        {
+            win_secure::Guard::detect().is_some()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
     }
 
     pub fn is_elevated(&self) -> bool {
@@ -174,7 +341,11 @@ impl HomeDir {
         {
             self.owner.is_some()
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.win_guard.is_some()
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             false
         }
@@ -250,15 +421,42 @@ impl HomeDir {
         Ok(confined)
     }
 
-    /// `remove_dir_all` removes a link it meets instead of following it.
+    /// Removes a directory tree without following symlinks or junctions, using handle-relative
+    /// traversal when elevated so intermediate components cannot be swapped after `confine`.
     pub fn remove_dir_confined(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        match std::fs::remove_dir_all(self.confine(path)?) {
+        let confined = self.confine(path)?;
+        #[cfg(unix)]
+        if self.owner.is_some() {
+            let (base, names) = self.relative_components(&confined)?;
+            return secure::remove_dir_all(&base, &names);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::remove_dir_all(&base, &names, guard);
+        }
+        match std::fs::remove_dir_all(confined) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
         }
     }
 
-    #[cfg(unix)]
+    pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let confined = self.confine(path)?;
+        #[cfg(unix)]
+        if self.owner.is_some() {
+            let (base, names) = self.relative_components(&confined)?;
+            return secure::remove_dir(&base, &names);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::remove_dir(&base, &names, guard);
+        }
+        std::fs::remove_dir(confined)
+    }
+
+    #[cfg(any(unix, windows))]
     fn relative_components(&self, confined: &Path) -> io::Result<(PathBuf, Vec<OsString>)> {
         let (base, rel) = self.strip_home_prefix(confined)?;
         let names = rel
@@ -276,7 +474,86 @@ impl HomeDir {
             secure::open_dir(&base, &names, Some(owner))?;
             return Ok(());
         }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::create_dir_all(&base, &names, guard);
+        }
         std::fs::create_dir_all(confined)
+    }
+
+    /// Reads a caller-supplied file according to `scope`.
+    ///
+    /// - [`CallerScope::Standalone`]: reads `path` directly via [`std::fs::read`].
+    /// - [`CallerScope::Embedded`]: when `home` is `Some(home)` and elevated, confines strictly
+    ///   inside `home` via [`Self::read`]; when `home` is `None` and elevated
+    ///   (`elevated_uninit || Self::process_is_elevated()`), fails closed with `PermissionDenied`;
+    ///   when unprivileged, preserves [`std::fs::read`] (supporting external paths and symlinks
+    ///   to shared stores such as `/nix/store`).
+    pub fn read_scoped(scope: &CallerScope, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        match scope.resolve()? {
+            ResolvedScope::Confined(home) => home.read(path),
+            ResolvedScope::Plain => std::fs::read(path),
+        }
+    }
+
+    /// Opens a caller-supplied file for reading using this initialized embedded `HomeDir`.
+    pub fn open_caller(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        if self.is_elevated() {
+            self.open_read(path)
+        } else {
+            File::open(path)
+        }
+    }
+
+    /// Reads a caller-supplied file using this initialized embedded `HomeDir`.
+    pub fn read_caller(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        if self.is_elevated() {
+            self.read(path)
+        } else {
+            std::fs::read(path)
+        }
+    }
+
+    pub fn open_read(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        let confined = self.confine(path)?;
+        #[cfg(unix)]
+        if self.owner.is_some() {
+            let (base, names) = self.relative_components(&confined)?;
+            return secure::open_read(&base, &names);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::open_read(&base, &names, guard);
+        }
+        File::open(confined)
+    }
+
+    pub fn open_read_entry(&self, path: impl AsRef<Path>) -> io::Result<HomeEntry> {
+        let confined = self.confine(path)?;
+        #[cfg(unix)]
+        if self.owner.is_some() {
+            let (base, names) = self.relative_components(&confined)?;
+            return secure::open_read_entry(&base, &names);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::open_read_entry(&base, &names, guard);
+        }
+        let meta = std::fs::metadata(&confined)?;
+        if meta.is_dir() {
+            // Confirm readability up front without eagerly scanning entries.
+            let _ = std::fs::read_dir(&confined)?;
+            return Ok(HomeEntry::Dir(HomeReadDir {
+                meta,
+                inner: HomeReadDirInner::Path(confined),
+            }));
+        }
+        let file = File::open(&confined)?;
+        let meta = file.metadata()?;
+        Ok(HomeEntry::File { file, meta })
     }
 
     pub fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
@@ -285,6 +562,11 @@ impl HomeDir {
         if self.owner.is_some() {
             let (base, names) = self.relative_components(&confined)?;
             return secure::read_file(&base, &names);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::read_file(&base, &names, guard);
         }
         std::fs::read(confined)
     }
@@ -295,6 +577,11 @@ impl HomeDir {
         if self.owner.is_some() {
             let (base, names) = self.relative_components(&confined)?;
             return secure::remove_file(&base, &names);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::remove_file(&base, &names, guard);
         }
         std::fs::remove_file(confined)
     }
@@ -353,6 +640,11 @@ impl HomeDir {
             let (base, names) = self.relative_components(&confined).map_err(kept)?;
             return secure::write_file(&base, &names, &temp, owner, fill);
         }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined).map_err(kept)?;
+            return win_secure::write_file(&base, &names, &temp, guard, fill).map_err(kept);
+        }
         let parent = confined
             .parent()
             .ok_or_else(|| kept(invalid("path has no parent")))?;
@@ -379,6 +671,11 @@ impl HomeDir {
             let (base, names) = self.relative_components(&confined)?;
             return secure::append_file(&base, &names, owner, bytes);
         }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::append_file(&base, &names, guard, bytes);
+        }
         let mut file = OpenOptions::new().append(true).open(&confined)?;
         if !file.metadata()?.is_file() {
             return Err(invalid("not a regular file"));
@@ -394,12 +691,69 @@ impl HomeDir {
             let (base, names) = self.relative_components(&confined)?;
             return secure::truncate_file(&base, &names, owner, len);
         }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::truncate_file(&base, &names, guard, len);
+        }
         let file = OpenOptions::new().write(true).open(&confined)?;
         if !file.metadata()?.is_file() {
             return Err(invalid("not a regular file"));
         }
         file.set_len(len)?;
         file.sync_data()
+    }
+
+    pub fn touch(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let confined = self.confine(path)?;
+        #[cfg(unix)]
+        if let Some(owner) = self.owner {
+            let (base, names) = self.relative_components(&confined)?;
+            return secure::touch_file(&base, &names, owner);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::touch_file(&base, &names, guard);
+        }
+        let file = OpenOptions::new().write(true).open(&confined)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("not a regular file"));
+        }
+        file.set_modified(std::time::SystemTime::now())
+    }
+
+    /// Creates a readable/writable anonymous temporary file inside `dir` under the home
+    /// directory. The entry is removed on creation (Unix) or on handle close (Windows).
+    pub fn create_temp_file(&self, dir: impl AsRef<Path>) -> io::Result<File> {
+        let confined = self.confine(dir)?;
+        let temp = self.temp_name("spill");
+        #[cfg(unix)]
+        if let Some(owner) = self.owner {
+            let (base, names) = self.relative_components(&confined)?;
+            return secure::create_temp_file(&base, &names, &temp, owner);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = self.win_guard.as_ref() {
+            let (base, names) = self.relative_components(&confined)?;
+            return win_secure::create_temp_file(&base, &names, &temp, guard);
+        }
+        #[cfg(windows)]
+        {
+            win_secure::create_unprivileged_temp_file(&confined, &temp)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::create_dir_all(&confined)?;
+            let temp_path = confined.join(&temp);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            std::fs::remove_file(&temp_path)?;
+            Ok(file)
+        }
     }
 
     fn temp_name(&self, name: &str) -> OsString {

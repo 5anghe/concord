@@ -179,11 +179,11 @@ async fn answer_local(
     body: LocalBody,
     guard: ActivityGuard,
 ) -> Response<Body> {
-    let path = match body {
+    let (home, path) = match body {
         LocalBody::Bytes(bytes) => return local(cap, status, headers, bytes, guard),
-        LocalBody::File(path) => path,
+        LocalBody::File { home, path } => (home, path),
     };
-    let (body, len) = match file_body(&path).await {
+    let (body, len) = match file_body(home, path.clone()).await {
         Ok(opened) => opened,
         Err(err) => {
             let message = format!("map-local {} cannot be read: {err}", path.display());

@@ -253,7 +253,8 @@ fn load_key(opts: &SshOpts, ctx: &BuildCtx) -> Result<Key, BuildError> {
     let text = if opts.private_key.contains("PRIVATE KEY") {
         opts.private_key.clone()
     } else {
-        std::fs::read_to_string(ctx.resolve_file(&opts.private_key)?).map_err(|err| {
+        let bytes = ctx.read_file(&opts.private_key)?;
+        String::from_utf8(bytes).map_err(|err| {
             BuildError::invalid(format!("ssh private-key {}: {err}", opts.private_key))
         })?
     };
@@ -403,4 +404,50 @@ pub(crate) fn build(
         connecting: Mutex::new(()),
         tasks: ctx.tasks.clone(),
     }))
+}
+
+#[cfg(all(test, unix))]
+mod elevated_tests {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use concord_platform::HomeDir;
+
+    use super::*;
+
+    #[test]
+    fn elevated_ssh_private_key_refuses_hard_links_and_symlink_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
+        let pem = key
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+
+        std::fs::write(dir.path().join("id_ed25519"), pem.as_bytes()).unwrap();
+        std::fs::write(dir.path().join("origin_key"), pem.as_bytes()).unwrap();
+        std::fs::hard_link(dir.path().join("origin_key"), dir.path().join("hard_key")).unwrap();
+        std::fs::write(outside.path().join("ext_key"), pem.as_bytes()).unwrap();
+        symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
+        let ctx = BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new())).with_home(home);
+
+        let opts_for = |path: &str| SshOpts {
+            private_key: path.into(),
+            ..SshOpts::default()
+        };
+
+        assert!(load_key(&opts_for("id_ed25519"), &ctx).is_ok());
+        assert!(
+            load_key(&opts_for("hard_key"), &ctx).is_err(),
+            "hard-linked SSH private key must be rejected when elevated"
+        );
+        assert!(
+            load_key(&opts_for("linkdir/ext_key"), &ctx).is_err(),
+            "symlink-parent SSH private key must be rejected"
+        );
+    }
 }

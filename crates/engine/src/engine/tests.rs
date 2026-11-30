@@ -566,3 +566,402 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
 
     shuts_down_promptly(&engine).await;
 }
+
+#[cfg(unix)]
+fn minimal_mmdb_bytes() -> Vec<u8> {
+    fn ctrl(out: &mut Vec<u8>, kind: u8, size: usize) {
+        let (ext, bits) = if kind > 7 { (kind - 7, 0) } else { (0, kind) };
+        out.push((bits << 5) | (size as u8));
+        if kind > 7 {
+            out.push(ext);
+        }
+    }
+    fn s(out: &mut Vec<u8>, text: &str) {
+        ctrl(out, 2, text.len());
+        out.extend_from_slice(text.as_bytes());
+    }
+    fn uint(out: &mut Vec<u8>, kind: u8, val: u64) {
+        let bytes: Vec<u8> = val
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|b| *b == 0)
+            .collect();
+        ctrl(out, kind, bytes.len());
+        out.extend_from_slice(&bytes);
+    }
+
+    // 1 node (6 bytes for 24-bit records pointing to node_count=1 = empty) + 16-byte separator.
+    let mut out = vec![0, 0, 1, 0, 0, 1];
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
+    ctrl(&mut out, 7, 9);
+    s(&mut out, "binary_format_major_version");
+    uint(&mut out, 5, 2);
+    s(&mut out, "binary_format_minor_version");
+    uint(&mut out, 5, 0);
+    s(&mut out, "build_epoch");
+    uint(&mut out, 9, 1);
+    s(&mut out, "database_type");
+    s(&mut out, "GeoLite2-Country");
+    s(&mut out, "description");
+    ctrl(&mut out, 7, 1);
+    s(&mut out, "en");
+    s(&mut out, "test");
+    s(&mut out, "ip_version");
+    uint(&mut out, 5, 4);
+    s(&mut out, "languages");
+    ctrl(&mut out, 11, 1);
+    s(&mut out, "en");
+    s(&mut out, "node_count");
+    uint(&mut out, 6, 1);
+    s(&mut out, "record_size");
+    uint(&mut out, 5, 24);
+    out
+}
+
+#[cfg(unix)]
+fn minimal_geosite_bytes() -> Vec<u8> {
+    // GeoSiteList { entry: [GeoSiteEntry { country_code: "CN", domain: [Domain { type: 2, value: "baidu.com" }] }] }
+    let mut domain = vec![0x08, 0x02, 0x12, 9];
+    domain.extend_from_slice(b"baidu.com");
+    let mut entry = vec![0x0a, 2, b'C', b'N', 0x12, domain.len() as u8];
+    entry.extend_from_slice(&domain);
+    let mut list = vec![0x0a, entry.len() as u8];
+    list.extend_from_slice(&entry);
+    list
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileged_allows_symlinks()
+{
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use concord_rules::geo::GeoFile;
+
+    use crate::resources::file_digest;
+
+    let mmdb = minimal_mmdb_bytes();
+    let geosite = minimal_geosite_bytes();
+
+    // 1. Unprivileged Engine::init keeps symlink support (e.g. Nix store / shared system dirs).
+    let shared = tempfile::tempdir().unwrap();
+    let unpriv_dir = tempfile::tempdir().unwrap();
+    std::fs::write(shared.path().join("Country.mmdb"), &mmdb).unwrap();
+    std::fs::write(shared.path().join("GeoSite.dat"), &geosite).unwrap();
+    symlink(
+        shared.path().join("Country.mmdb"),
+        unpriv_dir.path().join("Country.mmdb"),
+    )
+    .unwrap();
+    symlink(
+        shared.path().join("GeoSite.dat"),
+        unpriv_dir.path().join("GeoSite.dat"),
+    )
+    .unwrap();
+
+    let unpriv_engine = Engine::new(EngineConfig {
+        sink: Arc::new(concord_common::NullSink),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    unpriv_engine
+        .init(unpriv_dir.path().to_str().unwrap(), 0)
+        .unwrap();
+    assert!(
+        unpriv_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_ok(),
+        "unprivileged mode must allow symlinked Country.mmdb"
+    );
+    assert!(
+        unpriv_engine
+            .shared
+            .geo
+            .store
+            .site_slot("cn")
+            .unwrap()
+            .matches("www.baidu.com"),
+        "unprivileged mode must allow symlinked GeoSite.dat"
+    );
+    let unpriv_home = unpriv_engine.home().unwrap();
+    assert!(file_digest(&unpriv_home, &unpriv_dir.path().join("Country.mmdb")).is_some());
+    unpriv_engine.shutdown().await;
+
+    // 2. Elevated Engine::init_with_home rejects hard-linked & symlinked Country.mmdb / GeoSite.dat.
+    let elev_dir = tempfile::tempdir().unwrap();
+    let meta = std::fs::metadata(elev_dir.path()).unwrap();
+    let elev_engine = Engine::new(EngineConfig {
+        sink: Arc::new(concord_common::NullSink),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    elev_engine
+        .init_with_home(
+            HomeDir::with_owner(elev_dir.path(), meta.uid(), meta.gid()),
+            0,
+        )
+        .unwrap();
+    let elev_home = elev_engine.home().unwrap();
+
+    // Hard links inside home must be rejected by both GeoStore openers and file_digest.
+    std::fs::write(elev_dir.path().join("orig.mmdb"), &mmdb).unwrap();
+    std::fs::hard_link(
+        elev_dir.path().join("orig.mmdb"),
+        elev_dir.path().join("Country.mmdb"),
+    )
+    .unwrap();
+    std::fs::write(elev_dir.path().join("orig.dat"), &geosite).unwrap();
+    std::fs::hard_link(
+        elev_dir.path().join("orig.dat"),
+        elev_dir.path().join("GeoSite.dat"),
+    )
+    .unwrap();
+    assert!(
+        elev_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_err(),
+        "elevated GeoStore must reject hard-linked Country.mmdb"
+    );
+    assert!(
+        elev_engine.shared.geo.store.site_slot("cn").is_err(),
+        "elevated GeoStore must reject hard-linked GeoSite.dat"
+    );
+    assert!(
+        file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_none(),
+        "elevated file_digest must reject hard link"
+    );
+
+    // Symlinks to external dir must also be rejected when elevated.
+    std::fs::remove_file(elev_dir.path().join("Country.mmdb")).unwrap();
+    std::fs::remove_file(elev_dir.path().join("GeoSite.dat")).unwrap();
+    symlink(
+        shared.path().join("Country.mmdb"),
+        elev_dir.path().join("Country.mmdb"),
+    )
+    .unwrap();
+    symlink(
+        shared.path().join("GeoSite.dat"),
+        elev_dir.path().join("GeoSite.dat"),
+    )
+    .unwrap();
+    assert!(elev_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_err());
+    assert!(elev_engine.shared.geo.store.site_slot("cn").is_err());
+    assert!(file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_none());
+
+    // Single-link regular files inside home succeed when elevated.
+    std::fs::remove_file(elev_dir.path().join("Country.mmdb")).unwrap();
+    std::fs::remove_file(elev_dir.path().join("GeoSite.dat")).unwrap();
+    std::fs::write(elev_dir.path().join("Country.mmdb"), &mmdb).unwrap();
+    std::fs::write(elev_dir.path().join("GeoSite.dat"), &geosite).unwrap();
+    assert!(elev_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_ok());
+    assert!(
+        elev_engine
+            .shared
+            .geo
+            .store
+            .site_slot("cn")
+            .unwrap()
+            .matches("www.baidu.com")
+    );
+    assert!(file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_some());
+    elev_engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
+    use concord_rules::RuleSetStore;
+
+    use crate::apply;
+    use crate::resources::RuleProviders;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let meta = std::fs::metadata(dir.path()).unwrap();
+    let engine = Engine::new(EngineConfig {
+        sink: Arc::new(concord_common::NullSink),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine
+        .init_with_home(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()), 0)
+        .unwrap();
+    let home = engine.home().unwrap();
+
+    let cfg_yaml = "proxies:\n  - name: p1\n    type: socks5\n    server: 1.2.3.4\n    port: 1080\nrules:\n  - MATCH,DIRECT\n";
+    let ext_cfg = outside.path().join("ext.yaml");
+    std::fs::write(&ext_cfg, cfg_yaml).unwrap();
+    std::fs::write(dir.path().join("orig_cfg.yaml"), cfg_yaml).unwrap();
+    std::fs::hard_link(
+        dir.path().join("orig_cfg.yaml"),
+        dir.path().join("config.yaml"),
+    )
+    .unwrap();
+
+    // 1. config.apply (load_profile) rejects external source, hard-link source, and hard-link config.yaml.
+    assert!(
+        apply::load_profile(
+            &engine.shared,
+            &home,
+            Some((ext_cfg.to_string_lossy().into_owned(), "{}".into()))
+        )
+        .await
+        .is_err(),
+        "load_profile must reject external source when elevated"
+    );
+    assert!(
+        apply::load_profile(
+            &engine.shared,
+            &home,
+            Some((
+                dir.path()
+                    .join("config.yaml")
+                    .to_string_lossy()
+                    .into_owned(),
+                "{}".into()
+            ))
+        )
+        .await
+        .is_err(),
+        "load_profile must reject hard-linked source when elevated"
+    );
+    assert!(
+        apply::load_profile(&engine.shared, &home, None)
+            .await
+            .is_err(),
+        "load_profile(None) must reject hard-linked config.yaml when elevated"
+    );
+
+    // 2. proxy.definition rejects hard-linked config.yaml and reads single-link config.yaml.
+    assert!(
+        engine.proxy_definition("p1".into()).await.is_err(),
+        "proxy_definition must reject hard-linked config.yaml when elevated"
+    );
+    std::fs::remove_file(dir.path().join("config.yaml")).unwrap();
+    std::fs::write(dir.path().join("config.yaml"), cfg_yaml).unwrap();
+    assert!(
+        engine
+            .proxy_definition("p1".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. apply::module_texts rejects hard-linked module file.
+    let mitm_dir = dir.path().join("mitm");
+    std::fs::create_dir_all(&mitm_dir).unwrap();
+    std::fs::write(dir.path().join("orig.sgmodule"), "#!name=m\n").unwrap();
+    std::fs::hard_link(
+        dir.path().join("orig.sgmodule"),
+        mitm_dir.join("hard.sgmodule"),
+    )
+    .unwrap();
+    let cfg_with_mod =
+        "mitm:\n  modules:\n    - name: m\n      path: hard.sgmodule\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(dir.path().join("config.yaml"), cfg_with_mod).unwrap();
+    let profile = apply::load_profile(&engine.shared, &home, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            profile.modules.first().and_then(|m| m.problem.as_ref()),
+            Some(concord_config::mitm::modules::ModuleProblem::Unreadable { .. })
+        ),
+        "hard-linked MITM module must be unreadable: {:?}",
+        profile.modules
+    );
+
+    // 4. ModuleResources::open ignores hard-linked module-resources.json and reads single-link.
+    #[cfg(feature = "mitm")]
+    {
+        use crate::engine::mitm::ModuleResources;
+        let index_file = mitm_dir.join("module-resources.json");
+        let index_body = r#"{"urls":{"https://a.test/x":{"file":"x.js"}}}"#;
+        std::fs::write(dir.path().join("orig_index.json"), index_body).unwrap();
+        std::fs::hard_link(dir.path().join("orig_index.json"), &index_file).unwrap();
+        let hard_store = ModuleResources::open(home.clone(), engine.shared.fetcher.clone());
+        assert_eq!(
+            hard_store.stored("https://a.test/x"),
+            None,
+            "ModuleResources::open must reject hard-linked module-resources.json when elevated"
+        );
+        std::fs::remove_file(&index_file).unwrap();
+        std::fs::write(&index_file, index_body).unwrap();
+        let ok_store = ModuleResources::open(home.clone(), engine.shared.fetcher.clone());
+        assert_eq!(ok_store.stored("https://a.test/x").as_deref(), Some("x.js"));
+    }
+
+    // 5. ruleSet.compile rejects hard-linked local file and reads single-link file.
+    let rules_dir = dir.path().join("providers/rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    let rule_body = "payload:\n  - example.com\n";
+    std::fs::write(dir.path().join("orig_rules.yaml"), rule_body).unwrap();
+    std::fs::hard_link(
+        dir.path().join("orig_rules.yaml"),
+        rules_dir.join("hard.yaml"),
+    )
+    .unwrap();
+    std::fs::write(rules_dir.join("ok.yaml"), rule_body).unwrap();
+    assert!(
+        engine.compile_rule_set("hard.yaml", "").await.is_err(),
+        "compile_rule_set must reject hard link when elevated"
+    );
+    assert!(engine.compile_rule_set("ok.yaml", "").await.is_ok());
+
+    // 6. RuleProviders initial/pull reject hard-linked file and post-init symlink-parent swap.
+    let rp_sub = dir.path().join("rp/sub");
+    std::fs::create_dir_all(&rp_sub).unwrap();
+    std::fs::write(rp_sub.join("list.yaml"), rule_body).unwrap();
+    let def = RuleProviderDef {
+        name: "rp1".into(),
+        behavior: RuleBehavior::Domain,
+        format: RuleFormat::Yaml,
+        source: RuleSource::File {
+            path: "rp/sub/list.yaml".into(),
+        },
+        interval: 0,
+        fallback: Vec::new(),
+        path_in_bundle: String::new(),
+        raw: Default::default(),
+    };
+    let rp_store = Arc::new(RuleSetStore::new());
+    let providers = RuleProviders::new(
+        &[def],
+        &rp_store,
+        &engine.shared.geo,
+        home.clone(),
+        engine.shared.fetcher.clone(),
+        Arc::new(concord_common::NullSink),
+        engine.shared.route.clone(),
+    )
+    .unwrap();
+    assert!(providers.initial(&providers.list[0]).await.is_ok());
+    assert!(providers.pull(&providers.list[0]).await.is_ok());
+
+    // Replace target with a hard link after RuleProviders::new.
+    std::fs::remove_file(rp_sub.join("list.yaml")).unwrap();
+    std::fs::hard_link(dir.path().join("orig_rules.yaml"), rp_sub.join("list.yaml")).unwrap();
+    assert!(
+        providers.initial(&providers.list[0]).await.is_err(),
+        "RuleProviders::initial must reject hard link when elevated"
+    );
+    assert!(
+        providers.pull(&providers.list[0]).await.is_err(),
+        "RuleProviders::pull must reject hard link when elevated"
+    );
+
+    // Replace parent directory with a symlink to outside after RuleProviders::new.
+    std::fs::remove_dir_all(&rp_sub).unwrap();
+    std::fs::write(outside.path().join("list.yaml"), rule_body).unwrap();
+    symlink(outside.path(), &rp_sub).unwrap();
+    assert!(
+        providers.initial(&providers.list[0]).await.is_err(),
+        "RuleProviders::initial must reject post-init symlink parent swap"
+    );
+    assert!(
+        providers.pull(&providers.list[0]).await.is_err(),
+        "RuleProviders::pull must reject post-init symlink parent swap"
+    );
+
+    engine.shutdown().await;
+}
