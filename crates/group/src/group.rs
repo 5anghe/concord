@@ -728,7 +728,8 @@ impl Group {
     /// Counts a failed dial through this group. True when enough failed within
     /// the test window, or one was refused outright, that the group should test
     /// its members now. Running out of descriptors or memory says nothing about
-    /// the members, and a test would only ask for more.
+    /// the members, and a test would only ask for more; nor does a dial that was
+    /// kept off a node.
     pub(crate) fn dial_failed(&self, child: Option<OutboundKind>, err: &io::Error) -> bool {
         if child.is_some_and(|kind| {
             matches!(
@@ -740,8 +741,10 @@ impl Group {
                     | OutboundKind::Pass
                     | OutboundKind::PassRule
             )
-        }) || matches!(CoreError::of(err), Some(CoreError::UdpUnsupported(_)))
-            || is_local_exhaustion(err)
+        }) || matches!(
+            CoreError::of(err),
+            Some(CoreError::UdpUnsupported(_) | CoreError::BarredNode(_))
+        ) || is_local_exhaustion(err)
         {
             return false;
         }

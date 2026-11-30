@@ -10,6 +10,7 @@ members = [
     "crates/tls",
     "crates/transport",
     "crates/quic",
+    "crates/mesh",
     "crates/proxy",
     "crates/dns",
     "crates/group",
@@ -256,6 +257,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.concord-quic]
+opt-level = 3
+
+[profile.release.package.concord-mesh]
 opt-level = 3
 
 [profile.release.package.concord-transport]

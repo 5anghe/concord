@@ -1,0 +1,243 @@
+//go:build ctstest
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/ipn/ipnstate"
+	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/metacubex/tailscale/types/dnstype"
+	"github.com/metacubex/tailscale/types/key"
+	"github.com/metacubex/tailscale/types/views"
+)
+
+func routes(prefixes ...string) *views.Slice[netip.Prefix] {
+	parsed := make([]netip.Prefix, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		parsed = append(parsed, netip.MustParsePrefix(prefix))
+	}
+	view := views.SliceOf(parsed)
+	return &view
+}
+
+func tailnet() *ipnstate.Status {
+	expiry := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	return &ipnstate.Status{
+		BackendState:   "Running",
+		MagicDNSSuffix: "tail.example",
+		CurrentTailnet: &ipnstate.TailnetStatus{Name: "example.com"},
+		Self: &ipnstate.PeerStatus{
+			ID: "self", HostName: "laptop", DNSName: "laptop.tail.example.",
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+		},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): {
+				ID: "b", HostName: "router", DNSName: "router.tail.example.", OS: "linux",
+				TailscaleIPs:  []netip.Addr{netip.MustParseAddr("100.64.0.3")},
+				PrimaryRoutes: routes("10.1.0.0/16", "0.0.0.0/0", "::/0", "100.64.0.3/32"),
+				Online:        true, ExitNodeOption: true, ExitNode: true, RxBytes: 5, TxBytes: 7,
+			},
+			key.NewNode().Public(): {
+				ID: "a", HostName: "phone", DNSName: "phone.tail.example.",
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.2"), netip.MustParseAddr("fd7a::2")},
+				LastSeen:     expiry, KeyExpiry: &expiry,
+			},
+		},
+	}
+}
+
+func TestDigestListsPeersRoutesAndNamesInAStableOrder(t *testing.T) {
+	dns := &tailcfg.DNSConfig{
+		Domains: []string{"tail.example"},
+		Routes: map[string][]*dnstype.Resolver{
+			"tail.example.": nil,
+			"corp.example":  {{Addr: "10.1.0.53"}},
+		},
+		ExtraRecords: []tailcfg.DNSRecord{{Name: "db.corp.example", Value: "10.1.0.9"}},
+	}
+	got := buildDigest(tailnet(), dns, &ipn.Prefs{RouteAll: true, CorpDNS: true})
+	if got.State != "Running" || got.Tailnet != "example.com" || got.MagicDNSSuffix != "tail.example" {
+		t.Fatalf("header: %+v", got)
+	}
+	if got.Self == nil || got.Self.DNSName != "laptop.tail.example" || got.Self.Addrs[0] != "100.64.0.1" {
+		t.Fatalf("self: %+v", got.Self)
+	}
+	if len(got.Peers) != 2 || got.Peers[0].ID != "a" || got.Peers[1].ID != "b" {
+		t.Fatalf("peers are not ordered by ID: %+v", got.Peers)
+	}
+	phone, router := got.Peers[0], got.Peers[1]
+	if phone.Online || phone.LastSeen != "2030-01-02T03:04:05Z" || phone.KeyExpiry != phone.LastSeen || len(phone.Addrs) != 2 {
+		t.Fatalf("phone: %+v", phone)
+	}
+	if len(router.Routes) != 1 || router.Routes[0] != "10.1.0.0/16" {
+		t.Fatalf("an exit node's default routes and its own address are not subnet routes: %v", router.Routes)
+	}
+	if !router.ExitOption || got.ExitNode != "b" {
+		t.Fatalf("exit node: %+v %q", router, got.ExitNode)
+	}
+	if len(got.DNS.Local) != 1 || got.DNS.Local[0] != "tail.example" {
+		t.Fatalf("suffixes answered locally: %v", got.DNS.Local)
+	}
+	if len(got.DNS.Forward) != 1 || got.DNS.Forward[0] != "corp.example" {
+		t.Fatalf("suffixes forwarded: %v", got.DNS.Forward)
+	}
+	if len(got.DNS.Extra) != 1 || got.DNS.Extra[0].Name != "db.corp.example" || got.DNS.Search[0] != "tail.example" {
+		t.Fatalf("DNS: %+v", got.DNS)
+	}
+}
+
+func TestDigestNamesOnlyTheSuffixesTheResolverHoldsNow(t *testing.T) {
+	dns := &tailcfg.DNSConfig{
+		Domains:      []string{"tail.example", "corp.example"},
+		Routes:       map[string][]*dnstype.Resolver{"corp.example": {{Addr: "10.1.0.53"}}},
+		ExtraRecords: []tailcfg.DNSRecord{{Name: "db.corp.example", Value: "10.1.0.9"}},
+	}
+	off := buildDigest(tailnet(), dns, &ipn.Prefs{CorpDNS: true})
+	if len(off.DNS.Local) != 0 || len(off.DNS.Forward) != 1 || off.MagicDNSSuffix != "tail.example" {
+		t.Fatalf("with MagicDNS off its suffix is no local route: %+v", off.DNS)
+	}
+	own := namesOf(&off)
+	for name, held := range map[string]bool{
+		"phone.tail.example.": true, "DB.corp.example": true,
+		"other.tail.example": false, "www.corp.example": false, "example": false,
+	} {
+		if own.holds(name) != held {
+			t.Fatalf("%s held=%v, want %v", name, !held, held)
+		}
+	}
+	dns.Proxied = true
+	on := buildDigest(tailnet(), dns, &ipn.Prefs{CorpDNS: true})
+	if len(on.DNS.Local) != 1 || !namesOf(&on).holds("other.tail.example") {
+		t.Fatalf("with MagicDNS on: %+v", on.DNS)
+	}
+	declined := buildDigest(tailnet(), dns, &ipn.Prefs{})
+	if len(declined.DNS.Local)+len(declined.DNS.Forward)+len(declined.DNS.Search) != 0 || len(declined.DNS.Extra) != 1 {
+		t.Fatalf("a node that does not take the tailnet's DNS: %+v", declined.DNS)
+	}
+	if (*ownNames)(nil).holds("phone.tail.example") {
+		t.Fatal("names held before any digest")
+	}
+}
+
+func TestDigestLeavesOutRoutesTheNodeDoesNotAccept(t *testing.T) {
+	for _, prefs := range []*ipn.Prefs{nil, {RouteAll: false}} {
+		got := buildDigest(tailnet(), nil, prefs)
+		for _, peer := range got.Peers {
+			if len(peer.Routes) != 0 {
+				t.Fatalf("routes without accept-routes: %v", peer.Routes)
+			}
+		}
+	}
+}
+
+func TestDigestOfAnUnchangedTailnetHasTheSameBytes(t *testing.T) {
+	first, _ := json.Marshal(buildDigest(tailnet(), nil, &ipn.Prefs{RouteAll: true}))
+	busier := tailnet()
+	for _, peer := range busier.Peer {
+		peer.RxBytes += 1000
+		peer.TxBytes += 1000
+		peer.CurAddr = "192.0.2.1:41641"
+	}
+	again, _ := json.Marshal(buildDigest(busier, nil, &ipn.Prefs{RouteAll: true}))
+	if string(first) != string(again) {
+		t.Fatalf("traffic changed the digest:\n%s\n%s", first, again)
+	}
+}
+
+func TestDigestBeforeLoginHasNoSelf(t *testing.T) {
+	got := buildDigest(&ipnstate.Status{BackendState: "NeedsLogin", AuthURL: "https://login.test/a"}, nil, nil)
+	if got.Self != nil || got.AuthURL != "https://login.test/a" || got.Peers == nil {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestControlOnANodeThatIsGoneIsRefused(t *testing.T) {
+	if testControl(1<<40, 1, `{"op":"logout"}`) != -1 {
+		t.Fatal("a request for no node was taken")
+	}
+}
+
+func TestControlOnANodeWhoseStartFailedAnswersWithAnError(t *testing.T) {
+	n := &node{startDone: make(chan struct{})}
+	close(n.startDone)
+	if _, err := n.request([]byte(`{"op":"traffic"}`)); err == nil {
+		t.Fatal("a node that never started answered")
+	}
+	if _, err := n.request([]byte(`not json`)); err == nil {
+		t.Fatal("a malformed request was taken")
+	}
+}
+
+func TestDigestKeepsTheLastOneWhenARunningTailnetsDNSCannotBeRead(t *testing.T) {
+	unread := errors.New("local API: timeout")
+	if read, err := checkedDigest(tailnet(), nil, unread, &ipn.Prefs{}); err == nil {
+		t.Fatalf("a digest without the tailnet's DNS was sent: %+v", read)
+	}
+	starting := &ipnstate.Status{BackendState: "Starting"}
+	if _, err := checkedDigest(starting, nil, unread, &ipn.Prefs{}); err != nil {
+		t.Fatalf("a tailnet with no netmap yet has no DNS to read: %v", err)
+	}
+}
+
+func ask(t *testing.T, h int64, id uint64, request string) (string, string) {
+	t.Helper()
+	before := testReplies()
+	if testControl(h, id, request) != 0 {
+		t.Fatalf("%s was refused", request)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for testReplies() == before {
+		if time.Now().After(deadline) {
+			t.Fatalf("no reply to %s", request)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got, reply, why := testLastReply()
+	if got != id {
+		t.Fatalf("the reply to %d came as %d", id, got)
+	}
+	return reply, why
+}
+
+func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
+	testReset()
+	h := startNode(t, nodeJSON(t, "", true))
+	defer stopAndWatch(t, h)
+	autoExit := func() string {
+		lc, err := testNode(h).server.LocalClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefs, err := lc.GetPrefs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(prefs.AutoExitNode)
+	}
+
+	if reply, why := ask(t, h, 41, `{"op":"set_exit_node","exit_node":"auto:any"}`); reply != "{}" || why != "" {
+		t.Fatalf("set_exit_node: %q %q", reply, why)
+	}
+	if got := autoExit(); got != "any" {
+		t.Fatalf("the node's exit node preference is %q", got)
+	}
+	if reply, why := ask(t, h, 42, `{"op":"traffic"}`); reply != "[]" || why != "" {
+		t.Fatalf("traffic with no peers: %q %q", reply, why)
+	}
+	if reply, why := ask(t, h, 43, `{"op":"set_exit_node","exit_node":""}`); reply != "{}" || why != "" {
+		t.Fatalf("clearing the exit node: %q %q", reply, why)
+	}
+	if got := autoExit(); got != "" {
+		t.Fatalf("the exit node preference was left at %q", got)
+	}
+	if reply, why := ask(t, h, 44, `{"op":"fly"}`); reply != "" || why == "" {
+		t.Fatalf("an unknown request: %q %q", reply, why)
+	}
+}

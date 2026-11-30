@@ -552,9 +552,9 @@ impl Outbounds {
                 leaf, chain, udp, ..
             } => {
                 let leaf_name = leaf.info().name.clone();
-                if cx.enter(&leaf_name).is_err() {
-                    self.shared.report_loop(&leaf_name);
-                    return Err(CoreError::DialerLoop(leaf_name.to_string()).into());
+                if let Err(err) = cx.enter(&leaf_name) {
+                    self.report_if_loop(&err);
+                    return Err(err);
                 }
                 Ok((leaf, chain, udp))
             }

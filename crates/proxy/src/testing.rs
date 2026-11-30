@@ -200,9 +200,41 @@ impl NodeDialer for Nodes {
         &self,
         name: &str,
         _cx: &DialCx<'_>,
-        _hint: &Address,
+        hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
+        lock(&self.dialed).push(format!("{name} udp {hint}"));
         Err(CoreError::UnknownNode(name.to_string()).into())
+    }
+}
+
+pub(crate) fn joined_env(nodes: Arc<dyn NodeDialer>) -> DialEnv {
+    struct Tailnet;
+
+    #[async_trait]
+    impl concord_common::mesh::MeshClaims for Tailnet {
+        fn name(&self, _host: &str) -> concord_common::mesh::NameClaim {
+            concord_common::mesh::NameClaim::No
+        }
+
+        fn addr(&self, ip: std::net::IpAddr) -> Option<Arc<str>> {
+            let held = matches!(ip, std::net::IpAddr::V4(ip) if ip.octets()[..3] == [100, 64, 0]);
+            held.then(|| Arc::from("peer"))
+        }
+
+        fn has_subnets(&self) -> bool {
+            false
+        }
+
+        async fn exchange(&self, _query: &[u8]) -> io::Result<Vec<u8>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        async fn settled(&self) {}
+    }
+
+    DialEnv {
+        mesh: Some(Arc::new(Tailnet)),
+        ..test_env_with(nodes)
     }
 }
 
@@ -328,6 +360,7 @@ pub(crate) fn test_env_with(nodes: Arc<dyn NodeDialer>) -> DialEnv {
         sock_opts: SockOpts::default(),
         tcp_concurrent: false,
         ipv6: true,
+        mesh: None,
     }
 }
 

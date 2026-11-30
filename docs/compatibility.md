@@ -325,9 +325,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   (`libconcord_tsnet.so`, `libconcord_tsnet.dylib` or `concord_tsnet.dll`) that Concord loads on the first dial of a
   tailscale node, so a profile without one never loads it; without the library such a dial fails and says where the
   library belongs. Its connections run on Concord's own IP stack, as WireGuard's do, which answers a peer's ping of
-  the node. `ts://<node>` and `tailscale://<node>` DNS servers ask the node's resolver: MagicDNS, then the tailnet's
-  DNS settings; a percent-encoded host that decodes to invalid UTF-8 is rejected when loading, where mihomo loads it
-  and fails on query because no YAML node name can match. A node with no `auth-key` and no saved login fails its dials
+  the node. A node with no `auth-key` and no saved login fails its dials
   at once with the login URL, logs it at warning level and sends a `nodeLogin` event, where mihomo logs it at info
   level and its dials fail without it; in an app, the URL shows as the failed connection's reason. When the device's network changes or the TUN comes up,
   the node keeps its login and address, as in mihomo, and opens its UDP sockets again on the network now in use; its
@@ -374,9 +372,12 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   The keys that narrow what the TUN captures by package, Android user, uid range, port range, MAC address or route
   set are ignored, so the TUN captures other traffic than they say; the warning says so. An app that embeds Concord
   picks the apps that go through its TUN itself.
-- **DNS:** a `dhcp://<interface>` upstream runs as `system://` with a warning. An `et://` or `easytier://` server is
-  skipped with a warning, as its easytier node is set aside; a list, such as one `nameserver-policy` entry, left with
-  no other server answers REFUSED, so those names do not go to another resolver.
+- **DNS:** a `dhcp://<interface>` upstream runs as `system://` with a warning. An `et://`, `easytier://`, `ts://` or
+  `tailscale://` server is skipped with a warning: Concord has no DNS client that asks through such a node. A list,
+  such as `nameserver` or one `nameserver-policy` entry, left with no other server answers REFUSED, and a
+  `nameserver` left so drops `fallback` as well, so those names do not go to another resolver. A `type: tailscale`
+  node still carries connections; the names of its tailnet are not resolved through it, so reach its devices by
+  address.
 - **Accepted without effect:** `inbound-tfo` (a non-empty value gets a warning).
 - **Deprecated fingerprint names:** `chrome_psk`, the other `chrome_*` variants and `randomized` are read as `chrome`
   and `random` with a warning.

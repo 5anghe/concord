@@ -17,7 +17,10 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet};
+use concord_common::{
+    Address, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps, Outbound, PacketBuf,
+    recv_packet, send_packet,
+};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use gotatun::device::{Device, DeviceBuilder, Peer};
@@ -31,7 +34,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::WireGuard;
 use crate::stack::{Stack, StackConfig, StackRecv, StackSend};
-use crate::testing::{HeldLookup, LoopbackHop, test_env, test_env_with};
+use crate::testing::{HeldLookup, IpOnly, LoopbackHop, Nodes, joined_env, test_env, test_env_with};
 
 const SERVER_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 const CLIENT_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 2);
@@ -161,8 +164,11 @@ fn pattern(len: usize) -> Vec<u8> {
 }
 
 async fn echo(outbound: &dyn Outbound, target: Address, size: usize) {
-    let env = test_env();
-    let cx = DialCx::new(&env, Initiator::Direct, None);
+    echo_in(&test_env(), outbound, target, size).await;
+}
+
+async fn echo_in(env: &DialEnv, outbound: &dyn Outbound, target: Address, size: usize) {
+    let cx = DialCx::new(env, Initiator::Direct, None);
     let stream = tokio::time::timeout(Duration::from_secs(10), outbound.connect(&cx, &target))
         .await
         .expect("connect timed out")
@@ -762,4 +768,67 @@ async fn a_stop_ends_a_tunnel_s_tasks_once_the_outbound_is_gone() {
     tracked.stop();
     drop(outbound);
     assert!(tracked.ended_within(Duration::from_secs(5)).await);
+}
+
+/// Resolves `wg.test` to wherever it was last moved.
+struct Moved(std::sync::Mutex<IpAddr>);
+
+#[async_trait::async_trait]
+impl HostResolver for Moved {
+    async fn lookup(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> std::io::Result<LookupIps> {
+        if host != "wg.test" {
+            return IpOnly.lookup(host, version, initiator).await;
+        }
+        let at = *self.0.lock().unwrap();
+        let (v4, v6) = match at.is_ipv4() {
+            true => (vec![at], Vec::new()),
+            false => (Vec::new(), vec![at]),
+        };
+        Ok(LookupIps { v4, v6 })
+    }
+}
+
+#[tokio::test]
+async fn a_refreshed_address_of_a_family_the_tunnel_has_no_socket_for_is_not_taken() {
+    let server = server(PublicKey::from(&secret(2))).await;
+    let refresh = json!({"refresh-server-ip-interval": 1});
+    let outbound = client_at("wg.test", server.port, &server.public, refresh);
+    let at = Arc::new(Moved(std::sync::Mutex::new(Ipv4Addr::LOCALHOST.into())));
+    let env = DialEnv {
+        resolver: at.clone(),
+        ..test_env()
+    };
+    let target = || Address::Socket((SERVER_TUNNEL_IP, 7).into());
+    echo_in(&env, &*outbound, target(), 64).await;
+
+    *at.0.lock().unwrap() = std::net::Ipv6Addr::LOCALHOST.into();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+}
+
+#[tokio::test]
+async fn a_refreshed_address_that_needs_another_carrier_is_not_taken() {
+    let server = server(PublicKey::from(&secret(2))).await;
+    let refresh = json!({"refresh-server-ip-interval": 1});
+    let outbound = client_at("wg.test", server.port, &server.public, refresh);
+    let nodes = Arc::new(Nodes::default());
+    let at = Arc::new(Moved(std::sync::Mutex::new(Ipv4Addr::LOCALHOST.into())));
+    let env = DialEnv {
+        resolver: at.clone(),
+        ..joined_env(nodes.clone())
+    };
+    let target = || Address::Socket((SERVER_TUNNEL_IP, 7).into());
+    echo_in(&env, &*outbound, target(), 64).await;
+
+    *at.0.lock().unwrap() = Ipv4Addr::new(100, 64, 0, 2).into();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+    assert!(nodes.dialed.lock().unwrap().is_empty());
 }

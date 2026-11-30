@@ -431,6 +431,7 @@ impl Rig {
                 sock_opts: SockOpts::default(),
                 tcp_concurrent: false,
                 ipv6: true,
+                mesh: None,
             }),
             fetcher: fetcher.clone(),
             events: events.clone(),

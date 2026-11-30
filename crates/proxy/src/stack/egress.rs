@@ -11,15 +11,17 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::util::lock;
 
-pub(crate) const OUTBOUND_QUEUE: usize = 1024;
+/// The MTU tsnet gives its TUN device (`tstun.DefaultTUNMTU`), the one path that takes GSO frames.
+pub const TAILSCALE_MTU: usize = 1280;
+pub const OUTBOUND_QUEUE: usize = 1024;
 pub(super) const MAX_TX_BACKLOG: usize = 256;
 pub(super) const GSO_SEGMENT_LIMIT: usize = 61_440;
 pub(super) const GSO_POOL_LIMIT: usize =
-    ((MAX_TX_BACKLOG + OUTBOUND_QUEUE) * crate::tailscale::tunnel::MTU).div_ceil(GSO_SEGMENT_LIMIT);
+    ((MAX_TX_BACKLOG + OUTBOUND_QUEUE) * TAILSCALE_MTU).div_ceil(GSO_SEGMENT_LIMIT);
 
-pub(crate) struct Outbound {
-    pub(crate) packet: Packet,
-    pub(crate) gso_size: u16,
+pub struct Outbound {
+    pub packet: Packet,
+    pub gso_size: u16,
     units: u16,
 }
 
@@ -159,7 +161,7 @@ impl Egress for Out<'_> {
     }
 }
 
-pub(crate) struct StackRecv {
+pub struct StackRecv {
     pub(super) rx: mpsc::Receiver<Outbound>,
     pub(super) gso_pool: Arc<Mutex<Vec<Packet>>>,
     pub(super) channel_units: Arc<AtomicUsize>,
@@ -201,11 +203,7 @@ impl StackRecv {
     }
 
     /// Like `recv_many`, preserving each frame's TCP GSO segment size for carriers that split it.
-    pub(crate) async fn recv_many_gso(
-        &mut self,
-        out: &mut Vec<Outbound>,
-        max: usize,
-    ) -> io::Result<()> {
+    pub async fn recv_many_gso(&mut self, out: &mut Vec<Outbound>, max: usize) -> io::Result<()> {
         let before = out.len();
         if self.rx.recv_many(out, max).await == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
@@ -223,7 +221,7 @@ impl StackRecv {
     }
 
     /// Returns sent GSO buffers to the lazy pool so steady-state sends avoid 64 KiB allocations.
-    pub(crate) fn recycle_gso(&self, batch: &mut Vec<Outbound>) {
+    pub fn recycle_gso(&self, batch: &mut Vec<Outbound>) {
         let mut pool = lock(&self.gso_pool);
         for item in batch.drain(..) {
             if item.gso_size > 0 && pool.len() < GSO_POOL_LIMIT {

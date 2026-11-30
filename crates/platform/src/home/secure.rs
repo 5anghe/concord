@@ -6,6 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, fchown};
 use std::path::Path;
 
+use super::ReplaceError;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Owner {
     pub uid: u32,
@@ -135,22 +137,20 @@ pub fn write_file(
     temp: &OsStr,
     owner: Owner,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, Some(owner))?;
+) -> Result<(), ReplaceError> {
+    let kept = ReplaceError::Kept;
+    let (parents, name) = split_name(names).map_err(kept)?;
+    let dir = open_dir(base, parents, Some(owner)).map_err(kept)?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-    let mut file = File::from(openat(dir.as_fd(), temp, flags, 0o644)?);
-    let written = (|| {
+    let mut file = File::from(openat(dir.as_fd(), temp, flags, 0o644).map_err(kept)?);
+    let renamed = (|| {
         fchown(&file, Some(owner.uid), Some(owner.gid))?;
         fill(&mut file)?;
         file.sync_all()?;
         renameat(dir.as_fd(), temp, name)
     })();
-    if written.is_err() {
-        let _ = unlinkat(dir.as_fd(), temp);
-        return written;
-    }
-    sync_dir(dir.as_fd())
+    let discard = || drop(unlinkat(dir.as_fd(), temp));
+    super::settle(renamed, discard, || sync_dir(dir.as_fd()))
 }
 
 pub fn append_file(base: &Path, names: &[OsString], owner: Owner, bytes: &[u8]) -> io::Result<()> {

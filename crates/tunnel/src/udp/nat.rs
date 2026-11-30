@@ -293,11 +293,8 @@ pub(super) async fn resolve_target(
         return Ok(pure);
     };
     let env = runtime.env_for(state);
-    let cx = DialCx::new(
-        &env,
-        Initiator::Other,
-        Some(Instant::now() + ASSOCIATE_TIMEOUT),
-    );
+    let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
+    let cx = state.dial_cx(&env, decision.leaf.as_ref(), deadline)?;
     let own = timeout(ASSOCIATE_TIMEOUT, decision.leaf.resolve_udp(&cx, host))
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
@@ -313,6 +310,7 @@ pub(super) async fn resolve_target(
         Initiator::Other
     };
     let version = decision.leaf.info().ip_version;
+    not_again(state, runtime, initiator, version)?;
     let ips = timeout(
         ASSOCIATE_TIMEOUT,
         runtime.dns_lookup(state, host, version, initiator),

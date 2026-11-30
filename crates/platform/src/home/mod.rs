@@ -47,6 +47,38 @@ fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Why an atomic write failed, by whether it replaced the file.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplaceError {
+    #[error("the file was not replaced")]
+    Kept(#[source] io::Error),
+    /// A power loss may undo the replacement.
+    #[error("the file was replaced, but its directory was not synced")]
+    Unsynced(#[source] io::Error),
+}
+
+impl From<ReplaceError> for io::Error {
+    fn from(failed: ReplaceError) -> io::Error {
+        match failed {
+            ReplaceError::Kept(err) | ReplaceError::Unsynced(err) => err,
+        }
+    }
+}
+
+/// The last two steps of an atomic write, after the temporary file was `renamed` over the
+/// target or failed to be.
+fn settle(
+    renamed: io::Result<()>,
+    discard: impl FnOnce(),
+    sync: impl FnOnce() -> io::Result<()>,
+) -> Result<(), ReplaceError> {
+    if let Err(err) = renamed {
+        discard();
+        return Err(ReplaceError::Kept(err));
+    }
+    sync().map_err(ReplaceError::Unsynced)
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.to_string())
 }
@@ -280,6 +312,19 @@ impl HomeDir {
         })
     }
 
+    /// [`write_private`](Self::write_private) that tells a failure which kept the old file
+    /// from one that came after the new file was in place.
+    pub fn replace_private(
+        &self,
+        path: impl AsRef<Path>,
+        bytes: &[u8],
+    ) -> Result<(), ReplaceError> {
+        self.replace_with(path.as_ref(), |file| {
+            restrict_to_owner(file)?;
+            file.write_all(bytes)
+        })
+    }
+
     /// Streams into a temporary file beside the target, then renames it over the
     /// target, so a reader sees the old file or the whole new one.
     pub fn write_atomic_with(
@@ -287,24 +332,33 @@ impl HomeDir {
         path: impl AsRef<Path>,
         fill: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
-        let confined = self.confine(path)?;
+        Ok(self.replace_with(path.as_ref(), fill)?)
+    }
+
+    fn replace_with(
+        &self,
+        path: &Path,
+        fill: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<(), ReplaceError> {
+        let kept = ReplaceError::Kept;
+        let confined = self.confine(path).map_err(kept)?;
         let name = confined
             .file_name()
-            .ok_or_else(|| invalid("path has no file name"))?
+            .ok_or_else(|| kept(invalid("path has no file name")))?
             .to_string_lossy()
             .into_owned();
         let temp = self.temp_name(&name);
         #[cfg(unix)]
         if let Some(owner) = self.owner {
-            let (base, names) = self.relative_components(&confined)?;
+            let (base, names) = self.relative_components(&confined).map_err(kept)?;
             return secure::write_file(&base, &names, &temp, owner, fill);
         }
         let parent = confined
             .parent()
-            .ok_or_else(|| invalid("path has no parent"))?;
-        std::fs::create_dir_all(parent)?;
+            .ok_or_else(|| kept(invalid("path has no parent")))?;
+        std::fs::create_dir_all(parent).map_err(kept)?;
         let temp_path = parent.join(&temp);
-        let written = (|| {
+        let renamed = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -314,11 +368,8 @@ impl HomeDir {
             drop(file);
             std::fs::rename(&temp_path, &confined)
         })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-            return written;
-        }
-        sync_parent_dir(parent)
+        let discard = || drop(std::fs::remove_file(&temp_path));
+        settle(renamed, discard, || sync_parent_dir(parent))
     }
 
     pub fn append_data(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
@@ -379,6 +430,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = HomeDir::new(dir.path());
         (dir, home)
+    }
+
+    #[test]
+    fn a_failed_atomic_write_says_whether_the_file_was_replaced() {
+        let failed = || io::Error::other("failed");
+        let discarded = std::cell::Cell::new(false);
+        let before = settle(Err(failed()), || discarded.set(true), || Ok(()));
+        assert!(matches!(before, Err(ReplaceError::Kept(_))));
+        assert!(discarded.get());
+
+        let after = settle(Ok(()), || panic!("the file is in place"), || Err(failed()));
+        assert!(matches!(after, Err(ReplaceError::Unsynced(_))));
+        let cause = after.as_ref().err().and_then(std::error::Error::source);
+        assert_eq!(cause.map(ToString::to_string), Some(failed().to_string()));
+        assert!(settle(Ok(()), || panic!("the file is in place"), || Ok(())).is_ok());
     }
 
     #[test]

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -26,6 +27,8 @@ import (
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/store/mem"
 	"github.com/metacubex/tailscale/tsnet"
+	"github.com/metacubex/tailscale/types/dnstype"
+	"github.com/metacubex/tailscale/util/dnsname"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -45,6 +48,9 @@ type nodeConfig struct {
 	// Via sends the node's own traffic through Concord, which dials it through the node's
 	// dialer-proxy.
 	Via bool `json:"via"`
+	// Netmap asks for the tailnet's digest (CTS_EVENT_NETMAP); a host that does not read it
+	// does not pay for it.
+	Netmap bool `json:"netmap"`
 }
 
 type node struct {
@@ -68,6 +74,10 @@ type node struct {
 	stopping          bool
 	links             sync.WaitGroup
 	linkChanges       atomic.Int64
+	// digestDue holds at most one request to read the tailnet again; see netmap.go.
+	digestDue chan struct{}
+	// own is what the last digest says the resolver answers by itself.
+	own atomic.Pointer[ownNames]
 }
 
 var (
@@ -202,6 +212,10 @@ func (n *node) exitNodeByIP() bool {
 func (n *node) applyExitNodeIP() error {
 	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
 	defer cancel()
+	return n.setExitNodeIP(ctx, n.cfg.ExitNode)
+}
+
+func (n *node) setExitNodeIP(ctx context.Context, exitNode string) error {
 	lc, err := n.server.LocalClient()
 	if err != nil {
 		return err
@@ -215,7 +229,7 @@ func (n *node) applyExitNodeIP() error {
 		mp.ExitNodeAllowLANAccess = *n.cfg.ExitNodeAllowLANAccess
 		mp.ExitNodeAllowLANAccessSet = true
 	}
-	if err := mp.SetExitNodeIP(n.cfg.ExitNode, status); err != nil {
+	if err := mp.SetExitNodeIP(exitNode, status); err != nil {
 		return err
 	}
 	_, err = lc.EditPrefs(ctx, mp)
@@ -378,12 +392,20 @@ func (n *node) run() {
 		n.emit(C.CTS_EVENT_FAILED, "local client: "+err.Error())
 		return
 	}
-	watcher, err := lc.WatchIPNBus(n.ctx, ipn.NotifyInitialState)
+	notify := ipn.NotifyInitialState
+	if n.cfg.Netmap {
+		notify |= ipn.NotifyPeerChanges
+	}
+	watcher, err := lc.WatchIPNBus(n.ctx, notify)
 	if err != nil {
 		n.emit(C.CTS_EVENT_FAILED, "watch: "+err.Error())
 		return
 	}
 	defer watcher.Close()
+	if n.cfg.Netmap {
+		n.wg.Add(1)
+		go n.digestLoop()
+	}
 	exitPending := n.exitNodeByIP()
 	var tracker addrsTracker
 	for {
@@ -404,6 +426,7 @@ func (n *node) run() {
 		if msg.State != nil {
 			n.emit(C.CTS_EVENT_STATE, msg.State.String())
 		}
+		n.digestChanged()
 		act := tracker.onNotify(msg.State)
 		if act.startLogin {
 			n.startLoginInteractive(lc.StartLoginInteractive)
@@ -457,7 +480,7 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	ctx, cancel := context.WithCancel(context.Background())
 	g := newGate()
 	n := &node{cb: cb, gate: g, cfg: cfg, ctx: ctx, cancel: cancel,
-		startDone: make(chan struct{})}
+		startDone: make(chan struct{}), digestDue: make(chan struct{}, 1)}
 	n.tun = newPacketTun(cb, g, func(msg string) {
 		n.emit(C.CTS_EVENT_LOG, msg)
 	})
@@ -538,31 +561,92 @@ func cts_query_dns(h C.int64_t, id C.uint64_t, query *C.uint8_t, length C.size_t
 	return 0
 }
 
+// resolver is the part of tailscale's DNS manager a query goes through.
+type resolver interface {
+	Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error)
+}
+
+// forwarding is the part of the manager's resolver that tells where a name would be sent.
+type forwarding interface {
+	GetUpstreamResolvers(name dnsname.FQDN) []*dnstype.Resolver
+}
+
+// splitRouted reports whether a split DNS route sends name to servers of its own. A name no
+// route holds gets the default resolvers, which are what the root gets; a route that names
+// the very same servers is taken for the default, and its names are not asked.
+func splitRouted(to forwarding, name string) bool {
+	fqdn, err := dnsname.ToFQDN(name)
+	if err != nil {
+		return false
+	}
+	servers := to.GetUpstreamResolvers(fqdn)
+	return len(servers) > 0 && !reflect.DeepEqual(servers, to.GetUpstreamResolvers("."))
+}
+
 func (n *node) queryDNS(raw []byte) ([]byte, error) {
 	<-n.startDone
 	if !n.started {
 		return nil, net.ErrClosed
 	}
+	manager, ok := n.server.Sys().DNSManager.GetOK()
+	if !ok {
+		return nil, errors.New("DNS manager not available")
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, dnsTimeout)
+	defer cancel()
+	if !n.cfg.Netmap {
+		return askResolver(ctx, manager, raw, nil)
+	}
+	return askResolver(ctx, manager, raw, func(name string) bool {
+		return n.own.Load().holds(name) || splitRouted(manager.Resolver(), name)
+	})
+}
+
+// askResolver asks as LocalBackend.QueryDNS does (ipn/ipnlocal/local.go:908), which the
+// LocalAPI reaches only for the record types it has a name for (ipn/localapi/localapi.go:1785):
+// the question goes to the manager as it came, whatever its type, so HTTPS records answer too.
+//
+// The manager sends a name it neither answers nor routes to the tailnet's default resolvers.
+// With `inside`, a name it does not hold never reaches the manager and does not exist, as
+// sing-box answers one with its default resolvers off (protocol/tailscale/dns_transport.go:505-515):
+// the host asks only for the tailnet's names, and what the tailnet holds may have changed since.
+func askResolver(ctx context.Context, manager resolver, raw []byte, inside func(name string) bool) ([]byte, error) {
 	var parser dnsmessage.Parser
-	if _, err := parser.Start(raw); err != nil {
+	header, err := parser.Start(raw)
+	if err != nil {
 		return nil, err
 	}
 	q, err := parser.Question()
 	if err != nil {
 		return nil, errors.New("should have one question at least")
 	}
-	qtype := strings.TrimPrefix(q.Type.String(), "Type")
-	lc, err := n.server.LocalClient()
+	if inside != nil && !inside(q.Name.String()) {
+		refusal := dnsmessage.Header{ID: header.ID, Response: true, RecursionDesired: true, RecursionAvailable: true, RCode: dnsmessage.RCodeNameError}
+		builder := dnsmessage.NewBuilder(nil, refusal)
+		if err := builder.StartQuestions(); err != nil {
+			return nil, err
+		}
+		if err := builder.Question(q); err != nil {
+			return nil, err
+		}
+		return builder.Finish()
+	}
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{RecursionDesired: true, ID: 1})
+	if err := builder.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := builder.Question(q); err != nil {
+		return nil, err
+	}
+	query, err := builder.Finish()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(n.ctx, dnsTimeout)
-	defer cancel()
-	answer, _, err := lc.QueryDNS(ctx, q.Name.String(), qtype)
+	answer, err := manager.Query(ctx, query, "tcp", netip.MustParseAddrPort("127.0.0.1:0"))
 	if err != nil {
 		return nil, err
 	}
-	if len(answer) < 2 || len(raw) < 2 {
+	if len(answer) < 2 {
 		return nil, errors.New("short DNS message")
 	}
 	copy(answer[:2], raw[:2])

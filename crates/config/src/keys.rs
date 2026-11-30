@@ -70,6 +70,8 @@ pub const FALLBACK_FILTER_TIERS: Tiers = tiers(FALLBACK_FILTER, &[], &[], &[]);
 pub const TUN: Tiers = tiers(TUN_T0, TUN_T1, TUN_T2, TUN_INERT);
 pub const SNIFFER: Tiers = tiers(SNIFFER_T0, SNIFFER_T1, SNIFFER_T2, &[]);
 pub const NTP: Tiers = tiers(NTP_KEYS, &[], &[], &[]);
+pub const MESH: Tiers = tiers(&[], &["tailscale"], &[], &[]);
+pub const MESH_TAILSCALE: Tiers = tiers(&[], MESH_TAILSCALE_KEYS, &[], &[]);
 pub const GEOX: Tiers = tiers(GEOX_KEYS, &[], &[], GEOX_INERT);
 pub const PROFILE: Tiers = tiers(
     &["store-fake-ip", "store-selected"],
@@ -121,13 +123,15 @@ pub const GROUP_T0: &[&str] = &[
     "hash-key",
 ];
 
-pub const SECTIONS: [(&str, &Tiers); 8] = [
+pub const SECTIONS: [(&str, &Tiers); 10] = [
     ("", &TOP),
     ("dns", &DNS),
     ("dns.fallback-filter", &FALLBACK_FILTER_TIERS),
     ("tun", &TUN),
     ("sniffer", &SNIFFER),
     ("ntp", &NTP),
+    ("mesh", &MESH),
+    ("mesh.tailscale", &MESH_TAILSCALE),
     ("geox-url", &GEOX),
     ("profile", &PROFILE),
 ];
@@ -172,6 +176,7 @@ pub const TOP_T1: &[&str] = &[
     "tproxy-port",
     "sub-rules",
     "ntp",
+    "mesh",
     "tls",
     "experimental",
     "external-controller",
@@ -330,6 +335,20 @@ pub const SNIFFER_T1: &[&str] = &[
 ];
 
 pub const SNIFFER_T2: &[&str] = &[];
+
+pub const MESH_TAILSCALE_KEYS: &[&str] = &[
+    "hostname",
+    "auth-key",
+    "control-url",
+    "state-dir",
+    "ephemeral",
+    "accept-routes",
+    "exit-node",
+    "exit-node-allow-lan-access",
+    "dialer-proxy",
+    "interface-name",
+    "routing-mark",
+];
 
 pub const NTP_KEYS: &[&str] = &[
     "enable",

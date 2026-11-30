@@ -94,6 +94,7 @@ impl Enhancer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Hosts,
+    Mesh,
     FakeIp,
     Mapping,
     Resolver,
@@ -110,6 +111,7 @@ impl Resolver {
         let en = &self.enhancer;
         let order = [
             (Stage::Hosts, en.use_hosts),
+            (Stage::Mesh, self.mesh.is_some()),
             (Stage::FakeIp, en.mode == DnsMode::FakeIp),
             (Stage::Mapping, en.mode != DnsMode::Normal),
         ];
@@ -144,6 +146,10 @@ impl Resolver {
         Box::pin(async move {
             match stage {
                 Stage::Hosts => self.hosts_stage(req, initiator).await,
+                Stage::Mesh => match self.mesh_answer(&req).await {
+                    Some(answer) => answer,
+                    None => self.next_stage(Stage::Mesh, req, initiator).await,
+                },
                 Stage::FakeIp => self.fake_ip_stage(req, initiator).await,
                 Stage::Mapping => self.mapping_stage(req, initiator).await,
                 Stage::Resolver => self.resolver_stage(req, initiator).await,

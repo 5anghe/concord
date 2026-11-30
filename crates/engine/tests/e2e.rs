@@ -55,6 +55,9 @@ mod smart;
 #[path = "e2e/find_process.rs"]
 mod find_process;
 
+#[path = "e2e/mesh.rs"]
+mod mesh;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -344,8 +347,16 @@ impl Rig {
     }
 
     fn on(home: tempfile::TempDir, platform: Arc<dyn Platform>) -> Rig {
+        Rig::built(home, Engine::new, platform)
+    }
+
+    fn built(
+        home: tempfile::TempDir,
+        build: impl FnOnce(EngineConfig) -> Arc<Engine>,
+        platform: Arc<dyn Platform>,
+    ) -> Rig {
         let events = Arc::new(Events::default());
-        let engine = Engine::new(EngineConfig {
+        let engine = build(EngineConfig {
             sink: events.clone(),
             android: false,
             platform,
@@ -1786,13 +1797,22 @@ async fn mitm_off_leaves_flows_alone_and_capabilities_say_whether_it_is_built() 
 
 /// A SOCKS5 server with UDP ASSOCIATE that counts the datagrams it relays.
 async fn upstream_socks_udp() -> (u16, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let relayed = Arc::new(AtomicUsize::new(0));
     let count = relayed.clone();
+    let note = move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    };
+    (socks_udp_relay(note).await, relayed)
+}
+
+/// A SOCKS5 server with UDP ASSOCIATE that tells `note` where each datagram it relays goes.
+async fn socks_udp_relay(note: impl Fn(SocketAddr) + Send + Sync + 'static) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let note = Arc::new(note);
     tokio::spawn(async move {
         while let Ok((mut control, _)) = listener.accept().await {
-            let count = count.clone();
+            let note = note.clone();
             tokio::spawn(async move {
                 let mut greeting = [0u8; 3];
                 control.read_exact(&mut greeting).await.ok()?;
@@ -1819,7 +1839,7 @@ async fn upstream_socks_udp() -> (u16, Arc<AtomicUsize>) {
                                     Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]),
                                     u16::from_be_bytes([buf[8], buf[9]]),
                                 ));
-                                count.fetch_add(1, Ordering::SeqCst);
+                                note(dst);
                                 relay.send_to(&buf[10..len], dst).await.ok()?;
                             } else if let Some(client) = client {
                                 let mut back = vec![0, 0, 0, 1];
@@ -1836,7 +1856,102 @@ async fn upstream_socks_udp() -> (u16, Arc<AtomicUsize>) {
             });
         }
     });
-    (port, relayed)
+    port
+}
+
+/// A nameserver for which every name is this device: `127.0.0.1` when `v4`, and `::1`, which
+/// it answers with after `v6_wait`.
+async fn loopback_nameserver(v4: bool, v6_wait: Duration) -> SocketAddr {
+    let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+            let end = 12 + buf[12..len].iter().position(|byte| *byte == 0).unwrap() + 5;
+            let record: &[u8] = match buf[end - 3] {
+                1 if v4 => &[127, 0, 0, 1],
+                28 => &Ipv6Addr::LOCALHOST.octets(),
+                _ => &[],
+            };
+            let mut answer = buf[..end].to_vec();
+            answer[2..4].copy_from_slice(&[0x81, 0x80]);
+            answer[6..12].copy_from_slice(&[0, u8::from(!record.is_empty()), 0, 0, 0, 0]);
+            if !record.is_empty() {
+                let (kind, len) = (buf[end - 3], record.len() as u8);
+                answer.extend_from_slice(&[0xc0, 0x0c, 0, kind, 0, 1, 0, 0, 0, 60, 0, len]);
+                answer.extend_from_slice(record);
+            }
+            let wait = match record.len() {
+                16 => v6_wait,
+                _ => Duration::ZERO,
+            };
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let _ = socket.send_to(&answer, from).await;
+            });
+        }
+    });
+    addr
+}
+
+/// A SOCKS5 UDP datagram to a name.
+fn datagram_to(name: &str, port: u16) -> Vec<u8> {
+    let mut packet = vec![0, 0, 0, 3, name.len() as u8];
+    packet.extend_from_slice(name.as_bytes());
+    packet.extend_from_slice(&port.to_be_bytes());
+    packet.extend_from_slice(b"datagram");
+    packet
+}
+
+/// A UDP port bound on both loopback addresses, and how many datagrams reached each.
+async fn both_loopbacks() -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let mut tries = 0;
+    let (v4, v6) = loop {
+        let v4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        match UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await {
+            Ok(v6) => break (v4, v6),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && tries < 16 => tries += 1,
+            Err(err) => panic!("no UDP socket on [::1]:{port}: {err}"),
+        }
+    };
+    let port = v4.local_addr().unwrap().port();
+    let counted = |socket: UdpSocket| {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let count = reached.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while socket.recv_from(&mut buf).await.is_ok() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        reached
+    };
+    (port, counted(v4), counted(v6))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_datagram_to_a_name_through_a_direct_node_goes_to_the_family_of_its_ip_version() {
+    let dns = loopback_nameserver(true, Duration::ZERO).await;
+    let (port, to_v4, to_v6) = both_loopbacks().await;
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "ipv6: true\ndns:\n  enable: true\n  ipv6: true\n  nameserver: ['udp://{dns}']\nproxies:\n  - {{name: four, type: direct, ip-version: ipv4}}\n  - {{name: six, type: direct, ip-version: ipv6}}\nrules:\n  - DOMAIN,four.example,four\n  - DOMAIN,six.example,six\n  - MATCH,REJECT\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    let reached = || (to_v4.load(Ordering::SeqCst), to_v6.load(Ordering::SeqCst));
+
+    let client = associate(rig.mixed).await;
+    let packet = datagram_to("six.example", port);
+    client.socket.send_to(&packet, client.relay).await.unwrap();
+    assert!(eventually(|| reached() == (0, 1)).await, "{:?}", reached());
+    let packet = datagram_to("four.example", port);
+    client.socket.send_to(&packet, client.relay).await.unwrap();
+    assert!(eventually(|| reached() == (1, 1)).await, "{:?}", reached());
+    rig.engine.shutdown().await;
 }
 
 struct Association {

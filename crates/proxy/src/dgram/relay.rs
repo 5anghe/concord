@@ -55,16 +55,8 @@ impl<C: Encoder + Opener> UdpRelay<C> {
         codec: C,
         watch: Option<Watch>,
     ) -> io::Result<Self> {
-        let carrier = match egress.via() {
-            Some(via) => {
-                let inner = cx.enter(egress.name())?;
-                let session = cx
-                    .env
-                    .nodes
-                    .associate_via(via, &inner, &Address::Socket(relay))
-                    .await?;
-                Carrier::Session(session)
-            }
+        let carrier = match egress.carrier(cx, relay).await? {
+            Some(session) => Carrier::Session(session),
             None => Carrier::Socket(
                 cx.env
                     .sockets

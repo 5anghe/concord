@@ -324,7 +324,7 @@ async fn upstream_on(
     });
     let sink = Arc::new(Sink::default());
     let mut deps = deps(&sink);
-    deps.dialer = Arc::downgrade(&dialer) as Weak<dyn crate::UpstreamDialer>;
+    deps.dialer = Arc::downgrade(&dialer) as Weak<dyn crate::UpstreamTunnel>;
     deps.tasks = tasks;
     let resolver = crate::Resolver::new(&config(&[url]), &HostsConfig::default(), deps).unwrap();
     (resolver, dialer)

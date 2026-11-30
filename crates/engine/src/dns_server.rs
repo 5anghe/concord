@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::{Initiator, Tasks};
-use concord_dns::{Admission, Resolver, admit};
+use concord_dns::{Admission, admit};
+use concord_tunnel::Runtime;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -16,10 +17,15 @@ const STREAM_IDLE: Duration = Duration::from_secs(8);
 const MAX_DATAGRAM: usize = 512;
 
 /// `dns.listen`: the same answers the TUN hijack gives, for clients that ask directly.
+///
+/// A question is answered by the resolver of the config in force when it arrived, and keeps
+/// that config's runtime until it is answered: an upstream it reaches through an outbound or
+/// by the rules is dialed with that config's nodes, rules and mode, whatever config takes
+/// over meanwhile.
 pub(crate) struct DnsServer {
     address: String,
     mark: u32,
-    resolver: Arc<ArcSwap<Resolver>>,
+    config: Arc<ArcSwap<Runtime>>,
     stop: CancellationToken,
     handles: Vec<JoinHandle<()>>,
 }
@@ -64,7 +70,7 @@ impl DnsServer {
     pub fn start(
         address: &str,
         mark: u32,
-        resolver: Arc<Resolver>,
+        config: Arc<Runtime>,
         tasks: &Tasks,
     ) -> io::Result<Self> {
         let addr = listen_address(address)?;
@@ -75,20 +81,15 @@ impl DnsServer {
         stream.listen(concord_inbound::LISTEN_BACKLOG)?;
         let tcp = TcpListener::from_std(stream.into())?;
 
-        let resolver = Arc::new(ArcSwap::new(resolver));
+        let config = Arc::new(ArcSwap::new(config));
         let stop = CancellationToken::new();
         let tasks = tasks.with_stop(stop.clone());
-        let udp_handle = tasks.spawn(serve_udp(Arc::new(udp), resolver.clone(), tasks.clone()));
-        let tcp_handle = tasks.spawn(serve_tcp(
-            tcp,
-            stop.clone(),
-            resolver.clone(),
-            tasks.clone(),
-        ));
+        let udp_handle = tasks.spawn(serve_udp(Arc::new(udp), config.clone(), tasks.clone()));
+        let tcp_handle = tasks.spawn(serve_tcp(tcp, stop.clone(), config.clone(), tasks.clone()));
         Ok(DnsServer {
             address: address.to_string(),
             mark,
-            resolver,
+            config,
             stop,
             handles: vec![udp_handle, tcp_handle],
         })
@@ -109,13 +110,13 @@ impl DnsServer {
         self.mark
     }
 
-    pub fn set_resolver(&self, resolver: Arc<Resolver>) {
-        self.resolver.store(resolver);
+    pub fn set_config(&self, config: Arc<Runtime>) {
+        self.config.store(config);
     }
 }
 
 /// Runs on `tasks`, whose stop is the server's, as are the answers it starts.
-async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tasks: Tasks) {
+pub(crate) async fn serve_udp(socket: Arc<UdpSocket>, config: Arc<ArcSwap<Runtime>>, tasks: Tasks) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
     loop {
         let received = socket.recv_from(&mut buf).await;
@@ -125,13 +126,13 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
         let Some(query) = buf.get(..len).map(<[u8]>::to_vec) else {
             continue;
         };
-        let resolver = resolver.load_full();
+        let config = config.load_full();
         let socket: Weak<UdpSocket> = Arc::downgrade(&socket);
         tasks.spawn(async move {
             let answer = match admit(&query) {
                 Admission::Ignore => return,
                 Admission::Reply(reply) => Some(reply),
-                Admission::Accept => resolver.handle_query_udp(&query, Initiator::App).await,
+                Admission::Accept => config.dns.handle_query_udp(&query, Initiator::App).await,
             };
             if let (Some(answer), Some(socket)) = (answer, socket.upgrade()) {
                 let _ = socket.send_to(&answer, peer).await;
@@ -143,16 +144,16 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
 async fn serve_tcp(
     listener: TcpListener,
     stop: CancellationToken,
-    resolver: Arc<ArcSwap<Resolver>>,
+    config: Arc<ArcSwap<Runtime>>,
     tasks: Tasks,
 ) {
     serve_tcp_with(
         || listener.accept(),
         stop,
         |stream| {
-            let resolver = resolver.clone();
+            let config = config.clone();
             tasks.spawn(async move {
-                let _ = serve_stream(stream, &resolver).await;
+                let _ = serve_stream(stream, &config).await;
             });
         },
     )
@@ -170,7 +171,10 @@ async fn serve_tcp_with<F, Fut>(
     concord_inbound::accept_loop_with(accept, stop, |stream, _| on_stream(stream)).await;
 }
 
-async fn serve_stream(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> io::Result<()> {
+pub(crate) async fn serve_stream(
+    mut stream: TcpStream,
+    config: &ArcSwap<Runtime>,
+) -> io::Result<()> {
     loop {
         let mut prefix = [0u8; 2];
         tokio::time::timeout(STREAM_IDLE, stream.read_exact(&mut prefix))
@@ -183,11 +187,11 @@ async fn serve_stream(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> io
         let answer = match admit(&query) {
             Admission::Ignore => continue,
             Admission::Reply(reply) => reply,
-            Admission::Accept => resolver
-                .load_full()
-                .handle_query(&query, Initiator::App)
-                .await
-                .ok_or(io::ErrorKind::InvalidData)?,
+            Admission::Accept => {
+                let config = config.load_full();
+                let answered = config.dns.handle_query(&query, Initiator::App).await;
+                answered.ok_or(io::ErrorKind::InvalidData)?
+            }
         };
         let len = u16::try_from(answer.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         let mut framed = Vec::with_capacity(answer.len() + 2);

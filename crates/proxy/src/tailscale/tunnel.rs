@@ -18,11 +18,11 @@ use super::inbox::Inbox;
 use super::launch::{NodeOps, NodeSlot};
 use super::via::Via;
 use super::wait_on;
-use crate::stack::{Outbound, Stack, StackConfig, StackDriver, StackRecv, StackSend};
-use crate::wireguard::dns;
+use crate::stack::dns;
+use crate::stack::{
+    Outbound, Stack, StackConfig, StackDriver, StackRecv, StackSend, TAILSCALE_MTU,
+};
 
-/// The MTU tsnet gives its TUN device (`tstun.DefaultTUNMTU`).
-pub(crate) const MTU: usize = 1280;
 /// mihomo's DNS request timeout, for a query to the node's resolver and for the node's own
 /// lookup of a control or DERP host.
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -154,6 +154,7 @@ impl Host for Bridge {
                 tracing::warn!("[Tailscale]({}) {why}", self.name);
                 *lock(&self.complaint) = Some(why.to_string());
             }
+            Event::Netmap(_) => {}
             Event::Failed(why) => {
                 tracing::warn!("[Tailscale]({}) stopped: {why}", self.name);
                 self.phase.send_replace(Phase::Failed(why.to_string()));
@@ -166,6 +167,8 @@ impl Host for Bridge {
             let _ = waiter.send(answer.map(<[u8]>::to_vec).map_err(io::Error::other));
         }
     }
+
+    fn control_reply(&self, _id: u64, _reply: Result<&str, &str>) {}
 
     fn lookup(&self, host: &str) -> Option<Vec<IpAddr>> {
         let (env, version, name) = (self.env.clone(), self.version, host.to_string());
@@ -232,7 +235,7 @@ impl<N: NodeOps> Tunnel<N> {
         let wired = Stack::start(
             &StackConfig {
                 addrs: addrs.clone(),
-                mtu: MTU,
+                mtu: TAILSCALE_MTU,
                 gso: true,
             },
             tasks,

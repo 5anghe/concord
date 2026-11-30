@@ -145,7 +145,8 @@ pub(super) async fn associate(
         return Err(err);
     }
     let env = runtime.env_for(state);
-    let cx = DialCx::new(&env, Initiator::Other, Some(deadline))
+    let cx = state
+        .dial_cx(&env, leaf.as_ref(), deadline)?
         .with_source(state.meta.src)
         .with_trace(Some(&state.timing));
     state.timing.mark(ConnStep::DialStart);

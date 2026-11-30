@@ -7,13 +7,20 @@ use concord_platform::InterfaceInfo;
 use super::*;
 
 /// The native platform, except that every connection belongs to `curl` and each lookup is counted.
-struct Owners {
+pub(super) struct Owners {
     native: NativePlatform,
     lookups: AtomicUsize,
 }
 
 impl Owners {
-    fn lookups(&self) -> usize {
+    pub(super) fn new() -> Arc<Owners> {
+        Arc::new(Owners {
+            native: NativePlatform::new(),
+            lookups: AtomicUsize::new(0),
+        })
+    }
+
+    pub(super) fn lookups(&self) -> usize {
         self.lookups.load(Ordering::SeqCst)
     }
 }

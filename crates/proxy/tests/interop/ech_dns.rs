@@ -10,7 +10,7 @@ use concord_common::{
 };
 use concord_config::dns::{DnsConfig, parse_upstream};
 use concord_config::hosts::HostsConfig;
-use concord_dns::{NoRules, Resolver, ResolverDeps, UpstreamDialer};
+use concord_dns::{NoRules, Resolver, ResolverDeps, UpstreamDialer, UpstreamTunnel};
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
 use concord_tls::TrustStore;
@@ -119,7 +119,7 @@ pub(super) async fn start(list: Vec<u8>, names: &'static [&'static str]) -> Arc<
         ..DnsConfig::default()
     };
     let platform = Arc::new(NativePlatform::new());
-    let dialer: Weak<dyn UpstreamDialer> = Weak::<NoTunnel>::new();
+    let dialer: Weak<dyn UpstreamTunnel> = Weak::<NoTunnel>::new();
     let dns = Resolver::new(
         &config,
         &HostsConfig::default(),
@@ -135,6 +135,8 @@ pub(super) async fn start(list: Vec<u8>, names: &'static [&'static str]) -> Arc<
             store_fake_ip: false,
             tasks: Default::default(),
             scripts: Arc::new(concord_common::scripts::ScriptSlot::default()),
+            mesh: None,
+            own_dialer: Weak::<NoTunnel>::new(),
         },
     )
     .unwrap();

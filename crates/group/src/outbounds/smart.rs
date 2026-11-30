@@ -27,6 +27,7 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
             CoreError::UdpUnsupported(_)
             | CoreError::Loopback(_)
             | CoreError::DialerLoop(_)
+            | CoreError::BarredNode(_)
             | CoreError::Rejected(_)
             | CoreError::FdPressure,
         ) => return None,

@@ -36,8 +36,8 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | Binaries | `bins/desktop`, `bins/android` | The `concord` executable and the C ABI `cdylib` `libconcord.so` |
 
 Inversions that keep it acyclic: inbound and tun hand flows to the tunnel through `FlowHandler`; proxy dials named
-nodes (`dialer-proxy` may name a group) through `NodeDialer`; DNS dials through the tunnel with `dns::UpstreamDialer`,
-which the engine implements and guards against loops; providers download through `group::Fetcher`; MITM is offered
+nodes (`dialer-proxy` may name a group) through `NodeDialer`; DNS dials through the tunnel with `dns::UpstreamTunnel`,
+which the tunnel implements over the runtime of the resolver's config and guards against loops; providers download through `group::Fetcher`; MITM is offered
 flows through `common::intercept`, and the engine's default-on `mitm` feature links it.
 
 The control crates take what they need below `api` from the crate that owns it: `common`'s `sync` and `Tasks`, and
@@ -150,7 +150,7 @@ connection table get one the stop leaves alone, because closing every connection
 the TUN stack and MITM outlive a shutdown, so they take the config's `Tasks` each time they start or apply, not once:
 the stop is replaced at shutdown, and what they leave running (accepted connections, DNS answers, sessions) ends with
 it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test keeps `tokio::spawn`, runtime handles,
-`JoinSet` and `TokioExecutor` out of `proxy`, `quic`, `transport`, `net`, `tls`, `dns`, `group`, `tunnel`, `inbound`,
+`JoinSet` and `TokioExecutor` out of `proxy`, `quic`, `mesh`, `transport`, `net`, `tls`, `dns`, `group`, `tunnel`, `inbound`,
 `tun`, `mitm`, `engine` and `api`, and out of `controller`, whose sessions run on a `Tasks` over its listener's own
 tracker and have ended before `serve` moves the listener or returns.
 

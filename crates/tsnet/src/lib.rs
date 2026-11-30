@@ -18,7 +18,7 @@ use concord_common::RawSocket;
 
 mod stage;
 
-const ABI_VERSION: i32 = 4;
+const ABI_VERSION: i32 = 5;
 /// The most packets one `Node::send_gso` or `Host::deliver` carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
@@ -28,6 +28,7 @@ const EVENT_LOG: i32 = 4;
 const EVENT_ERROR: i32 = 5;
 const EVENT_DEBUG: i32 = 6;
 const EVENT_FAILED: i32 = 7;
+const EVENT_NETMAP: i32 = 8;
 const IO_TIMEOUT: i64 = -1;
 const IO_FAILED: i64 = -2;
 const IO_CLOSED: i64 = -3;
@@ -61,6 +62,9 @@ pub enum Event<'a> {
     /// The node stopped for good; `Error` is a problem it reports and goes on after.
     Failed(&'a str),
     Error(&'a str),
+    /// The tailnet as the node sees it, as JSON with `go/netmap.go`'s `digest` fields: sent
+    /// once the node has one and again whenever it changed.
+    Netmap(&'a str),
 }
 
 /// Packets the library hands over, valid for the `Host::deliver` call only.
@@ -108,6 +112,7 @@ pub trait Host: Send + Sync + 'static {
     ) -> bool;
     fn event(&self, event: Event<'_>);
     fn dns_answer(&self, id: u64, answer: Result<&[u8], &str>);
+    fn control_reply(&self, id: u64, reply: Result<&str, &str>);
     /// The addresses of a control or DERP host; may block.
     fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>>;
     /// Whether tsnet's own log is wanted now.
@@ -195,12 +200,15 @@ struct Callbacks {
         unsafe extern "C" fn(*const c_void, i64, *const u8, usize, *const c_char, usize) -> i64,
     conn_deadline: unsafe extern "C" fn(*const c_void, i64, i32, i64),
     conn_close: unsafe extern "C" fn(*const c_void, i64),
+    control_reply:
+        unsafe extern "C" fn(*const c_void, u64, *const c_char, usize, *const c_char, usize),
 }
 
 type StartFn =
     unsafe extern "C" fn(*const c_char, usize, *const Callbacks, *mut c_char, *mut usize) -> i64;
 type SendFn = unsafe extern "C" fn(i64, *const *const u8, *const usize, *const u16, usize) -> usize;
 type QueryFn = unsafe extern "C" fn(i64, u64, *const u8, usize) -> i32;
+type ControlFn = unsafe extern "C" fn(i64, u64, *const c_char, usize) -> i32;
 type LinkFn = unsafe extern "C" fn(i64);
 type StopFn = unsafe extern "C" fn(i64);
 
@@ -210,6 +218,7 @@ pub struct Library {
     start: StartFn,
     send: SendFn,
     query_dns: QueryFn,
+    control: ControlFn,
     link_changed: LinkFn,
     stop: StopFn,
     _lib: libloading::Library,
@@ -301,6 +310,7 @@ impl Library {
             start: symbol(lib, "cts_start")?,
             send: symbol(lib, "cts_send")?,
             query_dns: symbol(lib, "cts_query_dns")?,
+            control: symbol(lib, "cts_control")?,
             link_changed: symbol(lib, "cts_link_changed")?,
             stop: symbol(lib, "cts_stop")?,
         })
@@ -311,6 +321,7 @@ struct Bound {
     start: StartFn,
     send: SendFn,
     query_dns: QueryFn,
+    control: ControlFn,
     link_changed: LinkFn,
     stop: StopFn,
 }
@@ -321,6 +332,7 @@ impl Bound {
             start: self.start,
             send: self.send,
             query_dns: self.query_dns,
+            control: self.control,
             link_changed: self.link_changed,
             stop: self.stop,
             _lib: lib,
@@ -389,6 +401,7 @@ impl Node {
             conn_write: on_conn_write,
             conn_deadline: on_conn_deadline,
             conn_close: on_conn_close,
+            control_reply: on_control_reply,
         }));
         let mut why = [0u8; 512];
         let mut why_len = why.len();
@@ -453,6 +466,14 @@ impl Node {
     pub fn query_dns(&self, id: u64, query: &[u8]) -> bool {
         // SAFETY: Go copies the query before it returns.
         unsafe { (self.lib.query_dns)(self.handle, id, query.as_ptr(), query.len()) == 0 }
+    }
+
+    /// Asks the running node for one thing: `request` is JSON with `go/control.go`'s
+    /// `controlRequest` fields. The answer comes as `Host::control_reply` with `id`, unless this
+    /// returns false because the node is gone.
+    pub fn control(&self, id: u64, request: &str) -> bool {
+        // SAFETY: Go copies the request before it returns.
+        unsafe { (self.lib.control)(self.handle, id, request.as_ptr().cast(), request.len()) == 0 }
     }
 
     /// The device's network changed under the node; it reopens its sockets and finds its paths
@@ -576,6 +597,7 @@ unsafe extern "C" fn on_event(user: *const c_void, kind: i32, raw: *const c_char
             EVENT_ERROR => Event::Error(body),
             EVENT_DEBUG => Event::Debug(body),
             EVENT_FAILED => Event::Failed(body),
+            EVENT_NETMAP => Event::Netmap(body),
             _ => return,
         };
         // SAFETY: `user` belongs to a live node.
@@ -600,6 +622,27 @@ unsafe extern "C" fn on_dns_answer(
         } else if !msg.is_null() {
             // SAFETY: Go passes `len` bytes valid for this call.
             host.dns_answer(id, Ok(unsafe { std::slice::from_raw_parts(msg, len) }));
+        }
+    });
+}
+
+unsafe extern "C" fn on_control_reply(
+    user: *const c_void,
+    id: u64,
+    reply: *const c_char,
+    len: usize,
+    err: *const c_char,
+    err_len: usize,
+) {
+    guarded((), || {
+        // SAFETY: `user` belongs to a live node.
+        let host = &unsafe { shared(user) }.host;
+        if err_len > 0 {
+            // SAFETY: Go passes `err_len` bytes valid for this call.
+            host.control_reply(id, Err(unsafe { text(err, err_len) }));
+        } else {
+            // SAFETY: Go passes `len` bytes valid for this call.
+            host.control_reply(id, Ok(unsafe { text(reply, len) }));
         }
     });
 }
@@ -753,8 +796,8 @@ mod tests {
         let Err(err) = bound else {
             panic!("expected version mismatch");
         };
-        assert!(matches!(err, LoadError::Version { found: 3 }));
-        assert!(err.to_string().contains("ABI 3"));
+        assert!(matches!(err, LoadError::Version { found: 4 }));
+        assert!(err.to_string().contains("ABI 4"));
         assert!(err.to_string().contains(&format!("needs {ABI_VERSION}")));
         assert!(!unloaded.load(Ordering::SeqCst));
     }
@@ -792,6 +835,7 @@ mod tests {
             ("CTS_EVENT_ERROR", EVENT_ERROR),
             ("CTS_EVENT_DEBUG", EVENT_DEBUG),
             ("CTS_EVENT_FAILED", EVENT_FAILED),
+            ("CTS_EVENT_NETMAP", EVENT_NETMAP),
             ("CTS_IO_READ", IO_READ),
             ("CTS_IO_WRITE", IO_WRITE),
         ] {

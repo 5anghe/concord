@@ -11,6 +11,7 @@ use crate::general::General;
 use crate::geox::GeoConfig;
 use crate::group::{GroupDef, GroupKind, find_group_cycle, parse_group};
 use crate::hosts::{HostsConfig, parse_hosts};
+use crate::mesh::MeshConfig;
 use crate::mitm::ScriptKind;
 use crate::mitm::modules::{AppliedModule, hosts_with_scripts, script_names};
 use crate::ntp::NtpConfig;
@@ -51,6 +52,7 @@ pub struct Profile {
     pub hosts: HostsConfig,
     pub geo: GeoConfig,
     pub ntp: NtpConfig,
+    pub mesh: MeshConfig,
     pub proxies: Vec<ProxyDef>,
     pub quarantined: Vec<Quarantined>,
     pub quarantined_names: HashSet<String>,
@@ -104,6 +106,7 @@ impl Profile {
                 dialer_proxy: String::new(),
                 write_to_system: false,
             },
+            mesh: MeshConfig::default(),
             proxies: Vec::new(),
             quarantined: Vec::new(),
             quarantined_names: HashSet::new(),
@@ -589,6 +592,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         hosts: hosts_with_scripts(hosts, &mitm, &mut modules.list, &mut report),
         geo,
         ntp,
+        mesh: MeshConfig::read(&raw.mesh)?,
         proxies,
         quarantined_names: names.quarantined,
         quarantined,
@@ -778,10 +782,43 @@ rules:
     }
 
     #[test]
-    fn an_easytier_dns_server_is_skipped_and_a_list_of_only_those_answers_refused() {
-        let profile = load_text(
-            "dns:\n  nameserver: ['et://node', 8.8.8.8]\n  nameserver-policy: {'+.ts.net': 'easytier://node'}\n",
-        )
+    fn a_dns_server_of_a_node_set_aside_is_skipped_and_a_list_of_only_those_answers_refused() {
+        for (first, second) in [("et", "easytier"), ("ts", "tailscale")] {
+            a_node_dns_server_is_skipped(first, second);
+        }
+    }
+
+    #[test]
+    fn a_default_nameserver_of_a_node_set_aside_is_skipped_and_the_rest_must_be_addresses() {
+        for scheme in ["ts", "tailscale", "et"] {
+            let dns =
+                |servers: &str| load_text(&format!("dns:\n  default-nameserver: [{servers}]\n"));
+            let mixed = dns(&format!("'{scheme}://192.0.2.1', 'udp://192.0.2.53'")).unwrap();
+            let texts: Vec<&str> = mixed
+                .dns
+                .default_nameserver
+                .iter()
+                .map(|ns| ns.text.as_str())
+                .collect();
+            assert_eq!(texts, ["udp://192.0.2.53"], "{scheme}");
+            let warned = |w: &crate::Warning| w.path == "dns.default-nameserver[0]";
+            assert!(mixed.report.warnings.iter().any(warned));
+
+            let only = dns(&format!("'{scheme}://192.0.2.1'")).unwrap();
+            let refused = crate::dns::UpstreamScheme::Rcode(crate::dns::Rcode::Refused);
+            assert_eq!(only.dns.default_nameserver.len(), 1);
+            assert_eq!(only.dns.default_nameserver[0].scheme, refused, "{scheme}");
+
+            let named = dns(&format!("'{scheme}://192.0.2.1', 'udp://ns.example'")).unwrap_err();
+            let expected = "dns.default-nameserver[1]: default nameserver should be pure IP";
+            assert!(named.message.contains(expected), "{}", named.message);
+        }
+    }
+
+    fn a_node_dns_server_is_skipped(first: &str, second: &str) {
+        let profile = load_text(&format!(
+            "dns:\n  nameserver: ['{first}://node', 8.8.8.8]\n  nameserver-policy: {{'+.ts.net': '{second}://node'}}\n",
+        ))
         .unwrap();
         let texts: Vec<&str> = profile
             .dns

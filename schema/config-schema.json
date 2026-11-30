@@ -40,6 +40,7 @@
       "tproxy-port",
       "sub-rules",
       "ntp",
+      "mesh",
       "tls",
       "experimental",
       "external-controller",
@@ -381,6 +382,34 @@
       "dialer-proxy": "",
       "write-to-system": false
     }
+  },
+  "mesh": {
+    "t0": [],
+    "t1": [
+      "tailscale"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {}
+  },
+  "mesh.tailscale": {
+    "t0": [],
+    "t1": [
+      "hostname",
+      "auth-key",
+      "control-url",
+      "state-dir",
+      "ephemeral",
+      "accept-routes",
+      "exit-node",
+      "exit-node-allow-lan-access",
+      "dialer-proxy",
+      "interface-name",
+      "routing-mark"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {}
   },
   "geox-url": {
     "t0": [

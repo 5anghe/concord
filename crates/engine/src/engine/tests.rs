@@ -228,12 +228,16 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
     engine.shutdown().await;
 }
 
-pub(super) fn bare_engine() -> Arc<Engine> {
-    Engine::new(EngineConfig {
+pub(super) fn quiet_config() -> EngineConfig {
+    EngineConfig {
         sink: Arc::new(NoEvents),
         android: false,
         platform: Arc::new(NativePlatform::new()),
-    })
+    }
+}
+
+pub(super) fn bare_engine() -> Arc<Engine> {
+    Engine::new(quiet_config())
 }
 
 #[tokio::test]
@@ -330,6 +334,14 @@ async fn shutdown_leaves_no_task_of_a_live_flow_a_resolver_or_a_group_running() 
 
 /// An engine started from `config` plus a free mixed port, with its listeners up.
 pub(super) async fn running(config: &str) -> (Arc<Engine>, u16, tempfile::TempDir) {
+    running_as(bare_engine(), config).await
+}
+
+/// As [`running`], for an engine the test built.
+pub(super) async fn running_as(
+    engine: Arc<Engine>,
+    config: &str,
+) -> (Arc<Engine>, u16, tempfile::TempDir) {
     let mixed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = mixed.local_addr().unwrap().port();
     drop(mixed);
@@ -339,18 +351,18 @@ pub(super) async fn running(config: &str) -> (Arc<Engine>, u16, tempfile::TempDi
         format!("mixed-port: {port}\n{config}"),
     )
     .unwrap();
-    let engine = bare_engine();
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
-    engine
-        .setup(SetupRequest {
-            base: None,
-            selected: BTreeMap::new(),
-            options: CoreOptions::default(),
-        })
-        .await
-        .unwrap();
+    engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     (engine, port, home)
+}
+
+pub(super) fn setup_request() -> SetupRequest {
+    SetupRequest {
+        base: None,
+        selected: BTreeMap::new(),
+        options: CoreOptions::default(),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

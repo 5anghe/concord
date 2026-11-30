@@ -1,15 +1,12 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, ClockOffset, CoreOptions, DialCx, DialEnv, EventSink, HostResolver,
-    Initiator, NodeDialer, PacketSession, SockOpts,
-};
+use concord_common::mesh::MeshClaims;
+use concord_common::{ClockOffset, CoreOptions, EventSink, SockOpts};
 use concord_config::general::General;
 use concord_config::mitm::modules::{ModuleTexts, Unreadable};
 use concord_config::ntp::NtpConfig;
@@ -17,11 +14,11 @@ use concord_config::sniffer::{SniffProtocol, SnifferConfig};
 use concord_config::tun::TunConfig;
 use concord_config::{Capabilities, ConfigError, LoadOptions, Profile, RawConfig};
 use concord_dns::{
-    DnsError, DomainMatch, GeoIpLookup, RESPECT_RULES, Resolver, ResolverDeps, RuleEnv, RuleError,
-    UpstreamDialer, domain_matchers, ip_matchers, no_node_dns,
+    DnsError, DomainMatch, GeoIpLookup, Resolver, ResolverDeps, RuleEnv, RuleError,
+    domain_matchers, ip_matchers,
 };
 use concord_group::{
-    EnvFactory, GroupDeps, GroupError, Node, Outbounds, ProxyFactory, RouteMoved, SelectionStore,
+    EnvFactory, GroupDeps, GroupError, Outbounds, ProxyFactory, RouteMoved, SelectionStore,
     TestDefaults,
 };
 use concord_inbound::ListenSpec;
@@ -33,7 +30,7 @@ use concord_rules::{CompileEnv, CompileError, RouteProgram, RuleSetStore};
 use concord_tls::TrustStore;
 use concord_tun::Prefix;
 use concord_tunnel::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferKind};
-use concord_tunnel::{Runtime, Tunnel};
+use concord_tunnel::{DnsUpstreams, LiveOptions, Runtime, Tunnel};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Failure, GeoUpdateError, RuleLoadError};
@@ -74,49 +71,6 @@ struct Moved(Arc<RouteCounters>);
 impl RouteMoved for Moved {
     fn moved(&self) {
         self.0.moved();
-    }
-}
-
-/// DNS over a proxy reaches its upstream through the tunnel, by name or by rules.
-pub(crate) struct TunnelUpstream {
-    pub tunnel: Tunnel,
-}
-
-fn via_proxy(via: &str) -> Option<&str> {
-    (via != RESPECT_RULES).then_some(via)
-}
-
-#[async_trait]
-impl UpstreamDialer for TunnelUpstream {
-    fn knows(&self, via: &str) -> bool {
-        self.tunnel
-            .runtime()
-            .is_some_and(|runtime| runtime.outbounds.node(via).is_some())
-    }
-
-    async fn connect(&self, via: &str, target: &Address) -> std::io::Result<BoxStream> {
-        self.tunnel.dial_inner(target, via_proxy(via)).await
-    }
-
-    async fn bind_udp(
-        &self,
-        via: &str,
-        target: &Address,
-    ) -> std::io::Result<Arc<dyn PacketSession>> {
-        self.tunnel.associate_inner(target, via_proxy(via)).await
-    }
-
-    async fn exchange(&self, via: &str, query: &[u8]) -> std::io::Result<Vec<u8>> {
-        let runtime = self.tunnel.runtime().ok_or_else(|| no_node_dns(via))?;
-        let Some(Node::Leaf(leaf)) = runtime.outbounds.node(via) else {
-            return Err(no_node_dns(via));
-        };
-        let env = runtime.outbounds.env();
-        let cx = DialCx::new(&env, Initiator::Other, None);
-        leaf.outbound()
-            .exchange_dns(&cx, query)
-            .await
-            .unwrap_or_else(|| Err(no_node_dns(via)))
     }
 }
 
@@ -376,6 +330,7 @@ pub(crate) struct Globals {
     identity: Arc<Identity>,
     ip4p: bool,
     unified_delay: bool,
+    pub(super) mesh: Option<Arc<dyn MeshClaims>>,
 }
 
 impl Globals {
@@ -402,7 +357,6 @@ pub(crate) struct Shared {
     pub events: Arc<dyn EventSink>,
     pub geo: Arc<GeoUpdater>,
     pub fetcher: Arc<TunnelFetcher>,
-    pub upstream: Arc<TunnelUpstream>,
     /// Those of the config in force; the next config starts its rule sets from them.
     pub rule_providers: ArcSwapOption<RuleProviders>,
     pub fake_ip_store: Arc<FakeIpStore>,
@@ -410,6 +364,7 @@ pub(crate) struct Shared {
     pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
     pub scripts: Arc<concord_common::scripts::ScriptSlot>,
     pub carried: Arc<crate::inbounds::Carried>,
+    pub mesh: Option<Arc<dyn MeshClaims>>,
 }
 
 /// Why a config could not be applied. Only the text reaches the host, as the failure message.
@@ -587,6 +542,7 @@ pub(crate) async fn build(
         }),
         ip4p: profile.dialer_ip4p_convert,
         unified_delay: profile.general.unified_delay,
+        mesh: joined(shared, &profile),
     };
 
     let store = Arc::new(RuleSetStore::new());
@@ -610,25 +566,34 @@ pub(crate) async fn build(
         rule_sets: store,
     });
     let opts = sock_opts(&profile.general);
-    let dns = build_dns(shared, &globals, home, &profile, &rules, &trust, &opts).await?;
+    let (dns, upstreams) =
+        build_dns(shared, &globals, home, &profile, &rules, &trust, &opts).await?;
 
     let sniffer = Arc::new(sniffer_of(&profile.sniffer, rules.as_ref())?);
+    let env = dial_env(shared, &globals, &profile, &dns, &opts);
     let (profile, outbounds) =
-        build_outbounds(shared, home, profile, selections, &dns, &trust, &opts).await?;
+        build_outbounds(shared, home, profile, selections, env, &trust).await?;
 
     let warnings = warning_views(&profile, shared.android);
     log_warnings(&warnings);
     let deferred_geo = program.deferred_geo().to_vec();
 
-    let runtime = Arc::new(Runtime::new(
+    let runtime = Runtime::new(concord_tunnel::RuntimeParts {
         program,
-        outbounds.clone(),
-        dns.clone(),
+        outbounds: outbounds.clone(),
+        dns: dns.clone(),
         sniffer,
-        shared.geo.store.clone(),
-        shared.platform.clone(),
-        shared.scripts.clone(),
-    ));
+        geo: shared.geo.store.clone(),
+        platform: shared.platform.clone(),
+        scripts: shared.scripts.clone(),
+        mesh: globals.mesh.clone(),
+        upstreams,
+        live: LiveOptions {
+            mode: profile.general.mode,
+            find_process_mode: profile.general.find_process_mode,
+            ..LiveOptions::default()
+        },
+    });
     let resolver: Arc<dyn concord_common::HostResolver> = dns;
     let proxy_tasks = shared.proxy_tasks.tasks();
     let applied = Applied {
@@ -681,9 +646,13 @@ async fn build_dns(
     rules: &Arc<DnsRules>,
     trust: &Arc<TrustStore>,
     opts: &SockOpts,
-) -> Result<Arc<Resolver>, ApplyError> {
-    let upstream: Arc<dyn UpstreamDialer> = shared.upstream.clone();
-    let weak: Weak<dyn UpstreamDialer> = Arc::downgrade(&upstream);
+) -> Result<(Arc<Resolver>, DnsUpstreams), ApplyError> {
+    let upstreams = shared.tunnel.dns_upstreams();
+    let weak = upstreams.general();
+    let own = match &globals.mesh {
+        Some(_) => upstreams.own(),
+        None => weak.clone(),
+    };
     let mut fetched = HashSet::new();
     let dns = loop {
         let deps = ResolverDeps {
@@ -698,6 +667,8 @@ async fn build_dns(
             store_fake_ip: profile.store_fake_ip,
             tasks: shared.proxy_tasks.tasks(),
             scripts: shared.scripts.clone(),
+            mesh: globals.mesh.clone(),
+            own_dialer: own.clone(),
         };
         match Resolver::new(&profile.dns, &profile.hosts, deps) {
             Ok(resolver) => break resolver,
@@ -716,7 +687,7 @@ async fn build_dns(
     if profile.store_fake_ip && !carried {
         shared.fake_ip_store.restore(home, &dns);
     }
-    Ok(dns)
+    Ok((dns, upstreams))
 }
 
 /// Starts each rule set with what the previous config's provider of the same name, source,
@@ -738,26 +709,9 @@ async fn build_outbounds(
     home: &Arc<HomeDir>,
     mut profile: Profile,
     selections: Arc<SelectionStore>,
-    dns: &Arc<Resolver>,
+    env_factory: EnvFactory,
     trust: &Arc<TrustStore>,
-    opts: &SockOpts,
 ) -> Result<(Profile, Arc<Outbounds>), ApplyError> {
-    let env_factory: EnvFactory = {
-        let sockets = shared.sockets.clone();
-        let resolver: Arc<dyn HostResolver> = dns.clone();
-        let events = shared.events.clone();
-        let opts = opts.clone();
-        let (tcp_concurrent, ipv6) = (profile.general.tcp_concurrent, profile.general.ipv6);
-        Arc::new(move |nodes: Arc<dyn NodeDialer>| DialEnv {
-            sockets: sockets.clone(),
-            resolver: resolver.clone(),
-            nodes,
-            events: events.clone(),
-            sock_opts: opts.clone(),
-            tcp_concurrent,
-            ipv6,
-        })
-    };
     let clock = shared.clock.clone();
     let mut ctx = BuildCtx::new(trust.clone())
         .with_home(home.clone())
@@ -790,6 +744,9 @@ fn user_agent(general: &General) -> String {
         general.global_ua.clone()
     }
 }
+
+mod env;
+use env::{dial_env, joined};
 
 #[cfg(test)]
 mod tests {

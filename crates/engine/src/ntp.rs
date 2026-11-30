@@ -374,6 +374,7 @@ mod tests {
             sock_opts: SockOpts::default(),
             tcp_concurrent: false,
             ipv6: true,
+            mesh: None,
         })
     }
 

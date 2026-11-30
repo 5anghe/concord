@@ -1,9 +1,13 @@
+//! The user-space IP stack a tunnel runs its connections on. What is `pub` here is what a crate
+//! that joins a network builds its own tunnel from; the rest serves the outbounds in this crate.
+
+pub mod dns;
 mod egress;
 mod session;
 mod stream;
 use egress::TxState;
-pub(crate) use egress::{OUTBOUND_QUEUE, Outbound, StackRecv};
-pub(crate) use session::{SessionTunnel, StackSession};
+pub use egress::{OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCALE_MTU};
+pub use session::{SessionTunnel, StackSession};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -12,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
-pub(crate) use stream::IpStream;
+pub use stream::IpStream;
 
 use concord_common::{Stream, Tasks};
 use concord_netstack::frag::Reassembler;
@@ -32,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::util::lock;
 
-pub(crate) use concord_netstack::Congestion;
+pub use concord_netstack::Congestion;
 
 #[cfg(test)]
 mod serve;
@@ -44,10 +48,10 @@ const RX_BATCH: usize = 64;
 const EPHEMERAL_START: u16 = 32768;
 const EPHEMERAL_END: u16 = 60999;
 
-pub(crate) struct StackConfig {
-    pub(crate) addrs: Vec<IpAddr>,
-    pub(crate) mtu: usize,
-    pub(crate) gso: bool,
+pub struct StackConfig {
+    pub addrs: Vec<IpAddr>,
+    pub mtu: usize,
+    pub gso: bool,
 }
 
 #[derive(Default)]
@@ -213,7 +217,7 @@ impl Inner {
     }
 }
 
-pub(crate) struct Stack {
+pub struct Stack {
     inner: Mutex<Inner>,
     wake: Arc<Notify>,
     rx_space: Arc<Notify>,
@@ -236,37 +240,37 @@ impl Wake for NotifyWake {
 }
 
 #[derive(Clone)]
-pub(crate) struct StackDriver {
+pub struct StackDriver {
     stop: CancellationToken,
     finished: Arc<AtomicBool>,
 }
 
 impl StackDriver {
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         self.stop.cancel();
     }
 
-    pub(crate) fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
 }
 
 /// The two halves gotatun talks to, and the handle the application side uses.
-pub(crate) struct Wired {
-    pub(crate) stack: Arc<Stack>,
-    pub(crate) send: StackSend,
-    pub(crate) recv: StackRecv,
-    pub(crate) driver: StackDriver,
+pub struct Wired {
+    pub stack: Arc<Stack>,
+    pub send: StackSend,
+    pub recv: StackRecv,
+    pub driver: StackDriver,
 }
 
-pub(crate) struct StackSend {
+pub struct StackSend {
     tx: mpsc::Sender<Packet>,
     stack: Arc<Stack>,
 }
 
 impl StackSend {
     /// Hands a whole receive batch into the stack in one lock and wakes its driver once.
-    pub(crate) async fn send_batch(&mut self, batch: &mut VecDeque<Packet>) -> io::Result<()> {
+    pub async fn send_batch(&mut self, batch: &mut VecDeque<Packet>) -> io::Result<()> {
         while !batch.is_empty() {
             if self.tx.is_closed() {
                 return Err(io::Error::from(io::ErrorKind::BrokenPipe));
@@ -305,7 +309,7 @@ impl IpSend for StackSend {
 }
 
 impl Stack {
-    pub(crate) fn start(config: &StackConfig, tasks: &Tasks) -> Wired {
+    pub fn start(config: &StackConfig, tasks: &Tasks) -> Wired {
         let (to_wg, from_stack) = mpsc::channel(OUTBOUND_QUEUE);
         let (to_stack, from_wg) = mpsc::channel(OUTBOUND_QUEUE);
         let tcp = TcpStack::new(concord_netstack::StackConfig {
@@ -377,7 +381,7 @@ impl Stack {
         self.wake.notify_one();
     }
 
-    pub(crate) fn connect_tcp(
+    pub fn connect_tcp(
         self: &Arc<Self>,
         remote: SocketAddr,
         congestion: Congestion,
@@ -398,7 +402,7 @@ impl Stack {
         })
     }
 
-    pub(crate) fn bind_udp(self: &Arc<Self>) -> io::Result<UdpPort> {
+    pub fn bind_udp(self: &Arc<Self>) -> io::Result<UdpPort> {
         let mut inner = lock(&self.inner);
         let mut port = inner.port();
         while inner.udp.contains_key(&port) {
@@ -524,7 +528,7 @@ async fn drive_loop(
     }
 }
 
-pub(crate) struct TcpConn {
+pub struct TcpConn {
     stream: NetStream,
     active: Active,
 }
@@ -544,7 +548,7 @@ impl TcpConn {
         (read, write, self.active)
     }
 
-    pub(crate) fn poll_established(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub fn poll_established(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.stream.poll_established(cx)
     }
 }
@@ -584,7 +588,7 @@ impl Stream for TcpConn {
             tcp, peer_addr, needs_handshake, into_tcp);
 }
 
-pub(crate) struct UdpPort {
+pub struct UdpPort {
     stack: Arc<Stack>,
     port: u16,
 }

@@ -49,6 +49,10 @@ impl Outbound for Direct {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        if let Some(policy) = cx.env.mesh_policy(dst) {
+            let inner = cx.enter(&self.info.name)?;
+            return cx.env.nodes.dial_via(policy, &inner, dst).await;
+        }
         let direct = DialCx::new(cx.env, Initiator::Direct, cx.deadline).with_trace(cx.trace());
         let stream = dial_tcp(&direct, dst, self.version, &self.opts(cx)).await?;
         cx.mark(ConnStep::Connected);
@@ -74,6 +78,14 @@ impl Outbound for Direct {
         )
         .await?;
         Ok(Arc::new(session))
+    }
+}
+
+/// A `direct` node of the profile, which dials the addresses its `ip-version` names.
+pub(crate) fn info_of(def: &concord_config::proxy::ProxyDef) -> OutboundInfo {
+    OutboundInfo {
+        ip_version: crate::node::ip_version(def.common.ip_version),
+        ..info(&def.name, OutboundKind::Direct)
     }
 }
 

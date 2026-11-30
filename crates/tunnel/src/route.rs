@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use concord_common::mesh::{MeshClaims, NameClaim, TAILSCALE};
 use concord_common::query_trail::traced;
 use concord_common::scripts::RuleScriptRequest;
 use concord_common::{
@@ -14,7 +15,7 @@ use concord_rules::{MatchCtx, RouteProgram, RuleRef, Step};
 use rand::seq::IndexedRandom;
 use tokio::time::timeout;
 
-use crate::flow::FlowState;
+use crate::flow::{FlowState, LookedUp, MeshUse};
 use crate::runtime::{LiveOptions, Runtime};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -247,6 +248,15 @@ async fn decide(
         FindProcessMode::Off => flow.process_looked_up = true,
     }
 
+    if let Some(mesh) = runtime
+        .mesh
+        .clone()
+        .filter(|_| flow.mesh_use == MeshUse::Allowed)
+        && let Some(owner) = mesh_owner(flow, runtime, mesh.as_ref()).await
+    {
+        return mesh_decision(flow, runtime, host_key, touch, owner);
+    }
+
     match live.mode {
         TunnelMode::Direct => return resolve_named(runtime, flow, host_key, touch, "DIRECT"),
         TunnelMode::Global => return resolve_named(runtime, flow, host_key, touch, "GLOBAL"),
@@ -254,6 +264,64 @@ async fn decide(
     }
 
     match_rules(flow, runtime, touch, host_key).await
+}
+
+/// What in the joined network the flow is for: the name it asked for, or the peer or route
+/// that carries its address. A name outside the network is resolved first only when the
+/// network routes subnets it could resolve into. The flow keeps its name; the address the
+/// network took it for is the one dialed, and the lookup, failed or not, serves the rules if
+/// it took none.
+async fn mesh_owner(
+    flow: &mut FlowState,
+    runtime: &Runtime,
+    mesh: &dyn MeshClaims,
+) -> Option<Arc<str>> {
+    let host = flow.rule_host();
+    if let Some(host) = host {
+        let mut claim = mesh.name(host);
+        if claim == NameClaim::Unsettled {
+            let _ = timeout(DNS_TIMEOUT, mesh.settled()).await;
+            claim = mesh.name(host);
+        }
+        if claim == NameClaim::Yes {
+            return Some(Arc::from(host.as_str()));
+        }
+    }
+    if let Some(ip) = flow.dst_ip {
+        let owner = mesh.addr(ip)?;
+        flow.mesh_ip = Some(ip);
+        return Some(owner);
+    }
+    if !mesh.has_subnets() {
+        return None;
+    }
+    let looked_up = lookup_host(flow, runtime).await;
+    let found = flow.looked_up.insert(looked_up).ips();
+    let held = found
+        .into_iter()
+        .flat_map(every)
+        .find_map(|ip| Some((ip, mesh.addr(ip)?)));
+    let (ip, owner) = held?;
+    flow.mesh_ip = Some(ip);
+    Some(owner)
+}
+
+fn mesh_decision(
+    flow: &FlowState,
+    runtime: &Runtime,
+    host_key: Option<&str>,
+    touch: Touch,
+    owner: Arc<str>,
+) -> io::Result<Decision> {
+    let resolved = runtime
+        .outbounds
+        .resolve(TAILSCALE, &flow.meta, host_key, touch);
+    let rule = MatchedRule {
+        type_name: Arc::from("Tailscale"),
+        payload: owner,
+        index: None,
+    };
+    Decision::of(&runtime.outbounds, TAILSCALE, resolved, Some(rule))
 }
 
 fn resolve_named(
@@ -407,10 +475,22 @@ fn pick_ip(ips: &LookupIps) -> Option<IpAddr> {
     pool.choose(&mut rand::rng()).copied()
 }
 
-async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
-    flow.ip_resolved = true;
+fn every(ips: &LookupIps) -> impl Iterator<Item = IpAddr> + '_ {
+    ips.v4.iter().chain(&ips.v6).copied()
+}
+
+impl LookedUp {
+    fn ips(&self) -> Option<&LookupIps> {
+        match self {
+            LookedUp::Found(ips) => Some(ips),
+            LookedUp::Failed(_) | LookedUp::GaveUp => None,
+        }
+    }
+}
+
+async fn lookup_host(flow: &mut FlowState, runtime: &Runtime) -> LookedUp {
     let Some(host) = flow.host.clone() else {
-        return;
+        return LookedUp::Found(LookupIps::default());
     };
     flow.timing.mark(ConnStep::DnsStart);
     let lookup = runtime.dns_lookup(flow, &host, IpVersion::Dual, Initiator::Rule);
@@ -418,15 +498,55 @@ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
     flow.timing.mark(ConnStep::DnsEnd);
     flow.note_queries(queries);
     match looked_up {
-        Ok(Ok(ips)) => {
-            flow.dst_ip = pick_ip(&ips);
-            flow.resolved = ips.v4.iter().chain(&ips.v6).copied().collect();
-            if let Some(ip) = flow.dst_ip {
-                tracing::debug!("[DNS] {host} --> {ip}");
-            }
+        Ok(Ok(ips)) => LookedUp::Found(ips),
+        Ok(Err(err)) => {
+            tracing::debug!("[DNS] resolve {host} error: {err}");
+            LookedUp::Failed(Arc::new(err))
         }
-        Ok(Err(err)) => tracing::debug!("[DNS] resolve {host} error: {err}"),
-        Err(_) => tracing::debug!("[DNS] resolve {host} error: timeout"),
+        Err(_) => {
+            tracing::debug!("[DNS] resolve {host} error: timeout");
+            LookedUp::GaveUp
+        }
+    }
+}
+
+/// Fails a lookup for `initiator` with what the lookup made before routing failed with, when
+/// it would be the same lookup over: the same servers asked, by [`Resolver::asks_alike`], for
+/// records that one asked for too. An IPv6-only lookup is not, since that one stops waiting
+/// for an AAAA answer soon after its A answer came.
+pub(crate) fn not_again(
+    flow: &FlowState,
+    runtime: &Runtime,
+    initiator: Initiator,
+    version: IpVersion,
+) -> io::Result<()> {
+    match &flow.looked_up {
+        Some(LookedUp::Failed(err))
+            if version != IpVersion::Ipv6 && runtime.dns.asks_alike(Initiator::Rule, initiator) =>
+        {
+            Err(match CoreError::of(err) {
+                Some(known) => known.clone().into(),
+                None => io::Error::new(err.kind(), err.to_string()),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
+    flow.ip_resolved = true;
+    let asked = match flow.looked_up {
+        Some(_) => None,
+        None => Some(lookup_host(flow, runtime).await),
+    };
+    let looked_up = flow.looked_up.as_ref().or(asked.as_ref());
+    let Some(ips) = looked_up.and_then(LookedUp::ips) else {
+        return;
+    };
+    flow.dst_ip = pick_ip(ips);
+    flow.resolved = every(ips).collect();
+    if let (Some(host), Some(ip)) = (&flow.host, flow.dst_ip) {
+        tracing::debug!("[DNS] {host} --> {ip}");
     }
 }
 

@@ -70,13 +70,7 @@ pub(super) async fn open(
         ));
     }
     let peer = resolve_server(cx, server, egress.version()).await?;
-    if let Some(via) = egress.via() {
-        let inner = cx.enter(egress.name())?;
-        let session = cx
-            .env
-            .nodes
-            .associate_via(via, &inner, &Address::from(peer))
-            .await?;
+    if let Some(session) = egress.carrier(cx, peer).await? {
         return Ok((
             Link::Session {
                 session: session.clone(),

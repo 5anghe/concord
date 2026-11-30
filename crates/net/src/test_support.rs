@@ -158,6 +158,7 @@ pub fn env(
         sock_opts: SockOpts::default(),
         tcp_concurrent,
         ipv6,
+        mesh: None,
     }
 }
 

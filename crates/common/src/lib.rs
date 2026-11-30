@@ -25,6 +25,7 @@ pub mod flow;
 pub mod intercept;
 #[cfg(feature = "io")]
 pub mod layered;
+pub mod mesh;
 #[cfg(feature = "io")]
 pub mod outbound;
 #[cfg(feature = "io")]

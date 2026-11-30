@@ -141,12 +141,6 @@ pub trait Outbound: Send + Sync + 'static {
     async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<IpAddr>> {
         None
     }
-
-    /// The node's own answer to a DNS query, for a `ts://<node>` server; `None` when it has no
-    /// resolver of its own.
-    async fn exchange_dns(&self, _cx: &DialCx<'_>, _query: &[u8]) -> Option<io::Result<Vec<u8>>> {
-        None
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -264,6 +258,16 @@ pub struct DialEnv {
     pub sock_opts: SockOpts,
     pub tcp_concurrent: bool,
     pub ipv6: bool,
+    /// The network the device joined, when this config can carry what the network holds.
+    pub mesh: Option<Arc<dyn crate::mesh::MeshClaims>>,
+}
+
+impl DialEnv {
+    /// The policy that carries `peer` when the joined network holds it: no socket of the
+    /// device's own reaches it. `None` for every other peer, and when no network is joined.
+    pub fn mesh_policy(&self, peer: &Address) -> Option<&'static str> {
+        crate::mesh::policy_for(self.mesh.as_deref(), peer)
+    }
 }
 
 pub struct DialCx<'a> {
@@ -273,6 +277,7 @@ pub struct DialCx<'a> {
     source: Option<SocketAddr>,
     parent: Option<&'a DialCx<'a>>,
     node: &'a str,
+    barred: Option<&'a str>,
     trace: Option<&'a ConnTiming>,
 }
 
@@ -285,8 +290,15 @@ impl<'a> DialCx<'a> {
             source: None,
             parent: None,
             node: "",
+            barred: None,
             trace: None,
         }
+    }
+
+    /// Keeps the dial, and every dial made on its way, off `node`.
+    pub fn barring(mut self, node: &'a str) -> Self {
+        self.barred = Some(node);
+        self
     }
 
     pub fn with_trace(mut self, trace: Option<&'a ConnTiming>) -> Self {
@@ -314,9 +326,18 @@ impl<'a> DialCx<'a> {
         self.source
     }
 
+    /// Whether the dial may go through `node`.
+    pub fn admits(&self, node: &str) -> io::Result<()> {
+        match self.barred {
+            Some(barred) if barred == node => Err(CoreError::BarredNode(node.to_string()).into()),
+            _ => Ok(()),
+        }
+    }
+
     /// A `dialer-proxy` loop through a group only shows at run time, when the
     /// group's pick closes the circle.
     pub fn enter(&'a self, node: &'a str) -> io::Result<DialCx<'a>> {
+        self.admits(node)?;
         let mut seen = Some(self);
         while let Some(cx) = seen {
             if cx.node == node {
@@ -331,6 +352,7 @@ impl<'a> DialCx<'a> {
             source: self.source,
             parent: Some(self),
             node,
+            barred: self.barred,
             trace: self.trace,
         })
     }

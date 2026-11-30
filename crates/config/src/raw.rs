@@ -27,6 +27,8 @@ pub struct RawConfig {
     pub tun: Map,
     pub sniffer: Map,
     pub ntp: Map,
+    /// As written, with no defaults: a network is joined only when its section is there.
+    pub mesh: Map,
     pub geox_url: Map,
     pub profile: Map,
     pub experimental: Map,
@@ -136,6 +138,16 @@ pub(crate) fn asks_for_something(value: &Value) -> bool {
     }
 }
 
+fn mesh_section(report: &mut LoadReport, value: Value, templates: &HashSet<String>) -> Result<Map> {
+    let mut mesh = expect_map(value, "mesh")?;
+    section_user_keys(report, "mesh", &mut mesh, &keys::MESH, templates);
+    if let Some(Value::Object(tailscale)) = mesh.get_mut("tailscale") {
+        let tiers = &keys::MESH_TAILSCALE;
+        section_user_keys(report, "mesh.tailscale", tailscale, tiers, templates);
+    }
+    Ok(mesh)
+}
+
 /// An unknown key whose value defines an anchor is a template, which mihomo ignores once its
 /// aliases are expanded, so it is dropped without a warning.
 fn section_user_keys(
@@ -195,6 +207,7 @@ impl RawConfig {
             tun: keys::tun_defaults(),
             sniffer: keys::sniffer_defaults(),
             ntp: keys::ntp_defaults(),
+            mesh: Map::new(),
             geox_url: keys::geox_defaults(),
             profile: keys::profile_defaults(),
             experimental: keys::experimental_defaults(),
@@ -242,6 +255,7 @@ impl RawConfig {
                 name @ ("dns" | "tun" | "sniffer" | "ntp" | "geox-url" | "profile") => {
                     raw.section(name, value, &doc.anchored)?;
                 }
+                "mesh" => raw.mesh = mesh_section(&mut raw.report, value, &doc.anchored)?,
                 "experimental" => {
                     let user = expect_map(value, "experimental")?;
                     raw.experimental = keys::overlay(&keys::experimental_defaults(), user);
@@ -376,6 +390,9 @@ impl RawConfig {
         ] {
             out.insert(name.into(), Value::Object(section.clone()));
         }
+        if !self.mesh.is_empty() {
+            out.insert("mesh".into(), Value::Object(self.mesh.clone()));
+        }
         for (key, value) in &self.extra {
             out.insert(key.clone(), value.clone());
         }
@@ -452,6 +469,9 @@ pub fn raw_to_yaml(raw: &RawConfig) -> String {
         ("mitm", &raw.mitm),
     ] {
         yaml::write_entry(&mut out, name, &Value::Object(section.clone()));
+    }
+    if !raw.mesh.is_empty() {
+        yaml::write_entry(&mut out, "mesh", &Value::Object(raw.mesh.clone()));
     }
     for (key, value) in &raw.extra {
         yaml::write_entry(&mut out, key, value);

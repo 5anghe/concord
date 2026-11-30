@@ -13,6 +13,7 @@ mod fakeip;
 mod hosts;
 mod lru;
 mod matchers;
+mod mesh;
 mod msg;
 mod plain;
 mod query;
@@ -29,7 +30,7 @@ mod trie;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-pub use dialer::{RESPECT_RULES, UpstreamDialer, no_node_dns};
+pub use dialer::{RESPECT_RULES, UpstreamDialer, UpstreamTunnel};
 pub use engine::{Resolver, ResolverDeps};
 pub use fakeip::{CACHE_MAGIC, FakeIpPool};
 pub use hosts::{HostValue, Hosts};

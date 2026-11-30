@@ -10,7 +10,7 @@ use concord_config::dns::{
 };
 use concord_config::hosts::HostsConfig;
 
-use crate::client::{ClientRef, DisableTypes, EcsClient, NodeClient, Params, RcodeClient};
+use crate::client::{ClientRef, DisableTypes, EcsClient, Params, RcodeClient};
 use crate::dialer::{Connector, Shared, Via};
 use crate::doh::{DohClient, DohTarget};
 use crate::doh3::{Doh3Client, PreferH3Client};
@@ -118,9 +118,6 @@ impl Builder<'_> {
             }
             UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(&self.system_client),
             UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
-            UpstreamScheme::Tailscale => {
-                Arc::new(NodeClient::new(up.host.clone(), self.shared.dialer.clone()))
-            }
             UpstreamScheme::Quic => {
                 Arc::new(DoqClient::new(up.host.clone(), up.port, connector, &params).map_err(io)?)
             }
@@ -279,14 +276,20 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
     ) -> Result<Arc<Self>, DnsError> {
-        let shared = Arc::new(Shared {
-            sockets: deps.sockets,
-            dialer: deps.dialer,
-            sock_opts: deps.sock_opts,
-            trust: deps.trust,
-            ipv6: deps.ipv6,
-            tasks: deps.tasks,
-        });
+        let own = match &deps.mesh {
+            Some(_) => Some(Self::assemble(config, hosts, deps.for_own_lookups(), None)?),
+            None => None,
+        };
+        Self::assemble(config, hosts, deps, own)
+    }
+
+    fn assemble(
+        config: &DnsConfig,
+        hosts: &HostsConfig,
+        deps: ResolverDeps,
+        own: Option<Arc<Self>>,
+    ) -> Result<Arc<Self>, DnsError> {
+        let shared = Arc::new(Shared::of(&deps));
         let tasks = shared.tasks.clone();
         let system = Arc::new(SystemServers::new(deps.platform));
         let default_ns = if config.enable {
@@ -357,6 +360,8 @@ impl Resolver {
                 system,
                 scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
                 dial: Arc::clone(&shared),
+                mesh: deps.mesh.clone(),
+                own,
             }));
         }
 
@@ -421,6 +426,8 @@ impl Resolver {
             system,
             scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
             dial: Arc::clone(&shared),
+            mesh: deps.mesh.clone(),
+            own,
         }))
     }
 }

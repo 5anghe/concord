@@ -68,10 +68,30 @@ static void t_close(void *u, int64_t c) {
     cts_test_note();
     cts_test_go_via_close(c);
 }
+static atomic_long cts_test_replies;
+static atomic_ullong cts_test_reply_id;
+static char cts_test_reply[512], cts_test_reply_error[256];
+
+static void cts_test_keep(char *into, size_t cap, const char *from, size_t len) {
+    size_t n = len < cap - 1 ? len : cap - 1;
+    if (from != NULL) memcpy(into, from, n); else n = 0;
+    into[n] = 0;
+}
+static void t_control(void *u, uint64_t id, const char *r, size_t l, const char *e, size_t el) {
+    cts_test_note();
+    cts_test_keep(cts_test_reply, sizeof cts_test_reply, r, l);
+    cts_test_keep(cts_test_reply_error, sizeof cts_test_reply_error, e, el);
+    atomic_store(&cts_test_reply_id, id);
+    atomic_fetch_add(&cts_test_replies, 1);
+}
+static long cts_test_reply_count(void) { return atomic_load(&cts_test_replies); }
+static unsigned long long cts_test_last_reply_id(void) { return atomic_load(&cts_test_reply_id); }
+static const char *cts_test_last_reply(void) { return cts_test_reply; }
+static const char *cts_test_last_reply_error(void) { return cts_test_reply_error; }
 
 static cts_callbacks cts_test_cb = {
     0, t_deliver, t_writable, t_prepare, t_event, t_dns, t_lookup, t_verbose,
-    t_open, t_read, t_write, t_deadline, t_close,
+    t_open, t_read, t_write, t_deadline, t_close, t_control,
 };
 
 static cts_callbacks *cts_test_callbacks(void) { return &cts_test_cb; }
@@ -124,6 +144,20 @@ func testQuery(h int64, id uint64, msg []byte) int32 {
 	raw := C.CBytes(msg)
 	defer C.free(raw)
 	return int32(cts_query_dns(C.int64_t(h), C.uint64_t(id), (*C.uint8_t)(raw), C.size_t(len(msg))))
+}
+
+func testControl(h int64, id uint64, request string) int32 {
+	text := C.CString(request)
+	defer C.free(unsafe.Pointer(text))
+	return int32(cts_control(C.int64_t(h), C.uint64_t(id), text, C.size_t(len(request))))
+}
+
+func testNode(h int64) *node { return lookup(C.int64_t(h)) }
+
+func testReplies() int64 { return int64(C.cts_test_reply_count()) }
+
+func testLastReply() (uint64, string, string) {
+	return uint64(C.cts_test_last_reply_id()), C.GoString(C.cts_test_last_reply()), C.GoString(C.cts_test_last_reply_error())
 }
 
 func testTun() *packetTun { return newPacketTun(C.cts_test_callbacks(), newGate(), nil) }

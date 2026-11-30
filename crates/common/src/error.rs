@@ -8,6 +8,10 @@ pub enum CoreError {
     Loopback(String),
     #[error("dialer proxy loop through {0}")]
     DialerLoop(String),
+    /// The dial was told to keep off the node. Nothing was sent, and it says nothing about
+    /// the node or the groups on the way.
+    #[error("this connection may not go through {0}")]
+    BarredNode(String),
     #[error("proxy {0} not found")]
     UnknownNode(String),
     #[error("proxy {0} is not supported by this core")]
@@ -59,6 +63,7 @@ pub fn no_retry(err: &io::Error) -> bool {
                 | CoreError::Rejected(_)
                 | CoreError::QuarantinedNode(_)
                 | CoreError::DialerLoop(_)
+                | CoreError::BarredNode(_)
                 | CoreError::UnknownNode(_)
                 | CoreError::UdpUnsupported(_)
         )

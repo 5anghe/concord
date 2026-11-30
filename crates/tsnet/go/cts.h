@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CTS_ABI_VERSION 4
+#define CTS_ABI_VERSION 5
 
 /* The most packets one cts_send or deliver carries: wireguard-go's conn.IdealBatchSize. */
 #define CTS_BATCH 128
@@ -17,6 +17,9 @@
 #define CTS_EVENT_DEBUG 6
 /* The node stopped for good: Start, EditPrefs or the IPN bus failed. */
 #define CTS_EVENT_FAILED 7
+/* The tailnet as the node sees it, as JSON (netmap.go's digest): sent once the node has one and
+   again whenever it differs from the last one sent. */
+#define CTS_EVENT_NETMAP 8
 
 /* conn_read and conn_write results below zero. */
 #define CTS_IO_TIMEOUT -1
@@ -58,6 +61,9 @@ typedef struct cts_callbacks {
     /* Waiting reads, writes or both give up timeout_ns from now; < 0 means never. */
     void (*conn_deadline)(void *user, int64_t conn, int32_t dir, int64_t timeout_ns);
     void (*conn_close)(void *user, int64_t conn);
+    /* What a cts_control request came to: JSON, or an error when err_len > 0. */
+    void (*control_reply)(void *user, uint64_t id, const char *reply, size_t len, const char *err,
+                          size_t err_len);
 } cts_callbacks;
 
 /* Every pointer a callback gets is valid for that call only, and no callback runs once cts_stop
@@ -65,7 +71,8 @@ typedef struct cts_callbacks {
    exported calls are main.go's: cts_abi_version, cts_start (a refused node returns -1
    and its reason in the caller's buffer), cts_send (packets, lens, optional gso_sizes where 0 or
    NULL means a plain packet and >0 is the TCP GSO segment payload size), cts_query_dns (-1 when
-   the node is gone), cts_link_changed and cts_stop. */
+   the node is gone), cts_control (a JSON request of control.go, answered through control_reply;
+   -1 when the node is gone), cts_link_changed and cts_stop. */
 
 static inline void cts_call_deliver(const cts_callbacks *cb, const uint8_t *const *packets,
                                     const size_t *lens, size_t count) {
@@ -120,6 +127,11 @@ static inline void cts_call_conn_deadline(const cts_callbacks *cb, int64_t conn,
 
 static inline void cts_call_conn_close(const cts_callbacks *cb, int64_t conn) {
     cb->conn_close(cb->user, conn);
+}
+
+static inline void cts_call_control_reply(const cts_callbacks *cb, uint64_t id, const char *reply,
+                                          size_t len, const char *err, size_t err_len) {
+    cb->control_reply(cb->user, id, reply, len, err, err_len);
 }
 
 #endif

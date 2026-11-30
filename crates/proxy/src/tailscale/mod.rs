@@ -183,10 +183,6 @@ impl Outbound for Tailscale {
         )
     }
 
-    async fn exchange_dns(&self, cx: &DialCx<'_>, query: &[u8]) -> Option<io::Result<Vec<u8>>> {
-        Some(async { self.shared.tunnel(cx).await?.exchange(query).await }.await)
-    }
-
     /// The node goes on, as mihomo's does, and reopens its UDP sockets: those of the old network,
     /// or those opened before the TUN, which its routes would take in. Its control and DERP
     /// connections carry on until they fail, as they do in mihomo.

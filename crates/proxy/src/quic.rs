@@ -177,13 +177,7 @@ impl QuicLink {
         cx: &DialCx<'_>,
         remote: SocketAddr,
     ) -> io::Result<(Arc<dyn AsyncUdpSocket>, Option<SocketOpener>)> {
-        if let Some(via) = self.egress.via() {
-            let inner = cx.enter(self.egress.name())?;
-            let session = cx
-                .env
-                .nodes
-                .associate_via(via, &inner, &Address::Socket(remote))
-                .await?;
+        if let Some(session) = self.egress.carrier(cx, remote).await? {
             return Ok((SessionSocket::new(session, remote, &self.tasks), None));
         }
         let opts = SockOpts {

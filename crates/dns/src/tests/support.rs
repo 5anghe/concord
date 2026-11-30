@@ -22,7 +22,7 @@ use hickory_proto::rr::RecordType;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use crate::{NoRules, Resolver, ResolverDeps, UpstreamDialer, msg};
+use crate::{NoRules, Resolver, ResolverDeps, UpstreamDialer, UpstreamTunnel, msg};
 
 pub type Handler = Arc<dyn Fn(&Message) -> Option<Message> + Send + Sync>;
 
@@ -111,7 +111,7 @@ pub async fn serve_udp_sequence(handler: Sequence) -> Server {
     Server { addr, hits }
 }
 
-async fn serve_framed<S>(mut stream: S, handler: Handler, hits: Arc<AtomicUsize>)
+pub async fn serve_framed<S>(mut stream: S, handler: Handler, hits: Arc<AtomicUsize>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -255,7 +255,7 @@ pub fn config(nameservers: &[String]) -> DnsConfig {
 
 pub fn deps(sink: &Arc<Sink>) -> ResolverDeps {
     let platform: Arc<NativePlatform> = Arc::new(NativePlatform::new());
-    let dialer: Weak<dyn UpstreamDialer> = Weak::<NoDialerImpl>::new();
+    let dialer: Weak<dyn UpstreamTunnel> = Weak::<NoDialerImpl>::new();
     ResolverDeps {
         sockets: Arc::new(Sockets::new(platform.clone())),
         trust: TrustStore::new(b"", Vec::new()),
@@ -268,6 +268,8 @@ pub fn deps(sink: &Arc<Sink>) -> ResolverDeps {
         store_fake_ip: false,
         tasks: Default::default(),
         scripts: Arc::new(concord_common::scripts::ScriptSlot::default()),
+        mesh: None,
+        own_dialer: Weak::<NoDialerImpl>::new(),
     }
 }
 
@@ -366,6 +368,7 @@ impl UpstreamDialer for NodeDialer {
 pub struct UdpDialer {
     pub names: &'static [&'static str],
     pub asked: Mutex<Vec<(String, concord_common::Address)>>,
+    pub connects: Mutex<Vec<(String, concord_common::Address)>>,
 }
 
 impl UdpDialer {
@@ -373,6 +376,7 @@ impl UdpDialer {
         Arc::new(UdpDialer {
             names,
             asked: Mutex::new(Vec::new()),
+            connects: Mutex::new(Vec::new()),
         })
     }
 
@@ -406,8 +410,9 @@ impl UpstreamDialer for UdpDialer {
     async fn connect(
         &self,
         via: &str,
-        _target: &concord_common::Address,
+        target: &concord_common::Address,
     ) -> std::io::Result<concord_common::BoxStream> {
+        lock(&self.connects).push((via.to_string(), target.clone()));
         Err(std::io::Error::other(format!("no tcp through {via}")))
     }
 
@@ -432,14 +437,14 @@ impl UpstreamDialer for UdpDialer {
 pub fn build_over(config: &DnsConfig, dialer: &Arc<UdpDialer>) -> Arc<Resolver> {
     let sink = Arc::new(Sink::default());
     let mut deps = deps(&sink);
-    deps.dialer = Arc::downgrade(dialer) as Weak<dyn UpstreamDialer>;
+    deps.dialer = Arc::downgrade(dialer) as Weak<dyn UpstreamTunnel>;
     Resolver::new(config, &HostsConfig::default(), deps).unwrap()
 }
 
 pub fn build_through(config: &DnsConfig, dialer: &Arc<NodeDialer>) -> Arc<Resolver> {
     let sink = Arc::new(Sink::default());
     let mut deps = deps(&sink);
-    let weak: Weak<dyn UpstreamDialer> = Arc::downgrade(dialer) as Weak<dyn UpstreamDialer>;
+    let weak: Weak<dyn UpstreamTunnel> = Arc::downgrade(dialer) as Weak<dyn UpstreamTunnel>;
     deps.dialer = weak;
     let resolver = Resolver::new(config, &HostsConfig::default(), deps).unwrap();
     let _ = dialer.resolver.set(Arc::downgrade(&resolver));

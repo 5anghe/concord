@@ -148,12 +148,8 @@ impl Mieru {
         let target = Address::new(&self.server, port);
         let underlay: Arc<dyn Wire> = if self.datagram {
             let server = resolve_server(cx, &target, self.egress.version()).await?;
-            let carrier = match self.egress.via() {
-                Some(via) => {
-                    let inner = cx.enter(self.egress.name())?;
-                    let hint = Address::from(server);
-                    Carrier::Session(cx.env.nodes.associate_via(via, &inner, &hint).await?)
-                }
+            let carrier = match self.egress.carrier(cx, server).await? {
+                Some(session) => Carrier::Session(session),
                 None => Carrier::Socket(
                     cx.env
                         .sockets

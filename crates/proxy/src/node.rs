@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use concord_common::{
     Address, BoxStream, ConnStep, DialCx, DialEnv, Initiator, IpVersion, OutboundInfo,
-    OutboundKind, SockOpts, Tasks,
+    OutboundKind, PacketSession, SockOpts, Tasks,
 };
 use concord_config::proxy::{CommonOpts, IpVersionPref, ProxyDef};
 use concord_net::dial_stream;
@@ -76,6 +76,33 @@ impl Egress {
         self.via.as_deref()
     }
 
+    /// What carries the node's traffic to `peer`: its `dialer-proxy`, or the network the device
+    /// joined when `peer` is one of its own.
+    fn via_to(&self, cx: &DialCx<'_>, peer: &Address) -> Option<&str> {
+        self.via().or_else(|| cx.env.mesh_policy(peer))
+    }
+
+    pub(crate) fn is_carried(&self, cx: &DialCx<'_>, peer: SocketAddr) -> bool {
+        self.via_to(cx, &Address::Socket(peer)).is_some()
+    }
+
+    /// The session that carries the node's datagrams to `peer` when the device's own socket
+    /// does not; `None` leaves the caller to bind one. Every UDP transport opens its carrier
+    /// here, so none can reach a `dialer-proxy` and miss the joined network.
+    pub(crate) async fn carrier(
+        &self,
+        cx: &DialCx<'_>,
+        peer: SocketAddr,
+    ) -> io::Result<Option<Arc<dyn PacketSession>>> {
+        let peer = Address::Socket(peer);
+        let Some(via) = self.via_to(cx, &peer) else {
+            return Ok(None);
+        };
+        let inner = cx.enter(&self.name)?;
+        let session = cx.env.nodes.associate_via(via, &inner, &peer).await?;
+        Ok(Some(session))
+    }
+
     pub(crate) fn sock_opts(&self, env: &DialEnv) -> SockOpts {
         let mut opts = env.sock_opts.clone();
         if self.interface.is_some() {
@@ -91,7 +118,7 @@ impl Egress {
 
     /// A server name goes to `proxy-server-nameserver`, so the dial is tagged as a proxy dial.
     pub(crate) async fn dial(&self, cx: &DialCx<'_>, server: &Address) -> io::Result<BoxStream> {
-        if let Some(via) = &self.via {
+        if let Some(via) = self.via_to(cx, server) {
             let inner = cx.enter(&self.name)?;
             return cx.env.nodes.dial_via(via, &inner, server).await;
         }
@@ -398,5 +425,97 @@ mod tests {
         srv_w.await.unwrap();
         let n_w = rd_w.read(&mut buf).await.unwrap();
         assert_eq!(buf.get(..n_w), Some(b"firstsecond".as_slice()));
+    }
+
+    #[tokio::test]
+    async fn a_carrier_is_the_dialer_proxy_or_the_joined_network_for_a_peer_of_its_own() {
+        use std::net::SocketAddr;
+
+        use concord_common::sync::lock;
+        use concord_common::{DialCx, Initiator};
+        use concord_config::proxy::CommonOpts;
+
+        use super::Egress;
+        use crate::testing::{Nodes, joined_env};
+
+        let nodes = Arc::new(Nodes::default());
+        let env = joined_env(nodes.clone());
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        let peer: SocketAddr = "100.64.0.2:443".parse().unwrap();
+        let outside: SocketAddr = "192.0.2.1:443".parse().unwrap();
+
+        let plain = Egress::new("n", &CommonOpts::default());
+        assert!(plain.carrier(&cx, outside).await.unwrap().is_none());
+        assert!(plain.carrier(&cx, peer).await.is_err());
+        assert!(!plain.is_carried(&cx, outside) && plain.is_carried(&cx, peer));
+
+        let common = CommonOpts {
+            dialer_proxy: "hop".into(),
+            ..CommonOpts::default()
+        };
+        let hopped = Egress::new("n", &common);
+        assert!(hopped.carrier(&cx, outside).await.is_err());
+        assert!(hopped.carrier(&cx, peer).await.is_err());
+        assert_eq!(
+            *lock(&nodes.dialed),
+            [
+                "TAILSCALE udp 100.64.0.2:443",
+                "hop udp 192.0.2.1:443",
+                "hop udp 100.64.0.2:443"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_udp_transport_asks_the_joined_network_for_a_server_of_its_own() {
+        use base64::Engine;
+        use concord_common::sync::lock;
+        use concord_common::{Address, DialCx, Initiator};
+
+        use crate::testing::{Nodes, joined_env};
+
+        let ca = rcgen::generate_simple_self_signed(vec!["openvpn".to_string()]).unwrap();
+        let key = base64::engine::general_purpose::STANDARD.encode([2u8; 32]);
+        let transports = [
+            json!({"type": "hysteria2", "password": "p"}),
+            json!({"type": "mieru", "transport": "UDP", "username": "u", "password": "p"}),
+            json!({"type": "openvpn", "ca": ca.cert.pem(), "username": "u"}),
+            json!({"type": "ss", "cipher": "aes-128-gcm", "password": "p", "udp": true}),
+            json!({"type": "wireguard", "private-key": key, "public-key": key, "ip": "10.7.0.2"}),
+        ];
+        for mut node in transports {
+            let kind = node["type"].as_str().unwrap().to_string();
+            node["name"] = json!("n");
+            node["server"] = json!("100.64.0.2");
+            node["port"] = json!(4000);
+            let parsed = parse_proxy(node.as_object().unwrap(), &Capabilities::full());
+            let Ok(ProxyParse::Ok(def)) = parsed else {
+                panic!("{kind} did not parse");
+            };
+            let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+            let Ok(outbound) = crate::build::build_outbound(&def, &ctx) else {
+                panic!("{kind} did not build");
+            };
+            let nodes = Arc::new(Nodes::default());
+            let env = joined_env(nodes.clone());
+            let cx = DialCx::new(&env, Initiator::Other, None);
+            let dst = Address::new("192.0.2.9", 80);
+            let patience = std::time::Duration::from_secs(5);
+            let failed = match kind.as_str() {
+                "ss" => outbound.associate(&cx, &dst).await.is_err(),
+                _ => tokio::time::timeout(patience, outbound.connect(&cx, &dst))
+                    .await
+                    .is_ok_and(|dialed| dialed.is_err()),
+            };
+            assert!(failed, "{kind}");
+            let dialed = lock(&nodes.dialed).clone();
+            assert!(!dialed.is_empty(), "{kind}");
+            assert!(
+                dialed
+                    .iter()
+                    .all(|dial| dial == "TAILSCALE udp 100.64.0.2:4000"),
+                "{kind}: {dialed:?}"
+            );
+        }
     }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub(crate) struct IpStream<T> {
+pub struct IpStream<T> {
     conn: TcpConn,
     _tunnel: Arc<T>,
 }
@@ -101,7 +101,7 @@ impl<T: Send + Sync + 'static> AsyncWrite for IpWrite<T> {
 }
 
 impl<T> IpStream<T> {
-    pub(crate) fn new(conn: TcpConn, hold: Arc<T>) -> Self {
+    pub fn new(conn: TcpConn, hold: Arc<T>) -> Self {
         Self {
             conn,
             _tunnel: hold,

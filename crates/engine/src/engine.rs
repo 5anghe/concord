@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use concord_common::mesh::MeshClaims;
 use concord_common::sync::lock;
 use concord_common::{
     Change, ClockOffset, CoreEvent, CoreOptions, EventSink, Origin, RouteStamp, RouteView,
@@ -22,12 +23,12 @@ use concord_platform::{HomeDir, Platform, mmap};
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
 use concord_tun::{Prefix, TunRunner};
-use concord_tunnel::{ConnTable, LiveOptions, Tunnel, TunnelStatus};
+use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
-use crate::apply::{self, Applied, Options, Shared, TunnelUpstream};
+use crate::apply::{self, Applied, Options, Shared};
 use crate::dns_server::DnsServer;
 use crate::error::Failure;
 use crate::fake_ip_store;
@@ -44,9 +45,13 @@ use crate::views::*;
 
 mod connections;
 #[cfg(test)]
+mod dns_reload_tests;
+#[cfg(test)]
 mod fetch_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod mesh_tests;
 #[cfg_attr(not(feature = "mitm"), path = "engine/mitm_disabled.rs")]
 mod mitm;
 mod providers;
@@ -162,17 +167,29 @@ impl Engine {
     /// Call inside the runtime that should carry the flows.
     pub fn new(config: EngineConfig) -> Arc<Self> {
         let loopback_enabled = !config.android;
-        Self::build(config, loopback_enabled)
+        Self::build(config, loopback_enabled, None)
     }
 
     /// For integration tests only: like [`Engine::new`], with the loopback guard off for
     /// localhost harness setups where unrelated local sockets share a port number with DIRECT.
     #[doc(hidden)]
     pub fn without_loopback_guard(config: EngineConfig) -> Arc<Self> {
-        Self::build(config, false)
+        Self::build(config, false, None)
     }
 
-    fn build(config: EngineConfig, loopback_enabled: bool) -> Arc<Self> {
+    /// For integration tests only: like [`Engine::new`], joined to a network whose claims the
+    /// test writes.
+    #[doc(hidden)]
+    pub fn with_mesh(config: EngineConfig, mesh: Arc<dyn MeshClaims>) -> Arc<Self> {
+        let loopback_enabled = !config.android;
+        Self::build(config, loopback_enabled, Some(mesh))
+    }
+
+    fn build(
+        config: EngineConfig,
+        loopback_enabled: bool,
+        mesh: Option<Arc<dyn MeshClaims>>,
+    ) -> Arc<Self> {
         let events = config.sink;
         let route = Arc::new(RouteCounters::new(events.clone()));
         let loopback_guard = LoopbackGuard::new(loopback_enabled);
@@ -205,9 +222,6 @@ impl Engine {
             platform: config.platform,
             sockets,
             loopback,
-            upstream: Arc::new(TunnelUpstream {
-                tunnel: tunnel.clone(),
-            }),
             tunnel,
             route: route.clone(),
             options: Arc::new(Options {
@@ -225,6 +239,7 @@ impl Engine {
             proxy_tasks,
             scripts: Arc::default(),
             carried: Arc::default(),
+            mesh,
         };
         Arc::new(Engine {
             home: ArcSwapOption::empty(),
@@ -423,11 +438,6 @@ impl Engine {
         }
         globals.put_in_force(&self.shared);
         self.warnings.store(Arc::new(warnings));
-        self.shared.tunnel.set_live(LiveOptions {
-            mode: applied.general.mode,
-            find_process_mode: applied.general.find_process_mode,
-            ..LiveOptions::default()
-        });
         let resolver = runtime.dns.clone();
         let system_dns = lock(&self.system_dns).clone();
         if let Some(servers) = system_dns {

@@ -33,7 +33,7 @@ mod socks5;
 mod ss;
 mod ssh;
 mod ssr;
-mod stack;
+pub mod stack;
 mod tailscale;
 mod tlsmap;
 mod trojan;

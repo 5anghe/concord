@@ -1,16 +1,40 @@
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use concord_common::addr::unmap;
+use concord_common::mesh::TAILSCALE;
 use concord_common::{
-    Address, CORE_NAME, ConnMeta, ConnTiming, DnsMode, FlowKey, FlowMeta, Host, HttpFacts,
-    InboundKind, ProcessInfo, RouteState,
+    Address, CORE_NAME, ConnMeta, ConnTiming, DialCx, DialEnv, DnsMode, FlowKey, FlowMeta, Host,
+    HttpFacts, InboundKind, Initiator, Outbound, ProcessInfo, RouteState,
 };
 use concord_dns::Resolver;
 use concord_rules::Observed;
+use tokio::time::Instant;
 
 use crate::intercept::InterceptFlow;
 use crate::sniff::SniffTarget;
+
+/// The outcome of the lookup of a flow's name that is made before it is routed.
+#[derive(Clone, Debug)]
+pub(crate) enum LookedUp {
+    Found(concord_common::LookupIps),
+    /// The resolver's answer.
+    Failed(Arc<io::Error>),
+    /// The lookup ran out of the time routing gives it, which says nothing of what a longer
+    /// wait would bring.
+    GaveUp,
+}
+
+/// Whether a flow may go through the network the device joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshUse {
+    Allowed,
+    /// A connection the network makes for itself, to what brings it up: the network neither
+    /// takes nor carries it, no name on its way is asked of the network, and the network's
+    /// policy cannot be what it is dialed through.
+    Barred,
+}
 
 /// mihomo's `Metadata`: what a flow has learned about where it is going.
 #[derive(Clone, Debug)]
@@ -33,6 +57,13 @@ pub(crate) struct FlowState {
     pub http: Option<Arc<HttpFacts>>,
     /// Every address the rules' lookup gave, of which `dst_ip` is one.
     pub resolved: Vec<IpAddr>,
+    /// What looking the name up gave when the joined network was asked about its subnets. It
+    /// stays for the flow's life: the rules and the dial read it rather than ask again.
+    pub looked_up: Option<LookedUp>,
+    /// The address the joined network took the flow for. It is the one dialed, whatever else
+    /// the name resolves to.
+    pub mesh_ip: Option<IpAddr>,
+    pub mesh_use: MeshUse,
     pub timing: ConnTiming,
     pub dns_queries: Vec<u64>,
 }
@@ -112,6 +143,9 @@ impl FlowState {
             observed: Observed::default(),
             http: None,
             resolved: Vec::new(),
+            looked_up: None,
+            mesh_ip: None,
+            mesh_use: MeshUse::Allowed,
             timing: ConnTiming::start(),
             dns_queries: Vec::new(),
         }
@@ -121,6 +155,24 @@ impl FlowState {
         for id in queries {
             if !self.dns_queries.contains(&id) {
                 self.dns_queries.push(id);
+            }
+        }
+    }
+
+    /// The context `leaf` is dialed in for this flow. A flow barred from the joined network
+    /// is dialed neither through the network's policy nor through anything that is.
+    pub fn dial_cx<'a>(
+        &self,
+        env: &'a DialEnv,
+        leaf: &dyn Outbound,
+        deadline: Instant,
+    ) -> io::Result<DialCx<'a>> {
+        let cx = DialCx::new(env, Initiator::Other, Some(deadline));
+        match self.mesh_use {
+            MeshUse::Allowed => Ok(cx),
+            MeshUse::Barred => {
+                let cx = cx.barring(TAILSCALE);
+                cx.admits(&leaf.info().name).map(|()| cx)
             }
         }
     }
@@ -186,8 +238,8 @@ impl FlowState {
 
     /// `Metadata.Pure`: a mapped or hosts entry already says which IP to use.
     pub fn pure_address(&self) -> Address {
-        match (self.dns_mode, self.dst_ip) {
-            (Some(DnsMode::RedirHost | DnsMode::Hosts), Some(ip)) => {
+        match (self.mesh_ip, self.dns_mode, self.dst_ip) {
+            (Some(ip), _, _) | (None, Some(DnsMode::RedirHost | DnsMode::Hosts), Some(ip)) => {
                 Address::Socket(SocketAddr::new(ip, self.port))
             }
             _ => self.remote_address(),

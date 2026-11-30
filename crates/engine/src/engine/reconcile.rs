@@ -13,11 +13,10 @@ impl Engine {
     /// `dns.listen` serves only while the core runs, like the listeners.
     pub(super) async fn sync_dns_server(&self, applied: &Applied) {
         let mut server = self.dns_server.lock().await;
-        let resolver = self
+        let config = self
             .runtime()
-            .filter(|_| self.running.load(Ordering::SeqCst))
-            .map(|runtime| runtime.dns.clone());
-        let Some(resolver) = resolver else {
+            .filter(|_| self.running.load(Ordering::SeqCst));
+        let Some(config) = config else {
             if let Some(stopped) = server.take() {
                 stopped.stop().await;
             }
@@ -27,7 +26,7 @@ impl Engine {
         let (address, mark) = (applied.dns_listen.as_str(), applied.dns_listen_mark);
         if let Some(running) = server.as_ref() {
             if running.address() == address && running.mark() == mark {
-                running.set_resolver(resolver);
+                running.set_config(config);
                 return;
             }
             if let Some(stopped) = server.take() {
@@ -38,7 +37,7 @@ impl Engine {
         if address.is_empty() {
             return;
         }
-        match DnsServer::start(address, mark, resolver, &self.own) {
+        match DnsServer::start(address, mark, config, &self.own) {
             Ok(started) => {
                 tracing::info!("DNS server listening at: {address}");
                 *server = Some(started);

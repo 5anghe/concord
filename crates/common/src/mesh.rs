@@ -1,0 +1,73 @@
+//! What a network the device joined takes for itself. The tunnel, the resolver and the dialers
+//! ask through `MeshClaims` before any mode or rule; the engine injects the network.
+
+/// The built-in policy that sends traffic out through the tailnet.
+pub const TAILSCALE: &str = "TAILSCALE";
+
+#[cfg(feature = "io")]
+pub use claims::{MeshClaims, NameClaim, policy_for};
+
+/// A file a network keeps what it remembers in. The engine gives one that reads and replaces
+/// it inside the home directory, under that directory's checks. One network writes it, from
+/// one task at a time.
+pub trait StateFile: Send + Sync {
+    fn read(&self) -> std::io::Result<Option<Vec<u8>>>;
+
+    /// Puts `content` in place of the file whole: a reader sees the old content or the new,
+    /// and a failure leaves the old.
+    fn replace(&self, content: &[u8]) -> std::io::Result<()>;
+
+    fn remove(&self) -> std::io::Result<()>;
+}
+
+#[cfg(feature = "io")]
+mod claims {
+    use std::io;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
+    use crate::Address;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NameClaim {
+        No,
+        Yes,
+        /// The name was the network's when it was last up, and the network has not said yet
+        /// what it holds now.
+        Unsettled,
+    }
+
+    #[async_trait]
+    pub trait MeshClaims: Send + Sync {
+        fn name(&self, host: &str) -> NameClaim;
+
+        fn addr(&self, ip: IpAddr) -> Option<Arc<str>>;
+
+        /// Whether the network routes subnets, which a name outside it may resolve into.
+        fn has_subnets(&self) -> bool;
+
+        /// The names a single label stands for in the network, in the order its resolver
+        /// tries them; none for any other name. `exchange` takes each as it is written.
+        fn completions(&self, host: &str) -> Vec<String> {
+            let _ = host;
+            Vec::new()
+        }
+
+        async fn exchange(&self, query: &[u8]) -> io::Result<Vec<u8>>;
+
+        /// Returns once the network has said what it holds, however long that takes.
+        async fn settled(&self);
+    }
+
+    /// The policy that carries `peer` when `mesh` holds it.
+    pub fn policy_for(mesh: Option<&dyn MeshClaims>, peer: &Address) -> Option<&'static str> {
+        let mesh = mesh?;
+        let held = match peer {
+            Address::Socket(addr) => mesh.addr(addr.ip()).is_some(),
+            Address::Domain(host, _) => mesh.name(host) == NameClaim::Yes,
+        };
+        held.then_some(super::TAILSCALE)
+    }
+}

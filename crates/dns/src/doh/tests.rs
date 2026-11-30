@@ -96,14 +96,7 @@ async fn immediate_http1_reuse_waits_for_the_same_connection() {
     tokio::spawn(connection);
     let deps = deps(&Arc::new(Sink::default()));
     let connector = Arc::new(Connector::new(
-        Arc::new(Shared {
-            sockets: deps.sockets,
-            dialer: deps.dialer,
-            sock_opts: deps.sock_opts,
-            trust: deps.trust,
-            ipv6: deps.ipv6,
-            tasks: deps.tasks,
-        }),
+        Arc::new(Shared::of(&deps)),
         Via::Named("unavailable".to_string()),
         None,
     ));

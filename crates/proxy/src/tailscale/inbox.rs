@@ -13,7 +13,7 @@ const QUEUED: usize = 2 * BATCH;
 /// it, through the queue, the batch `take` swapped out, and the stack's receive queue.
 const POOLED: usize = 2 * QUEUED + crate::stack::OUTBOUND_QUEUE;
 /// One buffer holds a packet of the node's MTU.
-const BUFFER: usize = super::tunnel::MTU;
+const BUFFER: usize = crate::stack::TAILSCALE_MTU;
 
 /// Packets from the tailnet on their way to the stack. `push` runs on Go threads and allocates
 /// nothing: glibc gives each thread that allocates an arena of its own, and Go runs many. The

@@ -13,6 +13,7 @@ pub mod keys;
 pub mod lenient;
 pub mod listener;
 pub mod merge;
+pub mod mesh;
 pub mod mitm;
 pub mod net;
 pub mod ntp;

@@ -100,12 +100,18 @@ mod tests {
     /// `cargo xtask mihomo-keys <checkout>` writes it from mihomo's `config/config.go`.
     const MIHOMO_KEYS: &str = include_str!("../../../schema/mihomo-keys.json");
 
+    /// Sections mihomo does not have.
+    const OWN_SECTIONS: [&str; 2] = ["mesh", "mesh.tailscale"];
+
     #[test]
     fn every_key_mihomo_decodes_has_a_tier() {
         let mihomo: Value = serde_json::from_str(MIHOMO_KEYS).unwrap();
         let mut untiered = Vec::new();
         for (section, tiers) in keys::SECTIONS {
             let name = if section.is_empty() { "keys" } else { section };
+            if OWN_SECTIONS.contains(&name) {
+                continue;
+            }
             let listed = mihomo[name].as_array().unwrap_or_else(|| panic!("{name}"));
             for key in listed.iter().filter_map(Value::as_str) {
                 if tiers.of(key).is_none() {

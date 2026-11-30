@@ -164,8 +164,8 @@ func TestWriteAfterTheBuffersAreFreedIsClosed(t *testing.T) {
 }
 
 func TestCTSSendNullZeroAndGSO(t *testing.T) {
-	if got := testABIVersion(); got != 4 {
-		t.Fatalf("cts_abi_version() = %d, want 4", got)
+	if got := testABIVersion(); got != 5 {
+		t.Fatalf("cts_abi_version() = %d, want 5", got)
 	}
 	pt := testTun()
 	defer pt.free()
