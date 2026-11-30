@@ -1,16 +1,16 @@
 //! mihomo's shadowsocks listener (`listener/sing_shadowsocks/server.go`), on the vendored
-//! crate's server halves.
+//! crate's TCP server half and Concord's shared in-place UDP codec.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use concord_common::serve::{
     DatagramSeal, DatagramService, InboundCx, Opened, Peer, ServeFuture, StreamService,
 };
@@ -24,8 +24,6 @@ use shadowsocks::context::{Context as SsContext, SharedContext};
 use shadowsocks::crypto::{CipherCategory, CipherKind};
 use shadowsocks::relay::socks5::Address as SsAddress;
 use shadowsocks::relay::tcprelay::proxy_stream::server::ProxyServerStream;
-use shadowsocks::relay::udprelay::crypto_io::{decrypt_client_payload, encrypt_server_payload};
-use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -33,8 +31,11 @@ use super::front::AuthFront;
 use super::mux::{Mux, MuxServe};
 use super::{ServerError, bounded, flows, obfs_mode, user};
 use crate::ss::crypto::{SsKey, parse_method};
+use crate::ss::udp::wire::{
+    self as udp, Cipher2022, EcbKey, Open2022, PacketIds, Scheme, ServerSeal2022,
+};
 use crate::ss::window::SlidingWindow;
-use crate::util::lock;
+use crate::util::{invalid_data, lock};
 
 /// sing's `UDPTimeout`, the idle time after which mihomo forgets a UDP session.
 const UDP_SESSION_IDLE: Duration = Duration::from_secs(5 * 60);
@@ -47,24 +48,30 @@ const MAX_SESSIONS: usize = 16_384;
 const REPLAY_WINDOW: Duration = Duration::from_secs(61);
 
 enum Keys {
-    One(Bytes),
+    One {
+        key: Bytes,
+        ecb: Option<EcbKey>,
+        chacha: Option<Arc<Cipher2022>>,
+    },
     /// Legacy AEAD users: nothing in a request names its user, so each key is tried.
     Tried(Vec<(Option<Arc<str>>, Bytes)>),
     /// AEAD-2022 identity headers name the user under the server's PSK.
     Identified {
         psk: Bytes,
+        ecb: EcbKey,
         manager: Arc<ServerUserManager>,
     },
 }
 
 pub(super) struct Ss {
     kind: CipherKind,
+    scheme: Scheme,
     context: SharedContext,
-    sealer: Sealer,
     keys: Keys,
     simple_obfs: Option<ObfsMode>,
     kept: Arc<Kept>,
     mux: Arc<MuxServe>,
+    clock: Arc<ClockOffset>,
 }
 
 /// What a listener's server hands to the one a reload builds: the salts its context has
@@ -83,16 +90,23 @@ impl Default for Kept {
     }
 }
 
-/// An AEAD-2022 server installs `clock` for the vendored crate's timestamps, which is
-/// process-wide and the same one its clients install, as mihomo hands `ntp.Now` to its
-/// 2022 services (`v1.19.33` `listener/sing_shadowsocks/server.go:79`; `:89` and `:264`,
-/// for users, at `fea29264`).
+fn unix_secs(clock: &ClockOffset) -> u64 {
+    clock
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// An AEAD-2022 server installs `clock` for the vendored crate's TCP timestamps and reads
+/// it directly for UDP, as mihomo hands `ntp.Now` to its 2022 services (`v1.19.33`
+/// `listener/sing_shadowsocks/server.go:79`; `:89` and `:264`, for users, at `fea29264`).
 pub(super) fn build(
     server: &SsServer,
     kept: &Arc<Kept>,
     clock: &Arc<ClockOffset>,
 ) -> Result<Arc<Ss>, ServerError> {
     let kind = parse_method(&server.cipher)?;
+    let scheme = Scheme::of(kind);
     if kind.is_aead_2022() {
         let clock = clock.clone();
         shadowsocks::relay::tcprelay::set_clock(Box::new(move || clock.now()));
@@ -101,7 +115,27 @@ pub(super) fn build(
         Ok(Bytes::copy_from_slice(SsKey::new(kind, password)?.key()))
     };
     let keys = if server.users.is_empty() {
-        Keys::One(key(&server.password)?)
+        let raw = key(&server.password)?;
+        let ecb = if scheme == Scheme::Aes2022 {
+            Some(
+                EcbKey::new(&raw)
+                    .map_err(|err| ServerError::Invalid(format!("shadowsocks: {err}")))?,
+            )
+        } else {
+            None
+        };
+        let chacha = if scheme == Scheme::Chacha2022 {
+            Some(Arc::new(Cipher2022::new(kind, &raw, 0).map_err(|err| {
+                ServerError::Invalid(format!("shadowsocks: {err}"))
+            })?))
+        } else {
+            None
+        };
+        Keys::One {
+            key: raw,
+            ecb,
+            chacha,
+        }
     } else {
         match kind.category() {
             CipherCategory::Aead if server.password.is_empty() => Keys::Tried(
@@ -120,14 +154,23 @@ pub(super) fn build(
             CipherCategory::Aead2022 if !server.cipher.contains("chacha") => {
                 let mut manager = ServerUserManager::new();
                 for (name, password) in &server.users {
-                    manager.add_user(
+                    let entry =
                         ServerUser::with_encoded_key(name.as_str(), password).map_err(|err| {
                             ServerError::Invalid(format!("shadowsocks: user {name}: {err}"))
-                        })?,
-                    );
+                        })?;
+                    if entry.key().len() != kind.key_len() {
+                        return Err(ServerError::Invalid(format!(
+                            "shadowsocks: user {name}: invalid key length"
+                        )));
+                    }
+                    manager.add_user(entry);
                 }
+                let psk = key(&server.password)?;
+                let ecb = EcbKey::new(&psk)
+                    .map_err(|err| ServerError::Invalid(format!("shadowsocks: {err}")))?;
                 Keys::Identified {
-                    psk: key(&server.password)?,
+                    psk,
+                    ecb,
                     manager: Arc::new(manager),
                 }
             }
@@ -143,15 +186,13 @@ pub(super) fn build(
     let simple_obfs = server.simple_obfs.map(obfs_mode);
     Ok(Arc::new(Ss {
         kind,
-        sealer: Sealer {
-            kind,
-            context: context.clone(),
-        },
+        scheme,
         context,
         keys,
         simple_obfs,
         kept: kept.clone(),
         mux: MuxServe::new(&server.mux),
+        clock: clock.clone(),
     }))
 }
 
@@ -180,7 +221,7 @@ impl Ss {
         mut stream: BoxStream,
     ) -> Option<(SsStream, Address, Option<Arc<str>>)> {
         let (mut server, named) = match &self.keys {
-            Keys::One(key) => (
+            Keys::One { key, .. } => (
                 ProxyServerStream::from_stream(self.context.clone(), stream, self.kind, key),
                 None,
             ),
@@ -191,7 +232,7 @@ impl Ss {
                     ProxyServerStream::from_stream(self.context.clone(), replayed, self.kind, &key);
                 (server, name)
             }
-            Keys::Identified { psk, manager } => (
+            Keys::Identified { psk, manager, .. } => (
                 ProxyServerStream::from_stream_with_user_manager(
                     self.context.clone(),
                     stream,
@@ -218,13 +259,6 @@ fn from_ss(addr: SsAddress) -> Address {
     match addr {
         SsAddress::SocketAddress(addr) => Address::Socket(addr),
         SsAddress::DomainNameAddress(host, port) => Address::new(&host, port),
-    }
-}
-
-fn to_ss(addr: &Address) -> SsAddress {
-    match addr {
-        Address::Socket(addr) => SsAddress::SocketAddress(*addr),
-        Address::Domain(host, port) => SsAddress::DomainNameAddress(host.to_string(), *port),
     }
 }
 
@@ -307,21 +341,28 @@ impl Stream for SsStream {
 }
 
 /// A client's AEAD-2022 session as the server answers it: the server's own session id and
-/// packet counter, under the key the client's packets opened with, and the client's packet
-/// ids it accepted, each once (SIP022; sing-shadowsocks `shadowaead_2022/service.go:449`,
-/// `:463`).
+/// packet counter, its cached directional ciphers under the key the client's packets opened
+/// with, and the client's packet ids it accepted, each once (SIP022; sing-shadowsocks
+/// `shadowaead_2022/service.go:449`, `:463`).
 struct Session {
     conn: u64,
+    scheme: Scheme,
+    tag: usize,
     client_session_id: u64,
     server_session_id: u64,
     packet_id: AtomicU64,
-    user: Option<Arc<ServerUser>>,
-    key: Bytes,
-    sealer: Sealer,
+    client_cipher: Arc<Cipher2022>,
+    server_cipher: Cipher2022,
+    server_ecb: Option<EcbKey>,
+    clock: Arc<ClockOffset>,
     received: Mutex<SlidingWindow>,
 }
 
 impl Session {
+    fn check(&self, packet_id: u64) -> bool {
+        lock(&self.received).check(packet_id)
+    }
+
     fn receive(&self, packet_id: u64) -> bool {
         let mut received = lock(&self.received);
         let fresh = received.check(packet_id);
@@ -349,6 +390,13 @@ struct Sessions {
 }
 
 impl Sessions {
+    fn get(&self, id: &SessionKey, now: Instant) -> Option<Arc<Session>> {
+        self.by_id
+            .get(id)
+            .filter(|(_, (seen, _))| now.saturating_duration_since(*seen) < UDP_SESSION_IDLE)
+            .map(|(session, _)| session.clone())
+    }
+
     /// The session `id` names, seen at `now`. A new one takes a full table's place only
     /// from a session past the replay window; with none, it is refused, so no session's
     /// packets can be replayed into a new session under its id.
@@ -356,7 +404,7 @@ impl Sessions {
         &mut self,
         id: SessionKey,
         now: Instant,
-        make: impl FnOnce() -> Arc<Session>,
+        make: impl FnOnce() -> Option<Arc<Session>>,
     ) -> Option<Arc<Session>> {
         self.forget_unseen_for(UDP_SESSION_IDLE, now);
         self.count += 1;
@@ -375,7 +423,7 @@ impl Sessions {
             }
             self.forget_oldest();
         }
-        let session = make();
+        let session = make()?;
         self.by_id.insert(id.clone(), (session.clone(), seen));
         self.by_seen.insert(seen, id);
         Some(session)
@@ -400,53 +448,40 @@ impl Sessions {
 
 /// Replies under a key with no session state: the legacy ciphers and `none`.
 struct Stateless {
+    kind: CipherKind,
+    scheme: Scheme,
     key: Bytes,
-    sealer: Sealer,
 }
 
 impl DatagramSeal for Stateless {
     fn seal(&self, payload: &[u8], from: &Address) -> io::Result<PacketBuf> {
-        self.sealer
-            .seal(&self.key, &UdpSocketControlData::default(), payload, from)
+        udp::seal_stateless(self.kind, self.scheme, &self.key, payload, from)
+    }
+}
+
+fn normalize_dst(dst: Address) -> Address {
+    match dst {
+        Address::Domain(host, port) => Address::new(&host, port),
+        Address::Socket(_) => dst,
     }
 }
 
 impl DatagramSeal for Session {
     fn seal(&self, payload: &[u8], from: &Address) -> io::Result<PacketBuf> {
-        let mut control = UdpSocketControlData::default();
-        control.client_session_id = self.client_session_id;
-        control.server_session_id = self.server_session_id;
-        control.packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed) + 1;
-        control.user.clone_from(&self.user);
-        self.sealer.seal(&self.key, &control, payload, from)
-    }
-}
-
-#[derive(Clone)]
-struct Sealer {
-    kind: CipherKind,
-    context: SharedContext,
-}
-
-impl Sealer {
-    fn seal(
-        &self,
-        key: &[u8],
-        control: &UdpSocketControlData,
-        payload: &[u8],
-        from: &Address,
-    ) -> io::Result<PacketBuf> {
-        let mut out = BytesMut::new();
-        encrypt_server_payload(
-            &self.context,
-            self.kind,
-            key,
-            &to_ss(from),
-            control,
-            payload,
-            &mut out,
-        );
-        Ok(PacketBuf::from_slice(&out))
+        let packet = udp::next_packet_id(&self.packet_id, true)?;
+        let seal = ServerSeal2022 {
+            scheme: self.scheme,
+            tag: self.tag,
+            ids: PacketIds {
+                session: self.server_session_id,
+                packet,
+            },
+            client_session_id: self.client_session_id,
+            cipher: &self.server_cipher,
+            header_ecb: self.server_ecb.as_ref(),
+            now: unix_secs(&self.clock),
+        };
+        udp::seal_server_2022(&seal, payload, from)
     }
 }
 
@@ -456,105 +491,174 @@ pub(super) struct SsDatagrams(pub(super) Arc<Ss>);
 impl DatagramService for SsDatagrams {
     fn open(&self, packet: &mut PacketBuf, _client: SocketAddr) -> Option<Opened> {
         let ss = &self.0;
-        let (key, name, control, dst) = match &ss.keys {
-            Keys::One(key) => {
-                let (dst, control) = open_with(ss, key, None, packet)?;
-                (key.clone(), None, control, dst)
+        if ss.scheme.is_2022() {
+            return self.open_2022(packet);
+        }
+        let (key, name, dst) = match &ss.keys {
+            Keys::One { key, .. } => {
+                let dst = udp::open_stateless(ss.kind, ss.scheme, key, packet).ok()?;
+                (key.clone(), None, dst)
             }
             Keys::Tried(users) => users.iter().find_map(|(name, key)| {
                 let mut trial = PacketBuf::from_slice(packet.as_slice());
-                let (dst, control) = open_with(ss, key, None, &mut trial)?;
+                let dst = udp::open_stateless(ss.kind, ss.scheme, key, &mut trial).ok()?;
                 *packet = trial;
-                Some((key.clone(), name.clone(), control, dst))
+                Some((key.clone(), name.clone(), dst))
             })?,
-            Keys::Identified { psk, manager } => {
-                let (dst, control) = open_with(ss, psk, Some(manager), packet)?;
-                let named = control
-                    .as_ref()
-                    .and_then(|control| control.user.as_ref())
-                    .and_then(|user_of| user(user_of.name()));
-                let key = control
-                    .as_ref()
-                    .and_then(|control| control.user.as_ref())
-                    .map_or_else(
-                        || psk.clone(),
-                        |user_of| Bytes::copy_from_slice(user_of.key()),
-                    );
-                (key, named, control, dst)
-            }
-        };
-        let (seal, conn): (Arc<dyn DatagramSeal>, u64) = match control {
-            Some(control) => {
-                let Some(session) = self.session(&control, key) else {
-                    tracing::debug!("shadowsocks: no room for a new UDP session");
-                    return None;
-                };
-                if !session.receive(control.packet_id) {
-                    return None;
-                }
-                let conn = session.conn;
-                (session, conn)
-            }
-            None => (
-                Arc::new(Stateless {
-                    key,
-                    sealer: ss.sealer.clone(),
-                }),
-                0,
-            ),
+            Keys::Identified { .. } => return None,
         };
         Some(Opened {
-            dst,
+            dst: normalize_dst(dst),
             user: name,
-            seal,
-            conn,
+            seal: Arc::new(Stateless {
+                kind: ss.kind,
+                scheme: ss.scheme,
+                key,
+            }),
+            conn: 0,
         })
     }
 }
 
 impl SsDatagrams {
-    fn session(&self, control: &UdpSocketControlData, key: Bytes) -> Option<Arc<Session>> {
-        let id = (control.client_session_id, self.0.kind, key.clone());
-        lock(&self.0.kept.sessions).touch(id, Instant::now(), || {
-            Arc::new(Session {
+    fn open_2022(&self, packet: &mut PacketBuf) -> Option<Opened> {
+        self.open_2022_at(packet, unix_secs(&self.0.clock), Instant::now())
+    }
+
+    fn open_2022_at(&self, packet: &mut PacketBuf, now: u64, idle_now: Instant) -> Option<Opened> {
+        let ss = &self.0;
+        let (opened, key, name, chacha) = match &ss.keys {
+            Keys::One { key, ecb, chacha } => {
+                let params = Open2022 {
+                    kind: ss.kind,
+                    scheme: ss.scheme,
+                    psk: key,
+                    ecb: ecb.as_ref(),
+                    chacha: chacha.as_deref(),
+                    now,
+                    expected_type: udp::TYPE_CLIENT,
+                    expected_client_session: None,
+                };
+                let opened = udp::open_2022_packet(
+                    &params,
+                    packet,
+                    None::<fn(&[u8; 16]) -> Option<(Arc<ServerUser>, Bytes)>>,
+                    |ids, _| self.cached_cipher(ids, key, idle_now),
+                )
+                .ok()?;
+                (opened, key.clone(), None, chacha.clone())
+            }
+            Keys::Identified { psk, ecb, manager } => {
+                let params = Open2022 {
+                    kind: ss.kind,
+                    scheme: ss.scheme,
+                    psk,
+                    ecb: Some(ecb),
+                    chacha: None,
+                    now,
+                    expected_type: udp::TYPE_CLIENT,
+                    expected_client_session: None,
+                };
+                let mut opened = udp::open_2022_packet(
+                    &params,
+                    packet,
+                    Some(|hash: &[u8; 16]| {
+                        let found = manager.clone_user_by_hash(hash)?;
+                        let user_key = Bytes::copy_from_slice(found.key());
+                        Some((found, user_key))
+                    }),
+                    |ids, user_key| self.cached_cipher(ids, user_key.unwrap_or(psk), idle_now),
+                )
+                .ok()?;
+                let named = opened.user.as_ref().and_then(|found| user(found.name()));
+                let key = opened.user_key.take().unwrap_or_else(|| psk.clone());
+                (opened, key, named, None)
+            }
+            Keys::Tried(_) => return None,
+        };
+        let Some(session) = self.session(opened.ids.session, key, opened.cipher, chacha, idle_now)
+        else {
+            tracing::debug!("shadowsocks: no room for a new UDP session");
+            return None;
+        };
+        if !session.receive(opened.ids.packet) {
+            return None;
+        }
+        let conn = session.conn;
+        Some(Opened {
+            dst: normalize_dst(opened.dst),
+            user: name,
+            seal: session,
+            conn,
+        })
+    }
+
+    fn cached_cipher(
+        &self,
+        ids: PacketIds,
+        key: &Bytes,
+        now: Instant,
+    ) -> io::Result<Option<Arc<Cipher2022>>> {
+        let session = {
+            let id = (ids.session, self.0.kind, key.clone());
+            lock(&self.0.kept.sessions).get(&id, now)
+        };
+        match session {
+            Some(session) if !session.check(ids.packet) => {
+                Err(invalid_data("packet id not unique"))
+            }
+            Some(session) => Ok(Some(session.client_cipher.clone())),
+            None => Ok(None),
+        }
+    }
+
+    fn session(
+        &self,
+        client_session_id: u64,
+        key: Bytes,
+        fresh_client: Option<Cipher2022>,
+        chacha: Option<Arc<Cipher2022>>,
+        now: Instant,
+    ) -> Option<Arc<Session>> {
+        let ss = &self.0;
+        let id = (client_session_id, ss.kind, key.clone());
+        lock(&ss.kept.sessions).touch(id, now, || {
+            let server_session_id = rand::random();
+            let client_cipher = match (fresh_client, chacha) {
+                (Some(cipher), _) => Arc::new(cipher),
+                (None, Some(cipher)) => cipher,
+                (None, None) => Arc::new(Cipher2022::new(ss.kind, &key, client_session_id).ok()?),
+            };
+            let server_cipher = Cipher2022::new(ss.kind, &key, server_session_id).ok()?;
+            let server_ecb = if ss.scheme == Scheme::Aes2022 {
+                Some(EcbKey::new(&key).ok()?)
+            } else {
+                None
+            };
+            Some(Arc::new(Session {
                 conn: concord_common::next_conn(),
-                client_session_id: control.client_session_id,
-                server_session_id: rand::random(),
+                scheme: ss.scheme,
+                tag: ss.kind.tag_len(),
+                client_session_id,
+                server_session_id,
                 packet_id: AtomicU64::new(0),
-                user: control.user.clone(),
-                key,
-                sealer: self.0.sealer.clone(),
+                client_cipher,
+                server_cipher,
+                server_ecb,
+                clock: ss.clock.clone(),
                 received: Mutex::default(),
-            })
+            }))
         })
     }
 }
 
-fn open_with(
-    ss: &Ss,
-    key: &[u8],
-    manager: Option<&Arc<ServerUserManager>>,
-    packet: &mut PacketBuf,
-) -> Option<(Address, Option<UdpSocketControlData>)> {
-    let (len, dst, control) = decrypt_client_payload(
-        &ss.context,
-        ss.kind,
-        key,
-        packet.as_mut_slice(),
-        manager.map(Arc::as_ref),
-    )
-    .ok()?;
-    packet.truncate(len);
-    Some((from_ss(dst), control))
-}
-
 #[cfg(test)]
 mod tests {
-    use shadowsocks::relay::udprelay::crypto_io::{
-        cipher_cache_len, decrypt_server_payload, encrypt_client_payload,
-    };
+    use shadowsocks::relay::udprelay::crypto_io::{cipher_cache_len, decrypt_server_payload};
+    use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 
     use super::*;
+    use crate::ss::udp::vendor_test;
 
     const CIPHER: &str = "2022-blake3-aes-128-gcm";
     const IPSK: &str = "AQEBAQEBAQEBAQEBAQEBAQ==";
@@ -606,8 +710,7 @@ mod tests {
         let mut control = UdpSocketControlData::default();
         control.client_session_id = 7;
         control.packet_id = packet_id;
-        let mut out = BytesMut::new();
-        encrypt_client_payload(
+        let out = vendor_test::encrypt_client(
             &context,
             parse_method(cipher).unwrap(),
             &key_of(cipher, password),
@@ -615,7 +718,6 @@ mod tests {
             &control,
             identities,
             b"query",
-            &mut out,
         );
         PacketBuf::from_slice(&out)
     }
@@ -694,27 +796,49 @@ mod tests {
     #[test]
     fn datagrams_that_do_not_open_leave_no_cipher_and_a_session_keeps_its_one() {
         let before = cipher_cache_len();
-        for (cipher, password) in [(CIPHER, IPSK), ("2022-blake3-chacha20-poly1305", WIDE)] {
-            let ss = server_of(cipher, password, &[], &Arc::default());
+        for (cipher, password) in [
+            (CIPHER, IPSK),
+            ("2022-blake3-chacha20-poly1305", WIDE),
+            ("2022-blake3-chacha8-poly1305", WIDE),
+        ] {
+            let kept = Arc::default();
+            let ss = server_of(cipher, password, &[], &kept);
             for _ in 0..1000 {
                 let mut junk = PacketBuf::from_slice(&rand::random::<[u8; 96]>());
                 assert!(ss.open(&mut junk, client()).is_none());
             }
             assert_eq!(cipher_cache_len(), before, "{cipher}");
+            assert_eq!(lock(&kept.sessions).by_id.len(), 0, "{cipher}");
         }
-        let ss = server(&[], &Arc::default());
+        let kept = Arc::default();
+        let ss = server(&[], &kept);
         // Sealed on a thread of its own, so this thread's cache holds only what opening adds.
         let sealed = std::thread::spawn(|| {
             (1..=3)
                 .map(|id| packet(IPSK, &[], id).as_slice().to_vec())
                 .collect::<Vec<_>>()
         });
+        let mut cached_cipher = None;
         for sealed in sealed.join().unwrap() {
             assert!(
                 ss.open(&mut PacketBuf::from_slice(&sealed), client())
                     .is_some()
             );
-            assert_eq!(cipher_cache_len(), before + 1);
+            assert_eq!(cipher_cache_len(), before);
+            let sessions = lock(&kept.sessions);
+            assert_eq!(sessions.by_id.len(), 1);
+            let current = sessions
+                .by_id
+                .values()
+                .next()
+                .unwrap()
+                .0
+                .client_cipher
+                .clone();
+            match &cached_cipher {
+                None => cached_cipher = Some(current),
+                Some(first) => assert!(Arc::ptr_eq(first, &current)),
+            }
         }
     }
 
@@ -722,20 +846,26 @@ mod tests {
     fn a_full_table_takes_a_new_session_only_in_place_of_one_past_the_replay_window() {
         let mut sessions = Sessions::default();
         let start = Instant::now();
-        let sealer = server(&[], &Arc::default()).0.sealer.clone();
+        let kind = parse_method(CIPHER).unwrap();
+        let raw_key = key(IPSK);
+        let clock = Arc::new(ClockOffset::default());
         let make = |id: u64| {
-            let sealer = sealer.clone();
+            let raw_key = raw_key.clone();
+            let clock = clock.clone();
             move || {
-                Arc::new(Session {
+                Some(Arc::new(Session {
                     conn: id,
+                    scheme: Scheme::Aes2022,
+                    tag: kind.tag_len(),
                     client_session_id: id,
                     server_session_id: 0,
                     packet_id: AtomicU64::new(0),
-                    user: None,
-                    key: Bytes::new(),
-                    sealer,
+                    client_cipher: Arc::new(Cipher2022::new(kind, &raw_key, id).unwrap()),
+                    server_cipher: Cipher2022::new(kind, &raw_key, 0).unwrap(),
+                    server_ecb: Some(EcbKey::new(&raw_key).unwrap()),
+                    clock,
                     received: Mutex::default(),
-                })
+                }))
             }
         };
         let key = |id: u64| (id, parse_method(CIPHER).unwrap(), Bytes::new());
@@ -762,5 +892,468 @@ mod tests {
         sessions.touch(key(0), start + UDP_SESSION_IDLE + REPLAY_WINDOW, make(0));
         assert_eq!(sessions.by_id.len(), 1);
         assert_eq!(sessions.by_seen.len(), 1);
+    }
+
+    #[test]
+    fn client_and_server_round_trip_traditional_and_2022_ciphers() {
+        use std::time::SystemTime;
+
+        use crate::dgram::{Encoder, Opener};
+        use crate::ss::udp::SsUdp;
+
+        let clock: crate::ctx::Clock = Arc::new(SystemTime::now);
+        let dsts = [
+            Address::Socket("1.1.1.1:53".parse().unwrap()),
+            Address::new("example.test", 443),
+        ];
+
+        // Single-key traditional and AEAD-2022 ciphers.
+        for (cipher, password) in [
+            ("none", ""),
+            ("aes-128-gcm", "secret"),
+            ("aes-256-gcm", "secret"),
+            ("chacha20-ietf-poly1305", "secret"),
+            ("aes-256-ctr", "secret"),
+            ("2022-blake3-aes-128-gcm", IPSK),
+            ("2022-blake3-aes-256-gcm", WIDE),
+            ("2022-blake3-chacha20-poly1305", WIDE),
+        ] {
+            let ss = server_of(cipher, password, &[], &Arc::default());
+            let kind = parse_method(cipher).unwrap();
+            let client_codec = SsUdp::new(kind, &key_of(cipher, password), clock.clone()).unwrap();
+            for dst in &dsts {
+                let mut pkt = PacketBuf::with_headroom(client_codec.headroom());
+                pkt.extend_from_slice(b"ping-udp");
+                client_codec.encode(&mut pkt, dst).unwrap();
+
+                let opened = ss.open(&mut pkt, client()).expect(cipher);
+                assert_eq!(&opened.dst, dst, "{cipher}");
+                assert_eq!(opened.user, None, "{cipher}");
+                assert_eq!(pkt.as_slice(), b"ping-udp", "{cipher}");
+
+                let mut reply = opened.seal.seal(b"pong-udp", dst).unwrap();
+                let from = client_codec.open(&mut reply).expect(cipher);
+                assert_eq!(&from, dst, "{cipher}");
+                assert_eq!(reply.as_slice(), b"pong-udp", "{cipher}");
+            }
+        }
+
+        // Multi-user legacy AEAD (Keys::Tried).
+        let tried = server_of(
+            "aes-256-gcm",
+            "",
+            &[("alice", "one"), ("bob", "two")],
+            &Arc::default(),
+        );
+        let kind = parse_method("aes-256-gcm").unwrap();
+        for (name, pw) in [("alice", "one"), ("bob", "two")] {
+            let client_codec = SsUdp::new(kind, &key_of("aes-256-gcm", pw), clock.clone()).unwrap();
+            let mut pkt = PacketBuf::with_headroom(client_codec.headroom());
+            pkt.extend_from_slice(b"hi-tried");
+            client_codec.encode(&mut pkt, &dsts[1]).unwrap();
+            let opened = tried.open(&mut pkt, client()).expect(name);
+            assert_eq!(opened.user.as_deref(), Some(name));
+            assert_eq!(pkt.as_slice(), b"hi-tried");
+            let mut reply = opened.seal.seal(b"ok-tried", &dsts[1]).unwrap();
+            assert_eq!(client_codec.open(&mut reply).unwrap(), dsts[1]);
+            assert_eq!(reply.as_slice(), b"ok-tried");
+        }
+
+        // Multi-user AEAD-2022 AES with EIH (128 and 256).
+        let wide_alice = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=";
+        let wide_bob = "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY=";
+        for (cipher, ipsk, alice, bob) in [
+            ("2022-blake3-aes-128-gcm", IPSK, ALICE, BOB),
+            ("2022-blake3-aes-256-gcm", WIDE, wide_alice, wide_bob),
+        ] {
+            let ss = server_of(
+                cipher,
+                ipsk,
+                &[("alice", alice), ("bob", bob)],
+                &Arc::default(),
+            );
+            let kind = parse_method(cipher).unwrap();
+            for (name, upsk) in [("alice", alice), ("bob", bob)] {
+                let client_codec = SsUdp::new(kind, &key_of(cipher, upsk), clock.clone())
+                    .unwrap()
+                    .with_identity(&[key_of(cipher, ipsk)])
+                    .unwrap();
+                for dst in &dsts {
+                    let mut pkt = PacketBuf::with_headroom(client_codec.headroom());
+                    pkt.extend_from_slice(b"hi-eih");
+                    client_codec.encode(&mut pkt, dst).unwrap();
+                    let opened = ss.open(&mut pkt, client()).expect(name);
+                    assert_eq!(opened.user.as_deref(), Some(name));
+                    assert_eq!(&opened.dst, dst);
+                    assert_eq!(pkt.as_slice(), b"hi-eih");
+                    let mut reply = opened.seal.seal(b"ok-eih", dst).unwrap();
+                    assert_eq!(client_codec.open(&mut reply).unwrap(), *dst);
+                    assert_eq!(reply.as_slice(), b"ok-eih");
+                }
+            }
+
+            // Unknown EIH user is rejected.
+            let stranger_key = key_of(cipher, ipsk);
+            let stranger = SsUdp::new(kind, &stranger_key, clock.clone())
+                .unwrap()
+                .with_identity(&[key_of(cipher, ipsk)])
+                .unwrap();
+            let mut pkt = PacketBuf::with_headroom(stranger.headroom());
+            pkt.extend_from_slice(b"nope");
+            stranger.encode(&mut pkt, &dsts[0]).unwrap();
+            assert!(ss.open(&mut pkt, client()).is_none());
+        }
+    }
+
+    #[test]
+    fn server_rejects_expired_2022_timestamp() {
+        use std::time::SystemTime;
+
+        use crate::dgram::Encoder;
+        use crate::ss::udp::SsUdp;
+
+        const NOW: u64 = 1_700_000_000;
+        let ss = server(&[], &Arc::default());
+        let kind = parse_method(CIPHER).unwrap();
+        let dst = Address::Socket("1.1.1.1:53".parse().unwrap());
+        for (skew, accepted) in [
+            (-31i64, false),
+            (-30, true),
+            (0, true),
+            (30, true),
+            (31, false),
+        ] {
+            let stamp = NOW.saturating_add_signed(skew);
+            let clock: crate::ctx::Clock =
+                Arc::new(move || SystemTime::UNIX_EPOCH + Duration::from_secs(stamp));
+            let client_codec = SsUdp::new(kind, &key(IPSK), clock).unwrap();
+            let mut pkt = PacketBuf::with_headroom(client_codec.headroom());
+            pkt.extend_from_slice(b"stale");
+            client_codec.encode(&mut pkt, &dst).unwrap();
+            assert_eq!(
+                ss.open_2022_at(&mut pkt, NOW, Instant::now()).is_some(),
+                accepted,
+                "skew {skew}"
+            );
+        }
+    }
+
+    #[test]
+    fn chacha8_client_and_server_round_trip_with_replay_and_dns_padding() {
+        use std::time::SystemTime;
+
+        use crate::dgram::{Encoder, Opener};
+        use crate::ss::udp::SsUdp;
+
+        let cipher = "2022-blake3-chacha8-poly1305";
+        let kind = parse_method(cipher).unwrap();
+        let clock: crate::ctx::Clock = Arc::new(SystemTime::now);
+        let kept = Arc::default();
+        let ss = server_of(cipher, WIDE, &[], &kept);
+        let client_codec = SsUdp::new(kind, &key_of(cipher, WIDE), clock).unwrap();
+
+        for dst in [
+            Address::Socket("1.1.1.1:53".parse().unwrap()),
+            Address::new("example.test", 443),
+        ] {
+            let mut pkt = PacketBuf::with_headroom(client_codec.headroom());
+            pkt.extend_from_slice(b"chacha8-req");
+            client_codec.encode(&mut pkt, &dst).unwrap();
+            let replay_copy = pkt.as_slice().to_vec();
+
+            let opened = ss.open(&mut pkt, client()).expect("server opens chacha8");
+            assert_eq!(opened.dst, dst);
+            assert_eq!(pkt.as_slice(), b"chacha8-req");
+
+            assert!(
+                ss.open(&mut PacketBuf::from_slice(&replay_copy), client())
+                    .is_none()
+            );
+
+            let mut reply = opened.seal.seal(b"chacha8-rep", &dst).unwrap();
+            let reply_copy = reply.as_slice().to_vec();
+            let from = client_codec.open(&mut reply).expect("client opens chacha8");
+            assert_eq!(from, dst);
+            assert_eq!(reply.as_slice(), b"chacha8-rep");
+
+            assert!(
+                client_codec
+                    .open(&mut PacketBuf::from_slice(&reply_copy))
+                    .is_err()
+            );
+
+            let mut tampered = reply_copy;
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(
+                client_codec
+                    .open(&mut PacketBuf::from_slice(&tampered))
+                    .is_err()
+            );
+        }
+        assert_eq!(lock(&kept.sessions).by_id.len(), 1);
+    }
+
+    #[test]
+    fn server_normalizes_domain_ip_literals_equivalently_to_binary_addresses() {
+        use std::time::SystemTime;
+
+        use crate::dgram::Encoder;
+        use crate::ss::udp::SsUdp;
+
+        let clock: crate::ctx::Clock = Arc::new(SystemTime::now);
+        let pairs = [
+            (
+                Address::Domain("127.0.0.1".into(), 53),
+                Address::Socket("127.0.0.1:53".parse().unwrap()),
+            ),
+            (
+                Address::Domain("::1".into(), 53),
+                Address::Socket("[::1]:53".parse().unwrap()),
+            ),
+            (
+                Address::Domain("[::1]".into(), 53),
+                Address::Socket("[::1]:53".parse().unwrap()),
+            ),
+            (
+                Address::Domain("::ffff:127.0.0.1".into(), 53),
+                Address::Socket("127.0.0.1:53".parse().unwrap()),
+            ),
+            (
+                Address::Domain("example.test".into(), 443),
+                Address::Domain("example.test".into(), 443),
+            ),
+        ];
+
+        for (cipher, pass) in [
+            ("none", "pw"),
+            ("aes-128-gcm", "pw"),
+            ("2022-blake3-aes-128-gcm", IPSK),
+        ] {
+            let ss = server_of(cipher, pass, &[], &Arc::default());
+            let kind = parse_method(cipher).unwrap();
+            let client_codec = SsUdp::new(kind, &key_of(cipher, pass), clock.clone()).unwrap();
+            for (domain_form, expected) in &pairs {
+                let mut pkt = PacketBuf::with_headroom(client_codec.headroom());
+                pkt.extend_from_slice(b"norm");
+                client_codec.encode(&mut pkt, domain_form).unwrap();
+                let opened = ss.open(&mut pkt, client()).expect(cipher);
+                assert_eq!(&opened.dst, expected, "{cipher} {domain_form:?}");
+                assert_eq!(pkt.as_slice(), b"norm");
+
+                let mut bin_pkt = PacketBuf::with_headroom(client_codec.headroom());
+                bin_pkt.extend_from_slice(b"norm");
+                client_codec.encode(&mut bin_pkt, expected).unwrap();
+                let opened_bin = ss.open(&mut bin_pkt, client()).expect(cipher);
+                assert_eq!(opened_bin.dst, opened.dst, "{cipher} {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn server_2022_reply_counter_starts_at_one_and_refuses_exhaustion() {
+        use std::sync::atomic::Ordering;
+
+        let kept = Arc::default();
+        let ss = server(&[], &kept);
+        let opened = ss.open(&mut packet(IPSK, &[], 1), client()).unwrap();
+        let dst = Address::Socket("1.1.1.1:443".parse().unwrap());
+        let ecb = EcbKey::new(&key(IPSK)).unwrap();
+
+        let reply_packet_id = || -> io::Result<u64> {
+            let reply = opened.seal.seal(b"ok", &dst)?;
+            let mut head = [0u8; 16];
+            head.copy_from_slice(&reply.as_slice()[..16]);
+            ecb.decrypt(&mut head).unwrap();
+            Ok(PacketIds::read(&head).unwrap().packet)
+        };
+
+        assert_eq!(reply_packet_id().unwrap(), 1);
+        assert_eq!(reply_packet_id().unwrap(), 2);
+
+        let session = lock(&kept.sessions)
+            .by_id
+            .values()
+            .next()
+            .unwrap()
+            .0
+            .clone();
+        session.packet_id.store(u64::MAX - 1, Ordering::Relaxed);
+        assert_eq!(reply_packet_id().unwrap(), u64::MAX);
+        assert!(reply_packet_id().is_err());
+        assert_eq!(session.packet_id.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn server_2022_reply_padding_policy_and_zero_fill() {
+        use std::time::SystemTime;
+
+        use crate::dgram::Encoder;
+        use crate::ss::udp::SsUdp;
+
+        let clock: crate::ctx::Clock = Arc::new(SystemTime::now);
+        for (cipher, pass) in [
+            ("2022-blake3-aes-128-gcm", IPSK),
+            ("2022-blake3-chacha8-poly1305", WIDE),
+        ] {
+            let kind = parse_method(cipher).unwrap();
+            let raw_key = key_of(cipher, pass);
+            let ss = server_of(cipher, pass, &[], &Arc::default());
+            let client_codec = SsUdp::new(kind, &raw_key, clock.clone()).unwrap();
+            let mut req = PacketBuf::with_headroom(client_codec.headroom());
+            req.extend_from_slice(b"q");
+            client_codec
+                .encode(&mut req, &Address::Socket("1.1.1.1:53".parse().unwrap()))
+                .unwrap();
+            let opened = ss.open(&mut req, client()).expect(cipher);
+
+            let cases = [
+                (Address::Socket("1.1.1.1:53".parse().unwrap()), 5usize, true),
+                (Address::Socket("1.1.1.1:53".parse().unwrap()), 899, true),
+                (Address::Socket("1.1.1.1:53".parse().unwrap()), 900, false),
+                (Address::Socket("1.1.1.1:53".parse().unwrap()), 901, false),
+                (Address::Socket("1.1.1.1:443".parse().unwrap()), 5, false),
+            ];
+            for (from, payload_len, expect_padded) in cases {
+                let mut dirty = PacketBuf::with_headroom(0);
+                dirty.spare_mut().fill(0xaa);
+                drop(dirty);
+
+                let payload = vec![0x5au8; payload_len];
+                let reply = opened.seal.seal(&payload, &from).unwrap();
+                let mut wire = reply.as_slice().to_vec();
+                let plain = if Scheme::of(kind) == Scheme::Aes2022 {
+                    let (head, body) = wire.split_at_mut(16);
+                    EcbKey::new(&raw_key).unwrap().decrypt(head).unwrap();
+                    let ids = PacketIds::read(head).unwrap();
+                    let dec = Cipher2022::new(kind, &raw_key, ids.session).unwrap();
+                    assert!(dec.decrypt_packet(&head[4..16], body));
+                    body[..body.len() - kind.tag_len()].to_vec()
+                } else {
+                    let (nonce, body) = wire.split_at_mut(udp::NONCE_2022);
+                    let dec = Cipher2022::new(kind, &raw_key, 0).unwrap();
+                    assert!(dec.decrypt_packet(nonce, body));
+                    body[16..body.len() - kind.tag_len()].to_vec()
+                };
+                assert_eq!(plain[0], udp::TYPE_SERVER, "{cipher}");
+                let pad_len = usize::from(u16::from_be_bytes([plain[17], plain[18]]));
+                if expect_padded {
+                    assert!(
+                        (1..=udp::MAX_DNS_PADDING - payload_len).contains(&pad_len),
+                        "{cipher} len={payload_len} pad={pad_len}"
+                    );
+                    assert!(
+                        plain[19..19 + pad_len].iter().all(|&b| b == 0),
+                        "{cipher} non-zero padding"
+                    );
+                } else {
+                    assert_eq!(pad_len, 0, "{cipher} {from:?} len={payload_len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn existing_aes_server_session_ignores_bad_tag_higher_packet_id() {
+        let kept = Arc::default();
+        let ss = server(&[], &kept);
+
+        assert!(ss.open(&mut packet(IPSK, &[], 5), client()).is_some());
+        let first_cipher = {
+            let table = lock(&kept.sessions);
+            assert_eq!(table.by_id.len(), 1);
+            table.by_id.values().next().unwrap().0.client_cipher.clone()
+        };
+
+        for higher in [50u64, 10_000] {
+            let mut forged = packet(IPSK, &[], higher);
+            *forged.as_mut_slice().last_mut().unwrap() ^= 1;
+            assert!(ss.open(&mut forged, client()).is_none());
+        }
+
+        for lower in [6u64, 4, 50] {
+            let opened = ss
+                .open(&mut packet(IPSK, &[], lower), client())
+                .unwrap_or_else(|| panic!("packet id {lower} should still open"));
+            assert_eq!(opened.dst, Address::Socket("1.1.1.1:53".parse().unwrap()));
+        }
+        let table = lock(&kept.sessions);
+        assert_eq!(table.by_id.len(), 1);
+        assert!(Arc::ptr_eq(
+            &first_cipher,
+            &table.by_id.values().next().unwrap().0.client_cipher
+        ));
+    }
+
+    #[test]
+    fn aes_2022_inbound_pre_lookup_ignores_idle_expired_session() {
+        const NOW: u64 = 1_700_000_000;
+        let kind = parse_method(CIPHER).unwrap();
+        let raw_key = key(IPSK);
+        let kept = Arc::default();
+        let ss = server(&[], &kept);
+        let t0 = Instant::now();
+        let dst = Address::Socket("1.1.1.1:53".parse().unwrap());
+
+        let make_client_pkt = |packet_id: u64| {
+            let ecb = EcbKey::new(&raw_key).unwrap();
+            let cipher = Cipher2022::new(kind, &raw_key, 7).unwrap();
+            let ids = PacketIds {
+                session: 7,
+                packet: packet_id,
+            };
+            let mut header = [0u8; 16];
+            header[..8].copy_from_slice(&ids.session.to_be_bytes());
+            header[8..].copy_from_slice(&ids.packet.to_be_bytes());
+            let mut plain = Vec::new();
+            plain.push(udp::TYPE_CLIENT);
+            plain.extend_from_slice(&NOW.to_be_bytes());
+            plain.extend_from_slice(&0u16.to_be_bytes());
+            let mut addr_buf = [0u8; 16];
+            let addr_len = crate::addr_codec::SOCKS.len(&dst);
+            crate::addr_codec::SOCKS
+                .write_into(&dst, &mut addr_buf[..addr_len])
+                .unwrap();
+            plain.extend_from_slice(&addr_buf[..addr_len]);
+            plain.extend_from_slice(b"idle");
+            plain.resize(plain.len() + kind.tag_len(), 0);
+            cipher.encrypt_packet(&header[4..16], &mut plain);
+            ecb.encrypt(&mut header).unwrap();
+            let mut wire = Vec::with_capacity(16 + plain.len());
+            wire.extend_from_slice(&header);
+            wire.extend_from_slice(&plain);
+            PacketBuf::from_slice(&wire)
+        };
+
+        let first = ss
+            .open_2022_at(&mut make_client_pkt(5), NOW, t0)
+            .expect("establish session");
+        let old_conn = first.conn;
+        assert!(
+            ss.open_2022_at(&mut make_client_pkt(10_000), NOW, t0)
+                .is_some()
+        );
+
+        let before_expiry = t0 + UDP_SESSION_IDLE - Duration::from_secs(1);
+        assert!(
+            ss.open_2022_at(&mut make_client_pkt(50), NOW, before_expiry)
+                .is_none()
+        );
+
+        let at_expiry = t0 + UDP_SESSION_IDLE;
+        let mut bad = make_client_pkt(50);
+        *bad.as_mut_slice().last_mut().unwrap() ^= 1;
+        assert!(ss.open_2022_at(&mut bad, NOW, at_expiry).is_none());
+        assert_eq!(lock(&kept.sessions).by_id.len(), 1);
+        assert_eq!(
+            lock(&kept.sessions).by_id.values().next().unwrap().0.conn,
+            old_conn
+        );
+
+        let renewed = ss
+            .open_2022_at(&mut make_client_pkt(50), NOW, at_expiry)
+            .expect("expired session must not block fresh packet");
+        assert_ne!(renewed.conn, old_conn);
+        assert_eq!(renewed.dst, dst);
+        assert_eq!(lock(&kept.sessions).by_id.len(), 1);
     }
 }

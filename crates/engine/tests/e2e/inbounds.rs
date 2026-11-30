@@ -91,6 +91,7 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
         )
     };
     let key = "AAECAwQFBgcICQoLDA0ODw==";
+    let key32 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     let user_key = "EBESExQVFhcYGRobHB0eHw==";
     let mut cases = Vec::new();
     let (listener, client) = ss("aes-128-gcm", "secret", "", "secret");
@@ -117,6 +118,8 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
         &format!("{key}:{user_key}"),
     );
     cases.push((listener, client, Some("carol")));
+    let (listener, client) = ss("2022-blake3-chacha8-poly1305", key32, "", key32);
+    cases.push((listener, client, None));
     cases.push((
         format!("{{name: in, type: vmess, listen: 127.0.0.1, port: {port}, users: [{{username: dave, uuid: {UUID}, alterId: 0}}]}}"),
         format!("{{name: out, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true}}"),

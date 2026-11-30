@@ -1,7 +1,7 @@
 mod chunk;
 pub(crate) mod crypto;
 mod legacy;
-mod udp;
+pub(crate) mod udp;
 pub(crate) mod window;
 
 use std::io;
@@ -71,7 +71,7 @@ impl Outbound for Shadowsocks {
         }
         let server = self.link.server_socket(cx).await?;
         let codec = SsUdp::new(self.key.kind, self.key.key(), self.clock.clone())?
-            .with_identity(self.key.identity_keys());
+            .with_identity(self.key.identity_keys())?;
         let session = UdpRelay::open(&self.link.egress, cx, server, codec, None).await?;
         Ok(Arc::new(session))
     }

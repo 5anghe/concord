@@ -30,6 +30,7 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(10);
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODw==";
+const KEY32: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const USER_KEY: &str = "EBESExQVFhcYGRobHB0eHw==";
 /// Stands in a listener for the address of the handshake server ShadowTLS dials.
 const HANDSHAKE: &str = "HANDSHAKE_SERVER";
@@ -120,6 +121,16 @@ fn cases() -> Vec<Case> {
                 "type: ss, cipher: 2022-blake3-aes-128-gcm, password: '{KEY}:{USER_KEY}', udp: true"
             ),
             Some("carol"),
+        ),
+        case(
+            "ss-2022-chacha8",
+            &format!(
+                "type: shadowsocks, cipher: 2022-blake3-chacha8-poly1305, password: '{KEY32}'"
+            ),
+            &format!(
+                "type: ss, cipher: 2022-blake3-chacha8-poly1305, password: '{KEY32}', udp: true"
+            ),
+            None,
         ),
         case(
             "vmess",
