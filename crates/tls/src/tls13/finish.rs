@@ -14,7 +14,7 @@ use super::wire::{
 use crate::error::invalid_data;
 use crate::record_io::RECORD_HEADER_LEN as HEADER;
 
-/// DECISIONS 6甲: how long the client has for its Finished once the server's flight is out.
+/// How long the client has for its Finished once the server's flight is out.
 pub(crate) const FINISHED_TIMEOUT: Duration = Duration::from_secs(15);
 /// Go's `maxCiphertextTLS13` (`common.go:67`).
 const MAX_CIPHERTEXT: usize = 16384 + 256;

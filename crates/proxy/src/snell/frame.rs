@@ -100,6 +100,8 @@ pub(crate) struct Sealer {
     last_write: Option<Instant>,
 }
 
+const PADDING_RESET_IDLE: Duration = Duration::from_secs(30);
+
 impl Sealer {
     pub(super) fn write_requirements(&self) -> BufferRequirements {
         let header = if self.scheme == Scheme::V4 {
@@ -158,7 +160,7 @@ impl Sealer {
         let now = Instant::now();
         let limit = match self.last_write {
             None => V4_FRAME - 55 - self.initial_padding,
-            Some(last) if now.duration_since(last) > Duration::from_secs(30) => V4_FRAME - 39,
+            Some(last) if now.duration_since(last) > PADDING_RESET_IDLE => V4_FRAME - 39,
             Some(_) => self.payload_limit,
         };
         self.last_write = Some(now);

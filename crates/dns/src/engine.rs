@@ -25,6 +25,8 @@ use crate::msg;
 use crate::resolver::Group;
 use crate::system::SystemServers;
 
+const SAFE_UDP_PACKET_SIZE: usize = 2048;
+
 pub struct ResolverDeps {
     pub sockets: Arc<dyn SocketFactory>,
     pub trust: Arc<TrustStore>,
@@ -191,11 +193,11 @@ impl Resolver {
     }
 
     /// As `handle_query`, cut to what a UDP reply may carry: the size the client
-    /// advertised, at most 2048 bytes.
+    /// advertised, at most `SAFE_UDP_PACKET_SIZE` bytes.
     pub async fn handle_query_udp(&self, query: &[u8], initiator: Initiator) -> Option<Vec<u8>> {
         let req = Message::from_vec(query).ok()?;
         let resp = self.answer(&req, initiator).await;
-        msg::fit_udp(resp, msg::request_udp_size(&req).min(2048))
+        msg::fit_udp(resp, msg::request_udp_size(&req).min(SAFE_UDP_PACKET_SIZE))
     }
 
     pub async fn exchange(&self, req: &Message, initiator: Initiator) -> io::Result<Message> {

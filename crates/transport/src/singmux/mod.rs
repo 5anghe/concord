@@ -99,6 +99,9 @@ pub struct SingMuxOptions {
     pub brutal: Option<Brutal>,
 }
 
+const DEFAULT_MIN_STREAMS: usize = 8;
+const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl Default for SingMuxOptions {
     fn default() -> Self {
         SingMuxOptions {
@@ -107,7 +110,7 @@ impl Default for SingMuxOptions {
             min_streams: 0,
             max_streams: 0,
             padding: false,
-            tcp_timeout: Duration::from_secs(5),
+            tcp_timeout: DEFAULT_TCP_TIMEOUT,
             brutal: None,
         }
     }
@@ -125,10 +128,10 @@ pub struct SingMuxClient {
 impl SingMuxClient {
     pub fn new(mut opts: SingMuxOptions, dial: MuxDialFn, tasks: Tasks) -> Arc<Self> {
         if opts.max_streams == 0 && opts.max_connections == 0 {
-            opts.min_streams = 8;
+            opts.min_streams = DEFAULT_MIN_STREAMS;
         }
         if opts.tcp_timeout.is_zero() {
-            opts.tcp_timeout = Duration::from_secs(5);
+            opts.tcp_timeout = DEFAULT_TCP_TIMEOUT;
         }
         Arc::new(SingMuxClient {
             opts,

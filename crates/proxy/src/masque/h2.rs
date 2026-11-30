@@ -10,6 +10,8 @@ use http::{Method, Request, Uri};
 
 use super::config::Config;
 
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+
 pub(super) async fn connect(config: &Config, cx: &DialCx<'_>) -> io::Result<BoxStream> {
     let io = config.link.egress.dial(cx, &config.link.server).await?;
     let tls = concord_tls::connect_config(&config.tls, &config.sni, io).await?;
@@ -47,12 +49,7 @@ pub(super) async fn connect_io(
     let builder = client_builder();
     let (sender, connection) = handshake_split(&builder, io).await?;
     let activity = Activity::new();
-    spawn_connection(
-        tasks,
-        connection,
-        Some(Duration::from_secs(30)),
-        activity.clone(),
-    );
+    spawn_connection(tasks, connection, Some(PING_INTERVAL), activity.clone());
     let mut sender = sender.ready().await.map_err(io_error)?;
     let (response, send) = sender.send_request(request, false).map_err(io_error)?;
     let response = response.await.map_err(io_error)?;
