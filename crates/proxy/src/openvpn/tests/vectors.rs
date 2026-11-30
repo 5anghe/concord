@@ -275,3 +275,115 @@ fn control_plain_matches_mihomo() {
         packet
     );
 }
+
+#[test]
+fn digest_mac_matches_rfc_vectors_across_all_digests_and_chunks() {
+    let key = b"Jefe";
+    let msg = b"what do ya want for nothing?";
+    let chunks: &[&[u8]] = &[b"what ", b"do ya ", b"want for nothing?"];
+    let vectors = [
+        (Digest::Md5, "750c783e6ab0b503eaa86e310a5db738"),
+        (Digest::Sha1, "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"),
+        (
+            Digest::Sha256,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        ),
+        (
+            Digest::Sha384,
+            "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649",
+        ),
+        (
+            Digest::Sha512,
+            "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+        ),
+    ];
+    for (digest, want) in vectors {
+        let want = unhex(want);
+        assert_eq!(want.len(), digest.len());
+        assert_eq!(digest.mac(key, &[msg]), want, "{digest:?} single");
+        assert_eq!(digest.mac(key, chunks), want, "{digest:?} multi-part");
+    }
+
+    // Keys longer than the hash block size (RFC 2202 §3 TC 6: 80 bytes for MD5/SHA1;
+    // RFC 4231 §4.7 TC 6: 131 bytes for SHA-256/384/512) exercise key pre-hashing.
+    let long_msg = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    let long_chunks: &[&[u8]] = &[
+        b"Test Using Larger Than ",
+        b"Block-Size Key - ",
+        b"Hash Key First",
+    ];
+    let long_key_80 = [0xaa; 80];
+    let long_key_131 = [0xaa; 131];
+    let long_vectors: [(Digest, &[u8], &str); 5] = [
+        (
+            Digest::Md5,
+            &long_key_80,
+            "6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd",
+        ),
+        (
+            Digest::Sha1,
+            &long_key_80,
+            "aa4ae5e15272d00e95705637ce8a3b55ed402112",
+        ),
+        (
+            Digest::Sha256,
+            &long_key_131,
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+        ),
+        (
+            Digest::Sha384,
+            &long_key_131,
+            "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952",
+        ),
+        (
+            Digest::Sha512,
+            &long_key_131,
+            "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",
+        ),
+    ];
+    for (digest, long_key, want) in long_vectors {
+        let want = unhex(want);
+        assert_eq!(
+            digest.mac(long_key, &[long_msg]),
+            want,
+            "{digest:?} long single"
+        );
+        assert_eq!(
+            digest.mac(long_key, long_chunks),
+            want,
+            "{digest:?} long multi-part"
+        );
+    }
+
+    let empty_vectors = [
+        (Digest::Md5, "74e6f7298a9c2d168935f58c001bad88"),
+        (Digest::Sha1, "fbdb1d1b18aa6c08324b7d64b71fb76370690e1d"),
+        (
+            Digest::Sha256,
+            "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad",
+        ),
+        (
+            Digest::Sha384,
+            "6c1f2ee938fad2e24bd91298474382ca218c75db3d83e114b3d4367776d14d3551289e75e8209cd4b792302840234adc",
+        ),
+        (
+            Digest::Sha512,
+            "b936cee86c9f87aa5d3c6f2e84cb5a4239a5fe50480a6ec66b70ab5b1f4ac6730c6c515421b327ec1d69402e53dfb49ad7381eb067b338fd7b0cb22247225d47",
+        ),
+    ];
+    for (digest, want) in empty_vectors {
+        let want = unhex(want);
+        assert_eq!(digest.mac(&[], &[]), want, "{digest:?} empty");
+        assert_eq!(digest.mac(&[], &[&[]]), want, "{digest:?} empty slice");
+    }
+
+    let client = Wrap::auth(&super::vectors::key(), "1", Digest::Sha384);
+    let server = Wrap::auth(&super::vectors::key(), "0", Digest::Sha384);
+    let sealed = client.seal(&HEADER, 7, TIME, PLAIN).unwrap();
+    assert_eq!(
+        sealed.len(),
+        HEADER.len() + Digest::Sha384.len() + 8 + PLAIN.len()
+    );
+    let opened = server.open(&sealed).unwrap();
+    assert_eq!(opened.plain, PLAIN);
+}

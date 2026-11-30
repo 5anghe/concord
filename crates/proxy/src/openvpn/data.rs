@@ -61,14 +61,10 @@ enum DataMac {
 
 impl DataMac {
     fn new(digest: Digest, key: &[u8]) -> DataMac {
-        let alg = match digest {
-            Digest::Md5 => return DataMac::Md5(key.to_vec()),
-            Digest::Sha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-            Digest::Sha256 => hmac::HMAC_SHA256,
-            Digest::Sha384 => hmac::HMAC_SHA384,
-            Digest::Sha512 => hmac::HMAC_SHA512,
-        };
-        DataMac::Aws(Box::new(hmac::Key::new(alg, key)))
+        match digest.hmac_algorithm() {
+            Some(alg) => DataMac::Aws(Box::new(hmac::Key::new(alg, key))),
+            None => DataMac::Md5(key.to_vec()),
+        }
     }
 
     fn sign(&self, data: &[u8], out: &mut [u8]) {

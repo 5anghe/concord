@@ -53,6 +53,41 @@ fn keys_match_the_pbkdf2_reference() {
     }
 }
 
+#[cfg(feature = "server")]
+#[test]
+fn user_hint_and_three_window_epoch_keys_match_reference() {
+    use super::cipher::{check_user_hint, derive_keys_for_epoch, rounded_epoch};
+
+    let hashed = hash_password(PASSWORD, USER);
+    let epoch = rounded_epoch(1_730_000_000);
+    assert_eq!(epoch, 1_730_000_040);
+    let windows = derive_keys_for_epoch(&hashed, epoch);
+    assert_eq!(
+        windows.map(hex::encode),
+        [
+            "921db4e896d72eb90dba3a921556051d13b87ff26a53c7d30cf27cc646d861ff",
+            "a1601f3191b9a6915cce7fbb34115ce307da14970051e3fe496fdc4efe6a20e9",
+            "5183f0bd3cd638d8360497da4c88466cd103613437d48f1229607441f7dbc0b9",
+        ]
+    );
+
+    let mut nonce = [0u8; 24];
+    for (i, byte) in nonce[..16].iter_mut().enumerate() {
+        *byte = 0x10 + i as u8;
+    }
+    nonce[20..24].copy_from_slice(&[0xb3, 0xf1, 0x04, 0xe8]);
+    assert!(check_user_hint(USER, &nonce));
+    assert!(!check_user_hint("", &nonce));
+    assert!(!check_user_hint("other-user", &nonce));
+    assert!(!check_user_hint(USER, &nonce[..19]));
+    let mut bad_hint = nonce;
+    bad_hint[23] ^= 1;
+    assert!(!check_user_hint(USER, &bad_hint));
+    let mut bad_prefix = nonce;
+    bad_prefix[0] ^= 1;
+    assert!(!check_user_hint(USER, &bad_prefix));
+}
+
 #[test]
 fn the_documented_low_entropy_example_encodes_as_written() {
     let source = [0x12, 0x34, 0x56, 0x78];

@@ -1,9 +1,9 @@
 use std::sync::{Arc, OnceLock};
 
+use aws_lc_rs::digest::{SHA256, digest as sha256_digest};
 use rustls::NamedGroup;
-use rustls::crypto::{WebPkiSupportedAlgorithms, aws_lc_rs};
+use rustls::crypto::{WebPkiSupportedAlgorithms, aws_lc_rs as rustls_aws_lc};
 use rustls_pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
-use sha2::{Digest, Sha256};
 use webpki::{EndEntityCert, KeyUsage};
 
 use crate::{TlsError, TlsOptions, TrustStore};
@@ -24,7 +24,7 @@ const BROWSER_NAMES: [&str; 10] = [
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     PROVIDER
-        .get_or_init(|| Arc::new(prefer_hybrid(aws_lc_rs::default_provider())))
+        .get_or_init(|| Arc::new(prefer_hybrid(rustls_aws_lc::default_provider())))
         .clone()
 }
 
@@ -138,7 +138,7 @@ impl CertPolicy {
     ) -> Result<(), TlsError> {
         let index = chain
             .iter()
-            .position(|cert| Sha256::digest(cert.as_ref()).as_slice() == pin)
+            .position(|cert| sha256_digest(&SHA256, cert.as_ref()).as_ref() == pin)
             .ok_or_else(|| TlsError::Certificate("certificate fingerprints do not match".into()))?;
         if index == 0 {
             return Ok(());

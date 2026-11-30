@@ -10,7 +10,7 @@ use std::ops::Range;
 use aes_gcm::aead::array::typenum::U32;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{AesGcm, aes::Aes256};
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest::{Context, SHA256};
 
 use crate::error::invalid_data;
 use crate::fingerprints::{Ext, FingerprintSpec, KeyShareKind};
@@ -65,10 +65,12 @@ pub struct JlsAuth {
 
 impl JlsAuth {
     fn digest(value: &str, hello: &[u8]) -> [u8; 32] {
-        let mut hash = Sha256::new();
+        let mut hash = Context::new(&SHA256);
         hash.update(value.as_bytes());
         hash.update(hello);
-        hash.finalize().into()
+        let mut out = [0u8; 32];
+        out.copy_from_slice(hash.finish().as_ref());
+        out
     }
 
     fn cipher(&self, hello: &[u8]) -> AesGcm<Aes256, U32> {

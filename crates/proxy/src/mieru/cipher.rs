@@ -1,16 +1,20 @@
 use std::io;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::pbkdf2;
 use chacha20::R20;
-use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 
 use super::meta::{NONCE_LEN, invalid};
 use super::pattern::{NonceKind, NoncePattern};
 
-const KEY_ITERATIONS: u32 = 64;
+const KEY_ITERATIONS: NonZeroU32 = match NonZeroU32::new(64) {
+    Some(n) => n,
+    None => unreachable!(),
+};
 pub(crate) const REFRESH_SECS: i64 = 120;
 const HINT_PREFIX: usize = 16;
 const SUBKEY_INPUT: usize = 16;
@@ -26,23 +30,14 @@ pub(crate) fn hash_password(password: &str, user: &str) -> [u8; 32] {
 }
 
 fn pbkdf2(password: &[u8], salt: &[u8]) -> [u8; 32] {
-    let prf = |data: &[u8]| -> [u8; 32] {
-        let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(password) else {
-            return [0; 32];
-        };
-        mac.update(data);
-        mac.finalize().into_bytes().into()
-    };
-    let mut first = salt.to_vec();
-    first.extend_from_slice(&1u32.to_be_bytes());
-    let mut block = prf(&first);
-    let mut out = block;
-    for _ in 1..KEY_ITERATIONS {
-        block = prf(&block);
-        for (acc, byte) in out.iter_mut().zip(block) {
-            *acc ^= byte;
-        }
-    }
+    let mut out = [0u8; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        KEY_ITERATIONS,
+        salt,
+        password,
+        &mut out,
+    );
     out
 }
 

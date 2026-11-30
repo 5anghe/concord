@@ -174,11 +174,11 @@ async fn the_clock_offset_decides_whether_a_certificate_has_expired() {
 
 #[tokio::test]
 async fn pins_match_or_refuse_on_every_backend() {
-    use sha2::{Digest, Sha256};
+    use aws_lc_rs::digest::{SHA256, digest};
     let ca = Ca::new();
     let leaf = ca.leaf(&["node.test"]);
     let stranger = Ca::new();
-    let pin = hex::encode(Sha256::digest(leaf.leaf_der().as_ref()));
+    let pin = hex::encode(digest(&SHA256, leaf.leaf_der().as_ref()).as_ref());
     for fp in BACKENDS {
         let mut good = options(fp, "node.test");
         good.fingerprint = Some(pin.clone());

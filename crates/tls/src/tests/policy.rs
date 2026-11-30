@@ -1,5 +1,5 @@
+use aws_lc_rs::digest::{SHA256, digest};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
-use sha2::{Digest, Sha256};
 
 use super::support::{Ca, Leaf};
 use crate::{CertPolicy, TlsOptions, TrustStore};
@@ -14,7 +14,7 @@ fn verify(policy: &CertPolicy, leaf: &Leaf, sni: &str) -> Result<(), crate::TlsE
 }
 
 fn pin_of(der: &CertificateDer<'_>) -> String {
-    hex::encode(Sha256::digest(der.as_ref()))
+    hex::encode(digest(&SHA256, der.as_ref()).as_ref())
 }
 
 fn policy(ca: &Ca, options: TlsOptions) -> CertPolicy {
@@ -113,6 +113,42 @@ fn a_leaf_pin_skips_chain_and_name_checks() {
     let policy = policy(&ca, options);
     verify(&policy, &leaf, "unrelated.test").unwrap();
     verify(&policy, &stranger.expired_leaf("a.test"), "a.test").unwrap_err();
+}
+
+#[test]
+fn a_leaf_pin_matches_an_independently_precomputed_sha256_vector() {
+    const FIXED_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x0a, 0x02, 0x82, 0x01, 0x01, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45,
+        0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x02, 0x03,
+        0x01, 0x00, 0x01,
+    ];
+    // Independent SHA-256 of FIXED_DER (not computed through aws-lc-rs).
+    const EXPECTED_PIN: &str = "964f302bfefe3a8d718f7bf7d470bfdc5d4428b3bb121b5043e90282bd1203fe";
+    const WRONG_PIN: &str = "964f302bfefe3a8d718f7bf7d470bfdc5d4428b3bb121b5043e90282bd1203ff";
+
+    let ca = Ca::new();
+    let chain = [CertificateDer::from(FIXED_DER)];
+    let ok = policy(
+        &ca,
+        TlsOptions {
+            fingerprint: Some(EXPECTED_PIN.into()),
+            ..TlsOptions::default()
+        },
+    );
+    ok.verify(&chain, &name("pinned.test"), UnixTime::now())
+        .unwrap();
+
+    let bad = policy(
+        &ca,
+        TlsOptions {
+            fingerprint: Some(WRONG_PIN.into()),
+            ..TlsOptions::default()
+        },
+    );
+    assert!(
+        bad.verify(&chain, &name("pinned.test"), UnixTime::now())
+            .is_err()
+    );
 }
 
 #[test]

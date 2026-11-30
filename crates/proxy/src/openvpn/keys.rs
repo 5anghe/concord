@@ -1,10 +1,9 @@
 use std::io;
 
+use aws_lc_rs::hmac as aws_hmac;
 use hmac::{Hmac, Mac};
 use indexmap::IndexMap;
 use md5::Md5;
-use sha1::Sha1;
-use sha2::{Sha256, Sha384, Sha512};
 
 use super::wire::{Reader, SessionId, malformed};
 
@@ -45,23 +44,31 @@ impl Digest {
         }
     }
 
+    pub(super) fn hmac_algorithm(self) -> Option<aws_hmac::Algorithm> {
+        Some(match self {
+            Digest::Md5 => return None,
+            Digest::Sha1 => aws_hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+            Digest::Sha256 => aws_hmac::HMAC_SHA256,
+            Digest::Sha384 => aws_hmac::HMAC_SHA384,
+            Digest::Sha512 => aws_hmac::HMAC_SHA512,
+        })
+    }
+
     pub(super) fn mac(self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-        fn run<M: Mac + hmac::digest::KeyInit>(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-            let Ok(mut mac) = <M as hmac::digest::KeyInit>::new_from_slice(key) else {
-                return Vec::new();
-            };
+        if let Some(alg) = self.hmac_algorithm() {
+            let mut ctx = aws_hmac::Context::with_key(&aws_hmac::Key::new(alg, key));
             for part in parts {
-                mac.update(part);
+                ctx.update(part);
             }
-            mac.finalize().into_bytes().to_vec()
+            return ctx.sign().as_ref().to_vec();
         }
-        match self {
-            Digest::Md5 => run::<Hmac<Md5>>(key, parts),
-            Digest::Sha1 => run::<Hmac<Sha1>>(key, parts),
-            Digest::Sha256 => run::<Hmac<Sha256>>(key, parts),
-            Digest::Sha384 => run::<Hmac<Sha384>>(key, parts),
-            Digest::Sha512 => run::<Hmac<Sha512>>(key, parts),
+        let Ok(mut mac) = <Hmac<Md5> as hmac::digest::KeyInit>::new_from_slice(key) else {
+            return Vec::new();
+        };
+        for part in parts {
+            mac.update(part);
         }
+        mac.finalize().into_bytes().to_vec()
     }
 }
 

@@ -790,3 +790,61 @@ async fn zero_padding_session_starts_at_record_header() {
         }
     }
 }
+
+#[test]
+fn aws_lc_x25519_matches_dalek_and_rejects_low_order_points() {
+    use aws_lc_rs::agreement::{PrivateKey, UnparsedPublicKey, X25519, agree};
+
+    let unhex32 = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
+    // RFC 7748 §6.1 official X25519 test vector.
+    let alice_raw = unhex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let alice_pub_want =
+        unhex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    let bob_raw = unhex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    let bob_pub_want = unhex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    let shared_want = unhex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+    for (raw, peer_raw, expected_pub, expected_shared) in [
+        (alice_raw, bob_raw, Some(alice_pub_want), Some(shared_want)),
+        (bob_raw, alice_raw, Some(bob_pub_want), Some(shared_want)),
+        ([0xff; 32], [0x55; 32], None, None),
+    ] {
+        let dalek_sk = StaticSecret::from(raw);
+        let dalek_pk = XPublic::from(&dalek_sk);
+        let dalek_peer_pk = XPublic::from(&StaticSecret::from(peer_raw));
+        let dalek_shared = dalek_sk.diffie_hellman(&dalek_peer_pk);
+
+        let aws_sk = PrivateKey::from_private_key(&X25519, &raw).unwrap();
+        let aws_pk1 = aws_sk.compute_public_key().unwrap();
+        let aws_pk2 = aws_sk.compute_public_key().unwrap();
+        assert_eq!(aws_pk1.as_ref(), aws_pk2.as_ref());
+        assert_eq!(aws_pk1.as_ref(), dalek_pk.as_bytes());
+        if let Some(want) = expected_pub {
+            assert_eq!(aws_pk1.as_ref(), &want);
+        }
+
+        let peer_unparsed = UnparsedPublicKey::new(&X25519, dalek_peer_pk.as_bytes());
+        let aws_shared = agree(&aws_sk, peer_unparsed, (), |k| Ok::<_, ()>(k.to_vec())).unwrap();
+        assert_eq!(aws_shared.as_slice(), dalek_shared.as_bytes());
+        if let Some(want) = expected_shared {
+            assert_eq!(aws_shared.as_slice(), &want);
+        }
+    }
+
+    let dalek_sk = StaticSecret::from(alice_raw);
+    let aws_sk = PrivateKey::from_private_key(&X25519, &alice_raw).unwrap();
+    let low_order_points = [
+        [0u8; 32],
+        unhex32("0100000000000000000000000000000000000000000000000000000000000000"),
+        unhex32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+    ];
+    for point in low_order_points {
+        assert!(
+            !dalek_sk
+                .diffie_hellman(&XPublic::from(point))
+                .was_contributory()
+        );
+        let peer = UnparsedPublicKey::new(&X25519, &point);
+        assert!(agree(&aws_sk, peer, (), |k| Ok::<_, ()>(k.to_vec())).is_err());
+    }
+}
