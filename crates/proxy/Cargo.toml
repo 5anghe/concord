@@ -55,7 +55,6 @@ hmac = { workspace = true }
 blake2 = { workspace = true }
 blake3 = { workspace = true }
 aes = { workspace = true }
-x25519-dalek = { workspace = true }
 chacha20poly1305 = { workspace = true }
 chacha20 = { workspace = true }
 ml-kem = { workspace = true, optional = true }

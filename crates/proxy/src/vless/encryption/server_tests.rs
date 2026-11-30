@@ -6,12 +6,9 @@ use super::*;
 use crate::vless::encryption::Client;
 
 fn x25519_pair(seed: u8) -> (String, String) {
-    let secret = StaticSecret::from([seed; 32]);
-    let public = XPublic::from(&secret);
-    (
-        URL_SAFE_NO_PAD.encode(secret.to_bytes()),
-        URL_SAFE_NO_PAD.encode(public.as_bytes()),
-    )
+    let raw = [seed; X25519_KEY_LEN];
+    let public = x25519_public(&x25519_from_raw(&raw).unwrap()).unwrap();
+    (URL_SAFE_NO_PAD.encode(raw), URL_SAFE_NO_PAD.encode(public))
 }
 
 fn mlkem_pair(seed_byte: u8) -> (String, String) {
@@ -370,10 +367,10 @@ async fn relay_x25519_low_order_point_closes_with_zero_bytes() {
     let ek = DecapsulationKey::from_seed(Seed::try_from([0x22u8; 64].as_slice()).unwrap())
         .encapsulation_key()
         .to_bytes();
-    let valid_pfs_x = XPublic::from(&StaticSecret::from([0x33u8; X25519_KEY_LEN]));
+    let valid_pfs_x = x25519_public(&x25519_from_raw(&[0x33u8; X25519_KEY_LEN]).unwrap()).unwrap();
     let mut pfs_sealed = Vec::with_capacity(MIN_PFS_LEN);
     pfs_sealed.extend_from_slice(ek.as_slice());
-    pfs_sealed.extend_from_slice(valid_pfs_x.as_bytes());
+    pfs_sealed.extend_from_slice(&valid_pfs_x);
     nfs_aead.seal(&mut pfs_sealed, &[]).unwrap();
 
     let mut wire = Vec::new();
@@ -435,4 +432,123 @@ async fn pfs_x25519_low_order_point_closes_with_zero_bytes() {
             .sessions
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn relay_x25519_high_bit_set_closes_with_zero_bytes() {
+    let (x_priv, x_pub) = x25519_pair(43);
+    let server = Server::parse(&format!(
+        "mlkem768x25519plus.native.600s.100-35-35.{x_priv}"
+    ))
+    .unwrap()
+    .unwrap();
+    let client = Client::parse(&format!("mlkem768x25519plus.native.1rtt.100-35-35.{x_pub}"))
+        .unwrap()
+        .unwrap();
+
+    // Build a complete, valid 1-RTT client hello so the unmodified positive control succeeds.
+    let iv = [0x29u8; IV_LEN];
+    let (mut valid_wire, nfs) = client.relay_hello(iv).unwrap();
+    let mut nfs_aead = Aead::new(&iv, &nfs, true).unwrap();
+    let mut sealed_len = (MIN_PFS_LEN as u16).to_be_bytes().to_vec();
+    nfs_aead.seal(&mut sealed_len, &[]).unwrap();
+    valid_wire.extend_from_slice(&sealed_len);
+
+    let ek = DecapsulationKey::from_seed(Seed::try_from([0x27u8; 64].as_slice()).unwrap())
+        .encapsulation_key()
+        .to_bytes();
+    let pfs_x = x25519_public(&x25519_from_raw(&[0x37u8; X25519_KEY_LEN]).unwrap()).unwrap();
+    let mut pfs_sealed = PfsOffer::encode(ek.as_slice(), &pfs_x);
+    nfs_aead.seal(&mut pfs_sealed, &[]).unwrap();
+    valid_wire.extend_from_slice(&pfs_sealed);
+    append_sealed_padding(&mut valid_wire, &mut nfs_aead, 35).unwrap();
+
+    // Positive control: the complete valid 1-RTT hello completes handshake cleanly.
+    let (mut ok_c, ok_s) = tokio::io::duplex(8192);
+    let ok_wire = valid_wire.clone();
+    let writer = tokio::spawn(async move {
+        ok_c.write_all(&ok_wire).await.unwrap();
+        let mut reply = [0u8; PFS_EXCHANGE_LEN + SEALED_TICKET_SIZE + 35];
+        ok_c.read_exact(&mut reply).await.unwrap();
+    });
+    assert!(server.handshake(Box::new(ok_s)).await.is_ok());
+    writer.await.unwrap();
+
+    // Negative test: flip only bit 255 of the client's X25519 relay public key.
+    let mut bad_wire = valid_wire;
+    bad_wire[IV_LEN + 31] |= 0x80;
+    let sessions_before = concord_common::sync::lock(&server.sessions).sessions.len();
+    let (mut c, s) = tokio::io::duplex(8192);
+    c.write_all(&bad_wire).await.unwrap();
+    c.shutdown().await.unwrap();
+    let err = match server.handshake(Box::new(s)).await {
+        Ok(_) => panic!("high-bit X25519 public key must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("highest bit of the last byte of the peer-sent X25519 public key is not 0"),
+        "unexpected error: {err}"
+    );
+    let mut out = Vec::new();
+    c.read_to_end(&mut out).await.unwrap();
+    assert!(out.is_empty());
+    assert_eq!(
+        concord_common::sync::lock(&server.sessions).sessions.len(),
+        sessions_before
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn server_hello_paces_segments_and_flushes_before_each_gap() {
+    use super::super::wire::test_support::{RecordingSink, WriteEvent};
+
+    let (x_priv, _) = x25519_pair(45);
+    // Includes a zero-length middle segment (100-0-0) with a 20 ms gap AND a trailing 10 ms gap.
+    let server = Server::parse(&format!(
+        "mlkem768x25519plus.native.600s.100-40-40.100-15-15.100-0-0.100-20-20.100-30-30.100-10-10.{x_priv}"
+    ))
+    .unwrap()
+    .unwrap();
+    let nfs_aead = Aead::new(&[1u8; IV_LEN], &[2u8; 32], true).unwrap();
+    let mut send = Aead::new(&[3u8; 32], &[4u8; 96], true).unwrap();
+    let server_pfs_pub = [5u8; MLKEM768_CT_LEN + X25519_KEY_LEN];
+    let ticket = [6u8; TICKET_LEN];
+
+    let (sink, events, written) = RecordingSink::new();
+    let mut io: BoxStream = Box::new(sink);
+    server
+        .write_server_hello(&mut io, &nfs_aead, &mut send, &server_pfs_pub, &ticket)
+        .await
+        .unwrap();
+    // prefix = PFS_EXCHANGE_LEN (1136) + SEALED_TICKET_SIZE (32) = 1168; server flushes before
+    // every non-zero gap (including zero-length segment and trailing gap) plus once at the end.
+    assert_eq!(
+        *concord_common::sync::lock(&events),
+        vec![
+            WriteEvent::Write(PFS_EXCHANGE_LEN + SEALED_TICKET_SIZE + 40, 0),
+            WriteEvent::Flush(0),
+            WriteEvent::Flush(15),
+            WriteEvent::Write(30, 35),
+            WriteEvent::Flush(35),
+            WriteEvent::Flush(45),
+        ]
+    );
+
+    // Independently compute expected server 1-RTT hello bytes and assert exact match.
+    let mut expected = Vec::new();
+    let mut pfs = server_pfs_pub.to_vec();
+    nfs_aead.seal_nonce(&mut pfs, &[], MAX_NONCE).unwrap();
+    expected.extend_from_slice(&pfs);
+    let mut ref_send = Aead::new(&[3u8; 32], &[4u8; 96], true).unwrap();
+    for plain in [
+        ticket.as_slice(),
+        52u16.to_be_bytes().as_slice(),
+        &[0u8; 36],
+    ] {
+        let mut block = plain.to_vec();
+        ref_send.seal(&mut block, &[]).unwrap();
+        expected.extend_from_slice(&block);
+    }
+    assert_eq!(*concord_common::sync::lock(&written), expected);
 }

@@ -393,4 +393,77 @@ mod tests {
         client.read_to_end(&mut got).await.unwrap();
         assert!(got.is_empty());
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn decryption_handshake_times_out_during_server_hello_pacing() {
+        use aws_lc_rs::agreement::{PrivateKey, X25519};
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Server key (RFC 7748 Alice private key) with a 20 s gap between two 35-byte segments.
+        let dec_priv = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+        let raw_priv: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(dec_priv)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let pub_bytes = PrivateKey::from_private_key(&X25519, &raw_priv)
+            .unwrap()
+            .compute_public_key()
+            .unwrap();
+        let dec_pub = URL_SAFE_NO_PAD.encode(pub_bytes.as_ref());
+        let dec = format!(
+            "mlkem768x25519plus.native.600s.100-35-35.100-20000-20000.100-35-35.{dec_priv}"
+        );
+        let enc = format!("mlkem768x25519plus.native.1rtt.100-35-35.{dec_pub}");
+
+        let vless = Arc::new(server().with_decryption(Some(&dec)).unwrap());
+        let cx = Arc::new(InboundCx {
+            name: "in".into(),
+            special: None,
+            handler: Arc::new(NoopHandler),
+            tasks: concord_common::Tasks::default(),
+        });
+        let peer = Peer {
+            src: "10.0.0.2:4001".parse().unwrap(),
+            local: "10.0.0.1:443".parse().unwrap(),
+        };
+        let mux = Mux::new(&Arc::default());
+        let (mut client_io, server_io) = tokio::io::duplex(8192);
+        let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
+
+        // Drive a real client 1-RTT handshake prefix so the server enters write_server_hello.
+        let (c_left, mut c_tap) = tokio::io::duplex(8192);
+        let client_driver = tokio::spawn(async move {
+            crate::vless::test_encrypt_handshake(&enc, Box::new(c_left)).await
+        });
+        let mut client_hello = vec![0u8; 16 + 32 + 18 + 1232 + 35];
+        c_tap.read_exact(&mut client_hello).await.unwrap();
+        client_driver.abort();
+
+        client_io.write_all(&client_hello).await.unwrap();
+        // Server writes & flushes segment 0 (1136 + 32 + 35 = 1203 bytes) before its 20 s gap.
+        let mut first_seg = vec![0u8; 1136 + 32 + 35];
+        client_io.read_exact(&mut first_seg).await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(14)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "paced server hello must stay open before HANDSHAKE_TIMEOUT (15 s)"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .expect("paced server hello must still time out at 15 s")
+            .unwrap();
+
+        // Outer timeout closes the stream before the 20 s gap completes; no trailing segment arrives.
+        let mut tail = Vec::new();
+        client_io.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+    }
 }

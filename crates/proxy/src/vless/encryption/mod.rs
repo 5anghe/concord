@@ -6,6 +6,7 @@ mod padding;
 mod record;
 #[cfg(feature = "server")]
 mod server;
+mod wire;
 
 use std::fmt::Display;
 use std::io;
@@ -33,14 +34,14 @@ enum Mode {
 }
 
 enum PublicKey {
-    X25519(x25519_dalek::PublicKey),
+    X25519([u8; wire::X25519_KEY_LEN]),
     MlKem(EncapsulationKey),
 }
 
 struct Relay {
     key: PublicKey,
     bytes: Vec<u8>,
-    hash: [u8; 32],
+    hash: [u8; wire::HASH32_LEN],
 }
 
 #[derive(Clone)]
@@ -98,10 +99,10 @@ impl Client {
             }
             let bytes = decode_raw_url_base64(part)?;
             let key = match bytes.len() {
-                32 => PublicKey::X25519(x25519_dalek::PublicKey::from(
-                    <[u8; 32]>::try_from(bytes.as_slice()).map_err(invalid)?,
-                )),
-                1184 => PublicKey::MlKem(parse_mlkem_public(&bytes)?),
+                wire::X25519_KEY_LEN => PublicKey::X25519(
+                    <[u8; wire::X25519_KEY_LEN]>::try_from(bytes.as_slice()).map_err(invalid)?,
+                ),
+                wire::MLKEM768_EK_LEN => PublicKey::MlKem(parse_mlkem_public(&bytes)?),
                 _ => return Err(invalid("invalid public key length")),
             };
             relays.push(Relay {

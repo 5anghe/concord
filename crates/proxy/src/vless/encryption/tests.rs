@@ -1,15 +1,22 @@
 use super::crypto::{Aead, Ctr};
+use super::wire::{x25519_agree, x25519_from_raw, x25519_public};
 use super::*;
 use concord_common::Stream;
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use x25519_dalek::{PublicKey as XPublic, StaticSecret};
+
+fn x25519_pub(raw: [u8; 32]) -> [u8; 32] {
+    x25519_public(&x25519_from_raw(&raw).unwrap()).unwrap()
+}
+
+fn x25519_dh(raw: [u8; 32], peer: [u8; 32]) -> [u8; 32] {
+    x25519_agree(&x25519_from_raw(&raw).unwrap(), &peer, "test dh").unwrap()
+}
 
 fn client(mode: &str, rtt: &str) -> Arc<Client> {
-    let private = StaticSecret::from([7; 32]);
     Client::parse(&format!(
         "mlkem768x25519plus.{mode}.{rtt}.100-35-35.{}",
-        URL_SAFE_NO_PAD.encode(XPublic::from(&private).as_bytes())
+        URL_SAFE_NO_PAD.encode(x25519_pub([7; 32]))
     ))
     .unwrap()
     .unwrap()
@@ -179,7 +186,7 @@ fn relay_chain_is_irreplaceable_and_binds_next_public_key_hash() {
     for mode in ["native", "xorpub", "random"] {
         let keys: Vec<_> = secrets
             .iter()
-            .map(|key| URL_SAFE_NO_PAD.encode(XPublic::from(&StaticSecret::from(*key)).as_bytes()))
+            .map(|key| URL_SAFE_NO_PAD.encode(x25519_pub(*key)))
             .collect();
         let value = format!("mlkem768x25519plus.{mode}.1rtt.{}", keys.join("."));
         let client = Client::parse(&value).unwrap().unwrap();
@@ -192,23 +199,17 @@ fn relay_chain_is_irreplaceable_and_binds_next_public_key_hash() {
             if let Some(ctr) = &mut previous {
                 ctr.apply(&mut relays[..32]);
             }
-            let public = XPublic::from(&StaticSecret::from(*key));
+            let public = x25519_pub(*key);
             if mode != "native" {
-                Ctr::new(public.as_bytes(), iv).apply(&mut relays[..32]);
+                Ctr::new(&public, iv).apply(&mut relays[..32]);
             }
-            let peer = XPublic::from(<[u8; 32]>::try_from(&relays[..32]).unwrap());
-            last = StaticSecret::from(*key)
-                .diffie_hellman(&peer)
-                .as_bytes()
-                .to_vec();
+            let peer: [u8; 32] = relays[..32].try_into().unwrap();
+            last = x25519_dh(*key, peer).to_vec();
             relays.drain(..32);
             if let Some(next) = secrets.get(i + 1) {
                 let mut ctr = Ctr::new(&last, iv);
                 ctr.apply(&mut relays[..32]);
-                assert_eq!(
-                    &relays[..32],
-                    blake3::hash(XPublic::from(&StaticSecret::from(*next)).as_bytes()).as_bytes()
-                );
+                assert_eq!(&relays[..32], blake3::hash(&x25519_pub(*next)).as_bytes());
                 relays.drain(..32);
                 previous = Some(ctr);
             }
@@ -245,12 +246,11 @@ async fn resumption_defers_hello_and_uses_sealed_ticket_context() {
             far.read_exact(&mut hello).await.unwrap();
             let iv: [u8; 16] = hello[..16].try_into().unwrap();
             let mut relay: [u8; 32] = hello[16..48].try_into().unwrap();
-            let private = StaticSecret::from([7; 32]);
             if mode != "native" {
-                Ctr::new(XPublic::from(&private).as_bytes(), iv).apply(&mut relay);
+                Ctr::new(&x25519_pub([7; 32]), iv).apply(&mut relay);
             }
-            let nfs = private.diffie_hellman(&XPublic::from(relay));
-            let mut nfs_aead = Aead::new(&iv, nfs.as_bytes(), aes).unwrap();
+            let nfs = x25519_dh([7; 32], relay);
+            let mut nfs_aead = Aead::new(&iv, &nfs, aes).unwrap();
             let mut length = hello[48..66].to_vec();
             nfs_aead.open(&mut length, &[]).unwrap();
             assert_eq!(length, 32u16.to_be_bytes());
@@ -259,7 +259,7 @@ async fn resumption_defers_hello_and_uses_sealed_ticket_context() {
             nfs_aead.open(&mut plain_ticket, &[]).unwrap();
             assert_eq!(plain_ticket, ticket.bytes);
             let mut united = ticket.pfs.to_vec();
-            united.extend_from_slice(nfs.as_bytes());
+            united.extend_from_slice(&nfs);
             let mut record = hello[98..].to_vec();
             if mode == "random" {
                 mask::HeaderMask::new(&united, iv, 0).apply(&mut record, true);
@@ -376,12 +376,11 @@ async fn full_handshake_peer(
     peer.read_exact(&mut prefix).await.unwrap();
     let iv: [u8; 16] = prefix[..16].try_into().unwrap();
     let mut relay: [u8; 32] = prefix[16..].try_into().unwrap();
-    let private = StaticSecret::from([7; 32]);
     if mode != "native" {
-        Ctr::new(XPublic::from(&private).as_bytes(), iv).apply(&mut relay);
+        Ctr::new(&x25519_pub([7; 32]), iv).apply(&mut relay);
     }
-    let nfs = private.diffie_hellman(&XPublic::from(relay));
-    let mut nfs_aead = Aead::new(&iv, nfs.as_bytes(), aes).unwrap();
+    let nfs = x25519_dh([7; 32], relay);
+    let mut nfs_aead = Aead::new(&iv, &nfs, aes).unwrap();
     let mut len = vec![0; 18];
     peer.read_exact(&mut len).await.unwrap();
     nfs_aead.open(&mut len, &[]).unwrap();
@@ -401,15 +400,15 @@ async fn full_handshake_peer(
         .unwrap()
         .encapsulate()
         .unwrap();
-    let xs = StaticSecret::from(rand::rng().random::<[u8; 32]>());
-    let xp = XPublic::from(<[u8; 32]>::try_from(&public[1184..]).unwrap());
+    let xs: [u8; 32] = rand::rng().random();
+    let xp: [u8; 32] = public[1184..].try_into().unwrap();
     let mut pfs = [0; 64];
     pfs[..32].copy_from_slice(shared.as_ref());
-    pfs[32..].copy_from_slice(xs.diffie_hellman(&xp).as_bytes());
+    pfs[32..].copy_from_slice(&x25519_dh(xs, xp));
     let mut united = pfs.to_vec();
-    united.extend_from_slice(nfs.as_bytes());
+    united.extend_from_slice(&nfs);
     let mut reply = ct.as_ref().to_vec();
-    reply.extend_from_slice(XPublic::from(&xs).as_bytes());
+    reply.extend_from_slice(&x25519_pub(xs));
     let key = LessSafeKey::new(
         UnboundKey::new(
             if aes {
@@ -417,7 +416,7 @@ async fn full_handshake_peer(
             } else {
                 &CHACHA20_POLY1305
             },
-            &kdf::derive(&iv, nfs.as_bytes()),
+            &kdf::derive(&iv, &nfs),
         )
         .unwrap(),
     );
@@ -792,9 +791,7 @@ async fn zero_padding_session_starts_at_record_header() {
 }
 
 #[test]
-fn aws_lc_x25519_matches_dalek_and_rejects_low_order_points() {
-    use aws_lc_rs::agreement::{PrivateKey, UnparsedPublicKey, X25519, agree};
-
+fn aws_lc_x25519_matches_rfc7748_and_rejects_low_order_points() {
     let unhex32 = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
     // RFC 7748 §6.1 official X25519 test vector.
     let alice_raw = unhex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
@@ -804,47 +801,150 @@ fn aws_lc_x25519_matches_dalek_and_rejects_low_order_points() {
     let bob_pub_want = unhex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
     let shared_want = unhex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
 
-    for (raw, peer_raw, expected_pub, expected_shared) in [
-        (alice_raw, bob_raw, Some(alice_pub_want), Some(shared_want)),
-        (bob_raw, alice_raw, Some(bob_pub_want), Some(shared_want)),
-        ([0xff; 32], [0x55; 32], None, None),
+    for (raw, peer_pub, expected_pub) in [
+        (alice_raw, bob_pub_want, alice_pub_want),
+        (bob_raw, alice_pub_want, bob_pub_want),
     ] {
-        let dalek_sk = StaticSecret::from(raw);
-        let dalek_pk = XPublic::from(&dalek_sk);
-        let dalek_peer_pk = XPublic::from(&StaticSecret::from(peer_raw));
-        let dalek_shared = dalek_sk.diffie_hellman(&dalek_peer_pk);
-
-        let aws_sk = PrivateKey::from_private_key(&X25519, &raw).unwrap();
-        let aws_pk1 = aws_sk.compute_public_key().unwrap();
-        let aws_pk2 = aws_sk.compute_public_key().unwrap();
-        assert_eq!(aws_pk1.as_ref(), aws_pk2.as_ref());
-        assert_eq!(aws_pk1.as_ref(), dalek_pk.as_bytes());
-        if let Some(want) = expected_pub {
-            assert_eq!(aws_pk1.as_ref(), &want);
-        }
-
-        let peer_unparsed = UnparsedPublicKey::new(&X25519, dalek_peer_pk.as_bytes());
-        let aws_shared = agree(&aws_sk, peer_unparsed, (), |k| Ok::<_, ()>(k.to_vec())).unwrap();
-        assert_eq!(aws_shared.as_slice(), dalek_shared.as_bytes());
-        if let Some(want) = expected_shared {
-            assert_eq!(aws_shared.as_slice(), &want);
-        }
+        let sk = x25519_from_raw(&raw).unwrap();
+        let pk1 = x25519_public(&sk).unwrap();
+        let pk2 = x25519_public(&sk).unwrap();
+        assert_eq!(pk1, pk2);
+        assert_eq!(pk1, expected_pub);
+        assert_eq!(
+            x25519_agree(&sk, &peer_pub, "rfc7748").unwrap(),
+            shared_want
+        );
     }
 
-    let dalek_sk = StaticSecret::from(alice_raw);
-    let aws_sk = PrivateKey::from_private_key(&X25519, &alice_raw).unwrap();
+    // RFC 7748 §5 scalar clamping: unclamped [0xff; 32] must equal pre-clamped scalar.
+    let mut clamped = [0xffu8; 32];
+    clamped[0] &= 248;
+    clamped[31] &= 127;
+    clamped[31] |= 64;
+    assert_eq!(x25519_pub([0xff; 32]), x25519_pub(clamped));
+
+    let sk = x25519_from_raw(&alice_raw).unwrap();
     let low_order_points = [
         [0u8; 32],
         unhex32("0100000000000000000000000000000000000000000000000000000000000000"),
         unhex32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
     ];
     for point in low_order_points {
-        assert!(
-            !dalek_sk
-                .diffie_hellman(&XPublic::from(point))
-                .was_contributory()
-        );
-        let peer = UnparsedPublicKey::new(&X25519, &point);
-        assert!(agree(&aws_sk, peer, (), |k| Ok::<_, ()>(k.to_vec())).is_err());
+        assert!(x25519_agree(&sk, &point, "low order").is_err());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_full_handshake_paces_segments_and_flushes_only_at_end() {
+    use super::wire::test_support::{RecordingSink, WriteEvent};
+
+    let key = URL_SAFE_NO_PAD.encode(x25519_pub([7u8; 32]));
+    // Includes a zero-length middle segment (100-0-0) with a 20 ms gap AND a trailing 10 ms gap.
+    let client = Client::parse(&format!(
+        "mlkem768x25519plus.native.1rtt.100-40-40.100-15-15.100-0-0.100-20-20.100-30-30.100-10-10.{key}"
+    ))
+    .unwrap()
+    .unwrap();
+    let (sink, events, written) = RecordingSink::new();
+    // EOF on reply read after client finishes writing its paced hello.
+    assert!(
+        client
+            .handshake_with_cipher(Box::new(sink), true)
+            .await
+            .is_err()
+    );
+    // prefix = 16 (IV) + 32 (X25519) + 18 (sealed len) + 1232 (sealed PFS offer) = 1298.
+    assert_eq!(
+        *concord_common::sync::lock(&events),
+        vec![
+            WriteEvent::Write(1298 + 40, 0),
+            WriteEvent::Write(30, 35),
+            WriteEvent::Flush(45),
+        ]
+    );
+
+    // Independently decrypt and re-encrypt every 1-RTT client hello byte to lock exact wire bytes.
+    let wire = concord_common::sync::lock(&written).clone();
+    assert_eq!(wire.len(), 1298 + 70);
+    let iv: [u8; 16] = wire[..16].try_into().unwrap();
+    let peer_x: [u8; 32] = wire[16..48].try_into().unwrap();
+    let nfs = x25519_dh([7u8; 32], peer_x);
+
+    let mut open_aead = Aead::new(&iv, &nfs, true).unwrap();
+    let mut len_plain = wire[48..66].to_vec();
+    open_aead.open(&mut len_plain, &[]).unwrap();
+    assert_eq!(len_plain, 1232u16.to_be_bytes());
+    let mut pfs_plain = wire[66..1298].to_vec();
+    open_aead.open(&mut pfs_plain, &[]).unwrap();
+    assert_eq!(pfs_plain.len(), 1216);
+    assert!(parse_mlkem_public(&pfs_plain[..1184]).is_ok());
+    let mut pad_len_plain = wire[1298..1316].to_vec();
+    open_aead.open(&mut pad_len_plain, &[]).unwrap();
+    assert_eq!(pad_len_plain, 52u16.to_be_bytes());
+    let mut pad_body_plain = wire[1316..1368].to_vec();
+    open_aead.open(&mut pad_body_plain, &[]).unwrap();
+    assert_eq!(pad_body_plain, vec![0u8; 36]);
+
+    let mut expected = wire[..48].to_vec();
+    let mut seal_aead = Aead::new(&iv, &nfs, true).unwrap();
+    for plain in [
+        1232u16.to_be_bytes().as_slice(),
+        pfs_plain.as_slice(),
+        52u16.to_be_bytes().as_slice(),
+        &[0u8; 36],
+    ] {
+        let mut block = plain.to_vec();
+        seal_aead.seal(&mut block, &[]).unwrap();
+        expected.extend_from_slice(&block);
+    }
+    assert_eq!(wire, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_write_hello_fixed_inputs_lock_exact_wire_bytes() {
+    use super::wire::test_support::{RecordingSink, WriteEvent};
+    use super::wire::{MLKEM768_EK_LEN, PfsOffer, X25519_KEY_LEN};
+
+    let key = URL_SAFE_NO_PAD.encode(x25519_pub([7u8; 32]));
+    let client = Client::parse(&format!(
+        "mlkem768x25519plus.native.1rtt.100-40-40.100-15-15.100-0-0.100-20-20.100-30-30.100-10-10.{key}"
+    ))
+    .unwrap()
+    .unwrap();
+
+    let mut relay_prefix = Vec::with_capacity(48);
+    relay_prefix.extend_from_slice(&[0x11u8; 16]);
+    relay_prefix.extend_from_slice(&[0x22u8; 32]);
+    let mut nfs_aead = Aead::new(&[0x11u8; 16], &[0x33u8; 32], true).unwrap();
+    let public = PfsOffer::encode(&[0x44u8; MLKEM768_EK_LEN], &[0x55u8; X25519_KEY_LEN]);
+
+    let (sink, events, written) = RecordingSink::new();
+    let mut io: concord_common::BoxStream = Box::new(sink);
+    client
+        .write_client_hello(&mut io, relay_prefix.clone(), &mut nfs_aead, &public)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *concord_common::sync::lock(&events),
+        vec![
+            WriteEvent::Write(1298 + 40, 0),
+            WriteEvent::Write(30, 35),
+            WriteEvent::Flush(45),
+        ]
+    );
+
+    let mut expected = relay_prefix;
+    let mut ref_aead = Aead::new(&[0x11u8; 16], &[0x33u8; 32], true).unwrap();
+    for plain in [
+        1232u16.to_be_bytes().as_slice(),
+        public.as_slice(),
+        52u16.to_be_bytes().as_slice(),
+        &[0u8; 36],
+    ] {
+        let mut block = plain.to_vec();
+        ref_aead.seal(&mut block, &[]).unwrap();
+        expected.extend_from_slice(&block);
+    }
+    assert_eq!(*concord_common::sync::lock(&written), expected);
 }

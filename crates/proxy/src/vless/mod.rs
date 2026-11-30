@@ -13,6 +13,16 @@ use concord_config::proxy::{ProxyDef, VlessOpts};
 
 #[cfg(feature = "server")]
 pub(crate) use self::encryption::Server as Decryption;
+#[cfg(all(test, feature = "server"))]
+pub(crate) async fn test_encrypt_handshake(
+    encryption: &str,
+    io: BoxStream,
+) -> io::Result<BoxStream> {
+    let client = encryption::Client::parse(encryption)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty encryption"))?;
+    Ok(Box::new(client.handshake(io).await?))
+}
 pub(crate) use self::stream::{CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION, Vision};
 use self::stream::{ResponseSkip, request_header};
 use crate::addr_codec::{MAX_ADDR_LEN, PACKET_ADDR};

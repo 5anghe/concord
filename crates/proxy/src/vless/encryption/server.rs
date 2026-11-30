@@ -3,16 +3,23 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::agreement::PrivateKey as X25519PrivateKey;
 use concord_common::BoxStream;
 use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey};
 use ml_kem::{Decapsulate, KeyExport, Seed};
 use rand::{Rng, RngExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use x25519_dalek::{PublicKey as XPublic, StaticSecret};
 
 use super::crypto::{Aead, Ctr};
 use super::padding::Padding;
 use super::record::{Encrypted, Session};
+use super::wire::{
+    EXPIRED_NOISE_MAX, EXPIRED_NOISE_MIN, GapFlush, HASH32_LEN, IV_LEN, MAX_NONCE, MAX_RECORD_BODY,
+    MIN_PFS_LEN, MIN_RECORD_BODY, MLKEM768_CT_LEN, MLKEM768_SEED_LEN, PFS_EXCHANGE_LEN,
+    PFS_OFFER_LEN, PFS_SECRET_LEN, PfsOffer, PfsReply, SEALED_LEN_SIZE, SEALED_TICKET_SIZE,
+    TAG_LEN, TICKET_LEN, TicketWire, X25519_KEY_LEN, append_sealed, append_sealed_padding,
+    make_pfs_secret, unite_secrets, write_paced, x25519_agree, x25519_from_raw, x25519_public,
+};
 use super::{Mode, decode_raw_url_base64, invalid, parse_mlkem_public, parse_mode};
 use crate::ctx::BuildError;
 
@@ -20,30 +27,8 @@ const TICKET_GRACE: Duration = Duration::from_secs(120);
 const MAX_SESSIONS: usize = 16_384;
 const MAX_REPLAY_KEYS: usize = 16_384;
 
-mod wire {
-    pub(super) const IV_LEN: usize = 16;
-    pub(super) const X25519_KEY_LEN: usize = 32;
-    pub(super) const MLKEM768_SEED_LEN: usize = 64;
-    pub(super) const MLKEM768_EK_LEN: usize = 1184;
-    pub(super) const MLKEM768_CT_LEN: usize = 1088;
-    pub(super) const HASH32_LEN: usize = 32;
-    pub(super) const TAG_LEN: usize = 16;
-    pub(super) const SEALED_LEN_SIZE: usize = 2 + TAG_LEN;
-    pub(super) const TICKET_LEN: usize = 16;
-    pub(super) const SEALED_TICKET_SIZE: usize = TICKET_LEN + TAG_LEN;
-    pub(super) const MIN_PFS_LEN: usize = MLKEM768_EK_LEN + X25519_KEY_LEN + TAG_LEN;
-    pub(super) const PFS_EXCHANGE_LEN: usize = MLKEM768_CT_LEN + X25519_KEY_LEN + TAG_LEN;
-    pub(super) const MAX_NONCE: [u8; 12] = [255; 12];
-    pub(super) const EXPIRED_NOISE_MIN: usize = 1279;
-    pub(super) const EXPIRED_NOISE_MAX: usize = 2279;
-    pub(super) const MIN_RECORD_BODY: usize = 17;
-    pub(super) const MAX_RECORD_BODY: usize = 17000;
-}
-
-use wire::*;
-
 enum SecretKey {
-    X25519(StaticSecret),
+    X25519(X25519PrivateKey),
     MlKem(Box<DecapsulationKey>),
 }
 
@@ -221,8 +206,8 @@ impl Server {
             let (key, public_bytes, wire_len) = match bytes.len() {
                 X25519_KEY_LEN => {
                     let raw: [u8; X25519_KEY_LEN] = bytes.as_slice().try_into().map_err(invalid)?;
-                    let secret = StaticSecret::from(raw);
-                    let public = XPublic::from(&secret).as_bytes().to_vec();
+                    let secret = x25519_from_raw(&raw)?;
+                    let public = x25519_public(&secret)?.to_vec();
                     (
                         SecretKey::X25519(secret),
                         public,
@@ -319,11 +304,8 @@ impl Server {
                             "the highest bit of the last byte of the peer-sent X25519 public key is not 0",
                         ));
                     }
-                    let shared = secret.diffie_hellman(&XPublic::from(raw));
-                    if !shared.was_contributory() {
-                        return Err(invalid("invalid peer X25519 public key"));
-                    }
-                    nfs_key.copy_from_slice(shared.as_bytes());
+                    let shared = x25519_agree(secret, &raw, "invalid peer X25519 public key")?;
+                    nfs_key.copy_from_slice(&shared);
                 }
                 SecretKey::MlKem(dk) => {
                     let ct = Ciphertext::try_from(&*exchange).map_err(invalid)?;
@@ -409,16 +391,14 @@ impl Server {
                 return Err(invalid("expired ticket"));
             }
         };
-        let mut united = Vec::with_capacity(pfs_key.len() + nfs_key.len());
-        united.extend_from_slice(&pfs_key);
-        united.extend_from_slice(&nfs_key);
+        let united = unite_secrets(&pfs_key, &nfs_key);
         let server_random: [u8; IV_LEN] = rand::rng().random();
         let send = Aead::new(&server_random, &united, use_aes)?;
         let recv = Aead::new(&sealed_ticket, &united, use_aes)?;
         Ok(Encrypted::new(
             io,
             Session {
-                united: Arc::from(united),
+                united,
                 send,
                 recv: Some(recv),
                 aes: use_aes,
@@ -447,40 +427,28 @@ impl Server {
         let mut pfs_pub = vec![0u8; length];
         io.read_exact(&mut pfs_pub).await?;
         nfs_aead.open(&mut pfs_pub, &[])?;
-        let (ek_bytes, rest) = pfs_pub
-            .split_at_checked(MLKEM768_EK_LEN)
-            .ok_or_else(|| invalid("short PFS public key"))?;
-        let peer_x_bytes: [u8; X25519_KEY_LEN] = rest
-            .get(..X25519_KEY_LEN)
-            .ok_or_else(|| invalid("short PFS public key"))?
-            .try_into()
-            .map_err(invalid)?;
+        let (ek_bytes, peer_x_bytes) = PfsOffer::split(&pfs_pub)?;
         let (ct, mlkem_shared) = parse_mlkem_public(ek_bytes)?
             .encapsulate()
             .map_err(invalid)?;
-        let server_x = StaticSecret::from(rand::rng().random::<[u8; X25519_KEY_LEN]>());
-        let x_shared = server_x.diffie_hellman(&XPublic::from(peer_x_bytes));
-        if !x_shared.was_contributory() {
-            return Err(invalid("invalid peer ephemeral X25519 key"));
-        }
-        let mut pfs_key = [0u8; 64];
-        pfs_key[..32].copy_from_slice(mlkem_shared.as_ref());
-        pfs_key[32..].copy_from_slice(x_shared.as_bytes());
-        let mut server_pfs_pub = Vec::with_capacity(MLKEM768_CT_LEN + X25519_KEY_LEN);
-        server_pfs_pub.extend_from_slice(ct.as_ref());
-        server_pfs_pub.extend_from_slice(XPublic::from(&server_x).as_bytes());
-        let mut united = Vec::with_capacity(pfs_key.len() + nfs_key.len());
-        united.extend_from_slice(&pfs_key);
-        united.extend_from_slice(&nfs_key);
+        let server_x = x25519_from_raw(&rand::rng().random::<[u8; X25519_KEY_LEN]>())?;
+        let x_shared = x25519_agree(
+            &server_x,
+            &peer_x_bytes,
+            "invalid peer ephemeral X25519 key",
+        )?;
+        let pfs_key: [u8; PFS_SECRET_LEN] = make_pfs_secret(mlkem_shared.as_ref(), &x_shared)?;
+        let server_pfs_pub = PfsReply::encode(ct.as_ref(), &x25519_public(&server_x)?);
+        let united = unite_secrets(&pfs_key, &nfs_key);
         let mut send = Aead::new(&server_pfs_pub, &united, use_aes)?;
         let client_pfs_ctx = pfs_pub
-            .get(..MLKEM768_EK_LEN + X25519_KEY_LEN)
+            .get(..PFS_OFFER_LEN)
             .ok_or_else(|| invalid("short PFS public key"))?;
         let recv = Aead::new(client_pfs_ctx, &united, use_aes)?;
 
-        let mut ticket: [u8; TICKET_LEN] = rand::rng().random();
+        let raw_ticket: [u8; TICKET_LEN] = rand::rng().random();
         let seconds = self.draw_ticket_seconds();
-        ticket[..2].copy_from_slice(&seconds.to_be_bytes());
+        let ticket = TicketWire::with_seconds(seconds, raw_ticket);
         if seconds > 0 {
             concord_common::sync::lock(&self.sessions).insert(
                 ticket,
@@ -509,7 +477,7 @@ impl Server {
         Ok(Encrypted::new(
             io,
             Session {
-                united: Arc::from(united),
+                united,
                 send,
                 recv: Some(recv),
                 aes: use_aes,
@@ -533,49 +501,24 @@ impl Server {
     ) -> io::Result<()> {
         let (lens, gaps) = self.padding.sample();
         let padding_len: usize = lens.iter().sum();
-        let body_plain_len = padding_len
-            .checked_sub(SEALED_LEN_SIZE + TAG_LEN)
-            .ok_or_else(|| invalid("padding shorter than header and tag"))?;
-        let pad_body_len = u16::try_from(padding_len - SEALED_LEN_SIZE).map_err(invalid)?;
 
         let mut hello = Vec::with_capacity(PFS_EXCHANGE_LEN + SEALED_TICKET_SIZE + padding_len);
         let mut sealed_pfs = server_pfs_pub.to_vec();
         nfs_aead.seal_nonce(&mut sealed_pfs, &[], MAX_NONCE)?;
         hello.extend_from_slice(&sealed_pfs);
 
-        let mut sealed_ticket = ticket.to_vec();
-        send.seal(&mut sealed_ticket, &[])?;
-        hello.extend_from_slice(&sealed_ticket);
+        append_sealed(&mut hello, send, ticket)?;
+        append_sealed_padding(&mut hello, send, padding_len)?;
 
-        let mut sealed_pad_len = pad_body_len.to_be_bytes().to_vec();
-        send.seal(&mut sealed_pad_len, &[])?;
-        hello.extend_from_slice(&sealed_pad_len);
-
-        let mut sealed_pad_body = vec![0u8; body_plain_len];
-        send.seal(&mut sealed_pad_body, &[])?;
-        hello.extend_from_slice(&sealed_pad_body);
-
-        let mut remaining = hello.as_slice();
-        for (i, &len) in lens.iter().enumerate() {
-            let take = len
-                + if i == 0 {
-                    PFS_EXCHANGE_LEN + SEALED_TICKET_SIZE
-                } else {
-                    0
-                };
-            if take > 0 {
-                let (part, rest) = remaining
-                    .split_at_checked(take)
-                    .ok_or_else(|| invalid("padding split out of range"))?;
-                io.write_all(part).await?;
-                remaining = rest;
-            }
-            if let Some(gap) = gaps.get(i).filter(|g| !g.is_zero()) {
-                io.flush().await?;
-                tokio::time::sleep(*gap).await;
-            }
-        }
-        io.flush().await
+        write_paced(
+            io,
+            &hello,
+            PFS_EXCHANGE_LEN + SEALED_TICKET_SIZE,
+            &lens,
+            &gaps,
+            GapFlush::BeforeGap,
+        )
+        .await
     }
 }
 

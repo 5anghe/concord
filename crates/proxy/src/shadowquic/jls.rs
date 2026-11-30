@@ -2,6 +2,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use aws_lc_rs::agreement::{PrivateKey as X25519PrivateKey, UnparsedPublicKey, X25519, agree};
 use concord_tls::JlsAuth;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn_proto::crypto::{
@@ -16,7 +17,6 @@ use rustls::crypto::{
 };
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, NamedGroup, SignatureScheme};
-use x25519_dalek::{PublicKey, StaticSecret};
 
 const RANDOM_LEN: usize = 32;
 const HELLO_RANDOM_AT: usize = 6;
@@ -127,7 +127,7 @@ fn with_script<T>(script: Script, build: impl FnOnce() -> T) -> T {
 struct ScriptedX25519;
 
 struct ActiveX25519 {
-    secret: StaticSecret,
+    secret: X25519PrivateKey,
     public: [u8; 32],
 }
 
@@ -136,8 +136,14 @@ impl SupportedKxGroup for ScriptedX25519 {
         let bytes = SCRIPT
             .with(|slot| slot.borrow().as_ref().map(|script| script.secret))
             .unwrap_or_else(|| rand::rng().random());
-        let secret = StaticSecret::from(bytes);
-        let public = PublicKey::from(&secret).to_bytes();
+        let secret = X25519PrivateKey::from_private_key(&X25519, &bytes)
+            .map_err(|_| rustls::Error::General("invalid x25519 secret key".into()))?;
+        let public: [u8; 32] = secret
+            .compute_public_key()
+            .map_err(|_| rustls::Error::General("x25519 public key failed".into()))?
+            .as_ref()
+            .try_into()
+            .map_err(|_| rustls::Error::General("unexpected x25519 public key length".into()))?;
         Ok(Box::new(ActiveX25519 { secret, public }))
     }
 
@@ -151,11 +157,12 @@ impl ActiveKeyExchange for ActiveX25519 {
         let peer: [u8; 32] = peer_pub_key
             .try_into()
             .map_err(|_| rustls::Error::General("invalid x25519 public key".into()))?;
-        let shared = self.secret.diffie_hellman(&PublicKey::from(peer));
-        if !shared.was_contributory() {
-            return Err(rustls::Error::General("x25519 low order point".into()));
-        }
-        Ok(SharedSecret::from(shared.as_bytes().as_slice()))
+        agree(
+            &self.secret,
+            UnparsedPublicKey::new(&X25519, &peer),
+            rustls::Error::General("x25519 low order point".into()),
+            |shared| Ok(SharedSecret::from(shared)),
+        )
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -514,5 +521,32 @@ mod tests {
         });
         assert_eq!(first.2, again);
         assert!(SCRIPT.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn scripted_x25519_matches_rfc7748_repeats_across_dual_imports_and_rejects_bad_peers() {
+        let unhex32 = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
+        let alice_raw = unhex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let alice_pub = unhex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let bob_pub = unhex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared_want =
+            unhex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        let script = || Script {
+            random: [0; RANDOM_LEN],
+            filler: [1; RANDOM_LEN],
+            secret: alice_raw,
+        };
+
+        let probe = with_script(script(), || SCRIPTED_X25519.start().unwrap());
+        let real = with_script(script(), || SCRIPTED_X25519.start().unwrap());
+        assert_eq!(probe.pub_key(), &alice_pub);
+        assert_eq!(real.pub_key(), &alice_pub);
+        let shared = real.complete(&bob_pub).unwrap();
+        assert_eq!(shared.secret_bytes(), &shared_want);
+
+        let for_zero = with_script(script(), || SCRIPTED_X25519.start().unwrap());
+        assert!(for_zero.complete(&[0u8; 32]).is_err());
+        let for_short = with_script(script(), || SCRIPTED_X25519.start().unwrap());
+        assert!(for_short.complete(&[1u8; 31]).is_err());
     }
 }

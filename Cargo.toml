@@ -145,7 +145,6 @@ blake3 = "1"
 aes = "0.9"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 crc32fast = "1"
-x25519-dalek = { version = "3", features = ["static_secrets"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "reduced-round", "zeroize"] }
 chacha20 = { version = "0.10", default-features = false, features = ["xchacha"] }
 ml-kem = { version = "0.3", default-features = false, features = ["alloc", "zeroize"] }
