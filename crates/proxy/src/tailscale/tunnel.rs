@@ -9,18 +9,17 @@ use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, DialEnv, Initiator, IpVersion, LookupIps, RawSocket, SockOpts, Tasks,
 };
-use concord_tsnet::{BATCH, Conns, Event, Host, Node, Packets};
+use concord_tsnet::{BATCH, Conns, Event, Host, Node};
 use hickory_proto::rr::RecordType;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::inbox::Inbox;
 use super::launch::{NodeOps, NodeSlot};
 use super::via::Via;
 use super::wait_on;
 use crate::stack::dns;
 use crate::stack::{
-    Outbound, Stack, StackConfig, StackDriver, StackRecv, StackSend, TAILSCALE_MTU,
+    DirectRx, Outbound, RxReturn, Stack, StackConfig, StackDriver, StackRecv, TAILSCALE_MTU,
 };
 
 /// mihomo's DNS request timeout, for a query to the node's resolver and for the node's own
@@ -47,7 +46,7 @@ pub(super) struct Bridge {
     version: IpVersion,
     tasks: Tasks,
     phase: watch::Sender<Phase>,
-    inbox: Inbox,
+    readable: Arc<Notify>,
     writable: Notify,
     answers: Mutex<HashMap<u64, DnsAnswer>>,
     next_query: AtomicU64,
@@ -69,7 +68,7 @@ impl Bridge {
             version: start.version,
             tasks: tasks.clone(),
             phase,
-            inbox: Inbox::new(),
+            readable: Arc::new(Notify::new()),
             writable: Notify::new(),
             answers: Mutex::new(HashMap::new()),
             next_query: AtomicU64::new(1),
@@ -83,8 +82,8 @@ impl Bridge {
         &self.name
     }
 
-    pub(super) fn close_inbox(&self) {
-        self.inbox.close();
+    pub(super) fn readable_wake(&self) -> Arc<Notify> {
+        self.readable.clone()
     }
 
     pub(super) fn last_complaint(&self) -> Option<String> {
@@ -93,8 +92,8 @@ impl Bridge {
 }
 
 impl Host for Bridge {
-    fn deliver(&self, packets: Packets<'_>) {
-        self.inbox.push(packets.iter());
+    fn readable(&self) {
+        self.readable.notify_one();
     }
 
     fn writable(&self) {
@@ -228,19 +227,20 @@ impl<N: NodeOps> Tunnel<N> {
     pub(super) fn wire(
         bridge: Arc<Bridge>,
         node: Arc<NodeSlot<N>>,
+        rx: Box<dyn DirectRx>,
         addrs: Vec<IpAddr>,
         tasks: &Tasks,
         launch: &CancellationToken,
-    ) -> (Arc<Self>, [tokio::task::JoinHandle<()>; 2]) {
-        let wired = Stack::start(
+    ) -> (Arc<Self>, tokio::task::JoinHandle<()>, RxReturn) {
+        let wired = Stack::start_with_rx(
             &StackConfig {
                 addrs: addrs.clone(),
                 mtu: TAILSCALE_MTU,
                 gso: true,
             },
             tasks,
+            Some(rx),
         );
-        bridge.inbox.open();
         let tunnel = Arc::new(Tunnel {
             stack: wired.stack,
             node,
@@ -250,8 +250,7 @@ impl<N: NodeOps> Tunnel<N> {
             driver: wired.driver,
         });
         let send = tunnel.spawn(tasks, "send", send(wired.recv, tunnel.clone()));
-        let receive = tunnel.spawn(tasks, "receive", receive(tunnel.bridge.clone(), wired.send));
-        (tunnel, [send, receive])
+        (tunnel, send, wired.rx_return)
     }
 
     fn spawn(
@@ -354,14 +353,6 @@ async fn send<N: NodeOps>(mut outgoing: StackRecv, tunnel: Arc<Tunnel<N>>) -> io
                 notified.await;
             }
         }
-    }
-}
-
-async fn receive(bridge: Arc<Bridge>, mut incoming: StackSend) -> io::Result<()> {
-    let mut batch = Inbox::spare();
-    loop {
-        bridge.inbox.take(&mut batch).await;
-        incoming.send_batch(&mut batch).await?;
     }
 }
 

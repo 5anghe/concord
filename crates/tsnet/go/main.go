@@ -457,6 +457,13 @@ func lookup(h C.int64_t) *node {
 //export cts_abi_version
 func cts_abi_version() C.int32_t { return C.CTS_ABI_VERSION }
 
+//export cts_rx_ring_layout
+func cts_rx_ring_layout(out *C.cts_rx_layout) {
+	if out != nil {
+		C.cts_fill_rx_layout(out)
+	}
+}
+
 func refuse(why string, out *C.char, outLen *C.size_t) C.int64_t {
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(out)), int(*outLen))
 	*outLen = C.size_t(copy(buf, why))
@@ -484,6 +491,10 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	n.tun = newPacketTun(cb, g, func(msg string) {
 		n.emit(C.CTS_EVENT_LOG, msg)
 	})
+	if n.tun == nil {
+		cancel()
+		return refuse("allocating RX ring failed", why, whyLen)
+	}
 	dial, listenPacket := n.dial, n.listenPacket
 	if cfg.Via {
 		n.via = newVia(cb, g)
@@ -519,6 +530,37 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	n.wg.Add(1)
 	go n.run()
 	return C.int64_t(id)
+}
+
+// cts_rx_ring_acquire acquires a second reference to the node's SPSC RX ring; Concord releases it
+// with cts_rx_ring_release when its consumer handle drops.
+//
+//export cts_rx_ring_acquire
+func cts_rx_ring_acquire(h C.int64_t) *C.cts_rx_ring {
+	n := lookup(h)
+	if n == nil {
+		return nil
+	}
+	return n.tun.acquireRxRing()
+}
+
+// cts_rx_ring_release drops one owner's reference to the ring, freeing its lazily allocated C
+// slot buffers once both Go and Rust have released it.
+//
+//export cts_rx_ring_release
+func cts_rx_ring_release(ring *C.cts_rx_ring) {
+	releaseRxRing(ring)
+}
+
+// cts_rx_space wakes a Go Write waiting for space in the RX ring.
+//
+//export cts_rx_space
+func cts_rx_space(h C.int64_t) {
+	n := lookup(h)
+	if n == nil {
+		return
+	}
+	n.tun.signalRxSpace()
 }
 
 // cts_send queues packets from Concord's stack for the tailnet and returns how many input packets

@@ -3,11 +3,122 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
-#define CTS_ABI_VERSION 5
+#define CTS_ABI_VERSION 6
 
-/* The most packets one cts_send or deliver carries: wireguard-go's conn.IdealBatchSize. */
+/* The most packets one cts_send or RX ring batch carries: wireguard-go's conn.IdealBatchSize. */
 #define CTS_BATCH 128
+
+/* SPSC RX packet ring (Go -> Rust): 8 lazy chunks * 128 packets = 1024 packets, matching
+   txRingSlots and Stack's OUTBOUND_QUEUE regardless of how many packets each wireguard-go Write
+   call carries (1-packet batches on Android or 128-packet batches on Linux). The ring header is
+   allocated when the node starts; each chunk's slab (128 * 1536 B data + 128 * 4 B lens +
+   128 * sizeof(void*) oversized table) is lazily allocated on first use and immutable once
+   published, while rare packets longer than CTS_RX_STRIDE use a per-packet C fallback buffer
+   freed on slot reuse or ring release. */
+#define CTS_RX_SLOTS 8
+#define CTS_RX_PACKETS (CTS_RX_SLOTS * CTS_BATCH)
+#define CTS_RX_STRIDE 1536
+
+typedef struct cts_rx_slot {
+    uint8_t *data;
+    uint32_t *lens;
+    uint8_t **oversized;
+} cts_rx_slot;
+
+/* tail_gen packs (generation << 32) | tail32 (packet cursor mod 2^32, slot = cursor & 1023).
+   Even generation = closed; odd generation = open. Rust advances generation on close/open with
+   SeqCst CAS, and Go publishes written packets with CAS on the active odd generation so a paused
+   writer from an earlier stack generation can never publish stale packets into a reopened ring. */
+typedef struct cts_rx_ring {
+    uint64_t head;
+    uint64_t _pad0[7];
+    uint64_t tail_gen;
+    uint64_t _pad1[7];
+    uint32_t rust_parked;
+    uint32_t go_parked;
+    uint32_t refcount;
+    uint32_t _reserved;
+    cts_rx_slot slots[CTS_RX_SLOTS];
+} cts_rx_ring;
+
+typedef struct cts_rx_layout {
+    uint32_t ring_size;
+    uint32_t ring_align;
+    uint32_t slot_size;
+    uint32_t slot_align;
+    uint32_t head_offset;
+    uint32_t tail_gen_offset;
+    uint32_t rust_parked_offset;
+    uint32_t go_parked_offset;
+    uint32_t refcount_offset;
+    uint32_t slots_offset;
+    uint32_t slot_data_offset;
+    uint32_t slot_lens_offset;
+    uint32_t slot_oversized_offset;
+    uint32_t rx_slots;
+    uint32_t rx_stride;
+    uint32_t batch;
+} cts_rx_layout;
+
+_Static_assert(offsetof(cts_rx_ring, head) == 0, "head offset");
+_Static_assert(offsetof(cts_rx_ring, tail_gen) == 64, "tail_gen offset");
+_Static_assert(offsetof(cts_rx_ring, rust_parked) == 128, "rust_parked offset");
+_Static_assert(offsetof(cts_rx_ring, go_parked) == 132, "go_parked offset");
+_Static_assert(offsetof(cts_rx_ring, refcount) == 136, "refcount offset");
+_Static_assert(offsetof(cts_rx_ring, slots) == 144, "slots offset");
+_Static_assert(offsetof(cts_rx_slot, data) == 0, "slot.data offset");
+_Static_assert(offsetof(cts_rx_slot, lens) == sizeof(void *), "slot.lens offset");
+_Static_assert(offsetof(cts_rx_slot, oversized) == 2 * sizeof(void *), "slot.oversized offset");
+_Static_assert(sizeof(cts_rx_slot) == 3 * sizeof(void *), "cts_rx_slot size");
+_Static_assert(sizeof(cts_rx_ring) == 144 + CTS_RX_SLOTS * sizeof(cts_rx_slot), "cts_rx_ring size");
+_Static_assert(_Alignof(cts_rx_ring) >= 8, "cts_rx_ring alignment");
+_Static_assert(_Alignof(cts_rx_slot) >= _Alignof(void *), "cts_rx_slot alignment");
+
+static inline void cts_fill_rx_layout(cts_rx_layout *out) {
+    out->ring_size = (uint32_t)sizeof(cts_rx_ring);
+    out->ring_align = (uint32_t)_Alignof(cts_rx_ring);
+    out->slot_size = (uint32_t)sizeof(cts_rx_slot);
+    out->slot_align = (uint32_t)_Alignof(cts_rx_slot);
+    out->head_offset = (uint32_t)offsetof(cts_rx_ring, head);
+    out->tail_gen_offset = (uint32_t)offsetof(cts_rx_ring, tail_gen);
+    out->rust_parked_offset = (uint32_t)offsetof(cts_rx_ring, rust_parked);
+    out->go_parked_offset = (uint32_t)offsetof(cts_rx_ring, go_parked);
+    out->refcount_offset = (uint32_t)offsetof(cts_rx_ring, refcount);
+    out->slots_offset = (uint32_t)offsetof(cts_rx_ring, slots);
+    out->slot_data_offset = (uint32_t)offsetof(cts_rx_slot, data);
+    out->slot_lens_offset = (uint32_t)offsetof(cts_rx_slot, lens);
+    out->slot_oversized_offset = (uint32_t)offsetof(cts_rx_slot, oversized);
+    out->rx_slots = CTS_RX_SLOTS;
+    out->rx_stride = CTS_RX_STRIDE;
+    out->batch = CTS_BATCH;
+}
+
+#ifdef CTS_TEST
+extern int cts_test_should_fail_malloc(void);
+extern int cts_test_should_fail_calloc(void);
+#endif
+
+/* Non-aborting C allocator wrappers: cgo special-cases direct C.malloc to abort on NULL, whereas
+   calling through C inline helpers returns NULL cleanly so Go can report allocation failures. */
+static inline void *cts_malloc(size_t size) {
+#ifdef CTS_TEST
+    if (cts_test_should_fail_malloc()) {
+        return NULL;
+    }
+#endif
+    return malloc(size);
+}
+
+static inline void *cts_calloc(size_t count, size_t size) {
+#ifdef CTS_TEST
+    if (cts_test_should_fail_calloc()) {
+        return NULL;
+    }
+#endif
+    return calloc(count, size);
+}
 
 #define CTS_EVENT_STATE 1
 #define CTS_EVENT_LOGIN_URL 2
@@ -32,7 +143,7 @@
 
 typedef struct cts_callbacks {
     void *user;
-    void (*deliver)(void *user, const uint8_t *const *packets, const size_t *lens, size_t count);
+    void (*readable)(void *user);
     void (*writable)(void *user);
     int32_t (*prepare_socket)(void *user, int64_t fd, int32_t family, int32_t datagram,
                               const char *addr, size_t addr_len);
@@ -68,16 +179,14 @@ typedef struct cts_callbacks {
 
 /* Every pointer a callback gets is valid for that call only, and no callback runs once cts_stop
    returned; cts_stop waits for the callbacks in flight, so a callback must not call it. The
-   exported calls are main.go's: cts_abi_version, cts_start (a refused node returns -1
-   and its reason in the caller's buffer), cts_send (packets, lens, optional gso_sizes where 0 or
-   NULL means a plain packet and >0 is the TCP GSO segment payload size), cts_query_dns (-1 when
-   the node is gone), cts_control (a JSON request of control.go, answered through control_reply;
-   -1 when the node is gone), cts_link_changed and cts_stop. */
+   exported calls are main.go's: cts_abi_version, cts_rx_ring_layout, cts_start (a refused node
+   returns -1 and its reason in the caller's buffer), cts_rx_ring_acquire, cts_rx_ring_release,
+   cts_rx_space, cts_send (packets, lens, optional gso_sizes where 0 or NULL means a plain packet
+   and >0 is the TCP GSO segment payload size), cts_query_dns (-1 when the node is gone),
+   cts_control (a JSON request of control.go, answered through control_reply; -1 when the node is
+   gone), cts_link_changed and cts_stop. */
 
-static inline void cts_call_deliver(const cts_callbacks *cb, const uint8_t *const *packets,
-                                    const size_t *lens, size_t count) {
-    cb->deliver(cb->user, packets, lens, count);
-}
+static inline void cts_call_readable(const cts_callbacks *cb) { cb->readable(cb->user); }
 
 static inline void cts_call_writable(const cts_callbacks *cb) { cb->writable(cb->user); }
 

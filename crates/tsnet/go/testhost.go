@@ -3,12 +3,44 @@
 package main
 
 /*
+#cgo ctstest CFLAGS: -DCTS_TEST
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "cts.h"
 
-static atomic_long cts_test_calls, cts_test_late, cts_test_failed, cts_test_packets, cts_test_batches;
+static atomic_int cts_test_fail_malloc_countdown = -1;
+static atomic_int cts_test_fail_calloc_countdown = -1;
+
+int cts_test_should_fail_malloc(void) {
+    int cur = atomic_load(&cts_test_fail_malloc_countdown);
+    while (cur >= 0) {
+        if (atomic_compare_exchange_weak(&cts_test_fail_malloc_countdown, &cur, cur - 1)) {
+            return cur == 0;
+        }
+    }
+    return 0;
+}
+
+int cts_test_should_fail_calloc(void) {
+    int cur = atomic_load(&cts_test_fail_calloc_countdown);
+    while (cur >= 0) {
+        if (atomic_compare_exchange_weak(&cts_test_fail_calloc_countdown, &cur, cur - 1)) {
+            return cur == 0;
+        }
+    }
+    return 0;
+}
+
+static void cts_test_set_fail_malloc_after(int skip) {
+    atomic_store(&cts_test_fail_malloc_countdown, skip);
+}
+
+static void cts_test_set_fail_calloc_after(int skip) {
+    atomic_store(&cts_test_fail_calloc_countdown, skip);
+}
+
+static atomic_long cts_test_calls, cts_test_late, cts_test_failed, cts_test_readables;
 static atomic_int cts_test_stopped;
 static char cts_test_failure[256];
 
@@ -16,10 +48,9 @@ static void cts_test_note(void) {
     atomic_fetch_add(&cts_test_calls, 1);
     if (atomic_load(&cts_test_stopped)) atomic_fetch_add(&cts_test_late, 1);
 }
-static void t_deliver(void *u, const uint8_t *const *p, const size_t *l, size_t n) {
+static void t_readable(void *u) {
     cts_test_note();
-    atomic_fetch_add(&cts_test_batches, 1);
-    atomic_fetch_add(&cts_test_packets, (long)n);
+    atomic_fetch_add(&cts_test_readables, 1);
 }
 static void t_writable(void *u) { cts_test_note(); }
 static int32_t t_prepare(void *u, int64_t fd, int32_t f, int32_t d, const char *a, size_t l) {
@@ -90,7 +121,7 @@ static const char *cts_test_last_reply(void) { return cts_test_reply; }
 static const char *cts_test_last_reply_error(void) { return cts_test_reply_error; }
 
 static cts_callbacks cts_test_cb = {
-    0, t_deliver, t_writable, t_prepare, t_event, t_dns, t_lookup, t_verbose,
+    0, t_readable, t_writable, t_prepare, t_event, t_dns, t_lookup, t_verbose,
     t_open, t_read, t_write, t_deadline, t_close, t_control,
 };
 
@@ -99,16 +130,14 @@ static void cts_test_reset(void) {
     atomic_store(&cts_test_calls, 0);
     atomic_store(&cts_test_late, 0);
     atomic_store(&cts_test_failed, 0);
-    atomic_store(&cts_test_packets, 0);
-    atomic_store(&cts_test_batches, 0);
+    atomic_store(&cts_test_readables, 0);
     atomic_store(&cts_test_stopped, 0);
 }
 static void cts_test_mark_stopped(void) { atomic_store(&cts_test_stopped, 1); }
 static long cts_test_late_calls(void) { return atomic_load(&cts_test_late); }
 static long cts_test_failed_events(void) { return atomic_load(&cts_test_failed); }
 static const char *cts_test_last_failure(void) { return cts_test_failure; }
-static long cts_test_delivered(void) { return atomic_load(&cts_test_packets); }
-static long cts_test_deliveries(void) { return atomic_load(&cts_test_batches); }
+static long cts_test_readable_calls(void) { return atomic_load(&cts_test_readables); }
 */
 import "C"
 
@@ -117,13 +146,191 @@ import "unsafe"
 // A host for the tests, which cannot use cgo themselves: callbacks that count, and count apart
 // those that arrive after the test marked its node stopped.
 
-func testReset()              { C.cts_test_reset() }
-func testMarkStopped()        { C.cts_test_mark_stopped() }
-func testLateCalls() int64    { return int64(C.cts_test_late_calls()) }
-func testFailedEvents() int64 { return int64(C.cts_test_failed_events()) }
-func testLastFailure() string { return C.GoString(C.cts_test_last_failure()) }
-func testDelivered() (packets, batches int64) {
-	return int64(C.cts_test_delivered()), int64(C.cts_test_deliveries())
+func testReset()               { C.cts_test_reset() }
+func testMarkStopped()         { C.cts_test_mark_stopped() }
+func testLateCalls() int64     { return int64(C.cts_test_late_calls()) }
+func testFailedEvents() int64  { return int64(C.cts_test_failed_events()) }
+func testLastFailure() string  { return C.GoString(C.cts_test_last_failure()) }
+func testReadableCalls() int64 { return int64(C.cts_test_readable_calls()) }
+
+func testRxRingOpen(pt *packetTun, open bool) {
+	r := pt.rxRing
+	tailGenA := rxTailGen(r)
+	if !open {
+		for {
+			cur := tailGenA.Load()
+			gen := cur >> 32
+			if gen&1 == 0 {
+				break
+			}
+			closed := (((gen + 1) & 0xffffffff) << 32) | (cur & 0xffffffff)
+			if tailGenA.CompareAndSwap(cur, closed) {
+				break
+			}
+		}
+		if rxGoParked(r).Load() != 0 {
+			pt.signalRxSpace()
+		}
+		return
+	}
+	var frozen uint64
+	for {
+		cur := tailGenA.Load()
+		gen := cur >> 32
+		if gen&1 == 0 {
+			frozen = cur
+			break
+		}
+		closed := (((gen + 1) & 0xffffffff) << 32) | (cur & 0xffffffff)
+		if tailGenA.CompareAndSwap(cur, closed) {
+			frozen = closed
+			break
+		}
+	}
+	tail := frozen & 0xffffffff
+	rxHead(r).Store(tail)
+	opened := ((((frozen >> 32) + 1) & 0xffffffff) << 32) | tail
+	if !tailGenA.CompareAndSwap(frozen, opened) {
+		panic("tail_gen changed while closed in testRxRingOpen")
+	}
+	if rxGoParked(r).Load() != 0 {
+		pt.signalRxSpace()
+	}
+}
+
+func testRxRingCloseNoWake(pt *packetTun) {
+	tailGenA := rxTailGen(pt.rxRing)
+	for {
+		cur := tailGenA.Load()
+		gen := cur >> 32
+		if gen&1 == 0 {
+			return
+		}
+		closed := (((gen + 1) & 0xffffffff) << 32) | (cur & 0xffffffff)
+		if tailGenA.CompareAndSwap(cur, closed) {
+			return
+		}
+	}
+}
+
+func testRxRingTail(pt *packetTun) uint32 {
+	return uint32(rxTailGen(pt.rxRing).Load())
+}
+
+func testRxRingGen(pt *packetTun) uint32 {
+	return uint32(rxTailGen(pt.rxRing).Load() >> 32)
+}
+
+func testRxRingChunkState(pt *packetTun, chunkIdx int) (hasData, hasLens, hasOversized bool) {
+	slot := &pt.rxRing.slots[chunkIdx&(rxRingSlots-1)]
+	return slot.data != nil, slot.lens != nil, slot.oversized != nil
+}
+
+func testRxRingPacketOversized(pt *packetTun, pos uint32) bool {
+	idx := pos & (rxRingPackets - 1)
+	slot := &pt.rxRing.slots[idx/tunBatch]
+	if slot.oversized == nil {
+		return false
+	}
+	ptrs := unsafe.Slice((**C.uint8_t)(unsafe.Pointer(slot.oversized)), tunBatch)
+	return ptrs[idx%tunBatch] != nil
+}
+
+func testRxRingLayout() C.cts_rx_layout {
+	var layout C.cts_rx_layout
+	cts_rx_ring_layout(&layout)
+	return layout
+}
+
+func testRxRingAllocatedSlots(pt *packetTun) int {
+	n := 0
+	for i := range rxRingSlots {
+		if pt.rxRing.slots[i].data != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func testRxRingDrainWithWake(pt *packetTun, wakeSpace bool) (packets [][]byte, batches int) {
+	r := pt.rxRing
+	head := uint32(rxHead(r).Load())
+	tail := uint32(rxTailGen(r).Load())
+	for head != tail {
+		count := tail - head
+		if count > tunBatch {
+			count = tunBatch
+		}
+		for k := range count {
+			pos := (head + k) & (rxRingPackets - 1)
+			chunk := &r.slots[pos/tunBatch]
+			off := int(pos % tunBatch)
+			lens := unsafe.Slice((*uint32)(unsafe.Pointer(chunk.lens)), tunBatch)
+			ln := int(lens[off])
+			cp := make([]byte, ln)
+			if ln > rxStride {
+				ptrs := unsafe.Slice((**C.uint8_t)(unsafe.Pointer(chunk.oversized)), tunBatch)
+				copy(cp, unsafe.Slice((*byte)(unsafe.Pointer(ptrs[off])), ln))
+			} else {
+				slab := unsafe.Slice((*byte)(unsafe.Pointer(chunk.data)), tunBatch*rxStride)
+				copy(cp, slab[off*rxStride:off*rxStride+ln])
+			}
+			packets = append(packets, cp)
+		}
+		batches++
+		head += count
+		rxHead(r).Store(uint64(head))
+		if wakeSpace && rxGoParked(r).Load() != 0 {
+			pt.signalRxSpace()
+		}
+	}
+	return packets, batches
+}
+
+func testRxRingDrain(pt *packetTun) (packets [][]byte, batches int) {
+	return testRxRingDrainWithWake(pt, true)
+}
+
+func testRxRingSetRustParkedRaw(pt *packetTun, parked bool) {
+	if parked {
+		rxRustParked(pt.rxRing).Store(1)
+	} else {
+		rxRustParked(pt.rxRing).Store(0)
+	}
+}
+
+func testRxRingSetRustParked(pt *packetTun, parked bool) bool {
+	r := pt.rxRing
+	if parked {
+		rxRustParked(r).Store(1)
+		if uint32(rxTailGen(r).Load()) != uint32(rxHead(r).Load()) {
+			rxRustParked(r).Store(0)
+			return true
+		}
+		return false
+	}
+	rxRustParked(r).Store(0)
+	return false
+}
+
+func testRxRingGoParked(pt *packetTun) bool {
+	return rxGoParked(pt.rxRing).Load() != 0
+}
+
+func testRxRingRustParked(pt *packetTun) bool {
+	return rxRustParked(pt.rxRing).Load() != 0
+}
+
+func testWithRxCallocFailAfter(skip int, fn func()) {
+	C.cts_test_set_fail_calloc_after(C.int(skip))
+	defer C.cts_test_set_fail_calloc_after(-1)
+	fn()
+}
+
+func testWithRxMallocFailAfter(skip int, fn func()) {
+	C.cts_test_set_fail_malloc_after(C.int(skip))
+	defer C.cts_test_set_fail_malloc_after(-1)
+	fn()
 }
 
 func testStart(config string) (int64, string) {

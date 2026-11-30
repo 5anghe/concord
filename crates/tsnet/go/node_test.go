@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,8 +138,9 @@ func TestWriteDeliversInBatchesAndSkipsEmptyBuffers(t *testing.T) {
 	testReset()
 	tun := testTun()
 	defer tun.free()
+	testRxRingOpen(tun, true)
 	bufs := make([][]byte, 300)
-	want := int64(0)
+	want := 0
 	for i := range bufs {
 		if i%7 == 3 {
 			bufs[i] = make([]byte, 4)
@@ -149,9 +153,15 @@ func TestWriteDeliversInBatchesAndSkipsEmptyBuffers(t *testing.T) {
 	if err != nil || n != len(bufs) {
 		t.Fatalf("Write = %d, %v", n, err)
 	}
-	packets, batches := testDelivered()
-	if packets != want || batches != (want+tunBatch-1)/tunBatch {
-		t.Fatalf("delivered %d packets in %d calls, want %d in %d", packets, batches, want, (want+tunBatch-1)/tunBatch)
+	if calls := testReadableCalls(); calls != 0 {
+		t.Fatalf("readable called %d times while rust_parked=0, want 0", calls)
+	}
+	packets, batches := testRxRingDrain(tun)
+	if len(packets) != want || batches != (want+tunBatch-1)/tunBatch {
+		t.Fatalf("delivered %d packets in %d batches, want %d in %d", len(packets), batches, want, (want+tunBatch-1)/tunBatch)
+	}
+	if slots := testRxRingAllocatedSlots(tun); slots != batches {
+		t.Fatalf("allocated %d slots lazily, want %d", slots, batches)
 	}
 }
 
@@ -163,9 +173,869 @@ func TestWriteAfterTheBuffersAreFreedIsClosed(t *testing.T) {
 	}
 }
 
+func TestRxRingLazyAllocationAndClosedDrop(t *testing.T) {
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	if got := testRxRingAllocatedSlots(pt); got != 0 {
+		t.Fatalf("initial allocated slots = %d, want 0", got)
+	}
+	// While open == 0, Write drops packets without allocating any C slab.
+	if n, err := pt.Write([][]byte{make([]byte, 64)}, 0); err != nil || n != 1 {
+		t.Fatalf("Write while closed = (%d, %v)", n, err)
+	}
+	if got := testRxRingAllocatedSlots(pt); got != 0 {
+		t.Fatalf("slots after dropped Write = %d, want 0", got)
+	}
+	testRxRingOpen(pt, true)
+	if n, err := pt.Write([][]byte{make([]byte, 64)}, 0); err != nil || n != 1 {
+		t.Fatalf("Write after open = (%d, %v)", n, err)
+	}
+	if got := testRxRingAllocatedSlots(pt); got != 1 {
+		t.Fatalf("slots after single warm Write = %d, want 1", got)
+	}
+}
+
+func TestRxRingCloseUnblocksFullWriter(t *testing.T) {
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	defer pt.Close()
+	testRxRingOpen(pt, true)
+	// Fill all 1024 packet slots (including verifying 1-packet Writes hold the full 1024-packet
+	// capacity without stalling at 8 packets, as on Android where wireguard-go writes 1 pkt/call).
+	batch := make([][]byte, tunBatch)
+	for i := range batch {
+		batch[i] = make([]byte, 40)
+	}
+	for range rxRingSlots {
+		if _, err := pt.Write(batch, 0); err != nil {
+			t.Fatalf("fill Write failed: %v", err)
+		}
+	}
+	pkt := [][]byte{make([]byte, 40)}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := pt.Write(pkt, 0)
+		errCh <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for !testRxRingGoParked(pt) {
+		if time.Now().After(deadline) {
+			t.Fatal("writer never parked on full RX ring")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	pt.Close()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Write after Close = %v, want os.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not unblock writer parked on full RX ring")
+	}
+}
+
+func TestRxRingConcurrentStress(t *testing.T) {
+	wakeCh := make(chan struct{}, 1)
+	pt := newTunWithReadable(func() {}, func() {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	})
+	defer pt.free()
+	testRxRingOpen(pt, true)
+
+	const totalPackets = 4000
+	errCh := make(chan error, 1)
+	go func() {
+		seq := uint32(0)
+		batchSizes := []int{1, 3, 17, 64, 128, 150}
+		for b := 0; seq < totalPackets; b++ {
+			sz := batchSizes[b%len(batchSizes)]
+			if int(seq)+sz > totalPackets {
+				sz = totalPackets - int(seq)
+			}
+			bufs := make([][]byte, sz)
+			for i := range sz {
+				buf := make([]byte, 8+16)
+				s := seq
+				buf[8] = byte(s >> 24)
+				buf[9] = byte(s >> 16)
+				buf[10] = byte(s >> 8)
+				buf[11] = byte(s)
+				buf[12] = byte(s ^ 0x5a)
+				bufs[i] = buf
+				seq++
+			}
+			if _, err := pt.Write(bufs, 8); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		errCh <- nil
+	}()
+
+	gotSeq := uint32(0)
+	deadline := time.After(10 * time.Second)
+	for gotSeq < totalPackets {
+		pkts, _ := testRxRingDrain(pt)
+		for _, p := range pkts {
+			if len(p) != 16 {
+				t.Fatalf("seq %d: len=%d, want 16", gotSeq, len(p))
+			}
+			got := uint32(p[0])<<24 | uint32(p[1])<<16 | uint32(p[2])<<8 | uint32(p[3])
+			if got != gotSeq || p[4] != byte(gotSeq^0x5a) {
+				t.Fatalf("got seq %d (tag %x), want %d", got, p[4], gotSeq)
+			}
+			gotSeq++
+		}
+		if gotSeq >= totalPackets {
+			break
+		}
+		if testRxRingSetRustParked(pt, true) {
+			continue
+		}
+		select {
+		case <-wakeCh:
+			testRxRingSetRustParked(pt, false)
+		case <-deadline:
+			t.Fatalf("timed out at %d/%d packets (possible lost wakeup)", gotSeq, totalPackets)
+		}
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("producer error: %v", err)
+	}
+}
+
+func TestRxRingOversizedAndMixedBatch(t *testing.T) {
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	testRxRingOpen(pt, true)
+
+	makePkt := func(offset, length int, tag byte) []byte {
+		b := make([]byte, offset+length)
+		for i := range length {
+			b[offset+i] = byte((int(tag) + i) & 0xff)
+		}
+		return b
+	}
+
+	const off = 4
+	p100 := makePkt(off, 100, 0x11)
+	p1536 := makePkt(off, rxStride, 0x22)
+	p1537 := makePkt(off, rxStride+1, 0x33)
+	p200 := makePkt(off, 200, 0x44)
+	p4096 := makePkt(off, 4096, 0x55)
+
+	// Mixed batch containing normal (100, 1536 B), oversized (1537, 4096 B), and trailing normal (200 B).
+	bufs := [][]byte{p100, p1536, p1537, p200, p4096}
+	if n, err := pt.Write(bufs, off); err != nil || n != len(bufs) {
+		t.Fatalf("Write mixed batch = (%d, %v)", n, err)
+	}
+	got, batches := testRxRingDrain(pt)
+	if batches != 1 {
+		t.Fatalf("mixed batch drained in %d batches, want 1", batches)
+	}
+	want := [][]byte{p100[off:], p1536[off:], p1537[off:], p200[off:], p4096[off:]}
+	if len(got) != len(want) {
+		t.Fatalf("drained %d packets, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("packet %d mismatch: len %d vs %d", i, len(got[i]), len(want[i]))
+		}
+	}
+
+	// Reusing the oversized packet positions across full 1024-packet wraparound frees old buffers.
+	chunkBatch := make([][]byte, tunBatch)
+	for i := range chunkBatch {
+		chunkBatch[i] = makePkt(off, 64, 0x77)
+	}
+	for range rxRingSlots + 2 {
+		if _, err := pt.Write(chunkBatch, off); err != nil {
+			t.Fatalf("wraparound Write failed: %v", err)
+		}
+		_, _ = testRxRingDrain(pt)
+	}
+	if testRxRingPacketOversized(pt, 2) || testRxRingPacketOversized(pt, 4) {
+		t.Fatal("oversized buffers were not freed on wraparound reuse")
+	}
+}
+
+func TestRxRingAcquireIsUnique(t *testing.T) {
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	first := pt.acquireRxRing()
+	if first == nil {
+		t.Fatal("first acquireRxRing returned nil")
+	}
+	defer releaseRxRing(first)
+	if second := pt.acquireRxRing(); second != nil {
+		releaseRxRing(second)
+		t.Fatal("second acquireRxRing must return nil to enforce single SPSC consumer")
+	}
+}
+
+func TestRxRingLayoutMatchesHeader(t *testing.T) {
+	l := testRxRingLayout()
+	if l.head_offset != 0 || l.tail_gen_offset != 64 || l.rust_parked_offset != 128 ||
+		l.go_parked_offset != 132 || l.refcount_offset != 136 || l.slots_offset != 144 {
+		t.Fatalf("unexpected ring field offsets: %+v", l)
+	}
+	if l.rx_slots != rxRingSlots || l.rx_stride != rxStride || l.batch != tunBatch {
+		t.Fatalf("unexpected ring constants: %+v", l)
+	}
+	if l.ring_size != 144+rxRingSlots*l.slot_size || l.ring_align < 8 {
+		t.Fatalf("unexpected ring size/align: %+v", l)
+	}
+}
+
+func TestRxRingGenerationRejectsStaleWriterAcrossStackSwap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"normal_batch", 64},
+		{"oversized_packet", rxStride + 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pt := newTunWithReadable(func() {}, func() {})
+			defer pt.free()
+			defer pt.Close()
+			testRxRingOpen(pt, true)
+			if gen := testRxRingGen(pt); gen != 1 {
+				t.Fatalf("initial open generation = %d, want 1", gen)
+			}
+
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			restore := setRxHooks(nil, func() {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
+			}, nil)
+			defer restore()
+
+			oldPkt := bytes.Repeat([]byte{0xaa}, tc.size)
+			done := make(chan error, 1)
+			go func() {
+				_, err := pt.Write([][]byte{oldPkt}, 0)
+				done <- err
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("producer never paused before publish CAS")
+			}
+
+			// Simulate a stack swap (close -> open) while the old Go writer is paused right before
+			// publishing its slot.
+			testRxRingOpen(pt, false)
+			if gen := testRxRingGen(pt); gen != 2 {
+				t.Fatalf("closed generation = %d, want 2", gen)
+			}
+			testRxRingOpen(pt, true)
+			if gen := testRxRingGen(pt); gen != 3 {
+				t.Fatalf("reopened generation = %d, want 3", gen)
+			}
+
+			// Unpause the stale writer: its publish CAS must fail and drop the stale packet.
+			restore()
+			close(release)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("stale Write returned error %v, want nil drop", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("stale Write did not finish after release")
+			}
+
+			got, batches := testRxRingDrain(pt)
+			if len(got) != 0 || batches != 0 {
+				t.Fatalf("new stack received %d stale packets (%d batches) across swap, want 0", len(got), batches)
+			}
+			if testRxRingPacketOversized(pt, 0) {
+				t.Fatal("stale oversized buffer was not freed on failed publish CAS")
+			}
+
+			// Subsequent write in the new generation must be delivered intact.
+			newPkt := bytes.Repeat([]byte{0x55}, tc.size)
+			if n, err := pt.Write([][]byte{newPkt}, 0); err != nil || n != 1 {
+				t.Fatalf("new-gen Write = (%d, %v)", n, err)
+			}
+			got, batches = testRxRingDrain(pt)
+			if batches != 1 || len(got) != 1 || !bytes.Equal(got[0], newPkt) {
+				t.Fatalf("new-gen drain got %d packets in %d batches, mismatch", len(got), batches)
+			}
+		})
+	}
+}
+
+func TestRxRingGenerationRejectsWriteBlockedOnMutexAcrossStackSwap(t *testing.T) {
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	defer pt.Close()
+	testRxRingOpen(pt, true)
+
+	// Fill all 1024 packet slots in generation 1 so writer A enters the full-ring wait holding writeMu.
+	fill := make([][]byte, tunBatch)
+	for i := range fill {
+		fill[i] = []byte{byte(i), 1, 2, 3}
+	}
+	for i := range rxRingSlots {
+		if _, err := pt.Write(fill, 0); err != nil {
+			t.Fatalf("fill Write %d failed: %v", i, err)
+		}
+	}
+
+	aParked := make(chan struct{}, 1)
+	releaseA := make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseA:
+		default:
+			close(releaseA)
+		}
+	}()
+	restoreHooks := setRxHooks(func() {
+		select {
+		case aParked <- struct{}{}:
+		default:
+		}
+		<-releaseA
+	}, nil, nil)
+	defer restoreHooks()
+
+	doneA := make(chan error, 1)
+	go func() {
+		_, err := pt.Write([][]byte{bytes.Repeat([]byte{0xaa}, 64)}, 0)
+		doneA <- err
+	}()
+	select {
+	case <-aParked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer A never parked while holding writeMu")
+	}
+
+	// Writer B enters Write with an old-generation packet, binds gen 1 before writeMu, and blocks
+	// on writeMu behind writer A.
+	bBound := make(chan struct{}, 1)
+	restoreBind := setRxBindGenHook(func() {
+		select {
+		case bBound <- struct{}{}:
+		default:
+		}
+	})
+	defer restoreBind()
+
+	oldB := bytes.Repeat([]byte{0xbb}, 64)
+	doneB := make(chan error, 1)
+	go func() {
+		_, err := pt.Write([][]byte{oldB}, 0)
+		doneB <- err
+	}()
+	select {
+	case <-bBound:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer B never bound generation before writeMu")
+	}
+	restoreBind()
+	// Give writer B a scheduling turn to enter writeMu.Lock() while A holds writeMu.
+	time.Sleep(2 * time.Millisecond)
+
+	// Complete close -> open (gen 1 -> 2 -> 3) while A still holds writeMu and B waits on writeMu.
+	testRxRingOpen(pt, false)
+	if gen := testRxRingGen(pt); gen != 2 {
+		t.Fatalf("closed gen = %d, want 2", gen)
+	}
+	testRxRingOpen(pt, true)
+	if gen := testRxRingGen(pt); gen != 3 {
+		t.Fatalf("reopened gen = %d, want 3", gen)
+	}
+
+	// Release A: A sees gen mismatch and unlocks writeMu; B acquires writeMu already in gen 3 and
+	// must drop its stale gen-1 packet rather than publishing into the new stack.
+	restoreHooks()
+	close(releaseA)
+	for _, tc := range []struct {
+		name string
+		ch   chan error
+	}{{"A", doneA}, {"B", doneB}} {
+		select {
+		case err := <-tc.ch:
+			if err != nil {
+				t.Fatalf("writer %s returned %v, want nil drop", tc.name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("writer %s did not finish", tc.name)
+		}
+	}
+
+	got, batches := testRxRingDrain(pt)
+	if len(got) != 0 || batches != 0 {
+		t.Fatalf("new stack received %d stale packets from writeMu-blocked writer across swap, want 0", len(got))
+	}
+
+	// A fresh writer C entering after reopen binds gen 3 and delivers cleanly.
+	freshC := bytes.Repeat([]byte{0x55}, 64)
+	if n, err := pt.Write([][]byte{freshC}, 0); err != nil || n != 1 {
+		t.Fatalf("fresh writer C = (%d, %v)", n, err)
+	}
+	got, batches = testRxRingDrain(pt)
+	if batches != 1 || len(got) != 1 || !bytes.Equal(got[0], freshC) {
+		t.Fatalf("fresh writer C drain mismatch: batches=%d len=%d", batches, len(got))
+	}
+}
+
+func TestRxRingGoFullParkRechecksGenOnClose(t *testing.T) {
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	defer pt.Close()
+	testRxRingOpen(pt, true)
+
+	fill := make([][]byte, tunBatch)
+	for i := range fill {
+		fill[i] = []byte{byte(i), 1, 2, 3}
+	}
+	for i := range rxRingSlots {
+		if _, err := pt.Write(fill, 0); err != nil {
+			t.Fatalf("fill Write %d failed: %v", i, err)
+		}
+	}
+
+	parkedSet := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	restore := setRxHooks(func() {
+		select {
+		case parkedSet <- struct{}{}:
+		default:
+		}
+		<-release
+	}, nil, nil)
+	defer restore()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := pt.Write([][]byte{{0x77, 1, 2, 3}}, 0)
+		done <- err
+	}()
+	select {
+	case <-parkedSet:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer never set go_parked on full ring")
+	}
+
+	// Simulate close() having observed stale go_parked == 0: advance tail_gen to closed (gen 2)
+	// without advancing head or sending rxSpace. Go's post-go_parked generation re-check must exit.
+	testRxRingCloseNoWake(pt)
+	restore()
+	close(release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Write after close returned %v, want nil drop", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("writer hung on rxSpace: missing or broken post-go_parked generation re-check")
+	}
+	if testRxRingGoParked(pt) {
+		t.Fatal("go_parked remained set after close exit")
+	}
+}
+
+func TestRxRingCrossChunkPartialOOMPublishesPrefixAndWakes(t *testing.T) {
+	var wakes atomic.Int32
+	pt := newTunWithReadable(func() {}, func() { wakes.Add(1) })
+	defer pt.free()
+	defer pt.Close()
+	testRxRingOpen(pt, true)
+
+	// Advance head == tail == 127 so chunk 0 is allocated and chunk 1 is still nil.
+	prime := make([][]byte, tunBatch-1)
+	for i := range prime {
+		prime[i] = []byte{byte(i), 0x10, 0x20, 0x30}
+	}
+	if n, err := pt.Write(prime, 0); err != nil || n != tunBatch-1 {
+		t.Fatalf("prime Write = (%d, %v)", n, err)
+	}
+	if got, _ := testRxRingDrain(pt); len(got) != tunBatch-1 {
+		t.Fatalf("prime drain = %d, want %d", len(got), tunBatch-1)
+	}
+	if got := testRxRingTail(pt); got != tunBatch-1 {
+		t.Fatalf("tail before cross-chunk OOM = %d, want %d", got, tunBatch-1)
+	}
+
+	// Mark Rust parked, then write 2 short packets spanning packet 127 (chunk 0) -> 128 (chunk 1)
+	// while injecting partial OOM on chunk 1 (data succeeds, lens fails).
+	testRxRingSetRustParkedRaw(pt, true)
+	pkt0 := []byte{0xa1, 0xa2, 0xa3, 0xa4}
+	pkt1 := []byte{0xb1, 0xb2, 0xb3, 0xb4}
+	var err error
+	testWithRxMallocFailAfter(1, func() {
+		_, err = pt.Write([][]byte{pkt0, pkt1}, 0)
+	})
+	if err == nil || !strings.Contains(err.Error(), "allocating RX ring slot failed") {
+		t.Fatalf("cross-chunk OOM Write = %v, want slot alloc error", err)
+	}
+	if got := testRxRingTail(pt); got != tunBatch {
+		t.Fatalf("tail after cross-chunk OOM = %d, want %d (prefix published)", got, tunBatch)
+	}
+	if got := wakes.Load(); got != 1 {
+		t.Fatalf("readable wakes after cross-chunk OOM prefix = %d, want 1", got)
+	}
+	if testRxRingRustParked(pt) {
+		t.Fatal("rust_parked remained 1 after cross-chunk OOM prefix wake")
+	}
+	hasData, hasLens, hasOversized := testRxRingChunkState(pt, 1)
+	if hasData || hasLens || hasOversized {
+		t.Fatalf("chunk 1 leaked partial alloc: data=%v lens=%v oversized=%v", hasData, hasLens, hasOversized)
+	}
+
+	gotPrefix, batches := testRxRingDrain(pt)
+	if batches != 1 || len(gotPrefix) != 1 || !bytes.Equal(gotPrefix[0], pkt0) {
+		t.Fatalf("cross-chunk OOM prefix mismatch: batches=%d len=%d", batches, len(gotPrefix))
+	}
+
+	// Recovery: clearing OOM allows pkt1 to allocate chunk 1 and deliver cleanly.
+	if n, err := pt.Write([][]byte{pkt1}, 0); err != nil || n != 1 {
+		t.Fatalf("recovery Write after cross-chunk OOM = (%d, %v)", n, err)
+	}
+	gotRecover, batches := testRxRingDrain(pt)
+	if batches != 1 || len(gotRecover) != 1 || !bytes.Equal(gotRecover[0], pkt1) {
+		t.Fatalf("recovery drain after cross-chunk OOM mismatch: batches=%d len=%d", batches, len(gotRecover))
+	}
+}
+
+func TestRxRingSinglePacketWritesHoldFullCapacity(t *testing.T) {
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	defer pt.Close()
+	testRxRingOpen(pt, true)
+
+	// 1-packet Writes (Android wireguard-go pattern) must buffer all 1024 packets without parking.
+	for i := range rxRingPackets {
+		pkt := []byte{byte(i >> 8), byte(i), 0xaa, 0xbb}
+		if n, err := pt.Write([][]byte{pkt}, 0); err != nil || n != 1 {
+			t.Fatalf("1-packet Write %d = (%d, %v)", i, n, err)
+		}
+	}
+	if testRxRingGoParked(pt) {
+		t.Fatal("writer parked before reaching 1024-packet capacity")
+	}
+	got, batches := testRxRingDrain(pt)
+	if len(got) != rxRingPackets || batches != rxRingSlots {
+		t.Fatalf("drained %d packets in %d batches, want %d in %d", len(got), batches, rxRingPackets, rxRingSlots)
+	}
+	for i := range rxRingPackets {
+		if got[i][0] != byte(i>>8) || got[i][1] != byte(i) {
+			t.Fatalf("packet %d mismatch: got %v", i, got[i])
+		}
+	}
+}
+
+func TestRxRingGoFullParkRechecksHead(t *testing.T) {
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	defer pt.Close()
+	testRxRingOpen(pt, true)
+
+	fill := make([][]byte, tunBatch)
+	for i := range fill {
+		fill[i] = []byte{byte(i), 1, 2, 3}
+	}
+	for i := range rxRingSlots {
+		if _, err := pt.Write(fill, 0); err != nil {
+			t.Fatalf("fill Write %d failed: %v", i, err)
+		}
+	}
+
+	parkedSet := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	restore := setRxHooks(func() {
+		select {
+		case parkedSet <- struct{}{}:
+		default:
+		}
+		<-release
+	}, nil, nil)
+	defer restore()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := pt.Write([][]byte{[]byte{0x99, 4, 5, 6}}, 0)
+		done <- err
+	}()
+
+	select {
+	case <-parkedSet:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer never set go_parked on full ring")
+	}
+
+	// Simulate the Dekker race: consumer drains while observing stale go_parked == 0 (so no
+	// signalRxSpace is sent). When the writer resumes, its post-store head re-read must detect the
+	// freed slots and publish without waiting on rxSpace.
+	_, batches := testRxRingDrainWithWake(pt, false)
+	if batches != rxRingSlots {
+		t.Fatalf("drained %d batches, want %d", batches, rxRingSlots)
+	}
+
+	restore()
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Write after re-checking head returned %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("writer hung on rxSpace: missing or broken post-go_parked head re-read")
+	}
+	if testRxRingGoParked(pt) {
+		t.Fatal("go_parked remained set after unblocking")
+	}
+	got, _ := testRxRingDrain(pt)
+	if len(got) != 1 || got[0][0] != 0x99 {
+		t.Fatalf("expected 1025th packet 0x99, got %v", got)
+	}
+}
+
+func TestRxRingGoPublishWakesParkedRust(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"normal_batch", 64},
+		{"oversized_packet", rxStride + 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			woke := make(chan struct{}, 4)
+			pt := newTunWithReadable(func() {}, func() {
+				select {
+				case woke <- struct{}{}:
+				default:
+				}
+			})
+			defer pt.free()
+			defer pt.Close()
+			testRxRingOpen(pt, true)
+
+			published := make(chan struct{}, 1)
+			release := make(chan struct{})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			restore := setRxHooks(nil, nil, func() {
+				select {
+				case published <- struct{}{}:
+				default:
+				}
+				<-release
+			})
+			defer restore()
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := pt.Write([][]byte{make([]byte, tc.size)}, 0)
+				done <- err
+			}()
+
+			select {
+			case <-published:
+			case <-time.After(2 * time.Second):
+				t.Fatal("writer never reached post-publish hook")
+			}
+
+			// Simulate Rust setting rust_parked = 1 concurrently right after publish CAS (having
+			// missed the new tail before parking): Go's post-publish rust_parked load must wake it.
+			testRxRingSetRustParkedRaw(pt, true)
+			restore()
+			close(release)
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Write failed: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Write did not finish")
+			}
+
+			select {
+			case <-woke:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("writer did not call readable after publishing while rust_parked == 1")
+			}
+			if testRxRingRustParked(pt) {
+				t.Fatal("edge-triggered wake must clear rust_parked to 0")
+			}
+		})
+	}
+}
+
+func TestRxRingEdgeTriggeredWakeCoalescesBeforeUnpark(t *testing.T) {
+	var wakes int
+	pt := newTunWithReadable(func() {}, func() { wakes++ })
+	defer pt.free()
+	defer pt.Close()
+	testRxRingOpen(pt, true)
+
+	testRxRingSetRustParkedRaw(pt, true)
+	for i := range 5 {
+		if n, err := pt.Write([][]byte{{byte(i), 1, 2, 3}}, 0); err != nil || n != 1 {
+			t.Fatalf("Write %d = (%d, %v)", i, n, err)
+		}
+	}
+	if wakes != 1 {
+		t.Fatalf("readable called %d times across 5 1-packet Writes before unpark, want 1", wakes)
+	}
+	if testRxRingRustParked(pt) {
+		t.Fatal("rust_parked remained 1 after edge-triggered wake")
+	}
+	got, _ := testRxRingDrain(pt)
+	if len(got) != 5 {
+		t.Fatalf("drained %d packets, want 5", len(got))
+	}
+}
+
+func TestRxRingAllocationFailureRefusesStartAndReturnsError(t *testing.T) {
+	// 1. Ring header cts_calloc failure refuses cts_start with an explicit reason.
+	var handle int64
+	var why string
+	testWithRxCallocFailAfter(0, func() {
+		handle, why = testStart(nodeJSON(t, t.TempDir(), true))
+	})
+	if handle > 0 {
+		testStop(handle)
+		t.Fatalf("cts_start succeeded despite ring header allocation failure (handle=%d)", handle)
+	}
+	if !strings.Contains(why, "allocating RX ring failed") {
+		t.Fatalf("cts_start refusal reason = %q, want 'allocating RX ring failed'", why)
+	}
+
+	// 2. Partial chunk allocation failure (chunk 0 full with 128 packets; chunk 1's first
+	// cts_malloc for data succeeds, second for lens fails) frees partial data, leaves chunk 1
+	// unallocated and unpublished, preserves chunk 0 prefix, and allows subsequent writes.
+	pt := newTunWithReadable(func() {}, func() {})
+	defer pt.free()
+	defer pt.Close()
+	testRxRingOpen(pt, true)
+
+	prefixBatch := make([][]byte, tunBatch)
+	for i := range prefixBatch {
+		p := make([]byte, 64)
+		p[0] = byte(i)
+		prefixBatch[i] = p
+	}
+	if n, err := pt.Write(prefixBatch, 0); err != nil || n != tunBatch {
+		t.Fatalf("prefix Write = (%d, %v)", n, err)
+	}
+	if got := testRxRingTail(pt); got != tunBatch {
+		t.Fatalf("tail after prefix = %d, want %d", got, tunBatch)
+	}
+
+	var err error
+	testWithRxMallocFailAfter(1, func() {
+		_, err = pt.Write([][]byte{make([]byte, 64)}, 0)
+	})
+	if err == nil || !strings.Contains(err.Error(), "allocating RX ring slot failed") {
+		t.Fatalf("Write on partial slot alloc failure = %v, want slot alloc error", err)
+	}
+	if got := testRxRingTail(pt); got != tunBatch {
+		t.Fatalf("tail advanced on partial slot alloc failure: %d, want %d", got, tunBatch)
+	}
+	hasData, hasLens, hasOversized := testRxRingChunkState(pt, 1)
+	if hasData || hasLens || hasOversized {
+		t.Fatalf("partial chunk alloc leaked state: data=%v lens=%v oversized=%v",
+			hasData, hasLens, hasOversized)
+	}
+	gotPrefix, batches := testRxRingDrain(pt)
+	if batches != 1 || len(gotPrefix) != tunBatch || gotPrefix[0][0] != 0 || gotPrefix[tunBatch-1][0] != byte(tunBatch-1) {
+		t.Fatalf("prefix batch corrupted after partial chunk OOM: batches=%d len=%d", batches, len(gotPrefix))
+	}
+	after := make([]byte, 64)
+	after[0] = 0x22
+	if n, err := pt.Write([][]byte{after}, 0); err != nil || n != 1 {
+		t.Fatalf("Write after partial chunk OOM recovery = (%d, %v)", n, err)
+	}
+	gotAfter, batches := testRxRingDrain(pt)
+	if batches != 1 || len(gotAfter) != 1 || !bytes.Equal(gotAfter[0], after) {
+		t.Fatalf("recovery Write after partial chunk OOM failed: batches=%d len=%d", batches, len(gotAfter))
+	}
+
+	// 3. Oversized fallback cts_malloc failure mid-mixed-batch ([normal, oversized, trailing]):
+	// earlier prefix batch stays published and drainable, failed oversized packet is not published,
+	// and subsequent writes succeed.
+	pt2 := newTunWithReadable(func() {}, func() {})
+	defer pt2.free()
+	defer pt2.Close()
+	testRxRingOpen(pt2, true)
+	norm := make([]byte, 64)
+	norm[0] = 0x33
+	over := make([]byte, rxStride+1)
+	over[0] = 0x44
+	trail := make([]byte, 64)
+	trail[0] = 0x55
+	// Chunk 0 needs 2 cts_mallocs (data + lens; oversized table uses cts_calloc) for `norm`,
+	// then the 3rd cts_malloc (skip=2) fails for `over`.
+	testWithRxMallocFailAfter(2, func() {
+		_, err = pt2.Write([][]byte{norm, over, trail}, 0)
+	})
+	if err == nil || !strings.Contains(err.Error(), "allocating oversized RX buffer failed") {
+		t.Fatalf("Write on oversized alloc failure = %v, want oversized alloc error", err)
+	}
+	if got := testRxRingTail(pt2); got != 1 {
+		t.Fatalf("tail after mid-batch oversized OOM = %d, want 1 (prefix only)", got)
+	}
+	if testRxRingPacketOversized(pt2, 1) {
+		t.Fatal("failed oversized packet polluted oversized table")
+	}
+	gotMixed, batches := testRxRingDrain(pt2)
+	if batches != 1 || len(gotMixed) != 1 || !bytes.Equal(gotMixed[0], norm) {
+		t.Fatalf("prefix from mixed batch not preserved: batches=%d len=%d", batches, len(gotMixed))
+	}
+	if n, err := pt2.Write([][]byte{over, trail}, 0); err != nil || n != 2 {
+		t.Fatalf("subsequent Write after oversized OOM = (%d, %v)", n, err)
+	}
+	gotRecover, batches := testRxRingDrain(pt2)
+	if batches != 1 || len(gotRecover) != 2 || !bytes.Equal(gotRecover[0], over) || !bytes.Equal(gotRecover[1], trail) {
+		t.Fatalf("recovery after oversized OOM failed: batches=%d len=%d", batches, len(gotRecover))
+	}
+}
+
 func TestCTSSendNullZeroAndGSO(t *testing.T) {
-	if got := testABIVersion(); got != 5 {
-		t.Fatalf("cts_abi_version() = %d, want 5", got)
+	if got := testABIVersion(); got != 6 {
+		t.Fatalf("cts_abi_version() = %d, want 6", got)
 	}
 	pt := testTun()
 	defer pt.free()

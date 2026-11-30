@@ -8,15 +8,18 @@ use concord_common::sync::lock;
 #[cfg(test)]
 use concord_common::{IpVersion, SockOpts};
 use concord_tsnet::{Library, Node};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::inbox::RingRx;
 use super::tunnel::{Bridge, Phase, Start, Tunnel};
+use crate::stack::{DirectRx, RxReturn};
 
 const SWAP_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) trait NodeOps: Send + 'static {
     fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize;
+    fn take_rx(&mut self, wake: Arc<Notify>) -> Option<Box<dyn DirectRx>>;
     fn query_dns(&self, id: u64, query: &[u8]) -> bool;
     fn link_changed(&self);
 }
@@ -24,6 +27,10 @@ pub(super) trait NodeOps: Send + 'static {
 impl NodeOps for Node {
     fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize {
         Node::send_gso(self, packets)
+    }
+
+    fn take_rx(&mut self, wake: Arc<Notify>) -> Option<Box<dyn DirectRx>> {
+        Node::take_rx_ring(self).map(|ring| Box::new(RingRx::new(ring, wake)) as Box<dyn DirectRx>)
     }
 
     fn query_dns(&self, id: u64, query: &[u8]) -> bool {
@@ -56,6 +63,13 @@ impl<N: NodeOps> NodeSlot<N> {
     pub(super) fn with<R>(&self, f: impl FnOnce(&N) -> R) -> io::Result<R> {
         lock(&self.inner)
             .as_ref()
+            .map(f)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
+    pub(super) fn with_mut<R>(&self, f: impl FnOnce(&mut N) -> R) -> io::Result<R> {
+        lock(&self.inner)
+            .as_mut()
             .map(f)
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
     }
@@ -107,6 +121,16 @@ impl<N: NodeOps> Launch<N> {
         node: N,
         tasks: &Tasks,
     ) -> Arc<Self> {
+        Self::with_node_grace(bridge, watching, node, tasks, SWAP_GRACE)
+    }
+
+    pub(super) fn with_node_grace(
+        bridge: Arc<Bridge>,
+        watching: watch::Receiver<Phase>,
+        node: N,
+        tasks: &Tasks,
+        swap_grace: Duration,
+    ) -> Arc<Self> {
         let node = NodeSlot::new(node);
         let (ready_tx, ready) = watch::channel(None);
         let stop = tasks.child_token();
@@ -118,7 +142,9 @@ impl<N: NodeOps> Launch<N> {
             node: node.clone(),
         });
         let owner = tasks.clone();
-        tasks.spawn(supervise(bridge, node, watching, ready_tx, owner, stop));
+        tasks.spawn(supervise(
+            bridge, node, watching, ready_tx, owner, stop, swap_grace,
+        ));
         launch
     }
 
@@ -151,7 +177,6 @@ impl<N: NodeOps> Launch<N> {
         if let Some(tunnel) = self.ready.borrow().as_ref() {
             tunnel.stop_stack();
         }
-        self.bridge.close_inbox();
         self.node.close();
     }
 
@@ -242,57 +267,95 @@ impl<N: NodeOps> Drop for Launch<N> {
 
 struct ActiveStack<N: NodeOps> {
     tunnel: Arc<Tunnel<N>>,
-    tasks: [tokio::task::JoinHandle<()>; 2],
+    send: tokio::task::JoinHandle<()>,
+    rx_return: RxReturn,
 }
 
 impl<N: NodeOps> ActiveStack<N> {
     fn wire(
         bridge: Arc<Bridge>,
         node: Arc<NodeSlot<N>>,
+        rx: Box<dyn DirectRx>,
         addrs: Vec<IpAddr>,
         tasks: &Tasks,
         launch: &CancellationToken,
     ) -> Self {
-        let (tunnel, handles) = Tunnel::wire(bridge, node, addrs, tasks, launch);
+        let (tunnel, send, rx_return) = Tunnel::wire(bridge, node, rx, addrs, tasks, launch);
         ActiveStack {
             tunnel,
-            tasks: handles,
+            send,
+            rx_return,
         }
     }
 
-    async fn teardown(self) {
+    async fn teardown(self, swap_grace: Duration) -> Option<Box<dyn DirectRx>> {
         self.tunnel.stop_stack();
-        self.tunnel.bridge().close_inbox();
-        await_teardown(self.tunnel.bridge().name(), self.tasks).await;
+        await_teardown(
+            self.tunnel.bridge().name(),
+            self.send,
+            self.rx_return,
+            swap_grace,
+        )
+        .await
     }
 }
 
-async fn await_teardown(name: &str, handles: [tokio::task::JoinHandle<()>; 2]) {
-    let [mut first, mut second] = handles;
-    let finished = tokio::time::timeout(SWAP_GRACE, async {
-        let _ = tokio::join!(&mut first, &mut second);
-    })
-    .await;
-    if finished.is_err() {
+async fn await_teardown(
+    name: &str,
+    mut send: tokio::task::JoinHandle<()>,
+    rx_return: RxReturn,
+    swap_grace: Duration,
+) -> Option<Box<dyn DirectRx>> {
+    let deadline = tokio::time::Instant::now() + swap_grace;
+    let send_done = tokio::time::timeout_at(deadline, &mut send);
+    let rx_done = tokio::time::timeout_at(deadline, rx_return);
+    let (send_res, rx_res) = tokio::join!(send_done, rx_done);
+    if send_res.is_err() {
         tracing::warn!(
-            "[Tailscale]({name}) stack tasks did not stop within {}s; aborting",
-            SWAP_GRACE.as_secs()
+            "[Tailscale]({name}) stack send task did not stop within {}s; aborting",
+            swap_grace.as_secs()
         );
-        first.abort();
-        second.abort();
+        send.abort();
     }
+    match rx_res {
+        Ok(Ok(rx)) => rx,
+        Ok(Err(_)) => None,
+        Err(_) => {
+            tracing::warn!(
+                "[Tailscale]({name}) stack RX driver did not stop within {}s",
+                swap_grace.as_secs()
+            );
+            None
+        }
+    }
+}
+
+enum Handover {
+    Idle,
+    Returned,
+    Lost,
 }
 
 async fn drop_active<N: NodeOps>(
     active: &mut Option<ActiveStack<N>>,
     ready_tx: &watch::Sender<Option<Arc<Tunnel<N>>>>,
-) -> bool {
+    rx_slot: &mut Option<Box<dyn DirectRx>>,
+    swap_grace: Duration,
+) -> Handover {
     let Some(old) = active.take() else {
-        return false;
+        return Handover::Idle;
     };
     ready_tx.send_replace(None);
-    old.teardown().await;
-    true
+    match old.teardown(swap_grace).await {
+        Some(rx) => {
+            *rx_slot = Some(rx);
+            Handover::Returned
+        }
+        None => {
+            *rx_slot = None;
+            Handover::Lost
+        }
+    }
 }
 
 async fn supervise<N: NodeOps>(
@@ -302,18 +365,34 @@ async fn supervise<N: NodeOps>(
     ready_tx: watch::Sender<Option<Arc<Tunnel<N>>>>,
     tasks: Tasks,
     stop: CancellationToken,
+    swap_grace: Duration,
 ) {
+    let mut rx_slot = node
+        .with_mut(|n| n.take_rx(bridge.readable_wake()))
+        .ok()
+        .flatten();
     let mut active: Option<ActiveStack<N>> = None;
     loop {
         let phase = watching.borrow_and_update().clone();
         match phase {
             Phase::Starting => {}
             Phase::NeedsLogin(_) => {
-                if drop_active(&mut active, &ready_tx).await {
-                    if stop.is_cancelled() {
+                match drop_active(&mut active, &ready_tx, &mut rx_slot, swap_grace).await {
+                    Handover::Idle => {}
+                    Handover::Returned => {
+                        if stop.is_cancelled() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Handover::Lost => {
+                        tracing::warn!(
+                            "[Tailscale]({}) RX ring handover failed during login teardown; terminating node for retry",
+                            bridge.name()
+                        );
+                        stop.cancel();
                         break;
                     }
-                    continue;
                 }
             }
             Phase::Failed(_) => break,
@@ -322,17 +401,36 @@ async fn supervise<N: NodeOps>(
                     current.tunnel.addrs() == addrs.as_slice() && current.tunnel.usable()
                 });
                 if !matches {
-                    if drop_active(&mut active, &ready_tx).await {
-                        if stop.is_cancelled() {
+                    match drop_active(&mut active, &ready_tx, &mut rx_slot, swap_grace).await {
+                        Handover::Idle => {}
+                        Handover::Returned => {
+                            if stop.is_cancelled() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Handover::Lost => {
+                            tracing::warn!(
+                                "[Tailscale]({}) RX ring handover failed during stack swap; terminating node for retry",
+                                bridge.name()
+                            );
+                            stop.cancel();
                             break;
                         }
-                        continue;
                     }
                     if stop.is_cancelled() {
                         break;
                     }
+                    let Some(rx) = rx_slot.take() else {
+                        tracing::warn!(
+                            "[Tailscale]({}) RX ring unavailable; terminating node for retry",
+                            bridge.name()
+                        );
+                        stop.cancel();
+                        break;
+                    };
                     let next =
-                        ActiveStack::wire(bridge.clone(), node.clone(), addrs, &tasks, &stop);
+                        ActiveStack::wire(bridge.clone(), node.clone(), rx, addrs, &tasks, &stop);
                     ready_tx.send_replace(Some(next.tunnel.clone()));
                     active = Some(next);
                 }
@@ -346,17 +444,17 @@ async fn supervise<N: NodeOps>(
             break;
         }
     }
+    stop.cancel();
     ready_tx.send_replace(None);
     if let Some(old) = active.take() {
-        old.teardown().await;
-    } else {
-        bridge.close_inbox();
+        let _ = old.teardown(swap_grace).await;
     }
+    drop(rx_slot);
     node.close();
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use concord_tsnet::{Event, Host};
@@ -366,18 +464,109 @@ mod tests {
     use crate::testing::test_env;
 
     #[derive(Default)]
-    struct MockState {
-        link_changes: AtomicUsize,
-        dropped: AtomicBool,
+    pub(in super::super) struct HandoverLog {
+        pub(in super::super) events: Mutex<Vec<&'static str>>,
+        pub(in super::super) opens: AtomicUsize,
+        pub(in super::super) closes: AtomicUsize,
+        pub(in super::super) in_visit: AtomicBool,
+        pause_once: AtomicBool,
+        release_visit: (Mutex<bool>, std::sync::Condvar),
     }
 
-    struct MockNode {
+    impl HandoverLog {
+        pub(in super::super) fn arm_pause(&self) {
+            *lock(&self.release_visit.0) = false;
+            self.pause_once.store(true, Ordering::SeqCst);
+        }
+
+        pub(in super::super) fn release(&self) {
+            *lock(&self.release_visit.0) = true;
+            self.release_visit.1.notify_all();
+        }
+    }
+
+    /// Always releases a paused visit on drop so an early test assertion failure never strands a
+    /// Tokio worker thread waiting on the Condvar.
+    pub(in super::super) struct ReleaseOnDrop(pub(in super::super) Arc<HandoverLog>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    struct ControlledRx {
+        wake: Arc<Notify>,
+        log: Arc<HandoverLog>,
+    }
+
+    impl DirectRx for ControlledRx {
+        fn open(&mut self) {
+            self.log.opens.fetch_add(1, Ordering::SeqCst);
+            lock(&self.log.events).push("open");
+        }
+
+        fn close(&mut self) {
+            assert!(
+                !self.log.in_visit.load(Ordering::SeqCst),
+                "ring closed while an earlier visit was still active"
+            );
+            self.log.closes.fetch_add(1, Ordering::SeqCst);
+            lock(&self.log.events).push("close");
+        }
+
+        fn drain_batches(&mut self, visit: &mut dyn FnMut(&[&[u8]])) {
+            if self.log.pause_once.swap(false, Ordering::SeqCst) {
+                self.log.in_visit.store(true, Ordering::SeqCst);
+                lock(&self.log.events).push("visit_enter");
+                visit(&[]);
+                tokio::task::block_in_place(|| {
+                    let mut released = lock(&self.log.release_visit.0);
+                    while !*released {
+                        released = self
+                            .log
+                            .release_visit
+                            .1
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                });
+                lock(&self.log.events).push("visit_exit");
+                self.log.in_visit.store(false, Ordering::SeqCst);
+            }
+        }
+
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    #[derive(Default)]
+    pub(in super::super) struct MockState {
+        pub(in super::super) link_changes: AtomicUsize,
+        pub(in super::super) dropped: AtomicBool,
+        pub(in super::super) handover: Arc<HandoverLog>,
+    }
+
+    pub(in super::super) struct MockNode {
         state: Arc<MockState>,
+        rx_taken: bool,
     }
 
     impl NodeOps for MockNode {
         fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize {
             packets.into_iter().count()
+        }
+
+        fn take_rx(&mut self, wake: Arc<Notify>) -> Option<Box<dyn DirectRx>> {
+            if self.rx_taken {
+                return None;
+            }
+            self.rx_taken = true;
+            Some(Box::new(ControlledRx {
+                wake,
+                log: self.state.handover.clone(),
+            }))
         }
 
         fn query_dns(&self, _id: u64, _query: &[u8]) -> bool {
@@ -395,7 +584,10 @@ mod tests {
         }
     }
 
-    fn mock_launch(tasks: &Tasks) -> (Arc<Launch<MockNode>>, Arc<MockState>) {
+    pub(in super::super) fn mock_launch_with_grace(
+        tasks: &Tasks,
+        swap_grace: Duration,
+    ) -> (Arc<Launch<MockNode>>, Arc<MockState>, Arc<Bridge>) {
         let start = Start {
             name: "ts".into(),
             config: String::new(),
@@ -406,14 +598,21 @@ mod tests {
         };
         let (bridge, watching) = Bridge::new(start, tasks);
         let state = Arc::new(MockState::default());
-        let launch = Launch::with_node(
-            bridge,
+        let launch = Launch::with_node_grace(
+            bridge.clone(),
             watching,
             MockNode {
                 state: state.clone(),
+                rx_taken: false,
             },
             tasks,
+            swap_grace,
         );
+        (launch, state, bridge)
+    }
+
+    fn mock_launch(tasks: &Tasks) -> (Arc<Launch<MockNode>>, Arc<MockState>) {
+        let (launch, state, _bridge) = mock_launch_with_grace(tasks, SWAP_GRACE);
         (launch, state)
     }
 
@@ -584,12 +783,16 @@ mod tests {
         let active = ActiveStack::wire(
             launch.bridge.clone(),
             launch.node.clone(),
+            Box::new(ControlledRx {
+                wake: launch.bridge.readable_wake(),
+                log: Arc::new(HandoverLog::default()),
+            }),
             vec![IpAddr::from([100, 64, 0, 2])],
             &tracked.tasks,
             &launch.stop,
         );
         ready.send_replace(Some(active.tunnel.clone()));
-        active.teardown().await;
+        let _ = active.teardown(SWAP_GRACE).await;
         drop(ready);
 
         let err = failed(launch.tunnel(Duration::from_secs(30)).await);
@@ -626,18 +829,144 @@ mod tests {
 
         let (aborted_tx, aborted_rx) = oneshot::channel();
         let guard = DropSignal(Some(aborted_tx));
-        let fast = tokio::spawn(async {});
         let stuck = tokio::spawn(async move {
             let _guard = guard;
             std::future::pending::<()>().await;
         });
 
+        let (_rx_tx, rx_rx) = oneshot::channel();
         let started = tokio::time::Instant::now();
-        await_teardown("ts", [fast, stuck]).await;
+        let returned = await_teardown("ts", stuck, rx_rx, SWAP_GRACE).await;
+        assert!(returned.is_none());
         assert!(started.elapsed() >= SWAP_GRACE);
         assert!(
             aborted_rx.await.is_ok(),
             "stuck task was aborted and dropped"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stack_swap_waits_for_in_flight_visit_before_opening_new_stack() {
+        let tracked = crate::testing::Tracked::new();
+        let (launch, state) = mock_launch(&tracked.tasks);
+        launch
+            .bridge
+            .event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+        let first = launch.tunnel(SWAP_WAIT).await.unwrap();
+        assert_eq!(state.handover.opens.load(Ordering::SeqCst), 1);
+
+        // Pause the first stack's driver synchronously inside `drain_batches` (`visit`).
+        state.handover.arm_pause();
+        let _release = ReleaseOnDrop(state.handover.clone());
+        launch.bridge.readable();
+        wait_until(|| state.handover.in_visit.load(Ordering::SeqCst)).await;
+
+        // Trigger a same-node address swap while the old visit is still active.
+        launch
+            .bridge
+            .event(Event::Addrs(r#"{"ipv4":"100.64.0.3"}"#));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            state.handover.opens.load(Ordering::SeqCst),
+            1,
+            "new stack must not open the ring while old visit is paused"
+        );
+        assert_eq!(
+            state.handover.closes.load(Ordering::SeqCst),
+            0,
+            "old ring must not close before in-flight visit returns"
+        );
+        assert!(
+            launch.tunnel(WAIT).await.is_err(),
+            "replacement tunnel must not become ready before old driver exits"
+        );
+
+        // Release the paused visit: old driver exits, closes the ring, returns ownership, and
+        // only then does the new stack open the ring and become ready.
+        state.handover.release();
+        let second = launch.tunnel(SWAP_WAIT).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.addrs(), &[IpAddr::from([100, 64, 0, 3])]);
+        assert_eq!(state.handover.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(state.handover.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *lock(&state.handover.events),
+            ["open", "visit_enter", "visit_exit", "close", "open"]
+        );
+
+        launch.close();
+        wait_until(|| state.dropped.load(Ordering::SeqCst)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn needs_login_teardown_waits_for_in_flight_visit_before_recovery() {
+        let tracked = crate::testing::Tracked::new();
+        let (launch, state) = mock_launch(&tracked.tasks);
+        launch
+            .bridge
+            .event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+        let first = launch.tunnel(SWAP_WAIT).await.unwrap();
+
+        state.handover.arm_pause();
+        let _release = ReleaseOnDrop(state.handover.clone());
+        launch.bridge.readable();
+        wait_until(|| state.handover.in_visit.load(Ordering::SeqCst)).await;
+
+        launch
+            .bridge
+            .event(Event::LoginUrl("https://login.test/reauth"));
+        // Wait until `supervise` actually observes `Phase::NeedsLogin` and begins tearing down
+        // `first`, ensuring the watch update is not coalesced into an ordinary address swap.
+        wait_until(|| !first.usable()).await;
+        let login_err = failed(launch.tunnel(WAIT).await);
+        assert_eq!(login_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            state.handover.closes.load(Ordering::SeqCst),
+            0,
+            "ring must not close while in-flight visit is paused during NeedsLogin teardown"
+        );
+
+        launch
+            .bridge
+            .event(Event::Addrs(r#"{"ipv4":"100.64.0.4"}"#));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            state.handover.opens.load(Ordering::SeqCst),
+            1,
+            "recovered stack must wait for paused visit to finish"
+        );
+
+        state.handover.release();
+        let recovered = launch.tunnel(SWAP_WAIT).await.unwrap();
+        assert_eq!(recovered.addrs(), &[IpAddr::from([100, 64, 0, 4])]);
+        assert_eq!(
+            *lock(&state.handover.events),
+            ["open", "visit_enter", "visit_exit", "close", "open"]
+        );
+
+        launch.close();
+        wait_until(|| state.dropped.load(Ordering::SeqCst)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn needs_login_handover_loss_terminates_launch_immediately() {
+        let tracked = crate::testing::Tracked::new();
+        let (launch, state, bridge) =
+            mock_launch_with_grace(&tracked.tasks, Duration::from_millis(25));
+        bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+        let first = launch.tunnel(SWAP_WAIT).await.unwrap();
+
+        state.handover.arm_pause();
+        let _release = ReleaseOnDrop(state.handover.clone());
+        bridge.readable();
+        wait_until(|| state.handover.in_visit.load(Ordering::SeqCst)).await;
+
+        bridge.event(Event::LoginUrl("https://login.test/reauth"));
+        wait_until(|| !first.usable()).await;
+        // Once `swap_grace` elapses without RX return, `supervise` must terminate `launch`
+        // immediately rather than remaining alive until a future phase event.
+        wait_until(|| !launch.alive()).await;
+        wait_until(|| state.dropped.load(Ordering::SeqCst)).await;
+        state.handover.release();
     }
 }

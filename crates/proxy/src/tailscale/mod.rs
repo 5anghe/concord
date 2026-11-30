@@ -22,7 +22,7 @@ use concord_net::dial_found;
 use concord_tsnet::Library;
 use serde_json::json;
 
-use self::launch::Launch;
+use self::launch::{Launch, NodeOps};
 use self::tunnel::{Start, Tunnel};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, info_for};
@@ -68,34 +68,45 @@ async fn library() -> io::Result<&'static Library> {
     loaded.map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err.to_string()))
 }
 
+async fn acquire_tunnel<N: NodeOps>(
+    slot: &Mutex<Option<Arc<Launch<N>>>>,
+    wait: Duration,
+    start_launch: impl FnOnce() -> io::Result<Arc<Launch<N>>>,
+) -> io::Result<Arc<Tunnel<N>>> {
+    let launch = {
+        let mut current = lock(slot);
+        match current.as_ref().filter(|launch| launch.alive()) {
+            Some(launch) => launch.clone(),
+            None => {
+                let launch = start_launch()?;
+                if let Some(old) = current.replace(launch.clone()) {
+                    old.close();
+                }
+                launch
+            }
+        }
+    };
+    launch.tunnel(wait).await
+}
+
 impl Shared {
     async fn tunnel(&self, cx: &DialCx<'_>) -> io::Result<Arc<Tunnel>> {
         let lib = library().await?;
-        let launch = {
-            let mut current = lock(&self.launch);
-            match current.as_ref().filter(|launch| launch.alive()) {
-                Some(launch) => launch.clone(),
-                None => {
-                    let start = Start {
-                        name: self.egress.name().clone(),
-                        config: self.config.clone(),
-                        env: cx.env.clone(),
-                        opts: self.egress.sock_opts(cx.env),
-                        version: self.egress.version(),
-                        via: self.egress.via().map(Arc::from),
-                    };
-                    let launch = Launch::spawn(start, lib, &self.tasks)?;
-                    if let Some(old) = current.replace(launch.clone()) {
-                        old.close();
-                    }
-                    launch
-                }
-            }
-        };
         let wait = cx
             .remaining()
             .map_or(START_TIMEOUT, |left| left.min(START_TIMEOUT));
-        launch.tunnel(wait).await
+        acquire_tunnel(&self.launch, wait, || {
+            let start = Start {
+                name: self.egress.name().clone(),
+                config: self.config.clone(),
+                env: cx.env.clone(),
+                opts: self.egress.sock_opts(cx.env),
+                version: self.egress.version(),
+                via: self.egress.via().map(Arc::from),
+            };
+            Launch::spawn(start, lib, &self.tasks)
+        })
+        .await
     }
 
     fn link_changed(&self) {
@@ -367,5 +378,93 @@ mod tests {
     fn an_ephemeral_node_keeps_its_state_in_memory() {
         assert_eq!(config(true)["state_in_memory"], true);
         assert_eq!(config(false)["state_in_memory"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_cache_spawns_fresh_node_after_rx_handover_failure() {
+        use std::net::IpAddr;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use concord_tsnet::{Event, Host};
+
+        use super::acquire_tunnel;
+        use super::launch::tests::{MockNode, ReleaseOnDrop, mock_launch_with_grace};
+
+        let tracked = crate::testing::Tracked::new();
+        let cache: Mutex<Option<Arc<Launch<MockNode>>>> = Mutex::new(None);
+        let spawns = AtomicUsize::new(0);
+        let first_state = Mutex::new(None);
+        let first_bridge = Mutex::new(None);
+
+        let wait = Duration::from_secs(2);
+        let first = acquire_tunnel(&cache, wait, || {
+            let n = spawns.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(n, 0);
+            let (launch, state, bridge) =
+                mock_launch_with_grace(&tracked.tasks, Duration::from_millis(25));
+            bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+            *lock(&first_state) = Some(state);
+            *lock(&first_bridge) = Some(bridge);
+            Ok(launch)
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.addrs(), &[IpAddr::from([100, 64, 0, 2])]);
+
+        let state1 = lock(&first_state).clone().unwrap();
+        let bridge1 = lock(&first_bridge).clone().unwrap();
+        let launch1 = lock(&cache).clone().unwrap();
+
+        // Pause the first node's RX driver inside `visit` and trigger an address swap so
+        // `swap_grace` expires and RX handover fails.
+        state1.handover.arm_pause();
+        let _release = ReleaseOnDrop(state1.handover.clone());
+        bridge1.readable();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !state1.handover.in_visit.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "driver never paused in visit"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        bridge1.event(Event::Addrs(r#"{"ipv4":"100.64.0.3"}"#));
+
+        while launch1.alive() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed handover must mark cached Launch not alive"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            launch1
+                .tunnel(Duration::from_millis(200))
+                .await
+                .err()
+                .map(|e| e.kind()),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+
+        // Next dial through the real cache entry must evict the dead Launch and start a fresh node.
+        let second = acquire_tunnel(&cache, wait, || {
+            let n = spawns.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(n, 1);
+            let (launch, _state, bridge) =
+                mock_launch_with_grace(&tracked.tasks, Duration::from_millis(25));
+            bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.9"}"#));
+            Ok(launch)
+        })
+        .await
+        .unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(second.addrs(), &[IpAddr::from([100, 64, 0, 9])]);
+
+        state1.handover.release();
+        if let Some(live) = lock(&cache).take() {
+            live.close();
+        }
     }
 }

@@ -16,10 +16,15 @@ use std::time::Duration;
 
 use concord_common::RawSocket;
 
+mod host;
+mod rx_ring;
 mod stage;
 
-const ABI_VERSION: i32 = 5;
-/// The most packets one `Node::send_gso` or `Host::deliver` carries (`CTS_BATCH`).
+pub use host::{Conns, Event, Host, Io, LoadError};
+pub use rx_ring::{RX_SLOTS, RX_STRIDE, RxRing};
+
+const ABI_VERSION: i32 = 6;
+/// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
 const EVENT_LOGIN_URL: i32 = 2;
@@ -49,144 +54,10 @@ pub const LIBRARY_NAME: &str = "concord_tsnet.dll";
 )))]
 pub const LIBRARY_NAME: &str = "libconcord_tsnet.so";
 
-/// What the node reports about itself.
-#[derive(Debug)]
-pub enum Event<'a> {
-    State(&'a str),
-    LoginUrl(&'a str),
-    /// `{"ipv4": "...", "ipv6": "..."}` once the node is running, and again if they change.
-    Addrs(&'a str),
-    Log(&'a str),
-    /// tsnet's `Logf`, sent only while `Host::verbose` says so.
-    Debug(&'a str),
-    /// The node stopped for good; `Error` is a problem it reports and goes on after.
-    Failed(&'a str),
-    Error(&'a str),
-    /// The tailnet as the node sees it, as JSON with `go/netmap.go`'s `digest` fields: sent
-    /// once the node has one and again whenever it changed.
-    Netmap(&'a str),
-}
-
-/// Packets the library hands over, valid for the `Host::deliver` call only.
-pub struct Packets<'a> {
-    ptrs: &'a [*const u8],
-    lens: &'a [usize],
-}
-
-impl<'a> Packets<'a> {
-    pub fn len(&self) -> usize {
-        self.ptrs.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ptrs.is_empty()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
-        let (ptrs, lens) = (self.ptrs, self.lens);
-        // SAFETY: `on_deliver` builds `Packets` only from Go's pinned buffers, each covering its
-        // length, and the borrow ends with the call.
-        ptrs.iter()
-            .zip(lens)
-            .map(|(p, len)| unsafe { std::slice::from_raw_parts(*p, *len) })
-    }
-}
-
-/// The Concord side of one node. Every method runs on a Go thread and must not block on the
-/// tokio runtime. `deliver` and `writable` carry the traffic and must not allocate: glibc gives
-/// each thread that allocates an arena of its own, and Go runs many threads.
-pub trait Host: Send + Sync + 'static {
-    /// Packets from the tailnet.
-    fn deliver(&self, packets: Packets<'_>);
-    /// The library has room again after `Node::send_gso` took less than it was given.
-    fn writable(&self);
-    /// A socket the library opened for control, DERP or WireGuard traffic, before it is used.
-    /// `dest` is the address it connects or binds to; `None` for one tailscale opened through
-    /// netns (port mapping, netcheck), which is routed as one to any global address.
-    fn prepare_socket(
-        &self,
-        socket: RawSocket,
-        ipv6: bool,
-        datagram: bool,
-        dest: Option<&str>,
-    ) -> bool;
-    fn event(&self, event: Event<'_>);
-    fn dns_answer(&self, id: u64, answer: Result<&[u8], &str>);
-    fn control_reply(&self, id: u64, reply: Result<&str, &str>);
-    /// The addresses of a control or DERP host; may block.
-    fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>>;
-    /// Whether tsnet's own log is wanted now.
-    fn verbose(&self) -> bool;
-    fn conns(&self) -> &dyn Conns;
-}
-
-/// The node's own connections when it has a dialer-proxy (`go/via.go`): control, DERP and
-/// WireGuard's UDP, which Concord carries. `open` blocks and may allocate; the others carry
-/// traffic and, like `Host::deliver`, must not allocate.
-pub trait Conns: Send + Sync {
-    /// A stream to `addr`, or a UDP session when `datagram`; `None` when it failed.
-    fn open(&self, datagram: bool, addr: &str, timeout: Option<Duration>) -> Option<i64>;
-    /// Waits for data and copies it into `buf`; `Done(0)` is the end of a stream. A session
-    /// writes the sender as text into `from` and returns its length with the count.
-    fn read(&self, conn: i64, buf: &mut [u8], from: &mut [u8]) -> (Io, usize);
-    /// Waits for room and takes some of a stream's bytes, or a whole packet for `to`.
-    fn write(&self, conn: i64, data: &[u8], to: &str) -> Io;
-    /// Waiting reads, writes or both give up `after` from now, or never.
-    fn deadline(&self, conn: i64, read: bool, write: bool, after: Option<Duration>);
-    fn close(&self, conn: i64);
-    /// Ends every connection, so no call the library waits in outlasts the node.
-    fn close_all(&self);
-}
-
-pub enum Io {
-    Done(usize),
-    TimedOut,
-    Failed,
-    Closed,
-}
-
-impl Io {
-    fn code(self) -> i64 {
-        match self {
-            Io::Done(len) => i64::try_from(len).unwrap_or(IO_FAILED),
-            Io::TimedOut => IO_TIMEOUT,
-            Io::Failed => IO_FAILED,
-            Io::Closed => IO_CLOSED,
-        }
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum LoadError {
-    #[error(
-        "the Tailscale library {name} was not found ({cause}); a tailscale node needs it next to Concord"
-    )]
-    NotFound { name: String, cause: String },
-    #[error("the Tailscale library {name} lacks {symbol}: {cause}")]
-    Symbol {
-        name: String,
-        symbol: &'static str,
-        cause: String,
-    },
-    #[error("the Tailscale library speaks ABI {found}, this Concord needs {ABI_VERSION}")]
-    Version { found: i32 },
-    #[error(
-        "the Tailscale library {path} failed verification: {}this Concord was built for {pinned}",
-        found.as_ref().map(|found| format!("its SHA-256 is {found}, ")).unwrap_or_default()
-    )]
-    Mismatch {
-        path: String,
-        found: Option<String>,
-        pinned: &'static str,
-    },
-    #[error("the checked Tailscale library could not be loaded: {0}")]
-    Stage(String),
-}
-
 #[repr(C)]
 struct Callbacks {
     user: *const c_void,
-    deliver: unsafe extern "C" fn(*const c_void, *const *const u8, *const usize, usize),
+    readable: unsafe extern "C" fn(*const c_void),
     writable: unsafe extern "C" fn(*const c_void),
     prepare_socket: unsafe extern "C" fn(*const c_void, i64, i32, i32, *const c_char, usize) -> i32,
     event: unsafe extern "C" fn(*const c_void, i32, *const c_char, usize),
@@ -206,6 +77,9 @@ struct Callbacks {
 
 type StartFn =
     unsafe extern "C" fn(*const c_char, usize, *const Callbacks, *mut c_char, *mut usize) -> i64;
+type RxRingAcquireFn = unsafe extern "C" fn(i64) -> *mut rx_ring::RawRxRing;
+type RxRingReleaseFn = rx_ring::ReleaseRingFn;
+type RxSpaceFn = rx_ring::SpaceRingFn;
 type SendFn = unsafe extern "C" fn(i64, *const *const u8, *const usize, *const u16, usize) -> usize;
 type QueryFn = unsafe extern "C" fn(i64, u64, *const u8, usize) -> i32;
 type ControlFn = unsafe extern "C" fn(i64, u64, *const c_char, usize) -> i32;
@@ -216,6 +90,9 @@ type StopFn = unsafe extern "C" fn(i64);
 /// once a node needed it; with no node running it holds only idle Go threads and its heap.
 pub struct Library {
     start: StartFn,
+    rx_ring_acquire: RxRingAcquireFn,
+    rx_ring_release: RxRingReleaseFn,
+    rx_space: RxSpaceFn,
     send: SendFn,
     query_dns: QueryFn,
     control: ControlFn,
@@ -289,36 +166,77 @@ impl Library {
     }
 
     fn bind(lib: &libloading::Library) -> Result<Bound, LoadError> {
-        fn symbol<T: Copy>(lib: &libloading::Library, name: &'static str) -> Result<T, LoadError> {
-            // SAFETY: each name is looked up with the signature `go/cts.h` and `go/main.go`
-            // export it with, checked against the ABI version below.
-            unsafe { lib.get::<T>(name.as_bytes()) }
+        // SAFETY: each symbol is looked up with the signature `go/cts.h` and `go/main.go`
+        // export it with, checked against the ABI version and RX ring layout below.
+        Self::bind_with(|name| unsafe {
+            lib.get::<*const c_void>(name.as_bytes())
                 .map(|found| *found)
                 .map_err(|err| LoadError::Symbol {
                     name: LIBRARY_NAME.to_string(),
                     symbol: name,
                     cause: err.to_string(),
                 })
-        }
-        let version: unsafe extern "C" fn() -> i32 = symbol(lib, "cts_abi_version")?;
+        })
+    }
+
+    /// Resolves and validates ABI version, RX ring layout, and all entry points before any node or
+    /// ring handle can be acquired.
+    fn bind_with(
+        mut get_ptr: impl FnMut(&'static str) -> Result<*const c_void, LoadError>,
+    ) -> Result<Bound, LoadError> {
+        let version_ptr = get_ptr("cts_abi_version")?;
+        // SAFETY: `cts_abi_version` takes no arguments and returns `i32`.
+        let version: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(version_ptr) };
         // SAFETY: takes no arguments and returns a constant.
         let found = unsafe { version() };
         if found != ABI_VERSION {
             return Err(LoadError::Version { found });
         }
-        Ok(Bound {
-            start: symbol(lib, "cts_start")?,
-            send: symbol(lib, "cts_send")?,
-            query_dns: symbol(lib, "cts_query_dns")?,
-            control: symbol(lib, "cts_control")?,
-            link_changed: symbol(lib, "cts_link_changed")?,
-            stop: symbol(lib, "cts_stop")?,
+        let layout_ptr = get_ptr("cts_rx_ring_layout")?;
+        // SAFETY: `cts_rx_ring_layout` writes a `RawRxLayout` describing the library's compiled
+        // `cts_rx_ring` and `cts_rx_slot` sizes, alignments, and field offsets.
+        let layout_fn: rx_ring::RxLayoutFn = unsafe { std::mem::transmute(layout_ptr) };
+        let mut found_layout = rx_ring::RawRxLayout::zeroed();
+        // SAFETY: `found_layout` is a valid writable `RawRxLayout`.
+        unsafe { layout_fn(&raw mut found_layout) };
+        let expected_layout = rx_ring::RawRxLayout::expected();
+        if found_layout != expected_layout {
+            return Err(LoadError::Layout {
+                detail: format!("found {found_layout:?}, expected {expected_layout:?}"),
+            });
+        }
+        let start_ptr = get_ptr("cts_start")?;
+        let acquire_ptr = get_ptr("cts_rx_ring_acquire")?;
+        let release_ptr = get_ptr("cts_rx_ring_release")?;
+        let space_ptr = get_ptr("cts_rx_space")?;
+        let send_ptr = get_ptr("cts_send")?;
+        let query_ptr = get_ptr("cts_query_dns")?;
+        let control_ptr = get_ptr("cts_control")?;
+        let link_ptr = get_ptr("cts_link_changed")?;
+        let stop_ptr = get_ptr("cts_stop")?;
+        // SAFETY: ABI version and RX ring layout matched above; each remaining symbol matches its
+        // `go/cts.h` and `go/main.go` signature.
+        Ok(unsafe {
+            Bound {
+                start: std::mem::transmute::<*const c_void, StartFn>(start_ptr),
+                rx_ring_acquire: std::mem::transmute::<*const c_void, RxRingAcquireFn>(acquire_ptr),
+                rx_ring_release: std::mem::transmute::<*const c_void, RxRingReleaseFn>(release_ptr),
+                rx_space: std::mem::transmute::<*const c_void, RxSpaceFn>(space_ptr),
+                send: std::mem::transmute::<*const c_void, SendFn>(send_ptr),
+                query_dns: std::mem::transmute::<*const c_void, QueryFn>(query_ptr),
+                control: std::mem::transmute::<*const c_void, ControlFn>(control_ptr),
+                link_changed: std::mem::transmute::<*const c_void, LinkFn>(link_ptr),
+                stop: std::mem::transmute::<*const c_void, StopFn>(stop_ptr),
+            }
         })
     }
 }
 
 struct Bound {
     start: StartFn,
+    rx_ring_acquire: RxRingAcquireFn,
+    rx_ring_release: RxRingReleaseFn,
+    rx_space: RxSpaceFn,
     send: SendFn,
     query_dns: QueryFn,
     control: ControlFn,
@@ -330,6 +248,9 @@ impl Bound {
     fn into_library(self, lib: libloading::Library) -> Library {
         Library {
             start: self.start,
+            rx_ring_acquire: self.rx_ring_acquire,
+            rx_ring_release: self.rx_ring_release,
+            rx_space: self.rx_space,
             send: self.send,
             query_dns: self.query_dns,
             control: self.control,
@@ -365,6 +286,7 @@ struct Shared {
 pub struct Node {
     lib: &'static Library,
     handle: i64,
+    rx_ring: Option<RxRing>,
     callbacks: *mut Callbacks,
     shared: *const Shared,
 }
@@ -389,7 +311,7 @@ impl Node {
         let shared = Box::into_raw(Box::new(Shared { host }));
         let callbacks = Box::into_raw(Box::new(Callbacks {
             user: shared.cast(),
-            deliver: on_deliver,
+            readable: on_readable,
             writable: on_writable,
             prepare_socket: on_prepare_socket,
             event: on_event,
@@ -426,12 +348,37 @@ impl Node {
             let why = why.get(..why_len).unwrap_or_default();
             return Err(StartError(String::from_utf8_lossy(why).into_owned()));
         }
+        // SAFETY: `handle` belongs to this live node; Go increments the ring's refcount once and
+        // refuses any second acquisition.
+        let raw_ring = unsafe { (lib.rx_ring_acquire)(handle) };
+        let Some(raw_ring) = std::ptr::NonNull::new(raw_ring) else {
+            // SAFETY: stop the half-started node before freeing callbacks and shared state.
+            unsafe {
+                (lib.stop)(handle);
+                drop(Box::from_raw(callbacks));
+                drop(Box::from_raw(shared));
+            }
+            return Err(StartError(
+                "the Tailscale library did not provide an RX ring".to_string(),
+            ));
+        };
+        // SAFETY: `raw_ring` is non-null with its own refcount and matching `'static` library
+        // functions.
+        let rx_ring =
+            unsafe { RxRing::from_raw(raw_ring, handle, lib.rx_ring_release, lib.rx_space) };
         Ok(Node {
             lib,
             handle,
+            rx_ring: Some(rx_ring),
             callbacks,
             shared,
         })
+    }
+
+    /// Takes the node's sole SPSC RX ring consumer handle. Returns `None` if already taken so
+    /// safe Rust cannot construct a second concurrent consumer.
+    pub fn take_rx_ring(&mut self) -> Option<RxRing> {
+        self.rx_ring.take()
     }
 
     /// Offers up to `BATCH` packets for the tailnet, passing a TCP GSO segment payload size per
@@ -486,6 +433,7 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
+        self.rx_ring.take();
         // SAFETY: `shared` lives until the end of this function.
         unsafe { &*self.shared }.host.conns().close_all();
         // SAFETY: cts_stop returns only after the node's goroutines and its calls through
@@ -540,23 +488,9 @@ unsafe fn text<'a>(text: *const c_char, len: usize) -> &'a str {
     std::str::from_utf8(bytes).unwrap_or("")
 }
 
-unsafe extern "C" fn on_deliver(
-    user: *const c_void,
-    packets: *const *const u8,
-    lens: *const usize,
-    count: usize,
-) {
-    guarded((), || {
-        // SAFETY: Go passes `count` pinned packets with their lengths, valid for this call.
-        let packets = unsafe {
-            Packets {
-                ptrs: std::slice::from_raw_parts(packets, count),
-                lens: std::slice::from_raw_parts(lens, count),
-            }
-        };
-        // SAFETY: `user` belongs to a live node.
-        unsafe { shared(user) }.host.deliver(packets);
-    });
+unsafe extern "C" fn on_readable(user: *const c_void) {
+    // SAFETY: `user` belongs to a live node.
+    guarded((), || unsafe { shared(user) }.host.readable());
 }
 
 unsafe extern "C" fn on_writable(user: *const c_void) {
@@ -796,8 +730,8 @@ mod tests {
         let Err(err) = bound else {
             panic!("expected version mismatch");
         };
-        assert!(matches!(err, LoadError::Version { found: 4 }));
-        assert!(err.to_string().contains("ABI 4"));
+        assert!(matches!(err, LoadError::Version { found: 5 }));
+        assert!(err.to_string().contains("ABI 5"));
         assert!(err.to_string().contains(&format!("needs {ABI_VERSION}")));
         assert!(!unloaded.load(Ordering::SeqCst));
     }
@@ -827,6 +761,8 @@ mod tests {
         };
         assert_eq!(define("CTS_ABI_VERSION"), i64::from(ABI_VERSION));
         assert_eq!(define("CTS_BATCH"), BATCH as i64);
+        assert_eq!(define("CTS_RX_SLOTS"), RX_SLOTS as i64);
+        assert_eq!(define("CTS_RX_STRIDE"), RX_STRIDE as i64);
         for (name, value) in [
             ("CTS_EVENT_STATE", EVENT_STATE),
             ("CTS_EVENT_LOGIN_URL", EVENT_LOGIN_URL),
@@ -844,5 +780,114 @@ mod tests {
         assert_eq!(define("CTS_IO_TIMEOUT"), IO_TIMEOUT);
         assert_eq!(define("CTS_IO_FAILED"), IO_FAILED);
         assert_eq!(define("CTS_IO_CLOSED"), IO_CLOSED);
+    }
+
+    unsafe extern "C" fn stub_abi_current() -> i32 {
+        ABI_VERSION
+    }
+
+    unsafe extern "C" fn stub_layout_expected(out: *mut rx_ring::RawRxLayout) {
+        // SAFETY: test passes a valid writable `RawRxLayout`.
+        unsafe { *out = rx_ring::RawRxLayout::expected() };
+    }
+
+    unsafe extern "C" fn stub_layout_mismatched(out: *mut rx_ring::RawRxLayout) {
+        let mut old = rx_ring::RawRxLayout::expected();
+        let ptr_sz = std::mem::size_of::<*mut u8>() as u32;
+        old.slot_size = 3 * ptr_sz + 8;
+        old.ring_size = 144 + (RX_SLOTS as u32) * old.slot_size;
+        // SAFETY: test passes a valid writable `RawRxLayout`.
+        unsafe { *out = old };
+    }
+
+    unsafe extern "C" fn stub_start(
+        _: *const c_char,
+        _: usize,
+        _: *const Callbacks,
+        _: *mut c_char,
+        _: *mut usize,
+    ) -> i64 {
+        0
+    }
+    unsafe extern "C" fn stub_acquire(_: i64) -> *mut rx_ring::RawRxRing {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_release(_: *mut rx_ring::RawRxRing) {}
+    unsafe extern "C" fn stub_space(_: i64) {}
+    unsafe extern "C" fn stub_send(
+        _: i64,
+        _: *const *const u8,
+        _: *const usize,
+        _: *const u16,
+        _: usize,
+    ) -> usize {
+        0
+    }
+    unsafe extern "C" fn stub_query(_: i64, _: u64, _: *const u8, _: usize) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stub_control(_: i64, _: u64, _: *const c_char, _: usize) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stub_link(_: i64) {}
+    unsafe extern "C" fn stub_stop(_: i64) {}
+
+    #[test]
+    fn library_missing_layout_symbol_is_rejected_before_ring_acquire() {
+        let res = Library::bind_with(|name| match name {
+            "cts_abi_version" => Ok(stub_abi_current as *const c_void),
+            "cts_rx_ring_layout" => Err(LoadError::Symbol {
+                name: LIBRARY_NAME.to_string(),
+                symbol: name,
+                cause: "symbol not found".to_string(),
+            }),
+            other => panic!("must not resolve {other} after layout symbol is missing"),
+        });
+        assert!(
+            matches!(
+                res,
+                Err(LoadError::Symbol {
+                    symbol: "cts_rx_ring_layout",
+                    ..
+                })
+            ),
+            "expected missing cts_rx_ring_layout symbol error"
+        );
+    }
+
+    #[test]
+    fn mismatched_slot_layout_is_rejected_before_ring_acquire() {
+        let res = Library::bind_with(|name| match name {
+            "cts_abi_version" => Ok(stub_abi_current as *const c_void),
+            "cts_rx_ring_layout" => Ok(stub_layout_mismatched as *const c_void),
+            other => panic!("must not resolve {other} after layout mismatch"),
+        });
+        assert!(
+            matches!(res, Err(LoadError::Layout { .. })),
+            "expected layout mismatch error before cts_rx_ring_acquire"
+        );
+    }
+
+    #[test]
+    fn matching_abi_v6_layout_binds_all_symbols() {
+        let res = Library::bind_with(|name| match name {
+            "cts_abi_version" => Ok(stub_abi_current as *const c_void),
+            "cts_rx_ring_layout" => Ok(stub_layout_expected as *const c_void),
+            "cts_start" => Ok(stub_start as *const c_void),
+            "cts_rx_ring_acquire" => Ok(stub_acquire as *const c_void),
+            "cts_rx_ring_release" => Ok(stub_release as *const c_void),
+            "cts_rx_space" => Ok(stub_space as *const c_void),
+            "cts_send" => Ok(stub_send as *const c_void),
+            "cts_query_dns" => Ok(stub_query as *const c_void),
+            "cts_control" => Ok(stub_control as *const c_void),
+            "cts_link_changed" => Ok(stub_link as *const c_void),
+            "cts_stop" => Ok(stub_stop as *const c_void),
+            other => Err(LoadError::Symbol {
+                name: LIBRARY_NAME.to_string(),
+                symbol: other,
+                cause: "unexpected symbol".to_string(),
+            }),
+        });
+        assert!(res.is_ok(), "matching ABI v6 layout should bind cleanly");
     }
 }
