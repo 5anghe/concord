@@ -189,7 +189,7 @@ fn is_privileged() -> bool {
 
 #[cfg(windows)]
 fn is_privileged() -> bool {
-    false
+    concord_platform::HomeDir::process_is_elevated()
 }
 
 #[cfg(unix)]
@@ -233,6 +233,65 @@ mod tests {
         assert_eq!(read_token(&b"secret\n"[..]).unwrap_err(), "malformed");
         let endless = vec![b'a'; 4096];
         assert_eq!(read_token(&endless[..]).unwrap_err(), "malformed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_control_reports_process_elevation_and_enforces_embedded_read_scope() {
+        use concord_api::ControlService;
+        use concord_proto::types::{ConfigDecryptParams, ConfigValidateParams, Output, ProfileRef};
+
+        let embedded = super::control(false, false);
+        assert_eq!(embedded.info().platform.privileged, super::is_privileged());
+        #[cfg(windows)]
+        assert_eq!(
+            super::is_privileged(),
+            concord_platform::HomeDir::process_is_elevated()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ok.yaml");
+        std::fs::write(&file, "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        let profile = ProfileRef {
+            path: file.to_string_lossy().into_owned(),
+        };
+
+        let standalone = super::control(false, true);
+        assert_eq!(
+            standalone.info().platform.privileged,
+            super::is_privileged()
+        );
+        assert!(
+            standalone
+                .config_validate(ConfigValidateParams {
+                    profile: profile.clone(),
+                })
+                .await
+                .unwrap()
+                .issues
+                .is_empty()
+        );
+
+        let embedded_decrypt = embedded
+            .config_decrypt(ConfigDecryptParams {
+                profile,
+                key: String::new(),
+                output: Output::Inline { inline: true },
+            })
+            .await;
+        if super::is_privileged() {
+            assert!(
+                embedded_decrypt.is_err(),
+                "elevated desktop embedded Control must fail closed before core.init"
+            );
+        } else {
+            assert!(
+                embedded_decrypt.is_ok(),
+                "unprivileged desktop embedded Control must allow reads before core.init"
+            );
+        }
+
+        standalone.shutdown().await;
+        embedded.shutdown().await;
     }
 
     #[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "musl"))]

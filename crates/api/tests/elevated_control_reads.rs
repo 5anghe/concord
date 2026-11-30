@@ -118,6 +118,103 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
     standalone.shutdown().await;
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_windows_standalone_init_uses_unprivileged_home_while_embedded_guards() {
+    if !concord_platform::HomeDir::process_is_elevated() {
+        eprintln!(
+            "skipping elevated_windows_standalone_init_uses_unprivileged_home_while_embedded_guards: process is not elevated"
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n";
+    let orig_yaml = dir.path().join("orig.yaml");
+    let hard_yaml = dir.path().join("hard.yaml");
+    std::fs::write(&orig_yaml, yaml).unwrap();
+    std::fs::hard_link(&orig_yaml, &hard_yaml).unwrap();
+    let home_dir = dir.path().to_string_lossy().into_owned();
+    let hard_ref = ProfileRef {
+        path: hard_yaml.to_string_lossy().into_owned(),
+    };
+
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let standalone = Control::new(
+        engine.clone(),
+        bus,
+        ControlOptions {
+            profile_controller: true,
+            ..ControlOptions::default()
+        },
+    );
+    standalone
+        .core_init(CoreInitParams {
+            home: home_dir.clone(),
+            sdk_int: None,
+        })
+        .await
+        .unwrap();
+    let standalone_home = engine.home().expect("standalone home initialized");
+    assert!(
+        !standalone_home.is_elevated(),
+        "standalone Windows concord run must initialize an unprivileged HomeDir"
+    );
+    assert!(
+        standalone_home.read("hard.yaml").is_ok(),
+        "standalone HomeDir must preserve ordinary reads inside home"
+    );
+    assert!(
+        standalone
+            .config_validate(ConfigValidateParams {
+                profile: hard_ref.clone(),
+            })
+            .await
+            .unwrap()
+            .issues
+            .is_empty()
+    );
+    standalone.shutdown().await;
+
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        android: false,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let embedded = Control::new(engine.clone(), bus, ControlOptions::default());
+    embedded
+        .core_init(CoreInitParams {
+            home: home_dir,
+            sdk_int: None,
+        })
+        .await
+        .unwrap();
+    let embedded_home = engine.home().expect("embedded home initialized");
+    assert!(
+        embedded_home.is_elevated(),
+        "embedded Windows Control must keep the elevated HomeDir guard"
+    );
+    assert!(
+        embedded_home.read("hard.yaml").is_err(),
+        "embedded elevated HomeDir must reject hard-linked files"
+    );
+    assert!(
+        !embedded
+            .config_validate(ConfigValidateParams { profile: hard_ref })
+            .await
+            .unwrap()
+            .issues
+            .is_empty()
+    );
+    embedded.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parents() {

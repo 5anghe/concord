@@ -1,12 +1,10 @@
 #[cfg(windows)]
 pub const OWNER_SID_ENV: &str = "CONCORD_HOME_OWNER_SID";
-pub const SID_MAX_SUB_AUTHORITIES: usize = 15;
 #[cfg(any(windows, test))]
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
+#[cfg(test)]
 const SYSTEM_SID: &str = "S-1-5-18";
-const LOCAL_SERVICE_SID: &str = "S-1-5-19";
-const NETWORK_SERVICE_SID: &str = "S-1-5-20";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,32 +25,33 @@ pub fn same_sid(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
 }
 
-pub fn is_service_sid(sid: &str) -> bool {
-    same_sid(sid, SYSTEM_SID)
-        || same_sid(sid, LOCAL_SERVICE_SID)
-        || same_sid(sid, NETWORK_SERVICE_SID)
+fn is_u32_subauthority(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>().is_ok()
 }
 
+/// Accepts only interactive Windows user SIDs: local/domain/MSA (`S-1-5-21-<d1>-<d2>-<d3>-<rid>`)
+/// and Entra ID (`S-1-12-1-<a1>-<a2>-<a3>-<a4>`).
 pub fn parse_owner_sid(value: &str) -> Option<String> {
     let rest = value
         .strip_prefix("S-1-")
         .or_else(|| value.strip_prefix("s-1-"))?;
     let mut parts = rest.split('-');
     let authority = parts.next()?;
-    if authority.is_empty() || !authority.bytes().all(|b| b.is_ascii_digit()) {
+    let first_sub = parts.next()?;
+    if !matches!((authority, first_sub), ("5", "21") | ("12", "1")) {
         return None;
     }
-    let mut subauthorities = 0usize;
+    let mut count = 0usize;
     for part in parts {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if !is_u32_subauthority(part) {
             return None;
         }
-        subauthorities += 1;
-        if subauthorities > SID_MAX_SUB_AUTHORITIES {
+        count += 1;
+        if count > 4 {
             return None;
         }
     }
-    if subauthorities == 0 || is_service_sid(value) {
+    if count != 4 {
         return None;
     }
     Some(value.to_ascii_uppercase())
@@ -145,20 +144,64 @@ mod tests {
 
     #[test]
     fn parses_user_sids_and_rejects_service_or_malformed_sids() {
-        assert_eq!(parse_owner_sid(USER).as_deref(), Some(USER));
-        assert_eq!(
-            parse_owner_sid(&USER.to_ascii_lowercase()).as_deref(),
-            Some(USER)
-        );
+        for (input, expected) in [
+            (USER, USER),
+            (
+                "S-1-5-21-1004336348-1177238915-682003330-500",
+                "S-1-5-21-1004336348-1177238915-682003330-500",
+            ),
+            ("s-1-5-21-1004336348-1177238915-682003330-1001", USER),
+            (
+                "S-1-5-21-4294967295-0-0-1001",
+                "S-1-5-21-4294967295-0-0-1001",
+            ),
+            (
+                "S-1-12-1-1234567890-1234567890-1234567890-1234567890",
+                "S-1-12-1-1234567890-1234567890-1234567890-1234567890",
+            ),
+            (
+                "s-1-12-1-1234567890-1234567890-1234567890-1234567890",
+                "S-1-12-1-1234567890-1234567890-1234567890-1234567890",
+            ),
+        ] {
+            assert_eq!(
+                parse_owner_sid(input).as_deref(),
+                Some(expected),
+                "{input:?}"
+            );
+        }
         for bad in [
             "",
+            "alice",
             "S-1-5",
+            "S-1-5-21-99999999999-1-2-1001",
+            "S-1-5-21-4294967296-1-2-1001",
+            "S-1-5-21-1-2-3",
+            "S-1-5-21-1-2-3-1001-5",
+            "S-1-5-21-+1-2-3-1001",
+            "S-1-12-1-1-2-3",
+            "S-1-12-1-1-2-3-4-5",
+            "S-1-12-2-1-2-3-4",
             "S-1-5-18",
             "S-1-5-19",
             "S-1-5-20",
-            "S-2-5-21-1",
-            "S-1-5-21-abc",
-            "S-1-5-21-1 ",
+            "s-1-5-18",
+            "S-1-5-6",
+            "S-1-5-9",
+            "S-1-5-11",
+            "S-1-5-17",
+            "S-1-1-0",
+            "S-1-3-0",
+            "S-1-5-32-544",
+            "S-1-5-32-551",
+            TRUSTED_INSTALLER,
+            "S-1-5-82-1",
+            "S-1-5-83-1-2",
+            "S-1-5-90-0-1",
+            "S-1-5-96-0-1",
+            "S-2-5-21-1-2-3-1001",
+            "S-1-5-21-abc-1-2-1001",
+            "S-1-5-21-1-2-3-1001 ",
         ] {
             assert_eq!(parse_owner_sid(bad), None, "{bad:?}");
         }

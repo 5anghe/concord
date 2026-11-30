@@ -288,6 +288,10 @@ impl Engine {
     }
 
     pub fn init(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
+        #[cfg(windows)]
+        if self.profile_controller.load(Ordering::Relaxed) {
+            return self.init_with_home(HomeDir::unprivileged(home_dir), sdk_version);
+        }
         self.init_with_home(HomeDir::new(home_dir), sdk_version)
     }
 
