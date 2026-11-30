@@ -616,4 +616,15 @@ mod tests {
             assert!(transport.contains(&field), "{field} not in {transport}");
         }
     }
+
+    #[test]
+    fn server_keeps_a_local_send_window_cap() {
+        let tuic = Tuic::new(&config(), tls_setup()).unwrap();
+        let transport = format!("{:?}", tuic.config.transport);
+        let expected = format!("send_window: {},", concord_quic::DEFAULT_SEND_WINDOW);
+        assert!(
+            transport.contains(&expected),
+            "server should retain quinn's local 10 MB send_window cap ({expected}): {transport}"
+        );
+    }
 }

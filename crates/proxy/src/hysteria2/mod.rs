@@ -1110,4 +1110,38 @@ mod tests {
         v4_task.abort();
         v6_task.abort();
     }
+
+    #[test]
+    fn hysteria2_client_and_server_send_windows_are_positively_bounded() {
+        let client = transport(
+            DEFAULT_STREAM_WINDOW,
+            DEFAULT_CONN_WINDOW,
+            Side::Client,
+            None,
+        )
+        .build();
+        let client_debug = format!("{client:?}");
+        let expected_client = format!("send_window: {},", 2 * DEFAULT_STREAM_WINDOW);
+        assert!(
+            client_debug.contains(&expected_client),
+            "{expected_client} not in {client_debug}"
+        );
+
+        #[cfg(feature = "server")]
+        {
+            let server = transport(
+                DEFAULT_STREAM_WINDOW,
+                DEFAULT_CONN_WINDOW,
+                Side::Server,
+                None,
+            )
+            .build();
+            let server_debug = format!("{server:?}");
+            let expected_server = format!("send_window: {},", concord_quic::DEFAULT_SEND_WINDOW);
+            assert!(
+                server_debug.contains(&expected_server),
+                "{expected_server} not in {server_debug}"
+            );
+        }
+    }
 }

@@ -18,7 +18,7 @@ fn-lines crates/transport/src/gun/frame.rs::Read::poll_read 130
 fn-lines crates/transport/src/ws/frame.rs::poll_step 129
 fn-lines crates/tun/src/route/linux.rs::rules_for 177
 fn-lines crates/tunnel/src/sniff/http.rs::sniff_http2 122
-fn-lines tools/bench/src/cases.rs::build 287 raised from 284: the tailscale case comes from tailscale::case, as the OpenVPN cases come from openvpn::case
+fn-lines tools/bench/src/cases.rs::build 280
 fn-lines tools/bench/src/core.rs::Running::start 137
 fn-lines tools/bench/src/main.rs::run 280
 string-errors bins/desktop 3

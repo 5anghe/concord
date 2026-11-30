@@ -157,7 +157,7 @@ fn transport(
     Transport {
         stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
         conn_window: or_default(opts.recv_window, CONN_WINDOW),
-        peer_bounded_send: false,
+        peer_bounded_send: true,
         idle: MAX_IDLE,
         keep_alive: Some(heartbeat),
         datagram_frame: u64::try_from(frame).unwrap_or(u64::MAX),
@@ -284,4 +284,22 @@ pub(crate) fn build(
         fast_open: opts.fast_open,
         uot,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_send_window_follows_peer_credit() {
+        let cfg = transport(
+            &TuicOpts::default(),
+            Duration::from_secs(10),
+            MAX_OPEN_STREAMS,
+            MAX_FRAME,
+        );
+        let debug = format!("{cfg:?}");
+        let expected = format!("send_window: {},", 2 * STREAM_WINDOW);
+        assert!(debug.contains(&expected), "{expected} not in {debug}");
+    }
 }

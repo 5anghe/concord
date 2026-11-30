@@ -177,6 +177,7 @@ pub const ALL: &[Spec] = &[
         "shadowquic, Brutal at 100 Mbit/s",
     ),
     spec("tuic", true, "tuic v5 over QUIC"),
+    spec("tuic-bbr", false, "tuic v5 over QUIC with BBR"),
     spec(
         "masque-l4",
         false,
@@ -542,15 +543,8 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
                 &insecure,
             ),
         ),
-        "tuic" => (
-            "tuic",
-            "tuic",
-            format!("    users:\n      {TUIC_UUID}: tuic-pw\n    alpn: [h3]\n{tls}"),
-            merge(
-                json!({"uuid": TUIC_UUID, "password": "tuic-pw", "alpn": ["h3"]}),
-                &insecure,
-            ),
-        ),
+        "tuic" => tuic_case(&tls, &insecure, None),
+        "tuic-bbr" => tuic_case(&tls, &insecure, Some("bbr")),
         "snell" => (
             "snell",
             "snell",
@@ -602,6 +596,21 @@ fn merge(mut base: Value, more: &Value) -> Value {
         }
     }
     base
+}
+
+fn tuic_case(
+    tls: &str,
+    insecure: &Value,
+    cc: Option<&str>,
+) -> (&'static str, &'static str, String, Value) {
+    let mut server = format!("    users:\n      {TUIC_UUID}: tuic-pw\n    alpn: [h3]\n");
+    let mut client = json!({"uuid": TUIC_UUID, "password": "tuic-pw", "alpn": ["h3"]});
+    if let Some(cc) = cc {
+        server.push_str(&format!("    congestion-controller: {cc}\n"));
+        client["congestion-controller"] = json!(cc);
+    }
+    server.push_str(tls);
+    ("tuic", "tuic", server, merge(client, insecure))
 }
 
 /// A case whose server is sing-box: Hysteria v1, which mihomo cannot serve, and NaiveProxy.
