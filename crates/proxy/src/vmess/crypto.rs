@@ -19,10 +19,6 @@ pub(crate) const CHUNK: usize = 15_000;
 pub(crate) const OVERHEAD: usize = 16;
 const MAX_PADDING: usize = 64;
 
-pub(crate) const CMD_TCP: u8 = 1;
-pub(crate) const CMD_UDP: u8 = 2;
-pub(crate) const CMD_MUX: u8 = 3;
-
 pub(super) const OPT_CHUNK_STREAM: u8 = 1;
 pub(super) const OPT_CHUNK_MASKING: u8 = 4;
 pub(super) const OPT_GLOBAL_PADDING: u8 = 8;
@@ -597,8 +593,12 @@ mod tests {
 
     type Pair = (BodyEncoder, BodyDecoder, Option<CfbDecryptor>);
 
-    fn pair(security: Security, command: u8, padding: bool, authenticated: bool) -> Pair {
-        let request = Request::new(security, command, padding, authenticated);
+    fn pair(
+        security: Security,
+        target: &crate::vmess::header::RequestTarget,
+        options: crate::vmess::header::RequestOptions,
+    ) -> Pair {
+        let request = Request::new(security, target, options);
         let encoder = BodyEncoder::new(&request, &request.key, &request.nonce).unwrap();
         let cfb = (security == Security::Legacy)
             .then(|| legacy_response_decryptor(&request.key, &request.nonce).unwrap());
@@ -626,17 +626,26 @@ mod tests {
 
     #[test]
     fn every_security_round_trips_a_chunk() {
-        for (security, command, padding, authenticated) in [
-            (Security::Aes128Gcm, CMD_TCP, false, false),
-            (Security::Aes128Gcm, CMD_TCP, true, false),
-            (Security::Aes128Gcm, CMD_TCP, true, true),
-            (Security::Chacha20Poly1305, CMD_TCP, false, true),
-            (Security::Chacha20Poly1305, CMD_TCP, true, false),
-            (Security::None, CMD_UDP, false, false),
-            (Security::Legacy, CMD_TCP, false, false),
+        use concord_common::Address;
+
+        use crate::vmess::header::{RequestOptions, RequestTarget};
+
+        let tcp = RequestTarget::Tcp(Address::new("example.com", 443));
+        let udp = RequestTarget::Udp(Address::new("example.com", 443));
+        for (security, target, global_padding, authenticated_length) in [
+            (Security::Aes128Gcm, &tcp, false, false),
+            (Security::Aes128Gcm, &tcp, true, false),
+            (Security::Aes128Gcm, &tcp, true, true),
+            (Security::Chacha20Poly1305, &tcp, false, true),
+            (Security::Chacha20Poly1305, &tcp, true, false),
+            (Security::None, &udp, false, false),
+            (Security::Legacy, &tcp, false, false),
         ] {
-            let (mut encoder, mut decoder, mut cfb) =
-                pair(security, command, padding, authenticated);
+            let options = RequestOptions {
+                global_padding,
+                authenticated_length,
+            };
+            let (mut encoder, mut decoder, mut cfb) = pair(security, target, options);
             for text in [&b"first"[..], b"second chunk", b""] {
                 let mut wire = Vec::new();
                 encoder.seal(text, &mut wire).unwrap();
@@ -652,12 +661,23 @@ mod tests {
 
     #[test]
     fn owned_aead_chunks_preserve_wire_nonces_padding_and_payload_storage() {
+        use concord_common::Address;
         use concord_common::stream_buffer::ReadBufferOptions;
 
+        use crate::vmess::header::{RequestOptions, RequestTarget};
+
+        let tcp = RequestTarget::Tcp(Address::new("example.com", 443));
         for security in [Security::Aes128Gcm, Security::Chacha20Poly1305] {
-            for padding in [false, true] {
-                for authenticated in [false, true] {
-                    let request = Request::new(security, CMD_TCP, padding, authenticated);
+            for global_padding in [false, true] {
+                for authenticated_length in [false, true] {
+                    let request = Request::new(
+                        security,
+                        &tcp,
+                        RequestOptions {
+                            global_padding,
+                            authenticated_length,
+                        },
+                    );
                     let mut scalar =
                         BodyEncoder::new(&request, &request.key, &request.nonce).unwrap();
                     let mut owned =

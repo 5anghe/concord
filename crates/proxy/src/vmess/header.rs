@@ -1,6 +1,7 @@
 //! Shared VMess AEAD/legacy handshake framing, AuthID block cipher, and response header codec.
 
 use std::io;
+use std::sync::Arc;
 
 #[cfg(feature = "server")]
 use aes::cipher::BlockCipherDecrypt;
@@ -11,15 +12,19 @@ use md5::Md5;
 use rand::RngExt;
 
 use super::cfb::CfbEncryptor;
-#[cfg(feature = "server")]
-use super::crypto::CMD_TCP;
 use super::crypto::{
-    CMD_MUX, CMD_UDP, OPT_AUTH_LENGTH, OPT_CHUNK_MASKING, OPT_CHUNK_STREAM, OPT_GLOBAL_PADDING,
-    OVERHEAD, Security, VERSION, fnv1a, head16, kdf, md5_parts, sha256_parts,
+    OPT_AUTH_LENGTH, OPT_CHUNK_MASKING, OPT_CHUNK_STREAM, OPT_GLOBAL_PADDING, OVERHEAD, Security,
+    VERSION, alter_key, command_key, fnv1a, head16, kdf, md5_parts, sha256_parts,
 };
 use super::one_shot::{one_shot_open, one_shot_seal};
 use crate::addr_codec::VMESS;
+use crate::ctx::Clock;
 use crate::util::invalid_data;
+use crate::v2ray::user_id;
+
+const CMD_TCP: u8 = 1;
+const CMD_UDP: u8 = 2;
+const CMD_MUX: u8 = 3;
 
 const AUTH_ID_SALT: &str = "AES Auth ID Encryption";
 const AUTH_ID_BODY_LEN: usize = 12;
@@ -168,85 +173,166 @@ impl AuthIdCipher {
     }
 }
 
-pub(crate) struct Request {
-    pub(crate) key: [u8; 16],
-    pub(crate) nonce: [u8; 16],
-    pub(crate) response_header: u8,
-    pub(crate) security: Security,
-    pub(crate) option: u8,
-    pub(crate) command: u8,
+/// Valid VMess command + destination combinations: TCP and UDP carry an address, while
+/// MUX carries no address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RequestTarget {
+    Tcp(Address),
+    Udp(Address),
+    Mux,
 }
 
-impl Request {
-    #[cfg(test)]
+impl RequestTarget {
+    const fn wire_byte(&self) -> u8 {
+        match self {
+            Self::Tcp(_) => CMD_TCP,
+            Self::Udp(_) => CMD_UDP,
+            Self::Mux => CMD_MUX,
+        }
+    }
+
+    const fn is_udp(&self) -> bool {
+        matches!(self, Self::Udp(_))
+    }
+}
+
+/// Independent VMess AEAD body framing options negotiated in the request header.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct RequestOptions {
+    pub(crate) global_padding: bool,
+    pub(crate) authenticated_length: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HandshakeFormat {
+    Aead,
+    Legacy,
+}
+
+enum HandshakeAuth {
+    Aead,
+    Legacy([u8; 16]),
+}
+
+impl HandshakeAuth {
+    fn format(&self) -> HandshakeFormat {
+        match self {
+            Self::Aead => HandshakeFormat::Aead,
+            Self::Legacy(_) => HandshakeFormat::Legacy,
+        }
+    }
+}
+
+pub(crate) struct VmessCfg {
+    pub(crate) user: [u8; 16],
+    auth: HandshakeAuth,
+    pub(crate) security: Security,
+    pub(crate) options: RequestOptions,
+    pub(crate) clock: Clock,
+}
+
+impl VmessCfg {
     pub(crate) fn new(
+        uuid: &str,
+        alter_id: u32,
         security: Security,
-        command: u8,
-        global_padding: bool,
-        authenticated_length: bool,
+        options: RequestOptions,
+        clock: Clock,
     ) -> Self {
-        Self::new_with_rng(
+        let id = user_id(uuid);
+        let auth = if alter_id > 0 {
+            HandshakeAuth::Legacy(alter_key(&id))
+        } else {
+            HandshakeAuth::Aead
+        };
+        VmessCfg {
+            user: command_key(&id),
+            auth,
             security,
-            command,
-            global_padding,
-            authenticated_length,
-            &mut rand::rng(),
-        )
-    }
-
-    pub(crate) fn new_with_rng(
-        security: Security,
-        command: u8,
-        global_padding: bool,
-        authenticated_length: bool,
-        rng: &mut impl rand::Rng,
-    ) -> Self {
-        let mut option = 0;
-        match security {
-            Security::None => {
-                if command == CMD_UDP {
-                    option = OPT_CHUNK_STREAM;
-                }
-            }
-            Security::Legacy => option = OPT_CHUNK_STREAM,
-            Security::Aes128Gcm | Security::Chacha20Poly1305 => {
-                option = OPT_CHUNK_STREAM | OPT_CHUNK_MASKING;
-                if global_padding {
-                    option |= OPT_GLOBAL_PADDING;
-                }
-                if authenticated_length {
-                    option |= OPT_AUTH_LENGTH;
-                }
-            }
-        }
-        Request {
-            key: rng.random(),
-            nonce: rng.random(),
-            response_header: rng.random(),
-            security,
-            option,
-            command,
+            options,
+            clock,
         }
     }
 
-    pub(crate) fn encode_with_rng(
+    pub(super) fn handshake_format(&self) -> HandshakeFormat {
+        self.auth.format()
+    }
+
+    fn seconds(&self) -> u64 {
+        (self.clock)()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs())
+    }
+
+    pub(super) fn prepare_with_rng(
         &self,
-        dst: &Address,
+        target: RequestTarget,
+        rng: &mut impl rand::Rng,
+    ) -> OutboundRequest {
+        OutboundRequest::new_with_rng(self.security, target, self.options, rng)
+    }
+
+    pub(super) fn handshake_with_rng(
+        &self,
+        outbound: &OutboundRequest,
         rng: &mut impl rand::Rng,
     ) -> io::Result<Vec<u8>> {
+        let now = self.seconds();
+        match &self.auth {
+            HandshakeAuth::Legacy(alter) => {
+                outbound.seal_legacy_with_rng(&self.user, alter, now, rng)
+            }
+            HandshakeAuth::Aead => {
+                outbound.seal_aead_with_rng(&self.user, i64::try_from(now).unwrap_or(0), rng)
+            }
+        }
+    }
+
+    pub(super) fn handshake(&self, outbound: &OutboundRequest) -> io::Result<Vec<u8>> {
+        self.handshake_with_rng(outbound, &mut rand::rng())
+    }
+}
+
+/// Outbound VMess request paired inseparably with the target used to derive its header options,
+/// preventing mismatched `(Request, RequestTarget)` pairs from ever being encoded.
+pub(crate) struct OutboundRequest {
+    request: Arc<Request>,
+    target: RequestTarget,
+}
+
+impl OutboundRequest {
+    pub(crate) fn new_with_rng(
+        security: Security,
+        target: RequestTarget,
+        options: RequestOptions,
+        rng: &mut impl rand::Rng,
+    ) -> Self {
+        let request = Request::new_with_rng(security, &target, options, rng);
+        Self {
+            request: Arc::new(request),
+            target,
+        }
+    }
+
+    pub(crate) fn request(&self) -> &Arc<Request> {
+        &self.request
+    }
+
+    pub(crate) fn encode_with_rng(&self, rng: &mut impl rand::Rng) -> io::Result<Vec<u8>> {
         let padding: u8 = rng.random_range(0..16);
         let padding_len = usize::from(padding);
         let mut out = Vec::with_capacity(64 + padding_len);
         out.push(VERSION);
-        out.extend_from_slice(&self.nonce);
-        out.extend_from_slice(&self.key);
-        out.push(self.response_header);
-        out.push(self.option);
-        out.push((padding << 4) | self.security.wire_byte());
+        out.extend_from_slice(&self.request.nonce);
+        out.extend_from_slice(&self.request.key);
+        out.push(self.request.response_header);
+        out.push(self.request.option);
+        out.push((padding << 4) | self.request.security.wire_byte());
         out.push(0);
-        out.push(self.command);
-        if self.command != CMD_MUX {
-            VMESS.write(dst, &mut out)?;
+        out.push(self.target.wire_byte());
+        match &self.target {
+            RequestTarget::Tcp(dst) | RequestTarget::Udp(dst) => VMESS.write(dst, &mut out)?,
+            RequestTarget::Mux => {}
         }
         let at = out.len();
         out.resize(at + padding_len, 0);
@@ -257,57 +343,14 @@ impl Request {
         Ok(out)
     }
 
-    /// The opened request header: version, body nonce and key, response byte, option,
-    /// padding and security, a reserved byte, the command, then the address, padding and a
-    /// checksum, which sing-vmess skips unchecked.
-    #[cfg(feature = "server")]
-    pub(crate) fn decode_header(header: &[u8]) -> Option<(Request, Option<Address>)> {
-        let (prefix, tail) = header.split_first_chunk::<38>()?;
-        if tail.is_empty() {
-            return None;
-        }
-        let &[version, ref rest @ ..] = prefix;
-        if version != VERSION {
-            return None;
-        }
-        let (raw_nonce, rest) = rest.split_at(16);
-        let (raw_key, raw_flags) = rest.split_at(16);
-        let mut nonce = [0u8; 16];
-        nonce.copy_from_slice(raw_nonce);
-        let mut key = [0u8; 16];
-        key.copy_from_slice(raw_key);
-        let mut flags = [0u8; 5];
-        flags.copy_from_slice(raw_flags);
-        let [response_header, option, mixed, _, command] = flags;
-        let security = Security::from_wire_byte(mixed & 0x0f)?;
-        if !matches!(command, CMD_TCP | CMD_UDP | CMD_MUX) || (command == CMD_UDP && option == 0) {
-            return None;
-        }
-        let dst = if command == CMD_MUX {
-            None
-        } else {
-            Some(VMESS.parse(tail).ok()??.0)
-        };
-        let request = Request {
-            key,
-            nonce,
-            response_header,
-            security,
-            option,
-            command,
-        };
-        Some((request, dst))
-    }
-
     /// The AEAD handshake: auth id, sealed length, nonce, sealed header.
     pub(crate) fn seal_aead_with_rng(
         &self,
         user: &[u8; 16],
         now: i64,
-        dst: &Address,
         rng: &mut impl rand::Rng,
     ) -> io::Result<Vec<u8>> {
-        let header = self.encode_with_rng(dst, rng)?;
+        let header = self.encode_with_rng(rng)?;
         let mut random = [0u8; 4];
         rng.fill(&mut random);
         let auth_id = AuthIdCipher::new(user).seal(now, random);
@@ -331,10 +374,9 @@ impl Request {
         user: &[u8; 16],
         alter: &[u8; 16],
         now: u64,
-        dst: &Address,
         rng: &mut impl rand::Rng,
     ) -> io::Result<Vec<u8>> {
-        let mut header = self.encode_with_rng(dst, rng)?;
+        let mut header = self.encode_with_rng(rng)?;
         let mut mac = <Hmac<Md5> as KeyInit>::new_from_slice(alter)
             .map_err(|_| invalid_data("bad alter key"))?;
         mac.update(&now.to_be_bytes());
@@ -348,6 +390,98 @@ impl Request {
             Ok(())
         })?;
         Ok(out)
+    }
+}
+
+pub(crate) struct Request {
+    pub(crate) key: [u8; 16],
+    pub(crate) nonce: [u8; 16],
+    pub(crate) response_header: u8,
+    pub(crate) security: Security,
+    pub(crate) option: u8,
+}
+
+impl Request {
+    #[cfg(test)]
+    pub(crate) fn new(security: Security, target: &RequestTarget, options: RequestOptions) -> Self {
+        Self::new_with_rng(security, target, options, &mut rand::rng())
+    }
+
+    fn new_with_rng(
+        security: Security,
+        target: &RequestTarget,
+        options: RequestOptions,
+        rng: &mut impl rand::Rng,
+    ) -> Self {
+        let mut option = 0;
+        match security {
+            Security::None => {
+                if target.is_udp() {
+                    option = OPT_CHUNK_STREAM;
+                }
+            }
+            Security::Legacy => option = OPT_CHUNK_STREAM,
+            Security::Aes128Gcm | Security::Chacha20Poly1305 => {
+                option = OPT_CHUNK_STREAM | OPT_CHUNK_MASKING;
+                if options.global_padding {
+                    option |= OPT_GLOBAL_PADDING;
+                }
+                if options.authenticated_length {
+                    option |= OPT_AUTH_LENGTH;
+                }
+            }
+        }
+        Request {
+            key: rng.random(),
+            nonce: rng.random(),
+            response_header: rng.random(),
+            security,
+            option,
+        }
+    }
+
+    /// The opened request header: version, body nonce and key, response byte, option,
+    /// padding and security, a reserved byte, the command, then the address, padding and a
+    /// checksum, which sing-vmess skips unchecked.
+    #[cfg(feature = "server")]
+    pub(crate) fn decode_header(header: &[u8]) -> Option<(Request, RequestTarget)> {
+        let (prefix, tail) = header.split_first_chunk::<38>()?;
+        if tail.is_empty() {
+            return None;
+        }
+        let &[version, ref rest @ ..] = prefix;
+        if version != VERSION {
+            return None;
+        }
+        let (raw_nonce, rest) = rest.split_at(16);
+        let (raw_key, raw_flags) = rest.split_at(16);
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(raw_nonce);
+        let mut key = [0u8; 16];
+        key.copy_from_slice(raw_key);
+        let mut flags = [0u8; 5];
+        flags.copy_from_slice(raw_flags);
+        let [response_header, option, mixed, _, command] = flags;
+        let security = Security::from_wire_byte(mixed & 0x0f)?;
+        let target = if command == CMD_MUX {
+            RequestTarget::Mux
+        } else {
+            let wrap: fn(Address) -> RequestTarget = match command {
+                CMD_TCP => RequestTarget::Tcp,
+                CMD_UDP if option != 0 => RequestTarget::Udp,
+                _ => return None,
+            };
+            let (dst, _) = VMESS.parse(tail).ok()??;
+            wrap(dst)
+        };
+        let request = Request {
+            key,
+            nonce,
+            response_header,
+            security,
+            option,
+        };
+        Some((request, target))
     }
 
     pub(crate) fn response_aead_keys(&self) -> ([u8; 16], [u8; 16]) {
@@ -380,7 +514,7 @@ impl<'a> RequestHeaderOpener<'a> {
         Some(u16::from_be_bytes(sealed.get(..opened)?.try_into().ok()?))
     }
 
-    pub(crate) fn open_header(&self, sealed: &mut [u8]) -> Option<(Request, Option<Address>)> {
+    pub(crate) fn open_header(&self, sealed: &mut [u8]) -> Option<(Request, RequestTarget)> {
         let opened = self.aead.open(REQ_HEADER_STAGE, sealed).ok()?;
         Request::decode_header(sealed.get(..opened)?)
     }
@@ -490,7 +624,6 @@ mod tests {
     use md5::Digest as _;
 
     use super::*;
-    use crate::vmess::stream::VmessCfg;
 
     fn decode_hex(s: &str) -> Vec<u8> {
         assert_eq!(s.len() % 2, 0);
@@ -799,18 +932,26 @@ mod tests {
         ) in vectors
         {
             let security = Security::parse(cipher).unwrap();
+            let target = match command {
+                CMD_TCP => RequestTarget::Tcp(dst.clone()),
+                CMD_UDP => RequestTarget::Udp(dst.clone()),
+                CMD_MUX => RequestTarget::Mux,
+                other => panic!("unexpected vector command {other}"),
+            };
             let cfg = VmessCfg::new(
                 uuid,
                 alter_id,
                 security,
-                global_padding,
-                authenticated_length,
+                RequestOptions {
+                    global_padding,
+                    authenticated_length,
+                },
                 clock.clone(),
             );
             let zeros = vec![0u8; pad_len];
             let mut rng = ScriptedRng::for_case(tag, pad_len, &zeros, alter_id == 0);
-            let request = cfg.request_with_rng(command, &mut rng);
-            let wire = cfg.handshake_with_rng(&request, &dst, &mut rng).unwrap();
+            let outbound = cfg.prepare_with_rng(target, &mut rng);
+            let wire = cfg.handshake_with_rng(&outbound, &mut rng).unwrap();
             saw_zero_padding |= pad_len == 0;
             saw_nonzero_padding |= pad_len > 0;
             saw_legacy |= alter_id > 0;
@@ -829,11 +970,21 @@ mod tests {
         // Non-zero header padding bytes drawn from RNG are independently verified byte-for-byte
         // by opening the sealed wire length + header directly with AES-128-GCM and checking the
         // full plaintext layout, exact 8 padding bytes before FNV1a (reversing them fails), and FNV1a.
-        let cfg = VmessCfg::new(uuid, 0, Security::Aes128Gcm, true, false, clock.clone());
+        let tcp_target = RequestTarget::Tcp(dst.clone());
+        let cfg = VmessCfg::new(
+            uuid,
+            0,
+            Security::Aes128Gcm,
+            RequestOptions {
+                global_padding: true,
+                authenticated_length: false,
+            },
+            clock.clone(),
+        );
         let nonzero_pad = [0xa1u8, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
         let mut rng_nz = ScriptedRng::for_case(0x21, 8, &nonzero_pad, true);
-        let req_nz = cfg.request_with_rng(1, &mut rng_nz);
-        let wire_nz = cfg.handshake_with_rng(&req_nz, &dst, &mut rng_nz).unwrap();
+        let outbound_nz = cfg.prepare_with_rng(tcp_target.clone(), &mut rng_nz);
+        let wire_nz = cfg.handshake_with_rng(&outbound_nz, &mut rng_nz).unwrap();
         assert!(rng_nz.is_exhausted());
         let zero_pad_wire = decode_hex(vectors[2].7);
         assert_eq!(wire_nz.len(), zero_pad_wire.len());
@@ -898,12 +1049,11 @@ mod tests {
                 uuid,
                 0,
                 Security::Chacha20Poly1305,
-                false,
-                false,
+                RequestOptions::default(),
                 clock.clone(),
             );
             let mut rng = ScriptedRng::for_case(0x61, 0, &[], true);
-            let _req = cfg_mux.request_with_rng(CMD_MUX, &mut rng);
+            let _outbound = cfg_mux.prepare_with_rng(RequestTarget::Mux, &mut rng);
             let mut auth_rand = [0u8; 4];
             rng.fill(&mut auth_rand);
         }))
@@ -916,11 +1066,12 @@ mod tests {
         // Negative proof 2: an extra RNG draw in default None/TCP fails immediately on the ordered script.
         let extra_none_draw_panicked =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let cfg_none = VmessCfg::new(uuid, 0, Security::None, false, false, clock);
+                let cfg_none =
+                    VmessCfg::new(uuid, 0, Security::None, RequestOptions::default(), clock);
                 let mut rng = ScriptedRng::for_case(0x71, 0, &[], true);
-                let req_none = cfg_none.request_with_rng(1, &mut rng);
+                let outbound_none = cfg_none.prepare_with_rng(tcp_target.clone(), &mut rng);
                 let _extra: u8 = rng.random();
-                let _ = cfg_none.handshake_with_rng(&req_none, &dst, &mut rng);
+                let _ = cfg_none.handshake_with_rng(&outbound_none, &mut rng);
             }))
             .is_err();
         assert!(

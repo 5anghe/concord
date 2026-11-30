@@ -16,12 +16,12 @@ use super::muxcool;
 use super::{bounded, packets, unread, user};
 use crate::util::lock;
 use crate::v2ray::{PACKET_ADDR_MAGIC, user_id};
-use crate::vmess::VmessPackets;
-use crate::vmess::crypto::{CMD_TCP, CMD_UDP, OVERHEAD, command_key};
+use crate::vmess::crypto::{OVERHEAD, command_key};
 use crate::vmess::header::{
-    AuthIdCipher, Request, RequestHeaderOpener, SEALED_LENGTH, seal_response_header,
+    AuthIdCipher, Request, RequestHeaderOpener, RequestTarget, SEALED_LENGTH, seal_response_header,
 };
 use crate::vmess::stream::VmessStream;
+use crate::vmess::{VmessPacketMode, VmessPackets};
 
 /// How far a request's timestamp may stray from the clock.
 const WINDOW: Duration = Duration::from_secs(120);
@@ -125,7 +125,7 @@ impl Vmess {
     async fn request(
         &self,
         buffered: &mut BufReader<BoxStream>,
-    ) -> Option<(Option<Arc<str>>, Request, Option<Address>)> {
+    ) -> Option<(Option<Arc<str>>, Request, RequestTarget)> {
         let mut auth_id = [0u8; 16];
         buffered.read_exact(&mut auth_id).await.ok()?;
         let account = self.account(&auth_id)?;
@@ -137,8 +137,8 @@ impl Vmess {
         let length = opener.open_length(&mut sealed_length)?;
         let mut header = vec![0u8; usize::from(length) + OVERHEAD];
         buffered.read_exact(&mut header).await.ok()?;
-        let (request, dst) = opener.open_header(&mut header)?;
-        Some((account.user.clone(), request, dst))
+        let (request, target) = opener.open_header(&mut header)?;
+        Some((account.user.clone(), request, target))
     }
 }
 
@@ -156,25 +156,29 @@ impl Conn for Vmess {
     ) -> ServeFuture {
         Box::pin(async move {
             let mut buffered = BufReader::with_capacity(512, stream);
-            let Some((user, request, dst)) = bounded(self.request(&mut buffered)).await else {
+            let Some((user, request, target)) = bounded(self.request(&mut buffered)).await else {
                 return;
             };
             let (key, iv) = request.response_aead_keys();
             let Some(head) = seal_response_header(&request, &key, &iv) else {
                 return;
             };
-            let command = request.command;
             let Ok(stream) = VmessStream::server(unread(buffered), request, head, &key, &iv) else {
                 return;
             };
             let inbound = cx.inbound(InboundKind::Vmess, peer.local, user);
-            match (command, dst) {
-                (CMD_TCP, Some(dst)) => {
+            match target {
+                RequestTarget::Tcp(dst) => {
                     flows::tcp(Box::new(stream), dst, inbound, peer, &cx, &mux);
                 }
-                (CMD_UDP, Some(dst)) => {
-                    let packet_addr = matches!(&dst, Address::Domain(host, _) if host.as_str() == PACKET_ADDR_MAGIC);
-                    let session = Arc::new(VmessPackets::new(stream, dst, packet_addr));
+                RequestTarget::Udp(dst) => {
+                    let mode = if matches!(&dst, Address::Domain(host, _) if host.as_str() == PACKET_ADDR_MAGIC)
+                    {
+                        VmessPacketMode::PacketAddr
+                    } else {
+                        VmessPacketMode::Fixed(dst)
+                    };
+                    let session = Arc::new(VmessPackets::new(stream, mode));
                     cx.tasks.spawn(packets::serve_session(
                         session,
                         inbound.over_tcp(),
@@ -182,7 +186,7 @@ impl Conn for Vmess {
                         cx.clone(),
                     ));
                 }
-                _ => {
+                RequestTarget::Mux => {
                     let session =
                         muxcool::serve(Box::new(stream), inbound, peer, cx.clone(), mux.nested());
                     cx.tasks.spawn(session);
@@ -199,9 +203,10 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
-    use crate::vmess::crypto::{CMD_MUX, Security, VERSION, kdf};
-    use crate::vmess::header::{ResponseOpener, test_rng::SeqRng};
-    use crate::vmess::stream::VmessCfg;
+    use crate::vmess::crypto::{Security, VERSION, kdf};
+    use crate::vmess::header::{
+        OutboundRequest, RequestOptions, ResponseOpener, VmessCfg, test_rng::SeqRng,
+    };
 
     async fn replay(wire: &[u8]) -> BoxStream {
         let (mut near, far) = tokio::io::duplex(wire.len() + 1);
@@ -209,7 +214,7 @@ mod tests {
         Box::new(far)
     }
 
-    async fn exchange(security: Security, command: u8, global_padding: bool, authenticated: bool) {
+    async fn exchange(security: Security, target: RequestTarget, options: RequestOptions) {
         let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
         let server = Vmess::new(
             &[VmessUser {
@@ -224,21 +229,18 @@ mod tests {
             uuid,
             0,
             security,
-            global_padding,
-            authenticated,
+            options,
             Arc::new(SystemTime::now),
         ));
         let (near, far) = tokio::io::duplex(256 * 1024);
-        let dst = Address::new("example.com", 443);
-        let request = Request::new(security, command, global_padding, authenticated);
-        let mut client = VmessStream::new(near, cfg, request, dst.clone()).unwrap();
+        let mut client = VmessStream::new(near, cfg, target.clone()).unwrap();
         client.write_all(b"ping").await.unwrap();
         client.flush().await.unwrap();
 
         let mut buffered = BufReader::new(Box::new(far) as BoxStream);
         let (user, request, got) = server.request(&mut buffered).await.unwrap();
         assert_eq!(user.as_deref(), Some("alice"));
-        assert_eq!(got, Some(dst));
+        assert_eq!(got, target);
         let (key, iv) = request.response_aead_keys();
         let head = seal_response_header(&request, &key, &iv).unwrap();
         let mut served = VmessStream::server(unread(buffered), request, head, &key, &iv).unwrap();
@@ -249,27 +251,41 @@ mod tests {
         served.flush().await.unwrap();
         let mut pong = [0u8; 4];
         client.read_exact(&mut pong).await.unwrap();
-        assert_eq!(
-            &pong, b"pong",
-            "{security:?} {command} {global_padding} {authenticated}"
-        );
+        assert_eq!(&pong, b"pong", "{security:?} {target:?} {options:?}");
     }
 
     #[tokio::test]
     async fn the_client_and_the_server_carry_both_directions() {
+        let dst = Address::new("example.com", 443);
         for security in [
             Security::Aes128Gcm,
             Security::Chacha20Poly1305,
             Security::None,
             Security::Legacy,
         ] {
-            for (padding, authenticated) in
+            for (global_padding, authenticated_length) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
-                exchange(security, CMD_TCP, padding, authenticated).await;
+                exchange(
+                    security,
+                    RequestTarget::Tcp(dst.clone()),
+                    RequestOptions {
+                        global_padding,
+                        authenticated_length,
+                    },
+                )
+                .await;
             }
         }
-        exchange(Security::Aes128Gcm, CMD_UDP, true, true).await;
+        exchange(
+            Security::Aes128Gcm,
+            RequestTarget::Udp(dst),
+            RequestOptions {
+                global_padding: true,
+                authenticated_length: true,
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -288,14 +304,12 @@ mod tests {
             uuid,
             0,
             Security::Aes128Gcm,
-            false,
-            false,
+            RequestOptions::default(),
             Arc::new(SystemTime::now),
         ));
-        let request = Request::new(Security::Aes128Gcm, CMD_TCP, false, false);
+        let target = RequestTarget::Tcp(Address::new("example.com", 443));
         let (near, far) = tokio::io::duplex(64 * 1024);
-        let mut client =
-            VmessStream::new(near, cfg, request, Address::new("example.com", 443)).unwrap();
+        let mut client = VmessStream::new(near, cfg, target).unwrap();
         client.write_all(b"x").await.unwrap();
         client.flush().await.unwrap();
         drop(client);
@@ -337,14 +351,12 @@ mod tests {
             uuid,
             0,
             Security::Aes128Gcm,
-            false,
-            false,
+            RequestOptions::default(),
             Arc::new(move || SystemTime::now() + ahead),
         ));
-        let request = Request::new(Security::Aes128Gcm, CMD_TCP, false, false);
+        let target = RequestTarget::Tcp(Address::new("example.com", 443));
         let (near, mut far) = tokio::io::duplex(64 * 1024);
-        let mut client =
-            VmessStream::new(near, cfg, request, Address::new("example.com", 443)).unwrap();
+        let mut client = VmessStream::new(near, cfg, target).unwrap();
         client.write_all(b"x").await.unwrap();
         client.flush().await.unwrap();
         drop(client);
@@ -399,7 +411,6 @@ mod tests {
             response_header: 0xab,
             security: Security::Aes128Gcm,
             option: 0x0d,
-            command: CMD_TCP,
         };
         let (key, iv) = request.response_aead_keys();
         let head = seal_response_header(&request, &key, &iv).unwrap();
@@ -417,22 +428,32 @@ mod tests {
     #[test]
     fn parse_header_locks_sing_vmess_acceptance_and_rejection_boundaries() {
         let dst = Address::new("example.com", 443);
+        let tcp_target = RequestTarget::Tcp(dst.clone());
+        let udp_target = RequestTarget::Udp(dst);
         for security in [
             Security::Legacy,
             Security::Aes128Gcm,
             Security::Chacha20Poly1305,
             Security::None,
         ] {
-            let req = Request::new_with_rng(security, CMD_TCP, true, false, &mut SeqRng(0x21));
-            let wire = req.encode_with_rng(&dst, &mut SeqRng(0x51)).unwrap();
-            let (parsed, parsed_dst) = Request::decode_header(&wire).unwrap();
+            let outbound = OutboundRequest::new_with_rng(
+                security,
+                tcp_target.clone(),
+                RequestOptions {
+                    global_padding: true,
+                    authenticated_length: false,
+                },
+                &mut SeqRng(0x21),
+            );
+            let wire = outbound.encode_with_rng(&mut SeqRng(0x51)).unwrap();
+            let (parsed, parsed_target) = Request::decode_header(&wire).unwrap();
+            let req = outbound.request();
             assert_eq!(parsed.key, req.key);
             assert_eq!(parsed.nonce, req.nonce);
             assert_eq!(parsed.response_header, req.response_header);
             assert_eq!(parsed.security, req.security);
             assert_eq!(parsed.option, req.option);
-            assert_eq!(parsed.command, CMD_TCP);
-            assert_eq!(parsed_dst, Some(dst.clone()));
+            assert_eq!(parsed_target, tcp_target);
 
             // sing-vmess skips the trailing FNV1a checksum unchecked.
             let mut bad_fnv = wire.clone();
@@ -441,32 +462,39 @@ mod tests {
             assert!(Request::decode_header(&bad_fnv).is_some());
         }
 
-        // CMD_MUX carries no address and returns dst = None.
-        let mux_req = Request::new_with_rng(
+        // MUX carries no address and decodes as RequestTarget::Mux.
+        let mux_outbound = OutboundRequest::new_with_rng(
             Security::Aes128Gcm,
-            CMD_MUX,
-            false,
-            false,
+            RequestTarget::Mux,
+            RequestOptions::default(),
             &mut SeqRng(0x31),
         );
-        let mux_wire = mux_req.encode_with_rng(&dst, &mut SeqRng(0x61)).unwrap();
-        let (parsed_mux, mux_dst) = Request::decode_header(&mux_wire).unwrap();
-        assert_eq!(parsed_mux.command, CMD_MUX);
-        assert!(mux_dst.is_none());
+        let mux_wire = mux_outbound.encode_with_rng(&mut SeqRng(0x61)).unwrap();
+        let (_parsed_mux, mux_target) = Request::decode_header(&mux_wire).unwrap();
+        assert_eq!(mux_target, RequestTarget::Mux);
 
-        // CMD_UDP with non-zero option succeeds; CMD_UDP with option == 0 is rejected.
-        let udp_req = Request::new_with_rng(Security::None, CMD_UDP, false, false, &mut SeqRng(1));
-        let mut udp_wire = udp_req.encode_with_rng(&dst, &mut SeqRng(0x41)).unwrap();
-        assert!(Request::decode_header(&udp_wire).is_some());
+        // UDP with non-zero option succeeds; UDP with option == 0 is rejected.
+        let udp_outbound = OutboundRequest::new_with_rng(
+            Security::None,
+            udp_target.clone(),
+            RequestOptions::default(),
+            &mut SeqRng(1),
+        );
+        let mut udp_wire = udp_outbound.encode_with_rng(&mut SeqRng(0x41)).unwrap();
+        assert_eq!(Request::decode_header(&udp_wire).unwrap().1, udp_target);
         udp_wire[34] = 0;
         assert!(Request::decode_header(&udp_wire).is_none());
 
         // Short header, wrong version, invalid security nibble, invalid command are rejected.
         assert!(Request::decode_header(&[VERSION; 38]).is_none());
-        let base =
-            Request::new_with_rng(Security::Aes128Gcm, CMD_TCP, false, false, &mut SeqRng(3))
-                .encode_with_rng(&dst, &mut SeqRng(0x41))
-                .unwrap();
+        let base = OutboundRequest::new_with_rng(
+            Security::Aes128Gcm,
+            tcp_target,
+            RequestOptions::default(),
+            &mut SeqRng(3),
+        )
+        .encode_with_rng(&mut SeqRng(0x41))
+        .unwrap();
         let mut bad_ver = base.clone();
         bad_ver[0] = 2;
         assert!(Request::decode_header(&bad_ver).is_none());
@@ -499,32 +527,29 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let dst = Address::new("example.com", 443);
-        let request = Request::new_with_rng(
+        let target = RequestTarget::Tcp(Address::new("example.com", 443));
+        let outbound = OutboundRequest::new_with_rng(
             Security::Chacha20Poly1305,
-            CMD_TCP,
-            true,
-            true,
+            target.clone(),
+            RequestOptions {
+                global_padding: true,
+                authenticated_length: true,
+            },
             &mut SeqRng(7),
         );
-        let wire = request
-            .seal_aead_with_rng(
-                &cmd_key,
-                i64::try_from(now).unwrap(),
-                &dst,
-                &mut SeqRng(0x41),
-            )
+        let wire = outbound
+            .seal_aead_with_rng(&cmd_key, i64::try_from(now).unwrap(), &mut SeqRng(0x41))
             .unwrap();
         let mut buffered = BufReader::new(replay(&wire).await);
-        let (got_user, got_req, got_dst) = server.request(&mut buffered).await.unwrap();
+        let (got_user, got_req, got_target) = server.request(&mut buffered).await.unwrap();
+        let request = outbound.request();
         assert_eq!(got_user.as_deref(), Some("alice"));
         assert_eq!(got_req.key, request.key);
         assert_eq!(got_req.nonce, request.nonce);
         assert_eq!(got_req.response_header, request.response_header);
         assert_eq!(got_req.security, request.security);
         assert_eq!(got_req.option, request.option);
-        assert_eq!(got_req.command, CMD_TCP);
-        assert_eq!(got_dst, Some(dst));
+        assert_eq!(got_target, target);
     }
 
     #[tokio::test]
@@ -553,7 +578,7 @@ mod tests {
             uuid: uuid.into(),
             alter_id: 0,
         }];
-        let dst = Address::new("example.com", 443);
+        let target = RequestTarget::Tcp(Address::new("example.com", 443));
 
         // 1. Controlled clock ±120 s (accepted) vs ±121 s (rejected) on both sides.
         let fixed_now: u64 = 1_800_000_000;
@@ -632,15 +657,14 @@ mod tests {
         //    paired control proves the unmodified wire succeeds on a fresh empty replay table,
         //    bad-tag prefix stops at byte 42 with 0 response bytes via handle, and retrying the
         //    exact same unmodified wire on the same replay table is rejected.
-        let req1 =
-            Request::new_with_rng(Security::Aes128Gcm, CMD_TCP, false, false, &mut SeqRng(9));
+        let req1 = OutboundRequest::new_with_rng(
+            Security::Aes128Gcm,
+            target.clone(),
+            RequestOptions::default(),
+            &mut SeqRng(9),
+        );
         let valid_wire1 = req1
-            .seal_aead_with_rng(
-                &cmd_key,
-                i64::try_from(now).unwrap(),
-                &dst,
-                &mut SeqRng(0x41),
-            )
+            .seal_aead_with_rng(&cmd_key, i64::try_from(now).unwrap(), &mut SeqRng(0x41))
             .unwrap();
         let fresh1 = Vmess::new(&users, Arc::default(), Arc::default());
         let mut ok_ctrl1 = BufReader::new(replay(&valid_wire1).await);
@@ -656,15 +680,14 @@ mod tests {
         //    paired control proves unmodified wire succeeds on a fresh empty replay table,
         //    bad-tag wire is rejected with 0 response bytes via handle, and retrying the exact
         //    same unmodified wire on the same replay table is rejected.
-        let req2 =
-            Request::new_with_rng(Security::Aes128Gcm, CMD_TCP, false, false, &mut SeqRng(15));
+        let req2 = OutboundRequest::new_with_rng(
+            Security::Aes128Gcm,
+            target,
+            RequestOptions::default(),
+            &mut SeqRng(15),
+        );
         let valid_wire2 = req2
-            .seal_aead_with_rng(
-                &cmd_key,
-                i64::try_from(now).unwrap(),
-                &dst,
-                &mut SeqRng(0x61),
-            )
+            .seal_aead_with_rng(&cmd_key, i64::try_from(now).unwrap(), &mut SeqRng(0x61))
             .unwrap();
         let fresh2 = Vmess::new(&users, Arc::default(), Arc::default());
         let mut ok_ctrl2 = BufReader::new(replay(&valid_wire2).await);

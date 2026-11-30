@@ -15,8 +15,9 @@ use concord_common::{
 };
 use concord_config::proxy::{ProxyDef, VmessOpts};
 
-use self::crypto::{CHUNK, CMD_MUX, CMD_TCP, CMD_UDP, Security};
-use self::stream::{BoxedVmess, VmessCfg, VmessStream};
+use self::crypto::{CHUNK, Security};
+use self::header::{RequestOptions, RequestTarget, VmessCfg};
+use self::stream::{BoxedVmess, VmessStream};
 use crate::addr_codec::{MAX_ADDR_LEN, PACKET_ADDR};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::StreamSession;
@@ -24,19 +25,25 @@ use crate::lazy::Kick;
 use crate::link::{Flavor, LinkSpec, build_link};
 use crate::node::{Link, info_for};
 use crate::util::{invalid_data, lock};
-use crate::v2ray::{PACKET_ADDR_MAGIC, UdpMode, XudpFrames};
+use crate::v2ray::{
+    PACKET_ADDR_MAGIC, PacketEncoding, XudpReceiver, XudpSender, parse_packet_encoding,
+};
 
-fn udp_mode(packet_addr: bool, xudp: bool, encoding: &str) -> UdpMode {
-    let (mut packet_addr, mut xudp) = (packet_addr, xudp);
-    match encoding {
-        "packetaddr" | "packet" => packet_addr = true,
-        "xudp" => xudp = true,
-        _ => {}
-    }
-    match (xudp, packet_addr) {
-        (true, _) => UdpMode::Xudp,
-        (_, true) => UdpMode::PacketAddr,
-        _ => UdpMode::Plain,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VmessUdpMode {
+    Plain,
+    PacketAddr,
+    Xudp,
+}
+
+fn udp_mode(opts: &VmessOpts) -> VmessUdpMode {
+    let parsed = parse_packet_encoding(&opts.packet_encoding);
+    if opts.xudp || parsed == Some(PacketEncoding::Xudp) {
+        VmessUdpMode::Xudp
+    } else if opts.packet_addr || parsed == Some(PacketEncoding::PacketAddr) {
+        VmessUdpMode::PacketAddr
+    } else {
+        VmessUdpMode::Plain
     }
 }
 
@@ -44,13 +51,12 @@ struct Vmess {
     info: OutboundInfo,
     link: Link,
     cfg: Arc<VmessCfg>,
-    mode: UdpMode,
+    mode: VmessUdpMode,
 }
 
 impl Vmess {
-    fn stream(&self, io: BoxStream, command: u8, dst: Address) -> io::Result<BoxedVmess> {
-        let request = self.cfg.request_with_rng(command, &mut rand::rng());
-        VmessStream::new(io, self.cfg.clone(), request, dst)
+    fn stream(&self, io: BoxStream, target: RequestTarget) -> io::Result<BoxedVmess> {
+        VmessStream::new(io, self.cfg.clone(), target)
     }
 }
 
@@ -62,11 +68,9 @@ impl Outbound for Vmess {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let io = self.link.open(cx).await?;
-        Ok(Box::new(Kick::new(self.stream(
-            io,
-            CMD_TCP,
-            dst.clone(),
-        )?)))
+        Ok(Box::new(Kick::new(
+            self.stream(io, RequestTarget::Tcp(dst.clone()))?,
+        )))
     }
 
     async fn associate(
@@ -76,52 +80,54 @@ impl Outbound for Vmess {
     ) -> io::Result<Arc<dyn PacketSession>> {
         let io = self.link.open(cx).await?;
         match self.mode {
-            UdpMode::Xudp => {
-                let stream = self.stream(io, CMD_MUX, hint.clone())?;
+            VmessUdpMode::Xudp => {
+                let stream = self.stream(io, RequestTarget::Mux)?;
                 Ok(Arc::new(StreamSession::new(
                     Box::new(stream),
-                    XudpFrames::new(cx.source()),
-                    XudpFrames::new(None),
+                    XudpSender::new(cx.source()),
+                    XudpReceiver::new(),
                     hint.clone(),
                     self.link.tasks(),
                 )))
             }
-            UdpMode::PacketAddr => {
+            VmessUdpMode::PacketAddr => {
                 let magic = Address::new(PACKET_ADDR_MAGIC, 443);
                 Ok(Arc::new(VmessPackets::new(
-                    self.stream(io, CMD_UDP, magic)?,
-                    hint.clone(),
-                    true,
+                    self.stream(io, RequestTarget::Udp(magic))?,
+                    VmessPacketMode::PacketAddr,
                 )))
             }
-            UdpMode::Plain => Ok(Arc::new(VmessPackets::new(
-                self.stream(io, CMD_UDP, hint.clone())?,
-                hint.clone(),
-                false,
+            VmessUdpMode::Plain => Ok(Arc::new(VmessPackets::new(
+                self.stream(io, RequestTarget::Udp(hint.clone()))?,
+                VmessPacketMode::Fixed(hint.clone()),
             ))),
         }
     }
 
     fn multi_destination_udp(&self) -> bool {
-        self.mode != UdpMode::Plain
+        self.mode != VmessUdpMode::Plain
     }
+}
+
+/// Addressing mode for one-chunk-per-datagram VMess UDP sessions.
+pub(crate) enum VmessPacketMode {
+    Fixed(Address),
+    PacketAddr,
 }
 
 /// Datagrams that are one VMess chunk each.
 pub(crate) struct VmessPackets {
     stream: Mutex<BoxedVmess>,
-    remote: Address,
-    packet_addr: bool,
+    mode: VmessPacketMode,
     inflight: AtomicUsize,
     closed: AtomicBool,
 }
 
 impl VmessPackets {
-    pub(crate) fn new(stream: BoxedVmess, remote: Address, packet_addr: bool) -> Self {
+    pub(crate) fn new(stream: BoxedVmess, mode: VmessPacketMode) -> Self {
         VmessPackets {
             stream: Mutex::new(stream),
-            remote,
-            packet_addr,
+            mode,
             inflight: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
         }
@@ -140,13 +146,17 @@ impl PacketSession for VmessPackets {
         }
         let queued = self.inflight.load(Ordering::Relaxed);
         if queued == 0 || queued != pkt.len() {
-            if self.packet_addr {
-                let len = PACKET_ADDR.len(dst);
-                PACKET_ADDR.write_into(dst, pkt.prepend(len))?;
-            } else if dst != &self.remote {
-                return Poll::Ready(Err(io::Error::other(
-                    "udp packet dropped due to mismatched remote address",
-                )));
+            match &self.mode {
+                VmessPacketMode::PacketAddr => {
+                    let len = PACKET_ADDR.len(dst);
+                    PACKET_ADDR.write_into(dst, pkt.prepend(len))?;
+                }
+                VmessPacketMode::Fixed(remote) if dst != remote => {
+                    return Poll::Ready(Err(io::Error::other(
+                        "udp packet dropped due to mismatched remote address",
+                    )));
+                }
+                VmessPacketMode::Fixed(_) => {}
             }
         }
         if pkt.len() > CHUNK {
@@ -184,15 +194,19 @@ impl PacketSession for VmessPackets {
             Poll::Ready(Ok(Some(range))) => range,
         };
         let data = stream.chunk(range);
-        if !self.packet_addr {
-            out.extend_from_slice(data);
-            return Poll::Ready(Ok(self.remote.clone()));
+        match &self.mode {
+            VmessPacketMode::Fixed(remote) => {
+                out.extend_from_slice(data);
+                Poll::Ready(Ok(remote.clone()))
+            }
+            VmessPacketMode::PacketAddr => {
+                let Some((addr, used)) = PACKET_ADDR.parse(data)? else {
+                    return Poll::Ready(Err(invalid_data("short packet-addr packet")));
+                };
+                out.extend_from_slice(data.get(used..).unwrap_or_default());
+                Poll::Ready(Ok(addr))
+            }
         }
-        let Some((addr, used)) = PACKET_ADDR.parse(data)? else {
-            return Poll::Ready(Err(invalid_data("short packet-addr packet")));
-        };
-        out.extend_from_slice(data.get(used..).unwrap_or_default());
-        Poll::Ready(Ok(addr))
     }
 
     fn headroom(&self) -> usize {
@@ -227,8 +241,10 @@ pub(crate) fn build(
         &opts.uuid,
         opts.alter_id,
         security,
-        opts.global_padding,
-        opts.authenticated_length,
+        RequestOptions {
+            global_padding: opts.global_padding,
+            authenticated_length: opts.authenticated_length,
+        },
         ctx.clock.clone(),
     );
     Ok(Arc::new(Vmess {
@@ -241,7 +257,7 @@ pub(crate) fn build(
         ),
         link,
         cfg: Arc::new(cfg),
-        mode: udp_mode(opts.packet_addr, opts.xudp, &opts.packet_encoding),
+        mode: udp_mode(opts),
     }))
 }
 
@@ -251,10 +267,30 @@ mod tests {
 
     #[test]
     fn xudp_wins_over_packet_addr() {
-        assert!(udp_mode(true, true, "") == UdpMode::Xudp);
-        assert!(udp_mode(true, false, "") == UdpMode::PacketAddr);
-        assert!(udp_mode(false, false, "packetaddr") == UdpMode::PacketAddr);
-        assert!(udp_mode(true, false, "xudp") == UdpMode::Xudp);
-        assert!(udp_mode(false, false, "") == UdpMode::Plain);
+        let mode_for = |packet_addr, xudp, packet_encoding: &str| {
+            udp_mode(&VmessOpts {
+                packet_addr,
+                xudp,
+                packet_encoding: packet_encoding.into(),
+                ..VmessOpts::default()
+            })
+        };
+        for encoding in ["", "unknown"] {
+            assert_eq!(mode_for(false, false, encoding), VmessUdpMode::Plain);
+            assert_eq!(mode_for(true, false, encoding), VmessUdpMode::PacketAddr);
+            assert_eq!(mode_for(false, true, encoding), VmessUdpMode::Xudp);
+            assert_eq!(mode_for(true, true, encoding), VmessUdpMode::Xudp);
+        }
+        for encoding in ["packetaddr", "packet"] {
+            assert_eq!(mode_for(false, false, encoding), VmessUdpMode::PacketAddr);
+            assert_eq!(mode_for(true, false, encoding), VmessUdpMode::PacketAddr);
+            assert_eq!(mode_for(false, true, encoding), VmessUdpMode::Xudp);
+            assert_eq!(mode_for(true, true, encoding), VmessUdpMode::Xudp);
+        }
+        for packet_addr in [false, true] {
+            for xudp in [false, true] {
+                assert_eq!(mode_for(packet_addr, xudp, "xudp"), VmessUdpMode::Xudp);
+            }
+        }
     }
 }

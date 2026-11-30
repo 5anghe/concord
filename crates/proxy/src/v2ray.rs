@@ -45,11 +45,18 @@ pub(crate) fn mux_min_frame_header(id: u16, status: u8, option: u8) -> [u8; 2 + 
     [len_hi, len_lo, id_hi, id_lo, status, option]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UdpMode {
-    Plain,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PacketEncoding {
     PacketAddr,
     Xudp,
+}
+
+pub(crate) fn parse_packet_encoding(encoding: &str) -> Option<PacketEncoding> {
+    match encoding {
+        "packetaddr" | "packet" => Some(PacketEncoding::PacketAddr),
+        "xudp" => Some(PacketEncoding::Xudp),
+        _ => None,
+    }
 }
 
 pub(crate) fn user_id(text: &str) -> [u8; 16] {
@@ -70,19 +77,28 @@ pub(crate) fn user_id(text: &str) -> [u8; 16] {
     id
 }
 
-/// XUDP: v2ray mux frames carrying one datagram each, on a connection opened
+/// Outbound XUDP encoder: v2ray mux frames carrying one datagram each, on a connection opened
 /// with the mux command.
-pub(crate) struct XudpFrames {
+pub(crate) struct XudpSender {
     first: Cell<bool>,
     global_id: [u8; 8],
 }
 
-impl XudpFrames {
+impl XudpSender {
     pub(crate) fn new(source: Option<SocketAddr>) -> Self {
-        XudpFrames {
+        XudpSender {
             first: Cell::new(true),
             global_id: source.map(global_id).unwrap_or_default(),
         }
+    }
+}
+
+/// Inbound XUDP decoder for server-to-client mux datagram frames.
+pub(crate) struct XudpReceiver;
+
+impl XudpReceiver {
+    pub(crate) fn new() -> Self {
+        XudpReceiver
     }
 }
 
@@ -98,7 +114,7 @@ fn global_id(source: SocketAddr) -> [u8; 8] {
         .to_le_bytes()
 }
 
-impl Encoder for XudpFrames {
+impl Encoder for XudpSender {
     fn headroom(&self) -> usize {
         2 + UDP_META_FIXED_LEN + MAX_ADDR_LEN + 8 + 2
     }
@@ -129,7 +145,7 @@ impl Encoder for XudpFrames {
     }
 }
 
-impl Decoder for XudpFrames {
+impl Decoder for XudpReceiver {
     fn decode(&mut self, input: &mut [u8]) -> io::Result<Decoded> {
         let Some(&[hi, lo]) = input.get(..2) else {
             return Ok(Decoded::NeedMore);
@@ -211,12 +227,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_packet_encoding_maps_aliases_and_unknown_values() {
+        assert_eq!(
+            parse_packet_encoding("packetaddr"),
+            Some(PacketEncoding::PacketAddr)
+        );
+        assert_eq!(
+            parse_packet_encoding("packet"),
+            Some(PacketEncoding::PacketAddr)
+        );
+        assert_eq!(parse_packet_encoding("xudp"), Some(PacketEncoding::Xudp));
+        assert_eq!(parse_packet_encoding(""), None);
+        assert_eq!(parse_packet_encoding("plain"), None);
+    }
+
+    #[test]
     fn xudp_frames_lock_new_first_frame_and_keep_receive_layout() {
         let dst = Address::new("1.2.3.4", 53);
         let mut expected_addr = vec![0u8; VMESS.len(&dst)];
         VMESS.write_into(&dst, &mut expected_addr).unwrap();
         let source: SocketAddr = "10.0.0.2:5353".parse().unwrap();
-        let enc = XudpFrames::new(Some(source));
+        let enc = XudpSender::new(Some(source));
 
         // First outbound frame carries STATUS_NEW and the 8-byte GlobalID.
         let mut first = PacketBuf::with_headroom(enc.headroom());
@@ -244,8 +275,23 @@ mod tests {
         assert_eq!(&wire2[addr_end..addr_end + 2], &2u16.to_be_bytes());
         assert_eq!(&wire2[addr_end + 2..], b"yo");
 
+        // Sourceless sender emits STATUS_NEW without GlobalID on the first frame.
+        let enc_no_src = XudpSender::new(None);
+        let mut no_src = PacketBuf::with_headroom(enc_no_src.headroom());
+        no_src.extend_from_slice(b"hi");
+        enc_no_src.encode(&mut no_src, &dst).unwrap();
+        let wire_no_src = no_src.as_slice();
+        assert_eq!(&wire_no_src[..2], &expected_meta2.to_be_bytes());
+        assert_eq!(
+            &wire_no_src[2..7],
+            &[0, 0, STATUS_NEW, OPTION_DATA, NETWORK_UDP]
+        );
+        assert_eq!(&wire_no_src[7..addr_end], expected_addr.as_slice());
+        assert_eq!(&wire_no_src[addr_end..addr_end + 2], &2u16.to_be_bytes());
+        assert_eq!(&wire_no_src[addr_end + 2..], b"hi");
+
         // Receive path decodes a real server KEEP frame layout (no GlobalID).
-        let mut dec = XudpFrames::new(None);
+        let mut dec = XudpReceiver::new();
         let mut server_frame = Vec::new();
         server_frame.extend_from_slice(&expected_meta2.to_be_bytes());
         server_frame.extend_from_slice(&[0x00, 0x01, STATUS_KEEP, OPTION_DATA, NETWORK_UDP]);
