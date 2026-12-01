@@ -60,7 +60,6 @@ pub(super) fn dial(
         transport: LinkTransport::Fixed(Arc::new(h3_transport(period)?)),
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: None,
         tasks: ctx.tasks.clone(),
     });
     let slot = slot.clone();

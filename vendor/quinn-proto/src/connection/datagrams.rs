@@ -5,8 +5,10 @@ use thiserror::Error;
 use tracing::{debug, trace};
 
 use super::{Connection, Event};
+// Concord: F85 — import DatagramReceiveConfig for single-config receive validation.
 use crate::{
     TransportError,
+    config::DatagramReceiveConfig,
     frame::{Datagram, FrameStruct},
 };
 
@@ -86,12 +88,18 @@ impl Datagrams<'_> {
         let max_size = self.conn.path.current_mtu() as usize
             - self.conn.predict_1rtt_overhead(None)
             - Datagram::SIZE_BOUND;
-        let limit = self
+        let peer_limit = self
             .conn
             .peer_params
             .max_datagram_frame_size?
-            .into_inner()
-            .saturating_sub(Datagram::SIZE_BOUND as u64);
+            .into_inner();
+        // Concord: F203 — quinn always encodes length-prefixed 0x31 DATAGRAM frames (min 2 bytes);
+        // treat peer max_datagram_frame_size < 2 as unable to accept any frame instead of Some(0).
+        const MIN_ENCODED_DATAGRAM_FRAME: u64 = 1 + 1;
+        if peer_limit < MIN_ENCODED_DATAGRAM_FRAME {
+            return None;
+        }
+        let limit = peer_limit.saturating_sub(Datagram::SIZE_BOUND as u64);
         Some(limit.min(max_size as u64) as usize)
     }
 
@@ -121,28 +129,31 @@ pub(super) struct DatagramState {
 }
 
 impl DatagramState {
+    // Concord: F85 — take single Option<DatagramReceiveConfig> and enforce wire_len before queue checks (RFC 9221 §3).
     pub(super) fn received(
         &mut self,
         datagram: Datagram,
-        window: &Option<usize>,
+        wire_len: usize,
+        config: Option<DatagramReceiveConfig>,
     ) -> Result<bool, TransportError> {
-        let window = match window {
-            None => {
-                return Err(TransportError::PROTOCOL_VIOLATION(
-                    "unexpected DATAGRAM frame",
-                ));
-            }
-            Some(x) => *x,
+        let Some(config) = config else {
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "unexpected DATAGRAM frame",
+            ));
         };
+
+        if wire_len as u64 > config.max_frame_size.into_inner() {
+            return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
+        }
 
         let size_with_overhead = datagram.data.len() + size_of::<Datagram>();
 
-        if size_with_overhead > window {
+        if size_with_overhead > config.window {
             return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
         }
 
         let was_empty = self.incoming.is_empty();
-        while self.incoming.memory_used() + size_with_overhead > window {
+        while self.incoming.memory_used() + size_with_overhead > config.window {
             debug!("dropping stale datagram");
             self.recv();
         }

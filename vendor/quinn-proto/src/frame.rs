@@ -160,7 +160,8 @@ pub(crate) enum Frame {
     PathChallenge(u64),
     PathResponse(u64),
     Close(Close),
-    Datagram(Datagram),
+    // Concord: carry decoded wire frame length for RFC 9221 §3 max_datagram_frame_size enforcement.
+    Datagram(Datagram, usize),
     AckFrequency(AckFrequency),
     ImmediateAck,
     HandshakeDone,
@@ -201,7 +202,8 @@ impl Frame {
             NewConnectionId { .. } => FrameType::NEW_CONNECTION_ID,
             Crypto(_) => FrameType::CRYPTO,
             NewToken(_) => FrameType::NEW_TOKEN,
-            Datagram(_) => FrameType(*DATAGRAM_TYS.start()),
+            // Concord: F85 — ignore wire length carried on Frame::Datagram.
+            Datagram(_, _) => FrameType(*DATAGRAM_TYS.start()),
             AckFrequency(_) => FrameType::ACK_FREQUENCY,
             ImmediateAck => FrameType::IMMEDIATE_ACK,
             HandshakeDone => FrameType::HANDSHAKE_DONE,
@@ -226,7 +228,8 @@ impl Frame {
             | NewConnectionId(_)
             | PathChallenge(_)
             | Close(_)
-            | Datagram(_) => true,
+            // Concord: F85 — ignore wire length carried on Frame::Datagram.
+            | Datagram(_, _) => true,
             Ack(_)
             | Crypto(_)
             | NewToken(_)
@@ -603,6 +606,8 @@ impl Iter {
     }
 
     fn try_next(&mut self) -> Result<Frame, IterErr> {
+        // Concord: record remaining bytes before frame type to measure exact wire frame length.
+        let start_rem = self.bytes.remaining();
         let ty = self.bytes.get::<FrameType>()?;
         self.last_ty = Some(ty);
         Ok(match ty {
@@ -739,13 +744,14 @@ impl Iter {
                         },
                     })
                 } else if let Some(d) = ty.datagram() {
-                    Frame::Datagram(Datagram {
-                        data: if d.len() {
-                            self.take_len()?
-                        } else {
-                            self.take_remaining()
-                        },
-                    })
+                    // Concord: pass total wire length (type + optional length + payload) to receive check.
+                    let data = if d.len() {
+                        self.take_len()?
+                    } else {
+                        self.take_remaining()
+                    };
+                    let wire_len = start_rem - self.bytes.remaining();
+                    Frame::Datagram(Datagram { data }, wire_len)
                 } else {
                     return Err(IterErr::InvalidFrameId);
                 }

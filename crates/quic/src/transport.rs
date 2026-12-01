@@ -4,7 +4,7 @@ use std::time::Duration;
 use quinn::congestion::ControllerFactory;
 use quinn::{IdleTimeout, TransportConfig, VarInt};
 
-use crate::{INITIAL_PACKET_SIZE, datagram_buffer, transport_config};
+use crate::{INITIAL_PACKET_SIZE, configure_datagrams, transport_config};
 
 pub const MAX_IDLE: Duration = Duration::from_secs(30);
 pub const STREAM_WINDOW: u64 = 15_728_640;
@@ -37,7 +37,8 @@ pub struct Transport {
     pub peer_bounded_send: bool,
     pub idle: Duration,
     pub keep_alive: Option<Duration>,
-    /// The `max_datagram_frame_size` the connection advertises, which sizes its receive buffer.
+    /// The `max_datagram_frame_size` the connection advertises and enforces, and which sizes its
+    /// receive buffer.
     pub datagram_frame: u64,
     /// The concurrent bidirectional and unidirectional streams the peer may open.
     pub streams: Option<u64>,
@@ -66,8 +67,8 @@ impl Transport {
             .max_idle_timeout(IdleTimeout::try_from(self.idle).ok())
             .keep_alive_interval(self.keep_alive)
             .stream_receive_window(varint(self.stream_window))
-            .receive_window(conn_window)
-            .datagram_receive_buffer_size(Some(datagram_buffer(self.datagram_frame)));
+            .receive_window(conn_window);
+        configure_datagrams(&mut config, self.datagram_frame);
         if let Some(window) = send_window {
             config.send_window(window);
         }

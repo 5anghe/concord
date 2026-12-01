@@ -280,7 +280,6 @@ fn client_link(
         },
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: None,
     }
 }
 

@@ -2,7 +2,6 @@
 
 mod bbr;
 mod congestion;
-mod datagram;
 mod obfs;
 mod release;
 mod session_socket;
@@ -25,7 +24,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use self::bbr::{BbrProfile, factory as bbr_factory};
 pub use self::congestion::{Brutal, SwitchFactory};
-pub use self::datagram::CappedFrame;
 pub use self::obfs::GeckoRange;
 use self::obfs::{Gecko, Salamander, WeChat, XPlus};
 pub use self::release::{Released, release_endpoint};
@@ -61,8 +59,17 @@ const DATAGRAM_QUEUE: usize = 128;
 
 /// quinn counts its datagram receive buffer in bytes, so quic-go's queue of datagrams
 /// becomes that many frames of the size the connection advertises.
-pub fn datagram_buffer(frame: u64) -> usize {
+fn datagram_buffer(frame: u64) -> usize {
     DATAGRAM_QUEUE.saturating_mul(usize::try_from(frame).unwrap_or(usize::MAX))
+}
+
+/// Configures DATAGRAM receive buffering and explicit `max_datagram_frame_size` on `config`
+/// from one frame budget (saturating above `VarInt::MAX`).
+pub fn configure_datagrams(config: &mut quinn::TransportConfig, frame: u64) {
+    let limit = quinn::VarInt::from_u64(frame).unwrap_or(quinn::VarInt::MAX);
+    config
+        .datagram_receive_buffer_size(Some(datagram_buffer(frame)))
+        .max_datagram_frame_size(limit);
 }
 
 pub fn cubic() -> CubicConfig {

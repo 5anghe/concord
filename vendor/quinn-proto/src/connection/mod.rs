@@ -2801,7 +2801,8 @@ impl Connection {
                 Frame::Stream(f) => {
                     trace!(id = %f.id, offset = f.offset, len = f.data.len(), fin = f.fin, "got stream frame");
                 }
-                Frame::Datagram(f) => {
+                // Concord: F85 — ignore wire length in Frame::Datagram trace.
+                Frame::Datagram(f, _) => {
                     trace!(len = f.data.len(), "got datagram frame");
                 }
                 f => {
@@ -2998,11 +2999,13 @@ impl Connection {
                     trace!("got new token");
                     token_store.insert(server_name, token);
                 }
-                Frame::Datagram(datagram) => {
-                    if self
-                        .datagrams
-                        .received(datagram, &self.config.datagram_receive_buffer_size)?
-                    {
+                // Concord: F85 — enforce advertised max_datagram_frame_size via single DatagramReceiveConfig (RFC 9221 §3).
+                Frame::Datagram(datagram, wire_len) => {
+                    if self.datagrams.received(
+                        datagram,
+                        wire_len,
+                        self.config.datagram_receive_config(),
+                    )? {
                         self.events.push_back(Event::DatagramReceived);
                     }
                 }

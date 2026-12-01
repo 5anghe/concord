@@ -6,7 +6,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -19,8 +19,8 @@ use quinn_proto::transport_parameters::{Error as TransportParamError, TransportP
 use quinn_proto::{
     ClientConfig, ConnectError, Connection, ConnectionError, ConnectionHandle, ConnectionId,
     DatagramEvent, Dir, EcnCodepoint, Endpoint, EndpointConfig, Event,
-    FixedLengthConnectionIdParser, PacketDecodeError, PartialDecode, ServerConfig, Side, StreamId,
-    TransportConfig, TransportError, TransportErrorCode, VarInt,
+    FixedLengthConnectionIdParser, PacketDecodeError, PartialDecode, SendDatagramError,
+    ServerConfig, Side, StreamId, TransportConfig, TransportError, TransportErrorCode, VarInt,
 };
 
 fn put_var<B: BufMut>(buf: &mut B, v: u64) {
@@ -95,6 +95,7 @@ fn noop_keys() -> Keys {
 
 struct MockClientCrypto {
     enable_0rtt: bool,
+    captured_peer_tp: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl crypto::ClientConfig for MockClientCrypto {
@@ -112,6 +113,7 @@ impl crypto::ClientConfig for MockClientCrypto {
             } else {
                 None
             },
+            captured_peer_tp: Some(Arc::clone(&self.captured_peer_tp)),
             enable_0rtt: self.enable_0rtt,
             stage: 0,
             got_sh: false,
@@ -148,6 +150,7 @@ impl crypto::ServerConfig for MockServerCrypto {
             side: Side::Server,
             local_params: *params,
             peer_params: None,
+            captured_peer_tp: None,
             enable_0rtt: self.enable_0rtt,
             stage: 0,
             got_sh: false,
@@ -162,6 +165,7 @@ struct MockSession {
     side: Side,
     local_params: TransportParameters,
     peer_params: Option<TransportParameters>,
+    captured_peer_tp: Option<Arc<Mutex<Option<Vec<u8>>>>>,
     enable_0rtt: bool,
     stage: u8,
     got_sh: bool,
@@ -211,7 +215,11 @@ impl crypto::Session for MockSession {
                         cur = &cur[1..];
                         let len = u16::from_be_bytes([cur[0], cur[1]]) as usize;
                         cur = &cur[2..];
-                        let mut slice = &cur[..len];
+                        let raw_tp = &cur[..len];
+                        if let Some(slot) = &self.captured_peer_tp {
+                            *concord_common::sync::lock(slot) = Some(raw_tp.to_vec());
+                        }
+                        let mut slice = raw_tp;
                         let params =
                             TransportParameters::read(Side::Server, &mut slice).map_err(|_| {
                                 TransportError::from(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)
@@ -234,7 +242,11 @@ impl crypto::Session for MockSession {
                         cur = &cur[1..];
                         let len = u16::from_be_bytes([cur[0], cur[1]]) as usize;
                         cur = &cur[2..];
-                        let mut slice = &cur[..len];
+                        let raw_tp = &cur[..len];
+                        if let Some(slot) = &self.captured_peer_tp {
+                            *concord_common::sync::lock(slot) = Some(raw_tp.to_vec());
+                        }
+                        let mut slice = raw_tp;
                         let params =
                             TransportParameters::read(Side::Client, &mut slice).map_err(|_| {
                                 TransportError::from(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)
@@ -419,6 +431,7 @@ impl Peer {
 struct WirePair {
     client: Peer,
     server: Peer,
+    captured_server_tp: Arc<Mutex<Option<Vec<u8>>>>,
     now: Instant,
     latency: Duration,
     next_injected_pn: u64,
@@ -426,18 +439,46 @@ struct WirePair {
 
 impl WirePair {
     fn new(enable_0rtt: bool, latency: Duration) -> Self {
-        let mut transport = TransportConfig::default();
-        transport
+        Self::with_server_max_datagram_frame(enable_0rtt, latency, None)
+    }
+
+    fn with_server_max_datagram_frame(
+        enable_0rtt: bool,
+        latency: Duration,
+        max_datagram_frame: Option<u64>,
+    ) -> Self {
+        let mut server_transport = TransportConfig::default();
+        server_transport
             .max_idle_timeout(None)
             .mtu_discovery_config(None)
             .initial_rtt(Duration::from_millis(100))
             .datagram_receive_buffer_size(Some(65536));
-        let transport = Arc::new(transport);
+        if let Some(frame) = max_datagram_frame {
+            server_transport.max_datagram_frame_size(VarInt::from_u64(frame).unwrap());
+        }
+        Self::with_server_transport(enable_0rtt, latency, Arc::new(server_transport))
+    }
 
+    fn with_server_transport(
+        enable_0rtt: bool,
+        latency: Duration,
+        server_transport: Arc<TransportConfig>,
+    ) -> Self {
+        let mut client_transport = TransportConfig::default();
+        client_transport
+            .max_idle_timeout(None)
+            .mtu_discovery_config(None)
+            .initial_rtt(Duration::from_millis(100))
+            .datagram_receive_buffer_size(Some(65536));
+
+        let captured_server_tp = Arc::new(Mutex::new(None));
         let mut server_cfg = ServerConfig::with_crypto(Arc::new(MockServerCrypto { enable_0rtt }));
-        server_cfg.transport_config(transport.clone());
-        let mut client_cfg = ClientConfig::new(Arc::new(MockClientCrypto { enable_0rtt }));
-        client_cfg.transport_config(transport);
+        server_cfg.transport_config(server_transport);
+        let mut client_cfg = ClientConfig::new(Arc::new(MockClientCrypto {
+            enable_0rtt,
+            captured_peer_tp: Arc::clone(&captured_server_tp),
+        }));
+        client_cfg.transport_config(Arc::new(client_transport));
 
         let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
         let server_ep = Endpoint::new(
@@ -469,10 +510,29 @@ impl WirePair {
                 addr: server_addr,
                 inbound: VecDeque::new(),
             },
+            captured_server_tp,
             now,
             latency,
             next_injected_pn: 100,
         }
+    }
+
+    /// Reads the `max_datagram_frame_size` (0x20) transport parameter decoded by the client.
+    fn server_advertised_max_datagram_frame(&self) -> Option<u64> {
+        let raw = concord_common::sync::lock(&self.captured_server_tp).clone()?;
+        let mut cur = raw.as_slice();
+        while !cur.is_empty() {
+            let id = take_var(&mut cur).unwrap();
+            let len = take_var(&mut cur).unwrap() as usize;
+            let (mut val, rest) = cur.split_at(len);
+            cur = rest;
+            if id == 0x20 {
+                let decoded = take_var(&mut val).unwrap();
+                assert!(val.is_empty());
+                return Some(decoded);
+            }
+        }
+        None
     }
 
     /// Observe the server's active CID (seq 0) and any NEW_CONNECTION_ID CIDs issued to client.
@@ -1294,5 +1354,268 @@ fn wide_62bit_ack_range_count_rejected_without_truncation() {
     assert_transport_error(
         pair.server.poll_close_error(),
         TransportErrorCode::FRAME_ENCODING_ERROR,
+    );
+}
+
+fn build_datagram_frame(with_len: bool, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.push(if with_len { 0x31 } else { 0x30 });
+    if with_len {
+        put_var(&mut frame, payload.len() as u64);
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// RFC 9221 §3: DATAGRAM frames (0x30 without length, 0x31 with length) whose total wire size
+/// equals the advertised `max_datagram_frame_size` succeed and reach the application queue.
+#[test]
+fn datagram_frame_at_advertised_limit_succeeds_for_both_0x30_and_0x31() {
+    const LIMIT: u64 = 64;
+    let mut pair =
+        WirePair::with_server_max_datagram_frame(false, Duration::from_millis(10), Some(LIMIT));
+    let cids = pair.connect_and_capture_server_cids();
+    let server_cid = cids[0].1;
+
+    // Client's `max_size` subtracts `Datagram::SIZE_BOUND` (9) from the server's advertised limit.
+    assert_eq!(
+        pair.client.conn().datagrams().max_size(),
+        Some((LIMIT - 9) as usize)
+    );
+
+    // 0x30 (1-byte type) + 63-byte payload = 64 bytes on wire.
+    let payload_30 = vec![0xA5; 63];
+    let pkt_30 = pair.build_1rtt(&server_cid, &build_datagram_frame(false, &payload_30));
+    pair.server.deliver(pair.now, pair.client.addr, pkt_30);
+    assert!(pair.server.poll_close_error().is_none());
+    assert_eq!(
+        pair.server.conn().datagrams().recv(),
+        Some(Bytes::from(payload_30))
+    );
+
+    // 0x31 (1-byte type + 1-byte varint len 62) + 62-byte payload = 64 bytes on wire.
+    let payload_31 = vec![0x5A; 62];
+    let pkt_31 = pair.build_1rtt(&server_cid, &build_datagram_frame(true, &payload_31));
+    pair.server.deliver(pair.now, pair.client.addr, pkt_31);
+    assert!(pair.server.poll_close_error().is_none());
+    assert_eq!(
+        pair.server.conn().datagrams().recv(),
+        Some(Bytes::from(payload_31))
+    );
+}
+
+/// RFC 9221 §3: DATAGRAM frames whose total wire size (type + optional length + payload) exceeds
+/// the advertised `max_datagram_frame_size` MUST close the connection with `PROTOCOL_VIOLATION`
+/// and MUST NOT enter the application receive queue, even when `datagram_receive_buffer_size` is
+/// much larger.
+#[test]
+fn datagram_frame_over_advertised_limit_closes_with_protocol_violation() {
+    // Case 1: 0x30 frame with 64-byte payload => wire length 65 > 64.
+    {
+        let mut pair =
+            WirePair::with_server_max_datagram_frame(false, Duration::from_millis(10), Some(64));
+        let server_cid = pair.connect_and_capture_server_cids()[0].1;
+        let pkt = pair.build_1rtt(&server_cid, &build_datagram_frame(false, &[0x11; 64]));
+        pair.server.deliver(pair.now, pair.client.addr, pkt);
+        assert_transport_error(
+            pair.server.poll_close_error(),
+            TransportErrorCode::PROTOCOL_VIOLATION,
+        );
+        assert!(pair.server.conn().datagrams().recv().is_none());
+    }
+
+    // Case 2: 0x31 frame with 63-byte payload (payload < 64, but 1 + 1 + 63 = 65 > 64).
+    {
+        let mut pair =
+            WirePair::with_server_max_datagram_frame(false, Duration::from_millis(10), Some(64));
+        let server_cid = pair.connect_and_capture_server_cids()[0].1;
+        let pkt = pair.build_1rtt(&server_cid, &build_datagram_frame(true, &[0x22; 63]));
+        pair.server.deliver(pair.now, pair.client.addr, pkt);
+        assert_transport_error(
+            pair.server.poll_close_error(),
+            TransportErrorCode::PROTOCOL_VIOLATION,
+        );
+        assert!(pair.server.conn().datagrams().recv().is_none());
+    }
+
+    // Case 3: varint length width boundary (limit 66): payload 63 (1+1+63=65) fits,
+    // payload 64 uses a 2-byte varint length (1+2+64=67 > 66) and triggers PROTOCOL_VIOLATION.
+    {
+        let mut pair =
+            WirePair::with_server_max_datagram_frame(false, Duration::from_millis(10), Some(66));
+        let server_cid = pair.connect_and_capture_server_cids()[0].1;
+        let ok_pkt = pair.build_1rtt(&server_cid, &build_datagram_frame(true, &[0x33; 63]));
+        pair.server.deliver(pair.now, pair.client.addr, ok_pkt);
+        assert!(pair.server.poll_close_error().is_none());
+        assert_eq!(
+            pair.server.conn().datagrams().recv(),
+            Some(Bytes::from_static(&[0x33; 63]))
+        );
+
+        let bad_pkt = pair.build_1rtt(&server_cid, &build_datagram_frame(true, &[0x44; 64]));
+        pair.server.deliver(pair.now, pair.client.addr, bad_pkt);
+        assert_transport_error(
+            pair.server.poll_close_error(),
+            TransportErrorCode::PROTOCOL_VIOLATION,
+        );
+        assert!(pair.server.conn().datagrams().recv().is_none());
+    }
+}
+
+/// RFC 9221 §3: advertising `max_datagram_frame_size = 0` rejects even an empty DATAGRAM frame
+/// with `PROTOCOL_VIOLATION`, and the sender treats `0` as unable to receive any frame (F203).
+#[test]
+fn datagram_frame_limit_zero_rejects_any_datagram_with_protocol_violation() {
+    let mut pair =
+        WirePair::with_server_max_datagram_frame(false, Duration::from_millis(10), Some(0));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    assert_eq!(pair.server_advertised_max_datagram_frame(), Some(0));
+    assert_eq!(pair.client.conn().datagrams().max_size(), None);
+
+    let pkt = pair.build_1rtt(&server_cid, &build_datagram_frame(false, &[]));
+    pair.server.deliver(pair.now, pair.client.addr, pkt);
+    assert_transport_error(
+        pair.server.poll_close_error(),
+        TransportErrorCode::PROTOCOL_VIOLATION,
+    );
+    assert!(pair.server.conn().datagrams().recv().is_none());
+}
+
+/// RFC 9221 §3 / §5.3: explicit `max_datagram_frame_size` larger than what
+/// `datagram_receive_buffer_size` can hold is clamped so every legal frame under the advertised
+/// limit fits in the receive window without triggering `PROTOCOL_VIOLATION`.
+#[test]
+fn datagram_frame_explicit_limit_clamps_to_receive_window() {
+    const WINDOW: usize = 100;
+    let expected_limit = (WINDOW - size_of::<Bytes>() + 1) as u64;
+
+    let mut transport = TransportConfig::default();
+    transport
+        .max_idle_timeout(None)
+        .mtu_discovery_config(None)
+        .initial_rtt(Duration::from_millis(100))
+        .datagram_receive_buffer_size(Some(WINDOW))
+        .max_datagram_frame_size(VarInt::from_u32(128));
+    let mut pair =
+        WirePair::with_server_transport(false, Duration::from_millis(10), Arc::new(transport));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    assert_eq!(
+        pair.server_advertised_max_datagram_frame(),
+        Some(expected_limit)
+    );
+
+    // A 0x30 frame at the exact clamped advertised limit succeeds and leaves the connection open.
+    let legal_payload = vec![0x7E; (expected_limit - 1) as usize];
+    let ok_pkt = pair.build_1rtt(&server_cid, &build_datagram_frame(false, &legal_payload));
+    pair.server.deliver(pair.now, pair.client.addr, ok_pkt);
+    assert!(pair.server.poll_close_error().is_none());
+
+    // An oversized frame (limit + 1) closes with PROTOCOL_VIOLATION without evicting the queued
+    // legal datagram.
+    let bad_payload = vec![0xEE; expected_limit as usize];
+    let bad_pkt = pair.build_1rtt(&server_cid, &build_datagram_frame(false, &bad_payload));
+    pair.server.deliver(pair.now, pair.client.addr, bad_pkt);
+    assert_transport_error(
+        pair.server.poll_close_error(),
+        TransportErrorCode::PROTOCOL_VIOLATION,
+    );
+    assert_eq!(
+        pair.server.conn().datagrams().recv(),
+        Some(Bytes::from(legal_payload))
+    );
+    assert!(pair.server.conn().datagrams().recv().is_none());
+}
+
+/// F203: Quinn always writes length-prefixed `0x31` DATAGRAM frames (min 2 bytes), so peer
+/// `max_datagram_frame_size` of `0` or `1` refuses sending (`UnsupportedByPeer`), while `2`
+/// admits a 0-byte payload (2-byte frame) and rejects a 1-byte payload (`TooLarge`).
+#[test]
+fn datagram_send_rejects_peer_limit_below_min_encoded_frame() {
+    for limit in [0u64, 1] {
+        let mut pair =
+            WirePair::with_server_max_datagram_frame(false, Duration::from_millis(10), Some(limit));
+        let _ = pair.connect_and_capture_server_cids();
+        assert_eq!(pair.server_advertised_max_datagram_frame(), Some(limit));
+        assert_eq!(pair.client.conn().datagrams().max_size(), None);
+        assert_eq!(
+            pair.client.conn().datagrams().send(Bytes::new(), false),
+            Err(SendDatagramError::UnsupportedByPeer),
+            "peer limit {limit} must refuse empty datagram send"
+        );
+    }
+
+    // Peer limit 2 admits a 0-byte payload (encoded as 2-byte `0x31 0x00`) and rejects 1 byte.
+    let mut pair =
+        WirePair::with_server_max_datagram_frame(false, Duration::from_millis(10), Some(2));
+    let _ = pair.connect_and_capture_server_cids();
+    assert_eq!(pair.server_advertised_max_datagram_frame(), Some(2));
+    assert_eq!(pair.client.conn().datagrams().max_size(), Some(0));
+    assert_eq!(
+        pair.client
+            .conn()
+            .datagrams()
+            .send(Bytes::from_static(b"a"), false),
+        Err(SendDatagramError::TooLarge)
+    );
+    pair.client
+        .conn()
+        .datagrams()
+        .send(Bytes::new(), false)
+        .expect("2-byte peer limit allows 0-byte payload in 2-byte 0x31 frame");
+    let tx = pair.client.emit(pair.now);
+    assert!(!tx.is_empty());
+    for (_, pkt) in tx {
+        pair.server.deliver(pair.now, pair.client.addr, pkt);
+    }
+    assert!(pair.server.poll_close_error().is_none());
+    assert_eq!(pair.server.conn().datagrams().recv(), Some(Bytes::new()));
+}
+
+/// Real-handshake verification for `concord_quic::configure_datagrams` / `Transport::build`:
+/// advertises exact values above `u16::MAX` (NaiveProxy 65536), saturates `>= 2^62` to
+/// `VarInt::MAX` (`2^62 - 1`, never wrapping `2^62` to `0`), and omits the parameter when
+/// `datagram_receive_buffer_size` is `None`.
+#[test]
+fn configure_datagrams_advertises_exact_values_and_saturates_above_varint_max() {
+    let varint_max = VarInt::MAX.into_inner();
+    let cases = [
+        (65_536u64, 65_536u64),
+        (varint_max, varint_max),
+        (1u64 << 62, varint_max),
+        ((1u64 << 62) + 1, varint_max),
+    ];
+    for (configured, expected) in cases {
+        let mut transport = TransportConfig::default();
+        transport
+            .max_idle_timeout(None)
+            .mtu_discovery_config(None)
+            .initial_rtt(Duration::from_millis(100));
+        concord_quic::configure_datagrams(&mut transport, configured);
+        let mut pair =
+            WirePair::with_server_transport(false, Duration::from_millis(10), Arc::new(transport));
+        let _ = pair.connect_and_capture_server_cids();
+        assert_eq!(
+            pair.server_advertised_max_datagram_frame(),
+            Some(expected),
+            "configured={configured} should advertise {expected}"
+        );
+    }
+
+    // Disabled receive buffer omits max_datagram_frame_size and rejects any incoming DATAGRAM.
+    let mut disabled = TransportConfig::default();
+    disabled
+        .max_idle_timeout(None)
+        .mtu_discovery_config(None)
+        .initial_rtt(Duration::from_millis(100))
+        .datagram_receive_buffer_size(None);
+    let mut pair =
+        WirePair::with_server_transport(false, Duration::from_millis(10), Arc::new(disabled));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    assert_eq!(pair.server_advertised_max_datagram_frame(), None);
+    let pkt = pair.build_1rtt(&server_cid, &build_datagram_frame(false, &[]));
+    pair.server.deliver(pair.now, pair.client.addr, pkt);
+    assert_transport_error(
+        pair.server.poll_close_error(),
+        TransportErrorCode::PROTOCOL_VIOLATION,
     );
 }

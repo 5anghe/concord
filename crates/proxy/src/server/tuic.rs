@@ -10,9 +10,7 @@ use std::time::Duration;
 use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
 use concord_common::{Address, InboundKind, PacketBuf};
 use concord_config::listener::TuicServer;
-use concord_quic::{
-    CONN_WINDOW, CappedFrame, ObfsSpec, SERVER_STREAMS, STREAM_WINDOW, Sessions, Transport,
-};
+use concord_quic::{CONN_WINDOW, ObfsSpec, SERVER_STREAMS, STREAM_WINDOW, Sessions, Transport};
 use quinn::{Incoming, VarInt};
 use tokio::sync::watch;
 
@@ -77,10 +75,7 @@ impl Tuic {
         let frame = requested.saturating_add(overhead).min(MAX_FRAME);
         let crypto = quic::crypto(&tls, &server.alpn, true)?;
         let frame_u64 = u64::try_from(frame).unwrap_or(u64::MAX);
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(CappedFrame::new(
-            Arc::new(crypto),
-            frame_u64,
-        )));
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         let idle = match server.max_idle_ms {
             0 => MAX_IDLE,
             ms => Duration::from_millis(ms),

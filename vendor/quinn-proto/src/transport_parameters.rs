@@ -167,9 +167,10 @@ impl TransportParameters {
                 CidQueue::LEN as u32
             }
             .into(),
+            // Concord: F85 — advertise clamped max_datagram_frame_size from single DatagramReceiveConfig (RFC 9221 §3).
             max_datagram_frame_size: config
-                .datagram_receive_buffer_size
-                .map(|x| (x.min(u16::MAX.into()) as u16).into()),
+                .datagram_receive_config()
+                .map(|cfg| cfg.max_frame_size),
             grease_quic_bit: endpoint_config.grease_quic_bit,
             min_ack_delay: Some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),

@@ -322,7 +322,6 @@ pub(crate) fn build(
         },
         obfs,
         hop,
-        datagram_frame: Some(DATAGRAM_FRAME),
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(Hysteria {

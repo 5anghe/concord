@@ -19,8 +19,8 @@ use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
 use concord_common::{Address, InboundKind, PacketBuf};
 use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
 use concord_quic::{
-    BbrProfile, Brutal, CappedFrame, ObfsSpec, QuicStream, SessionLimits, Sessions, SwitchFactory,
-    bbr_factory, bbr_window,
+    BbrProfile, Brutal, ObfsSpec, QuicStream, SessionLimits, Sessions, SwitchFactory, bbr_factory,
+    bbr_window,
 };
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicServerConfig;
@@ -41,8 +41,7 @@ use crate::hysteria2::wire::{
     MAX_UDP, UdpMessage, padding, parse_udp, read_tcp_request, tcp_response,
 };
 use crate::hysteria2::{
-    AUTH_OK, DATAGRAM_FRAME, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW, DEFAULT_UDP_MTU, Side,
-    transport, window,
+    AUTH_OK, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW, DEFAULT_UDP_MTU, Side, transport, window,
 };
 use crate::lazy::HeadFirst;
 use crate::util::parse_bps;
@@ -59,7 +58,7 @@ pub(super) struct Hysteria2 {
     ignore_client_bandwidth: bool,
     udp_mtu: usize,
     bbr: Arc<dyn ControllerFactory + Send + Sync>,
-    crypto: Arc<CappedFrame<QuicServerConfig>>,
+    crypto: Arc<QuicServerConfig>,
     stream_window: u64,
     conn_window: u64,
     obfs: ObfsSpec,
@@ -119,7 +118,7 @@ impl Hysteria2 {
                 BbrProfile::parse(&server.bbr_profile),
                 bbr_window(server.cwnd),
             ),
-            crypto: Arc::new(CappedFrame::new(Arc::new(crypto), DATAGRAM_FRAME)),
+            crypto: Arc::new(crypto),
             stream_window: window(
                 server.initial_stream_window,
                 server.max_stream_window,

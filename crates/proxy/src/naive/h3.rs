@@ -44,7 +44,6 @@ pub(super) fn link(
         transport: LinkTransport::Fixed(transport(opts)?),
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: Some(DATAGRAM_FRAME),
         tasks: ctx.tasks.clone(),
     })
 }

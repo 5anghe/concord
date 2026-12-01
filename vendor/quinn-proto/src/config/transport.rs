@@ -12,6 +12,13 @@ use crate::{
     connection::qlog::QlogSink,
 };
 
+// Concord: F85 — enabled DATAGRAM receive settings pairing window and clamped frame limit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DatagramReceiveConfig {
+    pub(crate) window: usize,
+    pub(crate) max_frame_size: VarInt,
+}
+
 /// Parameters governing the core QUIC state machine
 ///
 /// Default values should be suitable for most internet applications. Applications protocols which
@@ -47,6 +54,8 @@ pub struct TransportConfig {
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
+    // Concord: F85 — advertise and enforce max_datagram_frame_size separately from receive buffer size (RFC 9221 §3).
+    pub(crate) max_datagram_frame_size: Option<VarInt>,
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
@@ -296,6 +305,31 @@ impl TransportConfig {
         self
     }
 
+    // Concord: F85 — explicit max_datagram_frame_size advertised in transport parameters and enforced on receive (RFC 9221 §3).
+    /// Maximum wire size of a single incoming DATAGRAM frame (including frame type, length, and
+    /// payload), clamped to what [`Self::datagram_receive_buffer_size`] can hold.
+    pub fn max_datagram_frame_size(&mut self, value: VarInt) -> &mut Self {
+        self.max_datagram_frame_size = Some(value);
+        self
+    }
+
+    // Concord: F85 — single source of truth for DATAGRAM receive window and clamped frame limit (RFC 9221 §3, §5.3).
+    pub(crate) fn datagram_receive_config(&self) -> Option<DatagramReceiveConfig> {
+        let window = self.datagram_receive_buffer_size?;
+        let requested = self
+            .max_datagram_frame_size
+            .map_or_else(|| window.min(u16::MAX.into()) as u64, VarInt::into_inner);
+        let max_for_window = window
+            .checked_sub(size_of::<crate::frame::Datagram>())
+            .map_or(0u64, |max_payload| (max_payload as u64).saturating_add(1));
+        let clamped = requested.min(max_for_window);
+        let max_frame_size = VarInt::from_u64(clamped).unwrap_or(VarInt::MAX);
+        Some(DatagramReceiveConfig {
+            window,
+            max_frame_size,
+        })
+    }
+
     /// Maximum number of outgoing application datagram bytes to buffer
     ///
     /// While datagrams are sent ASAP, it is possible for an application to generate data faster
@@ -393,6 +427,8 @@ impl Default for TransportConfig {
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+            // Concord: F85 — default to deriving max_datagram_frame_size from datagram_receive_buffer_size.
+            max_datagram_frame_size: None,
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
             deterministic_packet_numbers: false,
@@ -429,6 +465,8 @@ impl fmt::Debug for TransportConfig {
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
+            // Concord: F85 — destructure max_datagram_frame_size for Debug output.
+            max_datagram_frame_size,
             datagram_send_buffer_size,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
@@ -461,6 +499,8 @@ impl fmt::Debug for TransportConfig {
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
+            // Concord: F85 — include max_datagram_frame_size in Debug output.
+            .field("max_datagram_frame_size", max_datagram_frame_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload);

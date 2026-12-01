@@ -17,8 +17,8 @@ use concord_common::InboundKind;
 use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
 use concord_config::listener::ShadowQuicServer;
 use concord_quic::{
-    BbrProfile, Brutal, CONN_WINDOW, CappedFrame, DatagramHub, ObfsSpec, QuicStream,
-    SERVER_STREAMS, STREAM_WINDOW, SwitchFactory, Transport, bbr_factory, bbr_window, or_default,
+    BbrProfile, Brutal, CONN_WINDOW, DatagramHub, ObfsSpec, QuicStream, SERVER_STREAMS,
+    STREAM_WINDOW, SwitchFactory, Transport, bbr_factory, bbr_window, or_default,
 };
 use concord_tls::JlsAuth;
 use concord_tls::server::{JlsQuicOptions, JlsQuicServer, JlsReplays};
@@ -147,10 +147,7 @@ impl ShadowQuic {
         fwd: &Arc<JlsForwarder>,
         congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
     ) -> quinn::ServerConfig {
-        let crypto = Arc::new(CappedFrame::new(
-            Arc::new(self.shared_crypto.bind(fwd.clone())),
-            self.datagram_frame,
-        ));
+        let crypto = Arc::new(self.shared_crypto.bind(fwd.clone()));
         let mut config = quinn::ServerConfig::with_crypto(crypto);
         config.transport_config(
             Transport {

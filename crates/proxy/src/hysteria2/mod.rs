@@ -31,7 +31,7 @@ use crate::util::{parse_bps, parse_ports};
 
 /// quic-go's MaxDatagramSize, the `max_datagram_frame_size` a Hysteria2 server sees from
 /// sing-box and mihomo; quinn would advertise its receive buffer instead.
-pub(crate) const DATAGRAM_FRAME: u64 = 16_383;
+const DATAGRAM_FRAME: u64 = 16_383;
 pub(crate) const DEFAULT_STREAM_WINDOW: u64 = 8 * 1024 * 1024;
 pub(crate) const DEFAULT_CONN_WINDOW: u64 = DEFAULT_STREAM_WINDOW * 5 / 2;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
@@ -419,7 +419,6 @@ fn build_hy2(
         },
         obfs: obfs_spec(opts)?,
         hop,
-        datagram_frame: Some(DATAGRAM_FRAME),
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new_cyclic(|me| Hysteria2 {

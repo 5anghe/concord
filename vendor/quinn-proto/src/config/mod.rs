@@ -26,6 +26,8 @@ use crate::{
 };
 
 mod transport;
+// Concord: F85 — expose enabled DATAGRAM receive configuration within quinn-proto.
+pub(crate) use transport::DatagramReceiveConfig;
 #[cfg(feature = "qlog")]
 pub use transport::QlogConfig;
 pub use transport::{AckFrequencyConfig, IdleTimeout, MtuDiscoveryConfig, TransportConfig};

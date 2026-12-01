@@ -262,7 +262,6 @@ pub(crate) fn build(
         transport: LinkTransport::Fixed(transport(opts, heartbeat, client_max_open, frame)),
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: u64::try_from(frame).ok(),
         tasks: ctx.tasks.clone(),
     };
     let shared = Arc::new(Shared {

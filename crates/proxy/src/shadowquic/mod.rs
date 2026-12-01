@@ -324,7 +324,6 @@ pub(crate) fn build(
         },
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: Some(datagram_frame(opts)),
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(ShadowQuic {

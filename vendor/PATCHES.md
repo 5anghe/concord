@@ -71,6 +71,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | Reset `pto_count` and `loss_probes` when discarding a packet number space (RFC 9002 §6.2.2, Appendix A.11) | None as of `7f612970` | Propose to quinn-rs/quinn with the key-discard PTO contract in `crates/quic/tests/quinn_rfc.rs` |
 | quinn-proto | Check 62-bit packet payload length, Initial token length, and ACK range count in `u64` before narrowing to `usize` | None as of `7f612970` | Propose to quinn-rs/quinn for 32-bit target safety |
 | quinn-proto | Initialize stock BBR `min_rtt` on the first positive ACK sample, expire it independently of `app_limited`, and detect quiescence exit from authoritative `in_flight == 0` | None as of `7f612970` | Propose to quinn-rs/quinn citing Google quiche `bbr_sender.cc`, mihomo `bbr_sender.go:425-426,841`, sing-quic `bandwidth_sampler.go:634-635`, and RFC 9002 §6.3 |
+| quinn-proto | Decouple `TransportConfig::max_datagram_frame_size` from `datagram_receive_buffer_size` (clamped to window), enforce exact wire frame length with `PROTOCOL_VIOLATION`, and reject sending when peer `max_datagram_frame_size < 2` (RFC 9221 §3) | None as of `7f612970` | Propose to quinn-rs/quinn with the DATAGRAM frame-limit and send-bound contracts in `crates/quic/tests/quinn_rfc.rs` |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
 | shadowsocks | Send the first write over as many chunks as it needs | None | Bug-fix PR |
@@ -474,6 +475,19 @@ The package archive checksum is the original Cargo.lock checksum
   Direct mode unit tests live in `src/congestion/bbr/mod.rs` (executed in the workspace test gate via
   `crates/quic/tests/quinn_bbr.rs`), lockstep parity tests with Concord's profiled BBR live in `crates/quic/src/bbr.rs`,
   and end-to-end window contracts live in `crates/quic/tests/bbr_startup.rs`.
+- `src/config/mod.rs`, `src/config/transport.rs`, `src/transport_parameters.rs`, `src/frame.rs`, `src/connection/mod.rs`, `src/connection/datagrams.rs`, `src/connection/stats.rs`: `TransportConfig` gains
+  `max_datagram_frame_size(VarInt)` (defaulting to upstream's `datagram_receive_buffer_size.min(u16::MAX)` derivation
+  when unset) and exposes a single `datagram_receive_config() -> Option<DatagramReceiveConfig>` pairing the receive
+  window with the advertised/enforced frame limit clamped to what the window can hold
+  (`window - size_of::<Datagram>() + 1`, or `0` when `window < size_of::<Datagram>()`), so no frame legal under the
+  handshake advertisement can trigger receive-buffer `PROTOCOL_VIOLATION` (RFC 9221 §3, §5.3).
+  `TransportParameters::new` advertises that limit, `frame::Iter::try_next` records exact wire frame length (type +
+  optional varint length + payload), and `DatagramState::received` rejects frames exceeding it with
+  `TransportError::PROTOCOL_VIOLATION` before receive-buffer accounting or eviction (including rejecting any DATAGRAM
+  frame when `max_datagram_frame_size` is `0`). On the send path (`Datagrams::max_size`), because Quinn always writes
+  length-prefixed `0x31` frames (at least 2 bytes), peer `max_datagram_frame_size < 2` returns `None`
+  (`SendDatagramError::UnsupportedByPeer`) instead of `Some(0)` emitting an illegal 2-byte empty frame. Replaces
+  Concord's TLS transport-parameter rewriter `CappedFrame`. Contracts in `crates/quic/tests/quinn_rfc.rs`.
 
 Upstream comparison: [quinn main `765abecf`](https://github.com/quinn-rs/quinn/blob/765abecf7b5e18e5eeb8aa46e30e2174c54547d7/quinn-proto/src/connection/spaces.rs)
 still queues only control retransmits in `maybe_queue_probe`, with no equivalent STREAM requeue or ACK-copy

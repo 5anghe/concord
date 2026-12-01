@@ -14,8 +14,8 @@ use rand::RngExt;
 
 use concord_config::proxy::TlsOpts;
 use concord_quic::{
-    CappedFrame, Hop, Inbox, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory,
-    TrackedRuntime, Transport, close_on_stop, io_error, wrap_socket,
+    Hop, Inbox, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory, TrackedRuntime,
+    Transport, close_on_stop, io_error, wrap_socket,
 };
 use concord_tls::{QuicTls, TlsOptions, TrustStore};
 
@@ -132,8 +132,6 @@ pub(crate) struct QuicLink {
     pub(crate) transport: LinkTransport,
     pub(crate) obfs: ObfsSpec,
     pub(crate) hop: Option<Hop>,
-    /// The `max_datagram_frame_size` to advertise instead of the one quinn derives.
-    pub(crate) datagram_frame: Option<u64>,
     pub(crate) tasks: Tasks,
 }
 
@@ -190,7 +188,6 @@ pub(crate) fn node_crypto(
 pub(crate) fn client_config(
     crypto: &Crypto,
     transport: &Arc<quinn::TransportConfig>,
-    datagram_frame: Option<u64>,
 ) -> Result<quinn::ClientConfig, BuildError> {
     let crypto: Arc<dyn quinn::crypto::ClientConfig> = match crypto {
         Crypto::Rustls(tls) => Arc::new(
@@ -202,10 +199,7 @@ pub(crate) fn client_config(
             return Err(BuildError::invalid("the ECH lookup has not run"));
         }
     };
-    let mut config = match datagram_frame {
-        Some(frame) => quinn::ClientConfig::new(Arc::new(CappedFrame::new(crypto, frame))),
-        None => quinn::ClientConfig::new(crypto),
-    };
+    let mut config = quinn::ClientConfig::new(crypto);
     config.transport_config(transport.clone());
     Ok(config)
 }
@@ -346,8 +340,7 @@ impl QuicLink {
             other => other,
         };
         let (transport, controllers) = self.transport.build();
-        let config =
-            client_config(crypto, &transport, self.datagram_frame).map_err(io::Error::other)?;
+        let config = client_config(crypto, &transport).map_err(io::Error::other)?;
         let connecting = endpoint
             .connect_with(config, remote, &name)
             .map_err(io_error)?;
@@ -529,7 +522,6 @@ mod tests {
             transport: LinkTransport::Fixed(Arc::new(transport_config())),
             obfs: ObfsSpec::None,
             hop: None,
-            datagram_frame: None,
             tasks: tracked.tasks.clone(),
         };
         let env = crate::testing::test_env();
