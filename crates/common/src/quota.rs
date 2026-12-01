@@ -22,7 +22,8 @@ impl Quota {
         self.limit
     }
 
-    pub fn used(&self) -> u64 {
+    #[cfg(test)]
+    fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
     }
 

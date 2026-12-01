@@ -1,11 +1,18 @@
-use concord_common::{ClockOffset, Tasks};
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use concord_common::{ClockOffset, PacketSession, Tasks};
 use concord_platform::HomeDir;
 use indexmap::IndexMap;
 
+use super::super::packets::{IdleSession, UDP_IDLE};
 use super::super::quic_testing::{Running, close_and_drain, tls_setup, unnamed_tls};
 use super::*;
 use crate::hysteria2::wire::{UdpHeader, put_udp_header, put_varint, read_varint, tcp_request};
 use crate::server::{Carried, Keep};
+use crate::util::lock;
 
 mod masquerade;
 
@@ -169,10 +176,10 @@ fn datagram(session: u32) -> Bytes {
 async fn an_idle_udp_session_ends_and_frees_its_id() {
     let running = Running::start(server(&[("alice", "secret")]));
     let conn = running.connect(b"h3").await;
-    let sessions = Arc::new(Sessions::<String>::default());
+    let sessions = Sessions::<String>::default();
     let (_, inbox) = sessions.register(|_| Some(7)).unwrap();
     tokio::time::pause();
-    let session = Session::new(7, Sender::new(7, conn, DEFAULT_UDP_MTU), inbox, &sessions);
+    let session = IdleSession::new(Sender::new(7, conn, DEFAULT_UDP_MTU), inbox);
     let start = tokio::time::Instant::now();
     let mut buf = PacketBuf::take();
     let ended = std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)).await;
@@ -459,7 +466,7 @@ async fn ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr() {
                     cx: inbound_cx,
                     controllers,
                     user: watch::channel(None).0,
-                    sessions: Arc::default(),
+                    sessions: Sessions::default(),
                 });
                 let _ = conn_tx.send(server_conn.clone());
                 tokio::join!(
@@ -686,7 +693,7 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
                     cx: inbound_cx,
                     controllers,
                     user: watch::channel(None).0,
-                    sessions: Arc::default(),
+                    sessions: Sessions::default(),
                 });
                 let _ = conn_tx.send(server_conn.clone());
                 tokio::join!(

@@ -1,6 +1,6 @@
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -8,7 +8,7 @@ use concord_common::{Address, PacketBuf, PacketSession};
 use concord_quic::{DatagramHub, Inbox, Sessions};
 
 use super::wire::{MAX_UDP, UdpHeader, parse_udp, put_udp_header, udp_header_len};
-use crate::util::lock;
+use crate::quic::InboxSlot;
 
 /// A domain of 255 bytes with `:65535`, a two-byte length and the fixed header.
 pub(crate) const HEADROOM: usize = 8 + 2 + 255 + 6;
@@ -25,15 +25,11 @@ impl Hub {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.sessions.register(|_| Some(id))
     }
-
-    pub(crate) fn remove(&self, id: u32) {
-        self.sessions.remove(id);
-    }
 }
 
 impl DatagramHub for Hub {
     fn close_all(&self) {
-        self.sessions.clear();
+        self.sessions.close();
     }
 
     fn dispatch(&self, datagram: &Bytes) {
@@ -135,16 +131,14 @@ impl Sender {
 /// The datagrams of one `associate`, which the server relays to any destination.
 pub(crate) struct Hy2Packets {
     sender: Sender,
-    hub: Arc<Hub>,
-    incoming: Mutex<Inbox>,
-    closed: AtomicBool,
+    incoming: InboxSlot,
     _hold: Arc<dyn Send + Sync>,
 }
 
 impl Hy2Packets {
     pub(crate) fn new(
         conn: quinn::Connection,
-        hub: Arc<Hub>,
+        hub: &Hub,
         udp_mtu: usize,
         hold: Arc<dyn Send + Sync>,
     ) -> io::Result<Self> {
@@ -153,9 +147,7 @@ impl Hy2Packets {
             .ok_or_else(|| io::Error::other("hysteria2: no free session id"))?;
         Ok(Hy2Packets {
             sender: Sender::new(id, conn, udp_mtu),
-            hub,
-            incoming: Mutex::new(incoming),
-            closed: AtomicBool::new(false),
+            incoming: InboxSlot::new(incoming),
             _hold: hold,
         })
     }
@@ -177,24 +169,14 @@ impl PacketSession for Hy2Packets {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.incoming.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         Poll::Ready(self.sender.send(pkt, dst))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        match lock(&self.incoming).poll_recv(cx) {
-            Poll::Ready(Some((from, data))) => {
-                buf.extend_from_slice(&data);
-                Poll::Ready(Ok(from))
-            }
-            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => Poll::Pending,
-        }
+        self.incoming.poll_recv(cx, buf)
     }
 
     fn headroom(&self) -> usize {
@@ -202,13 +184,12 @@ impl PacketSession for Hy2Packets {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        self.hub.remove(self.sender.id);
+        self.incoming.close();
     }
 }
 
 impl Drop for Hy2Packets {
     fn drop(&mut self) {
-        self.hub.remove(self.sender.id);
+        self.close();
     }
 }

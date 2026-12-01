@@ -1,14 +1,63 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use concord_common::Address;
+use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::sync::lock;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 const QUEUE: usize = 64;
 const DEFRAG_TTL: Duration = Duration::from_secs(10);
+const MAX_SESSIONS: u64 = 1024;
+const MAX_DEFRAG_ENTRIES: u64 = 128;
+const MAX_DEFRAG_BYTES: u64 = 1024 * 1024;
+
+type DefragKey = (u32, u64, u16);
+
+/// Connection-level budgets enforced by [`Sessions`].
+#[derive(Clone, Copy, Debug)]
+pub struct SessionLimits {
+    pub max_sessions: u64,
+    pub max_defrag_entries: u64,
+    pub max_defrag_bytes: u64,
+    pub max_packet_bytes: usize,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        SessionLimits {
+            max_sessions: MAX_SESSIONS,
+            max_defrag_entries: MAX_DEFRAG_ENTRIES,
+            max_defrag_bytes: MAX_DEFRAG_BYTES,
+            max_packet_bytes: usize::from(u16::MAX),
+        }
+    }
+}
+
+/// Heap bytes owned by a stored fragment destination address.
+pub trait AddrCost {
+    fn heap_bytes(&self) -> usize;
+}
+
+impl AddrCost for Address {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Address::Domain(host, _) => host.len(),
+            Address::Socket(_) => 0,
+        }
+    }
+}
+
+impl AddrCost for String {
+    fn heap_bytes(&self) -> usize {
+        self.capacity()
+    }
+}
 
 /// `addr` counts only on the first piece of a datagram.
 pub struct Fragment<A> {
@@ -20,151 +69,407 @@ pub struct Fragment<A> {
 }
 
 struct Pending<A> {
-    pieces: Vec<Option<Bytes>>,
-    count: usize,
+    total: u8,
+    pieces: Vec<(u8, Bytes)>,
+    payload_bytes: usize,
     addr: Option<A>,
-    touched: Instant,
+    created: Instant,
+    _entry: OwnedQuotaGuard,
+    bytes: OwnedQuotaGuard,
 }
 
-/// Puts the fragments of one session's datagrams back together, as sing-quic's
-/// `udpDefragger` does for Hysteria2 and TUIC.
-pub struct Defrag<A> {
-    pending: HashMap<u16, Pending<A>>,
-    /// Expired entries are swept once the map doubles, so a sweep costs O(1) per feed.
-    sweep_at: usize,
-}
-
-impl<A> Default for Defrag<A> {
-    fn default() -> Self {
-        Defrag {
-            pending: HashMap::new(),
-            sweep_at: 0,
-        }
+fn addr_cost<A: AddrCost>(part: &Fragment<A>) -> usize {
+    if part.index == 0 {
+        part.addr.as_ref().map_or(0, AddrCost::heap_bytes)
+    } else {
+        0
     }
 }
 
-impl<A> Defrag<A> {
-    pub fn feed(&mut self, part: Fragment<A>) -> Option<(A, Bytes)> {
-        if part.total <= 1 {
-            return part.addr.map(|addr| (addr, part.data));
+fn slot_bytes(slots: usize) -> usize {
+    slots.saturating_mul(size_of::<(u8, Bytes)>())
+}
+
+fn piece_bytes<A: AddrCost>(part: &Fragment<A>, slots: usize) -> usize {
+    slot_bytes(slots)
+        .saturating_add(part.data.len())
+        .saturating_add(addr_cost(part))
+}
+
+impl<A> Pending<A> {
+    fn push_owned(&mut self, part: Fragment<A>) {
+        if part.index == 0 {
+            self.addr = part.addr;
         }
+        self.payload_bytes = self.payload_bytes.saturating_add(part.data.len());
+        self.pieces
+            .push((part.index, Bytes::copy_from_slice(&part.data)));
+    }
+}
+
+struct DefragTable<A> {
+    pending: HashMap<DefragKey, Pending<A>>,
+    order: VecDeque<(Instant, DefragKey)>,
+    entries_quota: Arc<Quota>,
+    bytes_quota: Arc<Quota>,
+}
+
+impl<A: AddrCost> DefragTable<A> {
+    fn new(entries_quota: Arc<Quota>, bytes_quota: Arc<Quota>) -> Self {
+        DefragTable {
+            pending: HashMap::new(),
+            order: VecDeque::new(),
+            entries_quota,
+            bytes_quota,
+        }
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        while let Some(&(created, key)) = self.order.front() {
+            if now.duration_since(created) < DEFRAG_TTL {
+                break;
+            }
+            self.order.pop_front();
+            if self.pending.get(&key).is_some_and(|p| p.created == created) {
+                self.pending.remove(&key);
+            }
+        }
+        let compact_at = usize::try_from(self.entries_quota.limit())
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2)
+            .max(16);
+        if self.order.len() > compact_at {
+            self.order.retain(|&(created, key)| {
+                self.pending.get(&key).is_some_and(|p| p.created == created)
+            });
+        }
+    }
+
+    fn feed(
+        &mut self,
+        key: DefragKey,
+        part: Fragment<A>,
+        max_packet_bytes: usize,
+    ) -> Option<(A, Bytes)> {
         if part.index >= part.total {
             return None;
         }
         let now = Instant::now();
-        if self.pending.len() >= self.sweep_at {
-            self.pending
-                .retain(|_, entry| now.duration_since(entry.touched) < DEFRAG_TTL);
-            self.sweep_at = 2 * self.pending.len();
+        self.sweep_expired(now);
+
+        if self
+            .pending
+            .get(&key)
+            .is_some_and(|p| p.total != part.total)
+        {
+            self.pending.remove(&key);
         }
-        let total = usize::from(part.total);
-        let fresh = || Pending {
-            pieces: vec![None; total],
-            count: 0,
+
+        if let Some(entry) = self.pending.get_mut(&key) {
+            if entry.pieces.iter().any(|(idx, _)| *idx == part.index) {
+                return None;
+            }
+            if entry.payload_bytes.saturating_add(part.data.len()) > max_packet_bytes {
+                self.pending.remove(&key);
+                return None;
+            }
+            let extra_slots = if entry.pieces.len() == entry.pieces.capacity() {
+                entry
+                    .pieces
+                    .capacity()
+                    .max(1)
+                    .min(usize::from(entry.total).saturating_sub(entry.pieces.len()))
+            } else {
+                0
+            };
+            let extra_bytes = piece_bytes(&part, extra_slots);
+            if !entry
+                .bytes
+                .try_grow(u64::try_from(extra_bytes).unwrap_or(u64::MAX))
+            {
+                return None;
+            }
+            if extra_slots > 0 {
+                entry.pieces.reserve_exact(extra_slots);
+            }
+            entry.push_owned(part);
+            if entry.pieces.len() < usize::from(entry.total) {
+                return None;
+            }
+            let mut done = self.pending.remove(&key)?;
+            if done.payload_bytes == 0 {
+                return None;
+            }
+            done.pieces.sort_unstable_by_key(|(idx, _)| *idx);
+            let mut whole = Vec::with_capacity(done.payload_bytes);
+            for (_, piece) in &done.pieces {
+                whole.extend_from_slice(piece);
+            }
+            return done.addr.map(|addr| (addr, Bytes::from(whole)));
+        }
+
+        let init_cap = usize::from(part.total).min(4);
+        let init_bytes = size_of::<Pending<A>>().saturating_add(piece_bytes(&part, init_cap));
+        let entry_guard = self.entries_quota.try_acquire_owned(1)?;
+        let bytes_guard = self
+            .bytes_quota
+            .try_acquire_owned(u64::try_from(init_bytes).unwrap_or(u64::MAX))?;
+        let mut pending = Pending {
+            total: part.total,
+            pieces: Vec::with_capacity(init_cap),
+            payload_bytes: 0,
             addr: None,
-            touched: now,
+            created: now,
+            _entry: entry_guard,
+            bytes: bytes_guard,
         };
-        let entry = self.pending.entry(part.packet).or_insert_with(fresh);
-        if entry.pieces.len() != total || now.duration_since(entry.touched) > DEFRAG_TTL {
-            *entry = fresh();
-        }
-        entry.touched = now;
-        let slot = entry.pieces.get_mut(usize::from(part.index))?;
-        if slot.is_some() {
-            return None;
-        }
-        if part.index == 0 {
-            entry.addr = part.addr;
-        }
-        *slot = Some(part.data);
-        entry.count += 1;
-        if entry.count < total {
-            return None;
-        }
-        let done = self.pending.remove(&part.packet)?;
-        let size = done.pieces.iter().flatten().map(Bytes::len).sum();
-        if size == 0 {
-            return None;
-        }
-        let mut whole = Vec::with_capacity(size);
-        for piece in done.pieces.iter().flatten() {
-            whole.extend_from_slice(piece);
-        }
-        done.addr.map(|addr| (addr, Bytes::from(whole)))
+        pending.push_owned(part);
+        self.pending.insert(key, pending);
+        self.order.push_back((now, key));
+        None
+    }
+
+    fn purge_session(&mut self, id: u32, generation: u64) {
+        self.pending
+            .retain(|&(sid, gen_id, _), _| sid != id || gen_id != generation);
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.order.clear();
     }
 }
 
-pub type Inbox = mpsc::Receiver<(Address, Bytes)>;
+trait SessionOwner: Send + Sync {
+    fn remove_instance(&self, id: u32, generation: u64);
+}
 
-struct Entry<A> {
+struct SessionRelease {
+    owner: Weak<dyn SessionOwner>,
+    id: u32,
+    generation: u64,
+}
+
+/// Receives assembled datagrams for one registered session and releases its slot on drop.
+pub struct Inbox {
+    rx: mpsc::Receiver<(Address, Bytes)>,
+    release: Option<SessionRelease>,
+}
+
+impl Inbox {
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(Address, Bytes)>> {
+        self.rx.poll_recv(cx)
+    }
+
+    /// Removes this exact session instance from its [`Sessions`] table; idempotent.
+    pub fn release(&mut self) {
+        if let Some(release) = self.release.take()
+            && let Some(owner) = release.owner.upgrade()
+        {
+            owner.remove_instance(release.id, release.generation);
+        }
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct Entry {
+    generation: u64,
     queue: mpsc::Sender<(Address, Bytes)>,
-    defrag: Mutex<Defrag<A>>,
+    _permit: OwnedQuotaGuard,
+}
+
+struct Entries {
+    map: HashMap<u32, Entry>,
+    closed: bool,
+}
+
+struct SessionsInner<A> {
+    entries: Mutex<Entries>,
+    defrag: Mutex<DefragTable<A>>,
+    next_gen: AtomicU64,
+    session_quota: Arc<Quota>,
+    max_packet_bytes: usize,
+}
+
+impl<A: AddrCost + Send + 'static> SessionsInner<A> {
+    fn evict_locked(&self, entries: &mut Entries, id: u32) {
+        if let Some(entry) = entries.map.remove(&id) {
+            lock(&self.defrag).purge_session(id, entry.generation);
+        }
+    }
+}
+
+impl<A: AddrCost + Send + 'static> SessionOwner for SessionsInner<A> {
+    fn remove_instance(&self, id: u32, generation: u64) {
+        let mut entries = lock(&self.entries);
+        if entries
+            .map
+            .get(&id)
+            .is_some_and(|e| e.generation == generation)
+        {
+            self.evict_locked(&mut entries, id);
+        }
+    }
 }
 
 pub struct Sessions<A> {
-    entries: Mutex<HashMap<u32, Arc<Entry<A>>>>,
+    inner: Arc<SessionsInner<A>>,
 }
 
-impl<A> Default for Sessions<A> {
+impl<A: AddrCost + Send + 'static> Default for Sessions<A> {
     fn default() -> Self {
-        Sessions {
-            entries: Mutex::new(HashMap::new()),
-        }
+        Self::new(SessionLimits::default())
     }
 }
 
-impl<A> Sessions<A> {
+impl<A: AddrCost + Send + 'static> Sessions<A> {
+    pub fn new(limits: SessionLimits) -> Self {
+        let entries_quota = Arc::new(Quota::new(limits.max_defrag_entries));
+        let bytes_quota = Arc::new(Quota::new(limits.max_defrag_bytes));
+        Sessions {
+            inner: Arc::new(SessionsInner {
+                entries: Mutex::new(Entries {
+                    map: HashMap::new(),
+                    closed: false,
+                }),
+                defrag: Mutex::new(DefragTable::new(entries_quota, bytes_quota)),
+                next_gen: AtomicU64::new(1),
+                session_quota: Arc::new(Quota::new(limits.max_sessions)),
+                max_packet_bytes: limits.max_packet_bytes,
+            }),
+        }
+    }
+
     /// Opens a session under the id `pick` returns; `pick` is told which ids are taken.
     pub fn register(
         &self,
         pick: impl FnOnce(&dyn Fn(u32) -> bool) -> Option<u32>,
     ) -> Option<(u32, Inbox)> {
-        let mut entries = lock(&self.entries);
-        let id = pick(&|id| entries.contains_key(&id))?;
-        let (queue, inbox) = mpsc::channel(QUEUE);
-        entries.insert(
+        let mut entries = lock(&self.inner.entries);
+        if entries.closed {
+            return None;
+        }
+        let id = pick(&|id| entries.map.contains_key(&id))?;
+        if entries.map.contains_key(&id) {
+            return None;
+        }
+        let permit = self.inner.session_quota.try_acquire_owned(1)?;
+        let generation = self.inner.next_gen.fetch_add(1, Ordering::Relaxed);
+        let (queue, rx) = mpsc::channel(QUEUE);
+        entries.map.insert(
             id,
-            Arc::new(Entry {
+            Entry {
+                generation,
                 queue,
-                defrag: Mutex::new(Defrag::default()),
-            }),
+                _permit: permit,
+            },
         );
-        Some((id, inbox))
+        let owner: Weak<dyn SessionOwner> =
+            Arc::downgrade(&(Arc::clone(&self.inner) as Arc<dyn SessionOwner>));
+        Some((
+            id,
+            Inbox {
+                rx,
+                release: Some(SessionRelease {
+                    owner,
+                    id,
+                    generation,
+                }),
+            },
+        ))
     }
 
+    /// Removes the current session registered under `id` (protocol-level Dissociate).
     pub fn remove(&self, id: u32) {
-        lock(&self.entries).remove(&id);
+        let mut entries = lock(&self.inner.entries);
+        self.inner.evict_locked(&mut entries, id);
     }
 
-    pub fn clear(&self) {
-        lock(&self.entries).clear();
+    /// Closes admission and clears all active sessions and pending fragments atomically.
+    pub fn close(&self) {
+        let mut entries = lock(&self.inner.entries);
+        entries.closed = true;
+        entries.map.clear();
+        lock(&self.inner.defrag).clear();
     }
 
     pub fn deliver(&self, id: u32, part: Fragment<A>, resolve: impl FnOnce(A) -> Option<Address>) {
-        let Some(entry) = lock(&self.entries).get(&id).cloned() else {
+        if part.data.len() > self.inner.max_packet_bytes {
             return;
+        }
+        let ready = {
+            let entries = lock(&self.inner.entries);
+            entries.map.get(&id).and_then(|entry| {
+                let queue = entry.queue.clone();
+                if part.total <= 1 {
+                    part.addr.map(|addr| (queue, addr, part.data))
+                } else {
+                    let key = (id, entry.generation, part.packet);
+                    lock(&self.inner.defrag)
+                        .feed(key, part, self.inner.max_packet_bytes)
+                        .map(|(addr, data)| (queue, addr, data))
+                }
+            })
         };
-        let Some((addr, data)) = lock(&entry.defrag).feed(part) else {
-            return;
-        };
-        if let Some(addr) = resolve(addr) {
-            let _ = entry.queue.try_send((addr, data));
+        if let Some((queue, addr, data)) = ready
+            && let Some(addr) = resolve(addr)
+        {
+            let _ = queue.try_send((addr, data));
         }
     }
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "unit tests"
+)]
 mod tests {
+    use std::future::poll_fn;
+    use std::sync::Barrier;
+
     use super::*;
 
-    fn piece(
+    impl AddrCost for &'static str {
+        fn heap_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    async fn recv(inbox: &mut Inbox) -> Option<(Address, Bytes)> {
+        poll_fn(|cx| inbox.poll_recv(cx)).await
+    }
+
+    fn quota_used(quota: &Arc<Quota>) -> u64 {
+        let mut lo = 0u64;
+        let mut hi = quota.limit();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if quota.try_acquire_owned(mid).is_some() {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        quota.limit() - lo
+    }
+
+    fn piece_id(
+        packet: u16,
         index: u8,
         total: u8,
         addr: Option<&'static str>,
         data: &'static [u8],
     ) -> Fragment<&'static str> {
         Fragment {
-            packet: 9,
+            packet,
             index,
             total,
             addr,
@@ -172,44 +477,309 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fragments_join_in_any_order_and_the_first_names_the_address() {
-        let mut defrag = Defrag::default();
-        assert!(defrag.feed(piece(2, 3, Some("c"), b"cc")).is_none());
-        assert!(defrag.feed(piece(1, 3, None, b"bb")).is_none());
-        assert!(defrag.feed(piece(2, 3, Some("z"), b"zz")).is_none());
-        let (addr, whole) = defrag.feed(piece(0, 3, Some("a"), b"aa")).unwrap();
-        assert_eq!(addr, "a");
+    fn piece(
+        index: u8,
+        total: u8,
+        addr: Option<&'static str>,
+        data: &'static [u8],
+    ) -> Fragment<&'static str> {
+        piece_id(9, index, total, addr, data)
+    }
+
+    fn resolve(host: &'static str) -> Option<Address> {
+        Some(Address::new(host, 53))
+    }
+
+    #[tokio::test]
+    async fn fragments_join_in_any_order_and_the_first_names_the_address() {
+        let sessions = Sessions::<&'static str>::default();
+        let (id, mut inbox) = sessions.register(|_| Some(1)).unwrap();
+        sessions.deliver(id, piece(2, 3, Some("c"), b"cc"), resolve);
+        sessions.deliver(id, piece(1, 3, None, b"bb"), resolve);
+        sessions.deliver(id, piece(2, 3, Some("z"), b"zz"), resolve);
+        sessions.deliver(id, piece(0, 3, Some("a"), b"aa"), resolve);
+        let (addr, whole) = recv(&mut inbox).await.unwrap();
+        assert_eq!(addr, Address::new("a", 53));
         assert_eq!(&whole[..], b"aabbcc");
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
     }
 
-    #[test]
-    fn an_unfragmented_datagram_passes_through_and_a_stray_index_is_dropped() {
-        let mut defrag = Defrag::default();
-        let (_, data) = defrag.feed(piece(0, 1, Some("a"), b"x")).unwrap();
-        assert_eq!(&data[..], b"x");
-        assert!(defrag.feed(piece(0, 1, None, b"x")).is_none());
-        assert!(defrag.feed(piece(5, 2, Some("a"), b"x")).is_none());
-    }
+    #[tokio::test]
+    async fn single_packet_respects_max_packet_bytes_and_stray_index_is_dropped() {
+        let sessions = Sessions::<&'static str>::new(SessionLimits {
+            max_packet_bytes: 4,
+            ..SessionLimits::default()
+        });
+        let (id, mut inbox) = sessions.register(|_| Some(1)).unwrap();
 
-    #[test]
-    fn a_datagram_whose_fragments_are_all_empty_is_dropped() {
-        let mut defrag = Defrag::default();
-        assert!(defrag.feed(piece(0, 2, Some("a"), b"")).is_none());
-        assert!(defrag.feed(piece(1, 2, None, b"")).is_none());
+        // Single packet within limit passes through zero-copy without touching defrag.
+        let backing = Bytes::from(vec![b'x'; 4]);
+        let ptr = backing.as_ptr();
+        sessions.deliver(
+            id,
+            Fragment {
+                packet: 1,
+                index: 0,
+                total: 1,
+                addr: Some("a"),
+                data: backing,
+            },
+            resolve,
+        );
+        let (addr, got) = recv(&mut inbox).await.unwrap();
+        assert_eq!(addr, Address::new("a", 53));
+        assert_eq!(got.as_ptr(), ptr);
+
+        // Single packet exceeding max_packet_bytes is rejected on the common path.
+        sessions.deliver(id, piece(0, 1, Some("a"), b"12345"), resolve);
+        // Stray fragment index >= total is dropped.
+        sessions.deliver(id, piece(2, 2, Some("a"), b"x"), resolve);
+        // All-empty fragmented datagram is dropped.
+        sessions.deliver(id, piece_id(2, 0, 2, Some("a"), b""), resolve);
+        sessions.deliver(id, piece_id(2, 1, 2, None, b""), resolve);
+
+        sessions.close();
+        assert!(recv(&mut inbox).await.is_none());
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
     }
 
     #[tokio::test]
     async fn a_session_gets_its_datagrams_and_a_taken_id_is_skipped() {
-        let sessions = Sessions::default();
-        let (first, mut inbox) = sessions.register(|_| Some(1)).unwrap();
-        let second = sessions.register(|taken| (1..).find(|id| !taken(*id)));
-        assert_eq!(second.map(|(id, _)| id), Some(2));
-        sessions.deliver(first, piece(0, 1, Some("1.2.3.4:53"), b"x"), Address::parse);
-        let (addr, data) = inbox.recv().await.unwrap();
-        assert_eq!(addr, Address::new("1.2.3.4", 53));
-        assert_eq!(&data[..], b"x");
-        sessions.clear();
-        assert!(inbox.recv().await.is_none());
+        let sessions = Sessions::<&'static str>::default();
+        let (first, mut a) = sessions.register(|taken| (!taken(1)).then_some(1)).unwrap();
+        let (second, mut b) = sessions
+            .register(|taken| (1..).find(|id| !taken(*id)))
+            .unwrap();
+        assert_eq!((first, second), (1, 2));
+        sessions.deliver(second, piece(0, 1, Some("b"), b"hi"), resolve);
+        let (addr, data) = recv(&mut b).await.unwrap();
+        assert_eq!((addr, &data[..]), (Address::new("b", 53), &b"hi"[..]));
+        sessions.close();
+        assert!(recv(&mut a).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_quota_enforces_cap_releases_and_readmits() {
+        let sessions = Sessions::<&'static str>::new(SessionLimits {
+            max_sessions: 2,
+            ..SessionLimits::default()
+        });
+        assert_eq!(sessions.inner.session_quota.limit(), 2);
+        let (_, inbox1) = sessions.register(|_| Some(1)).unwrap();
+        let (_, inbox2) = sessions.register(|_| Some(2)).unwrap();
+        assert!(sessions.register(|_| Some(3)).is_none());
+        assert_eq!(quota_used(&sessions.inner.session_quota), 2);
+
+        // Dropping an Inbox releases its exact slot and returns quota.
+        drop(inbox1);
+        assert_eq!(quota_used(&sessions.inner.session_quota), 1);
+        let (_, _inbox3) = sessions.register(|_| Some(3)).unwrap();
+        assert_eq!(quota_used(&sessions.inner.session_quota), 2);
+
+        drop(inbox2);
+        assert_eq!(quota_used(&sessions.inner.session_quota), 1);
+        sessions.close();
+        assert_eq!(quota_used(&sessions.inner.session_quota), 0);
+    }
+
+    #[tokio::test]
+    async fn close_atomically_blocks_concurrent_register_and_zeros_all_quotas() {
+        let sessions = Arc::new(Sessions::<&'static str>::default());
+        let (id, _inbox) = sessions.register(|_| Some(1)).unwrap();
+        sessions.deliver(id, piece_id(10, 0, 3, Some("a"), b"hello"), resolve);
+
+        let ready = Arc::new(Barrier::new(2));
+        let after_close = Arc::new(Barrier::new(2));
+        let s_worker = Arc::clone(&sessions);
+        let r_worker = Arc::clone(&ready);
+        let a_worker = Arc::clone(&after_close);
+
+        let handle = std::thread::spawn(move || {
+            r_worker.wait();
+            a_worker.wait();
+            // Simulate a late handle_uni task arriving at register/deliver right after close().
+            let reg = s_worker.register(|_| Some(2));
+            s_worker.deliver(1, piece_id(10, 1, 3, None, b"world"), resolve);
+            reg.is_none()
+        });
+
+        ready.wait();
+        sessions.close();
+        after_close.wait();
+        assert!(handle.join().unwrap(), "register after close must fail");
+        assert!(sessions.register(|_| Some(3)).is_none());
+        assert_eq!(quota_used(&sessions.inner.session_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_inbox_release_does_not_remove_recreated_session() {
+        let sessions = Sessions::<&'static str>::default();
+        let (_, old_inbox) = sessions.register(|_| Some(7)).unwrap();
+        sessions.remove(7);
+        let (_, mut new_inbox) = sessions.register(|_| Some(7)).unwrap();
+
+        drop(old_inbox);
+        sessions.deliver(7, piece(0, 1, Some("ok"), b"live"), resolve);
+        let (addr, data) = recv(&mut new_inbox).await.unwrap();
+        assert_eq!((addr, &data[..]), (Address::new("ok", 53), &b"live"[..]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn defrag_enforces_entry_and_byte_quotas_and_expires_across_sessions() {
+        let sessions = Sessions::<&'static str>::new(SessionLimits {
+            max_sessions: 4,
+            max_defrag_entries: 2,
+            max_defrag_bytes: 16 * 1024,
+            max_packet_bytes: 4096,
+        });
+        let (s1, mut i1) = sessions.register(|_| Some(1)).unwrap();
+        let (s2, _i2) = sessions.register(|_| Some(2)).unwrap();
+
+        // Fill connection-level defrag entry cap (2) across two sessions.
+        sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"), resolve);
+        sessions.deliver(s2, piece_id(1, 0, 2, Some("b"), b"bb"), resolve);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 2);
+
+        // Third concurrent fragmented packet is rejected by entry cap.
+        sessions.deliver(s1, piece_id(2, 0, 2, Some("c"), b"cc"), resolve);
+        sessions.deliver(s1, piece_id(2, 1, 2, None, b"dd"), resolve);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 2);
+
+        // Duplicate fragment at 8s must NOT refresh created timestamp.
+        tokio::time::advance(Duration::from_secs(8)).await;
+        sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"), resolve);
+
+        // At 11s (> DEFRAG_TTL = 10s), both earlier entries expire on next feed,
+        // freeing both entry and byte quotas for a fresh packet.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        sessions.deliver(s1, piece_id(3, 0, 2, Some("d"), b"hi"), resolve);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 1);
+        sessions.deliver(s1, piece_id(3, 1, 2, None, b"!"), resolve);
+        let (addr, data) = recv(&mut i1).await.unwrap();
+        assert_eq!((addr, &data[..]), (Address::new("d", 53), &b"hi!"[..]));
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
+
+        // Removing a session purges its pending fragments and returns all quotas.
+        sessions.deliver(s1, piece_id(4, 0, 2, Some("e"), b"part"), resolve);
+        assert!(quota_used(&lock(&sessions.inner.defrag).bytes_quota) > 0);
+        sessions.remove(s1);
+        assert!(recv(&mut i1).await.is_none());
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
+    }
+
+    #[tokio::test]
+    async fn defrag_detaches_sliced_buffers_and_accounts_real_vec_capacity() {
+        let base_overhead = size_of::<Pending<&'static str>>() + slot_bytes(4);
+        // Room for initial 4-slot Pending + 4 pieces of 1 byte, NOT enough for growth to 8 slots.
+        let limit = u64::try_from(base_overhead + 10).unwrap();
+        let sessions = Sessions::<&'static str>::new(SessionLimits {
+            max_sessions: 2,
+            max_defrag_entries: 4,
+            max_defrag_bytes: limit,
+            max_packet_bytes: 64,
+        });
+        let (sid, _inbox) = sessions.register(|_| Some(1)).unwrap();
+
+        // Feed a 1-byte slice backed by a 64 KiB buffer (simulating quinn's receive slab).
+        let slab = Bytes::from(vec![0xAB; 64 * 1024]);
+        let slab_start = slab.as_ptr() as usize;
+        let slab_end = slab_start + slab.len();
+
+        for idx in 0..4u8 {
+            let slice = slab.slice(usize::from(idx)..usize::from(idx) + 1);
+            sessions.deliver(
+                sid,
+                Fragment {
+                    packet: 1,
+                    index: idx,
+                    total: 255,
+                    addr: (idx == 0).then_some("a"),
+                    data: slice,
+                },
+                resolve,
+            );
+        }
+
+        {
+            let defrag = lock(&sessions.inner.defrag);
+            let entry = defrag.pending.get(&(sid, 1, 1)).unwrap();
+            assert_eq!(entry.pieces.len(), 4);
+            assert_eq!(entry.pieces.capacity(), 4);
+            for (_, stored) in &entry.pieces {
+                let p = stored.as_ptr() as usize;
+                assert!(
+                    !(slab_start..slab_end).contains(&p),
+                    "stored fragment retained the 64 KiB backing slab"
+                );
+            }
+            let actual_resident = size_of::<Pending<&'static str>>()
+                + slot_bytes(entry.pieces.capacity())
+                + entry.payload_bytes;
+            let charged = quota_used(&defrag.bytes_quota);
+            assert!(
+                charged >= u64::try_from(actual_resident).unwrap(),
+                "charged {charged} < actual resident {actual_resident}"
+            );
+        }
+
+        // The 5th piece triggers Vec growth from 4 to 8 slots (+4 * size_of::<(u8, Bytes)>()),
+        // which exceeds `limit` and MUST be rejected without growing or mutating pending.
+        let used_before = quota_used(&lock(&sessions.inner.defrag).bytes_quota);
+        sessions.deliver(
+            sid,
+            Fragment {
+                packet: 1,
+                index: 4,
+                total: 255,
+                addr: None,
+                data: slab.slice(4..5),
+            },
+            resolve,
+        );
+        {
+            let defrag = lock(&sessions.inner.defrag);
+            let entry = defrag.pending.get(&(sid, 1, 1)).unwrap();
+            assert_eq!(quota_used(&defrag.bytes_quota), used_before);
+            assert_eq!(entry.pieces.len(), 4);
+            assert_eq!(entry.pieces.capacity(), 4);
+            assert_eq!(entry.payload_bytes, 4);
+        }
+
+        sessions.close();
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
+
+        // String addresses with spare capacity (e.g. from lossy UTF-8 decode) charge full capacity.
+        let mut spare = String::with_capacity(200);
+        spare.push_str("a:53");
+        let cap = spare.capacity();
+        assert!(cap >= 200);
+        let str_sessions = Sessions::<String>::default();
+        let (s, _inb) = str_sessions.register(|_| Some(1)).unwrap();
+        str_sessions.deliver(
+            s,
+            Fragment {
+                packet: 1,
+                index: 0,
+                total: 2,
+                addr: Some(spare),
+                data: Bytes::from_static(b"x"),
+            },
+            |a| Address::parse(&a),
+        );
+        let charged = quota_used(&lock(&str_sessions.inner.defrag).bytes_quota);
+        let expected_min = size_of::<Pending<String>>() + slot_bytes(2) + 1 + cap;
+        assert!(
+            charged >= u64::try_from(expected_min).unwrap(),
+            "charged {charged} < expected {expected_min}"
+        );
+        str_sessions.close();
+        assert_eq!(quota_used(&lock(&str_sessions.inner.defrag).bytes_quota), 0);
     }
 }

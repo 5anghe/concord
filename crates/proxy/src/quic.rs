@@ -1,17 +1,20 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
-use concord_common::{Address, ConnStep, DialCx, Initiator, SockOpts, SocketFactory, Tasks};
+use concord_common::{
+    Address, ConnStep, DialCx, Initiator, PacketBuf, SockOpts, SocketFactory, Tasks,
+};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
 use rand::RngExt;
 
 use concord_config::proxy::TlsOpts;
 use concord_quic::{
-    CappedFrame, Hop, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory,
+    CappedFrame, Hop, Inbox, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory,
     TrackedRuntime, Transport, close_on_stop, io_error, wrap_socket,
 };
 use concord_tls::{QuicTls, TlsOptions, TrustStore};
@@ -23,6 +26,51 @@ use concord_net::dial_each;
 
 use crate::node::{Egress, resolve_server};
 use crate::session_slot::SessionSlot;
+use crate::util::lock;
+
+/// Single-owner open/closed state around a QUIC session [`Inbox`].
+pub(crate) struct InboxSlot(Mutex<Option<Inbox>>);
+
+impl InboxSlot {
+    pub(crate) fn new(inbox: Inbox) -> Self {
+        InboxSlot(Mutex::new(Some(inbox)))
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        lock(&self.0).is_none()
+    }
+
+    pub(crate) fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut PacketBuf,
+    ) -> Poll<io::Result<Address>> {
+        let poll = {
+            let mut guard = lock(&self.0);
+            match guard.as_mut() {
+                Some(inbox) => inbox.poll_recv(cx),
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        };
+        match poll {
+            Poll::Ready(Some((from, data))) => {
+                buf.extend_from_slice(&data);
+                Poll::Ready(Ok(from))
+            }
+            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Releases the underlying [`Inbox`] once; returns `true` only on the first call.
+    pub(crate) fn close(&self) -> bool {
+        let Some(mut inbox) = lock(&self.0).take() else {
+            return false;
+        };
+        inbox.release();
+        true
+    }
+}
 
 /// quic-go's `HandshakeIdleTimeout`; quinn has no separate handshake timer, so a dial
 /// without its own deadline gets this as a whole-handshake bound.

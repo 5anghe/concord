@@ -11,25 +11,21 @@ mod tests;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
-use concord_common::{Address, InboundKind, PacketBuf, PacketSession};
+use concord_common::{Address, InboundKind, PacketBuf};
 use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
 use concord_quic::{
-    BbrProfile, Brutal, CappedFrame, Inbox, ObfsSpec, QuicStream, Sessions, SwitchFactory,
+    BbrProfile, Brutal, CappedFrame, ObfsSpec, QuicStream, SessionLimits, Sessions, SwitchFactory,
     bbr_factory, bbr_window,
 };
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{AsyncUdpSocket, Incoming, VarInt};
 use tokio::sync::{mpsc, watch};
-use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 use self::dispatch::{Dispatched, ForH3, Route, route};
@@ -37,24 +33,23 @@ use self::masquerade::{H3Stream, Masquerade};
 use self::realm::RealmConfig;
 use super::certs::ServerCerts;
 use super::mux::{Mux, MuxServe};
+use super::packets::{IdleSession, UdpSender};
 use super::quic::{self, QuicServer};
 use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets};
 use crate::hysteria2::udp::{HEADROOM, Sender};
-use crate::hysteria2::wire::{UdpMessage, padding, parse_udp, read_tcp_request, tcp_response};
+use crate::hysteria2::wire::{
+    MAX_UDP, UdpMessage, padding, parse_udp, read_tcp_request, tcp_response,
+};
 use crate::hysteria2::{
     AUTH_OK, DATAGRAM_FRAME, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW, DEFAULT_UDP_MTU, Side,
     transport, window,
 };
 use crate::lazy::HeadFirst;
-use crate::util::{lock, parse_bps};
+use crate::util::parse_bps;
 
 /// quic-go's `http.DefaultMaxHeaderBytes`, which sing-quic's HTTP/3 server keeps
 /// (`http3/server.go:582-586`).
 const MAX_HEADER_BYTES: u64 = 1 << 20;
-
-/// How long a UDP session lasts without a datagram either way: sing-quic's `udpTimeout`
-/// (`hysteria2/service_packet.go:52`) as mihomo sets it (`listener/sing/sing.go:32`).
-const UDP_IDLE: Duration = Duration::from_secs(300);
 
 pub(super) struct Hysteria2 {
     /// By password, the name `IN-USER` gives.
@@ -248,10 +243,13 @@ impl QuicServer for Hysteria2 {
                 cx,
                 controllers,
                 user: watch::channel(None).0,
-                sessions: Arc::default(),
+                sessions: Sessions::new(SessionLimits {
+                    max_packet_bytes: MAX_UDP,
+                    ..SessionLimits::default()
+                }),
             });
             tokio::join!(conn.http(for_h3), conn.streams(routed), conn.datagrams());
-            conn.sessions.clear();
+            conn.sessions.close();
         })
     }
 }
@@ -271,7 +269,7 @@ struct Conn {
     controllers: Arc<SwitchFactory>,
     /// The name of the user the connection authenticated as; the first stands.
     user: watch::Sender<Option<Arc<str>>>,
-    sessions: Arc<Sessions<String>>,
+    sessions: Sessions<String>,
 }
 
 impl Conn {
@@ -446,12 +444,10 @@ impl Conn {
     /// Hands a datagram to its session, which the first datagram of it opens.
     fn relay(self: &Arc<Self>, message: UdpMessage, user: &Arc<str>) {
         let id = message.session;
-        if let Some((_, inbox)) = self.sessions.register(|taken| (!taken(id)).then_some(id)) {
-            let session = Arc::new(Session::new(
-                id,
+        if let Some((_, inbox)) = self.sessions.register(|_| Some(id)) {
+            let session = Arc::new(IdleSession::new(
                 Sender::new(id, self.conn.clone(), self.server.udp_mtu),
                 inbox,
-                &self.sessions,
             ));
             let inbound =
                 self.cx
@@ -468,72 +464,12 @@ impl Conn {
     }
 }
 
-/// The datagrams of one session id. It ends once idle, and the next datagram with its id
-/// opens a new one.
-struct Session {
-    id: u32,
-    sender: Sender,
-    inbox: Mutex<Inbox>,
-    idle: Mutex<Pin<Box<Sleep>>>,
-    sessions: Weak<Sessions<String>>,
-    closed: AtomicBool,
-}
-
-impl Session {
-    fn new(id: u32, sender: Sender, inbox: Inbox, sessions: &Arc<Sessions<String>>) -> Self {
-        Session {
-            id,
-            sender,
-            inbox: Mutex::new(inbox),
-            idle: Mutex::new(Box::pin(tokio::time::sleep(UDP_IDLE))),
-            sessions: Arc::downgrade(sessions),
-            closed: AtomicBool::new(false),
-        }
-    }
-
-    fn touch(&self) {
-        lock(&self.idle)
-            .as_mut()
-            .reset(tokio::time::Instant::now() + UDP_IDLE);
-    }
-}
-
-impl PacketSession for Session {
-    fn poll_send(
-        &self,
-        _cx: &mut Context<'_>,
-        pkt: &mut PacketBuf,
-        dst: &Address,
-    ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        self.touch();
-        Poll::Ready(self.sender.send(pkt, dst))
-    }
-
-    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        match lock(&self.inbox).poll_recv(cx) {
-            Poll::Ready(Some((from, data))) => {
-                self.touch();
-                buf.extend_from_slice(&data);
-                return Poll::Ready(Ok(from));
-            }
-            Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => {}
-        }
-        ready!(lock(&self.idle).as_mut().poll(cx));
-        if let Some(sessions) = self.sessions.upgrade() {
-            sessions.remove(self.id);
-        }
-        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+impl UdpSender for Sender {
+    fn send(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
+        Sender::send(self, pkt, dst)
     }
 
     fn headroom(&self) -> usize {
         HEADROOM
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
     }
 }

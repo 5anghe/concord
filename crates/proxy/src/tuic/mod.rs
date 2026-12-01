@@ -21,7 +21,7 @@ use quinn::congestion::ControllerFactory;
 
 use self::conn::Pool;
 use self::stream::{V4Response, check_response};
-use self::udp::{Relay, TuicPackets};
+use self::udp::{Relay, TuicPackets, UdpMode};
 use self::wire::Version;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
@@ -40,7 +40,7 @@ pub(crate) struct Shared {
     pub(crate) uuid: [u8; 16],
     pub(crate) password: String,
     pub(crate) token: [u8; 32],
-    pub(crate) native: bool,
+    pub(crate) udp_mode: UdpMode,
 }
 
 struct Tuic {
@@ -118,7 +118,7 @@ impl Outbound for Tuic {
         let live = slot.live(&self.shared, cx).await?;
         let relay = Relay {
             version: self.shared.version,
-            native: self.shared.native,
+            mode: self.shared.udp_mode,
             max_packet: self.max_packet,
         };
         Ok(Arc::new(TuicPackets::new(live, relay, slot.count())?))
@@ -271,7 +271,11 @@ pub(crate) fn build(
         uuid,
         password: opts.password.clone(),
         token: *blake3::hash(opts.token.as_bytes()).as_bytes(),
-        native: opts.udp_relay_mode != "quic",
+        udp_mode: if opts.udp_relay_mode == "quic" {
+            UdpMode::UniStream
+        } else {
+            UdpMode::Datagram
+        },
     });
     Ok(Arc::new(Tuic {
         info: info_for(def, OutboundKind::Tuic, &opts.server, opts.port, true),

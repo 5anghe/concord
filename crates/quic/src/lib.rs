@@ -30,7 +30,7 @@ pub use self::obfs::GeckoRange;
 use self::obfs::{Gecko, Salamander, WeChat, XPlus};
 pub use self::release::{Released, release_endpoint};
 pub use self::session_socket::SessionSocket;
-pub use self::sessions::{Fragment, Inbox, Sessions};
+pub use self::sessions::{Fragment, Inbox, SessionLimits, Sessions};
 pub use self::shared::{DatagramHub, SharedConn};
 pub use self::socket::{Hop, SocketOpener};
 use self::socket::{Obfs, WrappedSocket};

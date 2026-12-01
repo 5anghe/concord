@@ -247,12 +247,9 @@ impl Outbound for Hysteria2 {
         if !conn.udp {
             return Err(io::Error::other("UDP disabled by server"));
         }
-        Ok(Arc::new(Hy2Packets::new(
-            conn.shared.quic.conn.clone(),
-            conn.shared.hub.clone(),
-            self.udp_mtu,
-            conn,
-        )?))
+        let quic = conn.shared.quic.conn.clone();
+        let hub = conn.shared.hub.clone();
+        Ok(Arc::new(Hy2Packets::new(quic, &hub, self.udp_mtu, conn)?))
     }
 
     fn reset_sessions(&self) {
@@ -631,10 +628,11 @@ mod tests {
         data.extend_from_slice(b"reader");
         peer.send_datagram(bytes::Bytes::from(data)).unwrap();
 
-        let (addr, payload) = tokio::time::timeout(limit, packets.recv())
-            .await
-            .expect("the datagram reader did not dispatch")
-            .unwrap();
+        let (addr, payload) =
+            tokio::time::timeout(limit, std::future::poll_fn(|cx| packets.poll_recv(cx)))
+                .await
+                .expect("the datagram reader did not dispatch")
+                .unwrap();
         assert_eq!(addr, target);
         assert_eq!(payload.as_ref(), b"reader");
     }

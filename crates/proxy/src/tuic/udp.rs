@@ -1,6 +1,6 @@
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -8,77 +8,104 @@ use concord_common::{Address, PacketBuf, PacketSession, Tasks};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::conn::{Counted, Hub, Live};
+use super::conn::{Counted, Live};
 use super::wire::{self, Fragment, V4_OVERHEAD, V5_OVERHEAD, Version};
-use crate::util::lock;
+use crate::quic::InboxSlot;
 
 const WRITER_QUEUE: usize = 64;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UdpMode {
+    Datagram,
+    UniStream,
+}
+
 pub(crate) struct Relay {
     pub(crate) version: Version,
-    pub(crate) native: bool,
+    pub(crate) mode: UdpMode,
     pub(crate) max_packet: usize,
 }
 
-/// How one association sends, for a client and a server alike: native mode sends
-/// datagrams, quic mode a unidirectional stream per packet through a writer task so that
-/// sending never waits.
+enum Transport {
+    Datagram {
+        conn: quinn::Connection,
+        max_packet: usize,
+    },
+    UniStream {
+        queue: mpsc::Sender<Vec<u8>>,
+        task: JoinHandle<()>,
+    },
+}
+
+/// How one association sends, for a client and a server alike: datagram mode sends
+/// QUIC datagrams, uni-stream mode a unidirectional stream per packet through a writer
+/// task so that sending never waits.
 pub(crate) struct Sender {
     assoc: u32,
-    relay: Relay,
-    conn: quinn::Connection,
+    version: Version,
     packet_id: AtomicU16,
-    streams: Option<(mpsc::Sender<Vec<u8>>, JoinHandle<()>)>,
+    transport: Transport,
 }
 
 impl Sender {
     pub(crate) fn new(assoc: u32, relay: Relay, conn: &quinn::Connection, tasks: &Tasks) -> Self {
-        let streams = (!relay.native).then(|| {
-            let (queue, mut jobs) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
-            let conn = conn.clone();
-            let task = tasks.spawn(async move {
-                while let Some(frame) = jobs.recv().await {
-                    let Ok(mut stream) = conn.open_uni().await else {
-                        break;
-                    };
-                    if stream.write_all(&frame).await.is_err() {
-                        break;
+        let transport = match relay.mode {
+            UdpMode::Datagram => Transport::Datagram {
+                conn: conn.clone(),
+                max_packet: relay.max_packet,
+            },
+            UdpMode::UniStream => {
+                let (queue, mut jobs) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+                let conn = conn.clone();
+                let task = tasks.spawn(async move {
+                    while let Some(frame) = jobs.recv().await {
+                        let Ok(mut stream) = conn.open_uni().await else {
+                            break;
+                        };
+                        if stream.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.finish();
                     }
-                    let _ = stream.finish();
-                }
-            });
-            (queue, task)
-        });
+                });
+                Transport::UniStream { queue, task }
+            }
+        };
         Sender {
             assoc,
-            relay,
-            conn: conn.clone(),
+            version: relay.version,
             packet_id: AtomicU16::new(rand::random()),
-            streams,
+            transport,
         }
     }
 
     pub(crate) fn send(&self, data: &[u8], dst: &Address) -> io::Result<()> {
-        if self.relay.native {
-            self.send_native(data, dst)
-        } else {
-            self.send_stream(data, dst)
+        match &self.transport {
+            Transport::Datagram { conn, max_packet } => {
+                self.send_native(conn, *max_packet, data, dst)
+            }
+            Transport::UniStream { queue, .. } => self.send_stream(queue, data, dst),
         }
     }
 
     fn overhead(&self) -> usize {
-        match self.relay.version {
+        match self.version {
             Version::V5 => V5_OVERHEAD,
             Version::V4 => V4_OVERHEAD,
         }
     }
 
-    fn send_native(&self, data: &[u8], dst: &Address) -> io::Result<()> {
-        let conn = &self.conn;
+    fn send_native(
+        &self,
+        conn: &quinn::Connection,
+        max_packet: usize,
+        data: &[u8],
+        dst: &Address,
+    ) -> io::Result<()> {
         let packet = self.packet_id.fetch_add(1, Ordering::Relaxed);
         let whole = |addr: Option<&Address>| {
             wire::packet(
-                self.relay.version,
+                self.version,
                 &Fragment {
                     assoc: self.assoc,
                     packet,
@@ -89,8 +116,8 @@ impl Sender {
                 },
             )
         };
-        if self.relay.version == Version::V4 {
-            if data.len() > self.relay.max_packet {
+        if self.version == Version::V4 {
+            if data.len() > max_packet {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "datagram larger than max-udp-relay-packet-size",
@@ -100,7 +127,7 @@ impl Sender {
                 .send_datagram(Bytes::from(whole(Some(dst))?))
                 .map_err(send_error);
         }
-        if data.len() <= self.relay.max_packet {
+        if data.len() <= max_packet {
             match conn.send_datagram(Bytes::from(whole(Some(dst))?)) {
                 Ok(()) => return Ok(()),
                 Err(quinn::SendDatagramError::TooLarge) => {}
@@ -109,17 +136,15 @@ impl Sender {
         }
         let room = conn
             .max_datagram_size()
-            .map_or(self.relay.max_packet, |size| {
-                size.saturating_sub(self.overhead())
-            })
-            .min(self.relay.max_packet)
+            .map_or(max_packet, |size| size.saturating_sub(self.overhead()))
+            .min(max_packet)
             .max(1);
         let pieces: Vec<&[u8]> = data.chunks(room).collect();
         let total = u8::try_from(pieces.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "datagram too large"))?;
         for (index, piece) in pieces.into_iter().enumerate() {
             let frame = wire::packet(
-                self.relay.version,
+                self.version,
                 &Fragment {
                     assoc: self.assoc,
                     packet,
@@ -134,12 +159,14 @@ impl Sender {
         Ok(())
     }
 
-    fn send_stream(&self, data: &[u8], dst: &Address) -> io::Result<()> {
-        let Some((queue, _)) = &self.streams else {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        };
+    fn send_stream(
+        &self,
+        queue: &mpsc::Sender<Vec<u8>>,
+        data: &[u8],
+        dst: &Address,
+    ) -> io::Result<()> {
         let frame = wire::packet(
-            self.relay.version,
+            self.version,
             &Fragment {
                 assoc: self.assoc,
                 packet: self.packet_id.fetch_add(1, Ordering::Relaxed),
@@ -155,7 +182,7 @@ impl Sender {
 
     /// Drops what the writer task still holds.
     pub(crate) fn close(&self) {
-        if let Some((_, task)) = &self.streams {
+        if let Transport::UniStream { task, .. } = &self.transport {
             task.abort();
         }
     }
@@ -182,9 +209,7 @@ pub(super) struct TuicPackets {
     version: Version,
     sender: Sender,
     live: Arc<Live>,
-    hub: Arc<Hub>,
-    incoming: Mutex<mpsc::Receiver<(Address, Bytes)>>,
-    closed: AtomicBool,
+    incoming: InboxSlot,
     _count: Counted,
 }
 
@@ -198,19 +223,16 @@ impl TuicPackets {
             id,
             version: relay.version,
             sender: Sender::new(id, relay, &live.quic.conn, &live.quic.tasks),
-            hub: live.hub.clone(),
             live,
-            incoming: Mutex::new(incoming),
-            closed: AtomicBool::new(false),
+            incoming: InboxSlot::new(incoming),
             _count: count,
         })
     }
 
     fn dissociate(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if !self.incoming.close() {
             return;
         }
-        self.hub.remove(self.id);
         self.sender.close();
         let frame = wire::dissociate(self.version, self.id);
         let conn = self.live.quic.conn.clone();
@@ -231,24 +253,14 @@ impl PacketSession for TuicPackets {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.incoming.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         Poll::Ready(self.sender.send(pkt.as_slice(), dst))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        match lock(&self.incoming).poll_recv(cx) {
-            Poll::Ready(Some((from, data))) => {
-                buf.extend_from_slice(&data);
-                Poll::Ready(Ok(from))
-            }
-            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => Poll::Pending,
-        }
+        self.incoming.poll_recv(cx, buf)
     }
 
     fn close(&self) {

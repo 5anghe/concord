@@ -139,14 +139,22 @@ pub(super) struct Running {
 
 impl Running {
     pub(super) fn start(service: Arc<dyn QuicService>) -> Running {
+        Self::start_tracked(service).0
+    }
+
+    pub(super) fn start_tracked(
+        service: Arc<dyn QuicService>,
+    ) -> (Running, tokio_util::task::TaskTracker) {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let flows = Arc::new(Flows::default());
+        let tracker = tokio_util::task::TaskTracker::new();
+        let stop = tokio_util::sync::CancellationToken::new();
         let cx = Arc::new(InboundCx {
             name: "in".into(),
             special: None,
             handler: flows.clone(),
-            tasks: Tasks::default(),
+            tasks: Tasks::current(tracker.clone(), stop),
         });
         let (current, serving) = watch::channel(Current {
             service: service.clone(),
@@ -154,13 +162,16 @@ impl Running {
         });
         let run = service.run(socket, serving).unwrap();
         let serving = cx.tasks.spawn(run);
-        Running {
-            addr,
-            current,
-            flows,
-            cx,
-            serving,
-        }
+        (
+            Running {
+                addr,
+                current,
+                flows,
+                cx,
+                serving,
+            },
+            tracker,
+        )
     }
 
     /// Stops the endpoint as a reload does and asserts its port can be bound at once.
