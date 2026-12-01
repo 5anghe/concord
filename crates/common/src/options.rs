@@ -15,6 +15,14 @@ pub struct CoreOptions {
     pub mitm_capture: bool,
     #[serde(rename = "mitm-trusted-ca")]
     pub mitm_trusted_ca: Option<String>,
+    #[serde(rename = "memory-watchdog")]
+    pub memory_watchdog: Option<bool>,
+    #[serde(rename = "memory-limit")]
+    pub memory_limit: Option<u64>,
+    #[serde(rename = "memory-safety-margin")]
+    pub memory_safety_margin: Option<u64>,
+    #[serde(rename = "memory-report-only")]
+    pub memory_report_only: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -71,9 +71,12 @@ impl Outbound for Muxed {
 
     fn reset_sessions(&self) {
         self.inner.reset_sessions();
-        let client = self.client.clone();
-        self.tasks
-            .spawn_detached(async move { client.close().await });
+        self.client.reset();
+    }
+
+    #[cfg(feature = "testing")]
+    fn pooled_sessions(&self) -> Option<usize> {
+        Some(self.client.pooled_sessions())
     }
 
     fn link_changed(&self) {

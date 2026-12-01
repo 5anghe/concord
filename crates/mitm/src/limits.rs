@@ -1,9 +1,7 @@
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use concord_common::sync::lock;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const DEFAULT_MAX_BODY_SIZE: i64 = 4 << 20;
@@ -13,8 +11,6 @@ const DEFAULT_SCRIPT_CONCURRENCY: i64 = 4;
 const DEFAULT_SCRIPT_MEMORY: i64 = 256 << 20;
 pub(crate) const DEFAULT_CAPTURE_ENTRIES: i64 = 2000;
 pub(crate) const DEFAULT_CAPTURE_BYTES: i64 = 64 << 20;
-
-const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
 pub(crate) const BODY_WAIT: Duration = Duration::from_secs(5);
 
@@ -61,58 +57,26 @@ pub const PRESSURE_NO_SCRIPTS: u8 = 1;
 pub const PRESSURE_NO_BODIES: u8 = 2;
 pub const PRESSURE_RELAY: u8 = 3;
 
-/// Levels of memory pressure, each shedding what the one below still does. A
-/// platform signals memory running short but seldom that it is back, so a level
-/// holds this long after its last signal and then lifts.
+/// Effective MITM memory pressure level (`0..=3`), computed and pushed by the engine arbiter.
+#[derive(Default)]
 pub struct Pressure {
     level: AtomicU8,
-    until: Mutex<Option<Instant>>,
-    hold: Duration,
-}
-
-impl Default for Pressure {
-    fn default() -> Self {
-        Pressure::with_hold(PRESSURE_HOLD)
-    }
 }
 
 impl Pressure {
-    pub fn with_hold(hold: Duration) -> Pressure {
-        Pressure {
-            level: AtomicU8::new(PRESSURE_NONE),
-            until: Mutex::new(None),
-            hold,
-        }
-    }
-
     pub fn set(&self, level: u8) -> bool {
-        let level = level.min(PRESSURE_RELAY);
-        let current = self.level();
-        if level == PRESSURE_NONE || level < current {
-            return false;
+        let after = level.min(PRESSURE_RELAY);
+        let before = self.level.swap(after, Ordering::Relaxed);
+        if after > before {
+            tracing::warn!("[MITM] memory is short, pressure level {after}");
+        } else if after == PRESSURE_NONE && before != PRESSURE_NONE {
+            tracing::info!("[MITM] memory pressure eased");
         }
-        {
-            let mut until = lock(&self.until);
-            *until = Some(Instant::now() + self.hold);
-        }
-        if level > current {
-            tracing::warn!("[MITM] memory is short, pressure level {level}");
-            self.level.store(level, Ordering::Relaxed);
-        }
-        level >= PRESSURE_NO_BODIES && current < PRESSURE_NO_BODIES
+        after >= PRESSURE_NO_BODIES && before < PRESSURE_NO_BODIES
     }
 
     pub fn level(&self) -> u8 {
-        let level = self.level.load(Ordering::Relaxed);
-        if level == PRESSURE_NONE {
-            return level;
-        }
-        let expired = lock(&self.until).is_some_and(|at| Instant::now() >= at);
-        if expired && self.level.swap(PRESSURE_NONE, Ordering::Relaxed) != PRESSURE_NONE {
-            tracing::info!("[MITM] memory pressure eased");
-            return PRESSURE_NONE;
-        }
-        level
+        self.level.load(Ordering::Relaxed)
     }
 }
 
@@ -162,15 +126,17 @@ mod tests {
     }
 
     #[test]
-    fn pressure_rises_holds_and_lifts() {
-        let pressure = Pressure::with_hold(Duration::from_millis(60));
+    fn pressure_tracks_effective_level_and_reports_body_shed_crossing() {
+        let pressure = Pressure::default();
+        assert_eq!(pressure.level(), PRESSURE_NONE);
         assert!(!pressure.set(PRESSURE_NO_SCRIPTS));
-        assert!(pressure.set(PRESSURE_RELAY));
-        assert!(!pressure.set(PRESSURE_NO_BODIES));
+        assert_eq!(pressure.level(), PRESSURE_NO_SCRIPTS);
+        assert!(pressure.set(PRESSURE_NO_BODIES));
+        assert!(!pressure.set(PRESSURE_RELAY));
         assert_eq!(pressure.level(), PRESSURE_RELAY);
+        assert!(!pressure.set(PRESSURE_NO_SCRIPTS));
+        assert_eq!(pressure.level(), PRESSURE_NO_SCRIPTS);
         assert!(!pressure.set(PRESSURE_NONE));
-        assert_eq!(pressure.level(), PRESSURE_RELAY);
-        std::thread::sleep(Duration::from_millis(90));
         assert_eq!(pressure.level(), PRESSURE_NONE);
     }
 

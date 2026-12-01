@@ -55,7 +55,10 @@ pub use home::{
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_limit, open_fd_count, raise_fd_limit};
-pub use mem::{disable_thp, release_free_memory, resident_memory};
+pub use mem::{
+    AvailableSupport, available_memory, available_memory_support, disable_thp,
+    process_memory_footprint, release_free_memory, resident_memory,
+};
 pub use native::NativePlatform;
 pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

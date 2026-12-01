@@ -275,7 +275,7 @@ async fn a_closed_client_dials_a_new_session_for_the_next_stream() {
     let client = SingMuxClient::new(options, dial, Default::default());
     let target = Address::new("1.2.3.4", 80);
     client.connect_tcp(&target).await.unwrap();
-    client.close().await;
+    client.reset();
     client.connect_tcp(&target).await.unwrap();
     assert_eq!(lock(&peers).len(), 2);
 }
@@ -442,4 +442,376 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
     second.read_exact(&mut reply).await.unwrap();
     assert_eq!(connections.load(Ordering::SeqCst), 2);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(first)));
+}
+
+#[tokio::test]
+async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_reset_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(Mutex::new(Some(release_rx)));
+    let closed_peers = Arc::new(AtomicUsize::new(0));
+    let dial: MuxDialFn = {
+        let connections = connections.clone();
+        let entered = entered.clone();
+        let release = release.clone();
+        let closed_peers = closed_peers.clone();
+        Arc::new(move |_| {
+            let connections = connections.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            let closed_peers = closed_peers.clone();
+            Box::pin(async move {
+                let idx = connections.fetch_add(1, Ordering::SeqCst);
+                if idx == 1 {
+                    let tx = lock(&entered).take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    let rx = lock(&release).take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                let (near, far) = duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let _ = super::serve_session(
+                        Box::new(far),
+                        false,
+                        &Default::default(),
+                        &|mut stream| {
+                            tokio::spawn(async move {
+                                let _ = stream.read_u16().await;
+                                let _ = read_address(&mut stream).await;
+                                let mut buf = [0u8; 64];
+                                while let Ok(n) = stream.read(&mut buf).await {
+                                    if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        },
+                    )
+                    .await;
+                    closed_peers.fetch_add(1, Ordering::SeqCst);
+                });
+                Ok(Box::new(near) as BoxStream)
+            })
+        })
+    };
+
+    let options = SingMuxOptions {
+        protocol: MuxProtocol::Smux,
+        max_streams: 1,
+        ..SingMuxOptions::default()
+    };
+    let client = SingMuxClient::new(options, dial, Default::default());
+    let target = Address::new("1.2.3.4", 80);
+
+    let mut first = client.connect_tcp(&target).await.unwrap();
+    first.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    first.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
+    assert_eq!(lock(&client.pool).sessions.len(), 1);
+
+    // Second connect forces a new dial and pauses holding dial_gate.
+    let c2 = client.clone();
+    let t2 = target.clone();
+    let second_task = tokio::spawn(async move { c2.connect_tcp(&t2).await });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("second dial entered")
+        .unwrap();
+
+    // Synchronous reset must NOT block on dial_gate and must evict session #0 immediately.
+    client.reset();
+    assert_eq!(lock(&client.pool).sessions.len(), 0);
+    let mut probe = [0u8; 1];
+    let end = tokio::time::timeout(Duration::from_secs(2), first.read(&mut probe))
+        .await
+        .expect("evicted session stream ends immediately");
+    assert!(
+        matches!(end, Ok(0) | Err(_)),
+        "evicted session stream must close immediately: {end:?}"
+    );
+    assert!(lock(&client.pool).sessions.is_empty());
+
+    // Release the pre-reset dial: stale session #1 is closed and retried with post-reset session #2.
+    let _ = release_tx.send(());
+    let mut second = tokio::time::timeout(Duration::from_secs(5), second_task)
+        .await
+        .expect("second connect completed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
+    assert_eq!(lock(&client.pool).sessions.len(), 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while closed_peers.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both pre-reset session #0 and stale in-flight session #1 must close");
+    assert_eq!(closed_peers.load(Ordering::SeqCst), 2);
+    second.write_all(b"post").await.unwrap();
+    second.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"post");
+
+    // Reusing after dropping `second` stays on session #2 (not closed by the prior reset).
+    drop(second);
+    let mut third = client.connect_tcp(&target).await.unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
+    third.write_all(b"keep").await.unwrap();
+    third.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"keep");
+    drop((first, third));
+}
+
+#[tokio::test]
+async fn reusable_session_offer_uses_single_pool_lock_without_dial_gate() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (dial2_entered_tx, dial2_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (dial2_release_tx, dial2_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let dial2_entered = Arc::new(std::sync::Mutex::new(Some(dial2_entered_tx)));
+    let dial2_release = Arc::new(std::sync::Mutex::new(Some(dial2_release_rx)));
+    let dial: MuxDialFn = {
+        let connections = connections.clone();
+        let dial2_entered = dial2_entered.clone();
+        let dial2_release = dial2_release.clone();
+        Arc::new(move |_| {
+            let idx = connections.fetch_add(1, Ordering::SeqCst);
+            let dial2_entered = dial2_entered.clone();
+            let dial2_release = dial2_release.clone();
+            Box::pin(async move {
+                if idx == 1 {
+                    let tx = lock(&dial2_entered).take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    let rx = lock(&dial2_release).take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                let (near, far) = duplex(1 << 16);
+                tokio::spawn(async move {
+                    let _ = super::serve_session(
+                        Box::new(far),
+                        false,
+                        &Default::default(),
+                        &|mut stream| {
+                            tokio::spawn(async move {
+                                let _ = stream.read_u16().await;
+                                let _ = read_address(&mut stream).await;
+                                let mut buf = [0u8; 64];
+                                while let Ok(n) = stream.read(&mut buf).await {
+                                    if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        },
+                    )
+                    .await;
+                });
+                Ok(Box::new(near) as BoxStream)
+            })
+        })
+    };
+
+    let options = SingMuxOptions {
+        protocol: MuxProtocol::Smux,
+        max_connections: 2,
+        min_streams: 1,
+        ..SingMuxOptions::default()
+    };
+    let client = SingMuxClient::new(options, dial, Default::default());
+    let target = Address::new("1.2.3.4", 80);
+
+    // First stream dials session #0.
+    let first = client.connect_tcp(&target).await.unwrap();
+    drop(first);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    // Reusable opens must hit the pool in exactly 1 lock acquisition and 0 dial_gate locks.
+    client.pool_locks.store(0, Ordering::Relaxed);
+    client.dial_gate_locks.store(0, Ordering::Relaxed);
+    for _ in 0..64 {
+        let s = client.connect_tcp(&target).await.unwrap();
+        drop(s);
+    }
+    assert_eq!(client.pool_locks.load(Ordering::Relaxed), 64);
+    assert_eq!(client.dial_gate_locks.load(Ordering::Relaxed), 0);
+
+    // While a second stream holds `dial_gate` dialing session #1, dropping the active stream on
+    // session #0 allows a reusable open to succeed immediately without waiting on `dial_gate`.
+    let held = client.connect_tcp(&target).await.unwrap();
+    let slow_dial = tokio::spawn({
+        let c = client.clone();
+        let t = target.clone();
+        async move { c.connect_tcp(&t).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), dial2_entered_rx)
+        .await
+        .expect("second dial acquired dial_gate and paused")
+        .unwrap();
+    drop(held);
+    let gate_before = client.dial_gate_locks.load(Ordering::Relaxed);
+    let pool_before = client.pool_locks.load(Ordering::Relaxed);
+    let fast_reuse = tokio::time::timeout(Duration::from_secs(2), client.connect_tcp(&target))
+        .await
+        .expect("reusable open bypassed in-flight dial_gate")
+        .unwrap();
+    assert_eq!(client.dial_gate_locks.load(Ordering::Relaxed), gate_before);
+    assert_eq!(client.pool_locks.load(Ordering::Relaxed), pool_before + 1);
+    drop(fast_reuse);
+    let _ = dial2_release_tx.send(());
+    let second = tokio::time::timeout(Duration::from_secs(5), slow_dial)
+        .await
+        .expect("second dial completed")
+        .unwrap()
+        .unwrap();
+    drop(second);
+}
+
+#[test]
+fn evicted_closed_session_closes_outside_pool_lock() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use futures_util::future::BoxFuture;
+
+    struct BlockingCloseSession {
+        closed: bool,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        resume: Mutex<Option<mpsc::Receiver<()>>>,
+        close_calls: AtomicUsize,
+        close_finished: AtomicBool,
+    }
+
+    impl super::MuxSession for BlockingCloseSession {
+        fn open(&self) -> BoxFuture<'_, io::Result<BoxStream>> {
+            Box::pin(async { Err(io::Error::other("stub session")) })
+        }
+
+        fn streams(&self) -> usize {
+            0
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed
+        }
+
+        fn close(&self) {
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = lock(&self.entered).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = lock(&self.resume).take() {
+                let _ = rx.recv();
+            }
+            self.close_finished.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
+    let client = SingMuxClient::new(SingMuxOptions::default(), dial, Default::default());
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let dead = Arc::new(BlockingCloseSession {
+        closed: true,
+        entered: Mutex::new(Some(entered_tx)),
+        resume: Mutex::new(Some(resume_rx)),
+        close_calls: AtomicUsize::new(0),
+        close_finished: AtomicBool::new(false),
+    });
+    lock(&client.pool).sessions.push(dead.clone());
+    assert_eq!(client.pooled_sessions(), 1);
+
+    let picker = std::thread::spawn({
+        let client = client.clone();
+        move || {
+            let _ = client.try_pick_reusable();
+        }
+    });
+    assert!(
+        entered_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "try_pick_reusable entered session.close()"
+    );
+
+    let (reset_done_tx, reset_done_rx) = mpsc::channel();
+    let resetter = std::thread::spawn({
+        let client = client.clone();
+        move || {
+            assert_eq!(client.pooled_sessions(), 0);
+            client.reset();
+            let _ = reset_done_tx.send(());
+        }
+    });
+    assert!(
+        reset_done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "pool lock and reset() must remain unblocked while try_pick_reusable closes evicted session"
+    );
+    assert!(
+        !dead.close_finished.load(Ordering::SeqCst),
+        "close() must still be blocked when reset() completed"
+    );
+    let _ = resume_tx.send(());
+    picker.join().unwrap();
+    resetter.join().unwrap();
+    assert_eq!(dead.close_calls.load(Ordering::SeqCst), 1);
+
+    let (reset_entered_tx, reset_entered_rx) = mpsc::channel();
+    let (reset_resume_tx, reset_resume_rx) = mpsc::channel();
+    let live = Arc::new(BlockingCloseSession {
+        closed: false,
+        entered: Mutex::new(Some(reset_entered_tx)),
+        resume: Mutex::new(Some(reset_resume_rx)),
+        close_calls: AtomicUsize::new(0),
+        close_finished: AtomicBool::new(false),
+    });
+    lock(&client.pool).sessions.push(live.clone());
+
+    let reset_worker = std::thread::spawn({
+        let client = client.clone();
+        move || client.reset()
+    });
+    assert!(
+        reset_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .is_ok(),
+        "reset() entered session.close()"
+    );
+    let (pick_done_tx, pick_done_rx) = mpsc::channel();
+    let probe = std::thread::spawn({
+        let client = client.clone();
+        move || {
+            assert_eq!(client.pooled_sessions(), 0);
+            let _ = client.try_pick_reusable();
+            let _ = pick_done_tx.send(());
+        }
+    });
+    assert!(
+        pick_done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "pool lock and try_pick_reusable() must remain unblocked while reset() closes evicted session"
+    );
+    assert!(
+        !live.close_finished.load(Ordering::SeqCst),
+        "close() must still be blocked when try_pick_reusable() completed"
+    );
+    let _ = reset_resume_tx.send(());
+    reset_worker.join().unwrap();
+    probe.join().unwrap();
+    assert_eq!(live.close_calls.load(Ordering::SeqCst), 1);
 }

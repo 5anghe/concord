@@ -2859,3 +2859,65 @@ rules:
     );
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn core_init_returns_typed_conflict_wire_error_when_shutdown_was_cancelled() {
+    let rig = Rig::new().await;
+    let port = free_port();
+    rig.write_config(&format!(
+        "mixed-port: {port}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    assert!(
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err(),
+        "mixed-port listener must be bound after engine_start"
+    );
+
+    // Poll shutdown once on the current-thread runtime so it seals the arbiter, enters
+    // teardown, and suspends awaiting the active mixed-port listener task, then drop it to leave
+    // the engine in TeardownOwed.
+    let mut shutdown = Box::pin(rig.engine.shutdown());
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(shutdown.as_mut(), cx))
+    })
+    .await;
+    assert!(
+        first_poll.is_pending(),
+        "shutdown must suspend while stopping the active mixed-port listener"
+    );
+    drop(shutdown);
+
+    let err = rig
+        .control
+        .core_init(CoreInitParams {
+            home: rig.home.to_str().unwrap().to_string(),
+            sdk_int: None,
+        })
+        .await
+        .expect_err("core.init must fail with typed TeardownOwed conflict");
+    let wire = serde_json::to_value(err.to_object()).unwrap();
+    assert_eq!(wire["code"], json!(-32012), "{wire}");
+    assert_eq!(
+        wire["data"],
+        json!({"kind": "conflict", "state": "teardown_owed"}),
+        "{wire}"
+    );
+    assert!(
+        wire["message"].as_str().is_some_and(|msg| !msg.is_empty()),
+        "{wire}"
+    );
+
+    timeout(PATIENCE, rig.control.shutdown()).await.unwrap();
+    let rebound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .expect("retry shutdown must release mixed-port listener");
+    drop(rebound);
+    rig.control
+        .core_init(CoreInitParams {
+            home: rig.home.to_str().unwrap().to_string(),
+            sdk_int: None,
+        })
+        .await
+        .expect("core.init succeeds once retry shutdown completes teardown");
+    rig.finish().await;
+}

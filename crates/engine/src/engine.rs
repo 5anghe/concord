@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::mem::take;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -9,11 +8,9 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::mesh::MeshClaims;
 use concord_common::sync::lock;
 use concord_common::{
-    Change, ClockOffset, CoreEvent, CoreOptions, EventSink, Origin, RouteStamp, RouteView,
-    StateChange, Tasks,
+    Change, ClockOffset, CoreEvent, CoreOptions, EventSink, Origin, RouteView, StateChange, Tasks,
 };
 use concord_config::Profile;
-use concord_config::general::ControllerCors;
 use concord_config::tun::TunConfig;
 use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
@@ -34,8 +31,9 @@ use crate::error::Failure;
 use crate::fake_ip_store;
 use crate::faults::Faults;
 use crate::ntp::{self, NtpSettings};
+use crate::oom::{InitGuard, MemoryWatchdog, PressureArbiter};
 use crate::ops;
-use crate::probe::{OutboundIpResult, Prober, RouteHit, ServiceItem};
+use crate::probe::Prober;
 use crate::probe_env::TunnelProbes;
 use crate::proxy_tasks::ProxyTasks;
 use crate::resources::{BoundedGeoOpener, GeoUpdater, Identity, TunnelFetcher};
@@ -119,8 +117,8 @@ pub struct Engine {
     running: AtomicBool,
     sdk_version: AtomicI32,
     route: Arc<RouteCounters>,
-    shared: Shared,
-    table: Arc<ConnTable>,
+    pub(crate) shared: Shared,
+    pub(crate) table: Arc<ConnTable>,
     listeners: Listeners,
     /// `configMu`: one apply or update at a time, with what is in force.
     state: AsyncMutex<Option<Applied>>,
@@ -132,9 +130,12 @@ pub struct Engine {
     warnings: ArcSwap<Vec<WarningView>>,
     system_dns: StdMutex<Option<Vec<SocketAddr>>>,
     dns_update_seq: AtomicU64,
-    mitm: MitmService,
+    pub(crate) mitm: Arc<MitmService>,
+    pub(crate) pressure: Arc<PressureArbiter>,
+    pub(crate) watchdog: MemoryWatchdog,
+    pub(super) cli_watchdog: ArcSwap<CoreOptions>,
     /// The engine's own tasks on its tracker, which only the end of the work they do stops.
-    own: Tasks,
+    pub(crate) own: Tasks,
     prober: Prober,
     /// Every background task the engine starts; shutdown ends them and waits, so nothing
     /// outlives the engine.
@@ -156,6 +157,8 @@ pub struct Engine {
     /// provider's first load keeps its outcome to itself. Released when no
     /// apply holds it.
     answered: StdMutex<CancellationToken>,
+    #[cfg(test)]
+    pub(crate) test_hooks: crate::oom::EngineTestHooks,
 }
 
 const NOT_INITIALIZED: &str = "not initialized";
@@ -217,7 +220,18 @@ impl Engine {
             fetcher: fetcher.clone(),
         }));
         let clock = Arc::new(ClockOffset::default());
-        let mitm = MitmService::new(table.clone(), fetcher.clone(), events.clone());
+        let mitm = Arc::new(MitmService::new(
+            table.clone(),
+            fetcher.clone(),
+            events.clone(),
+        ));
+        let pressure = Arc::new(PressureArbiter::new(mitm.clone(), own.clone()));
+        let watchdog = MemoryWatchdog::for_engine(
+            table.clone(),
+            tunnel.clone(),
+            pressure.clone(),
+            own.clone(),
+        );
         let shared = Shared {
             platform: config.platform,
             sockets,
@@ -259,6 +273,9 @@ impl Engine {
             system_dns: StdMutex::new(None),
             dns_update_seq: AtomicU64::new(0),
             mitm,
+            pressure,
+            watchdog,
+            cli_watchdog: ArcSwap::from_pointee(CoreOptions::default()),
             own,
             prober,
             tasks,
@@ -268,6 +285,8 @@ impl Engine {
             selected_file: Default::default(),
             host_credential: StdMutex::new(None),
             answered: StdMutex::new(released()),
+            #[cfg(test)]
+            test_hooks: Default::default(),
         })
     }
 
@@ -283,30 +302,58 @@ impl Engine {
         self.shared.tunnel.runtime()
     }
 
-    fn outbounds(&self) -> Option<Arc<Outbounds>> {
+    pub(crate) fn outbounds(&self) -> Option<Arc<Outbounds>> {
         self.runtime().map(|runtime| runtime.outbounds.clone())
     }
 
-    pub fn init(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
+    fn home_for(&self, home_dir: &str) -> HomeDir {
         #[cfg(windows)]
         if self.profile_controller.load(Ordering::Relaxed) {
-            return self.init_with_home(HomeDir::unprivileged(home_dir), sdk_version);
+            return HomeDir::unprivileged(home_dir);
         }
-        self.init_with_home(HomeDir::new(home_dir), sdk_version)
+        HomeDir::new(home_dir)
     }
-
-    pub fn init_with_home(&self, mut home: HomeDir, sdk_version: i32) -> Result<(), Failure> {
-        home.validate_root()?;
-        let home = Arc::new(home);
-        self.sdk_version.store(sdk_version, Ordering::SeqCst);
-        self.shared.geo.set_home(home.clone());
-        self.shared.geo.reopen();
-        self.shared.geo.store.set_dir(home.root());
-        home.reclaim();
-        self.start_mitm(&home);
-        self.home.store(Some(home));
-        self.initialized.store(true, Ordering::SeqCst);
-        Ok(())
+    pub fn init(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
+        self.init_with_home(self.home_for(home_dir), sdk_version)
+    }
+    pub fn init_with_home(&self, home: HomeDir, sdk_version: i32) -> Result<(), Failure> {
+        self.finish_init(self.pressure.try_begin_init()?, home, sdk_version)
+    }
+    pub async fn init_async(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
+        let guard = self.pressure.begin_init_async().await?;
+        self.finish_init(guard, self.home_for(home_dir), sdk_version)
+    }
+    fn finish_init(
+        &self,
+        guard: InitGuard<'_>,
+        mut home: HomeDir,
+        sdk: i32,
+    ) -> Result<(), Failure> {
+        let result = match home.validate_root() {
+            Err(err) => {
+                drop(guard);
+                Err(err.into())
+            }
+            Ok(()) => {
+                let home = Arc::new(home);
+                self.sdk_version.store(sdk, Ordering::SeqCst);
+                #[cfg(test)]
+                self.test_hooks.pause_mid_init();
+                self.shared.geo.set_home(home.clone());
+                self.shared.geo.reopen();
+                self.shared.geo.store.set_dir(home.root());
+                home.reclaim();
+                self.start_mitm(&home);
+                self.home.store(Some(home));
+                self.initialized.store(true, Ordering::SeqCst);
+                guard.commit();
+                Ok(())
+            }
+        };
+        #[cfg(test)]
+        self.test_hooks.pause_before_resync();
+        self.watchdog.resync();
+        result
     }
 
     /// The CA and the script store live under the home directory, so this waits for
@@ -325,6 +372,7 @@ impl Engine {
             &self.shared.tunnel,
             self.is_running(),
             self.shared.proxy_tasks.tasks(),
+            &self.pressure,
         );
         if let Some(hooks) = self.mitm.script_hooks() {
             self.shared.scripts.set(hooks);
@@ -334,41 +382,24 @@ impl Engine {
     pub fn mitm(&self) -> &MitmService {
         &self.mitm
     }
-
     fn set_running(&self, running: bool) {
         self.running.store(running, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(cb) = lock(&self.test_hooks.on_running_change).as_ref() {
+            cb(running);
+        }
         self.mitm.set_running(running);
     }
 
+    #[cfg(test)]
+    pub(crate) fn task_count(&self) -> usize {
+        self.tasks.len()
+    }
     pub fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::SeqCst)
     }
-
     pub fn sdk_version(&self) -> i32 {
         self.sdk_version.load(Ordering::SeqCst)
-    }
-
-    pub fn release_memory(&self) {
-        if let Some(outbounds) = self.outbounds() {
-            outbounds.reset_sessions();
-        }
-        concord_platform::release_free_memory();
-    }
-
-    fn apply_options(&self, options: &CoreOptions) {
-        let mut current = (**self.shared.options.current.load()).clone();
-        if !options.test_url.is_empty() {
-            current.test_url.clone_from(&options.test_url);
-        }
-        if options.delay_test_timeout != 0 {
-            current.delay_test_timeout = options.delay_test_timeout;
-        }
-        current.skip_cert_verify = options.skip_cert_verify;
-        current.mitm_capture = options.mitm_capture;
-        self.mitm.set_capture(options.mitm_capture);
-        current.mitm_trusted_ca.clone_from(&options.mitm_trusted_ca);
-        self.mitm.set_trusted_ca(options.mitm_trusted_ca.clone());
-        self.shared.options.current.store(Arc::new(current));
     }
 
     /// The first download a config needs goes through the tunnel, so there must be
@@ -437,28 +468,30 @@ impl Engine {
             None
         };
         if !standalone {
-            host_owns_controller(&mut applied.general, &mut warnings);
+            update::host_owns_controller(&mut applied.general, &mut warnings);
         }
 
-        if let Some(old) = state.take() {
-            old.stop.cancel();
-        }
-        globals.put_in_force(&self.shared);
-        self.warnings.store(Arc::new(warnings));
         let resolver = runtime.dns.clone();
-        let system_dns = lock(&self.system_dns).clone();
-        if let Some(servers) = system_dns {
-            resolver.set_system_servers(servers);
-        }
-        {
-            let mut seq = self.intent.lock().await;
+        let next_watchdog = self
+            .is_running()
+            .then(|| self.watchdog_config_for(&applied));
+        self.reload_watchdog_and_install(origin, next_watchdog, || {
+            if let Some(old) = state.take() {
+                old.stop.cancel();
+            }
+            globals.put_in_force(&self.shared);
+            self.warnings.store(Arc::new(warnings));
+            if let Some(servers) = lock(&self.system_dns).clone() {
+                resolver.set_system_servers(servers);
+            }
             self.selected_file.install(selected_file, &outbounds);
             let stats_enabled = lock(&self.rule_stats_enabled);
             self.shared.tunnel.install(runtime.clone());
             runtime.program.set_stats_enabled(*stats_enabled);
-            drop(stats_enabled);
-            self.publish_change(&mut seq, origin, Change::Applied);
-        }
+        })
+        .await;
+        #[cfg(test)]
+        self.test_hooks.pause_after_install().await;
         self.shared.tunnel.set_status(TunnelStatus::Running);
         self.mitm
             .apply(&mitm, modules, trust, self.shared.proxy_tasks.tasks());
@@ -692,38 +725,24 @@ impl Engine {
         self.route.watch(watched)
     }
 
-    pub async fn check_routes(&self, routes: Vec<Vec<RouteHit>>) -> (RouteStamp, Vec<bool>) {
-        self.prober.check_routes(&routes).await
-    }
-
-    pub async fn probe_outbound_ip(
-        &self,
-        proxy: String,
-        urls: Vec<String>,
-        timeout: i64,
-    ) -> OutboundIpResult {
-        self.prober.outbound_ip(&proxy, &urls, timeout).await
-    }
-
-    pub async fn probe_services(
-        &self,
-        proxy: String,
-        names: Vec<String>,
-        timeout: i64,
-    ) -> Vec<ServiceItem> {
-        self.prober.services(&proxy, &names, timeout).await
-    }
-
     pub async fn shutdown(&self) {
+        let Some(shutdown_guard) = self.pressure.begin_shutdown().await else {
+            return;
+        };
+        self.watchdog.seal_discard();
         let mut state = self.state.lock().await;
         self.set_running(false);
+        self.pressure.wait_drained().await;
+        #[cfg(test)]
+        self.test_hooks.begin_teardown().await;
         self.mitm.shutdown();
         self.route.watch(false);
         self.listeners.stop_all().await;
-        {
-            let mut slot = self.tun.lock().await;
-            self.close_tun(&mut slot).await;
-        }
+        #[cfg(test)]
+        self.test_hooks
+            .reached_tun_lock
+            .store(true, Ordering::SeqCst);
+        self.close_tun(&mut *self.tun.lock().await).await;
         if let Some(stopped) = self.dns_server.lock().await.take() {
             stopped.stop().await;
         }
@@ -752,33 +771,8 @@ impl Engine {
         }
         self.tasks.reopen();
         self.initialized.store(false, Ordering::SeqCst);
-    }
-}
-
-fn host_owns_controller(
-    general: &mut concord_config::general::General,
-    warnings: &mut Vec<WarningView>,
-) {
-    const MESSAGE: &str = "the host sets this; the profile's value is ignored";
-    let written = [
-        (
-            "external-controller",
-            !take(&mut general.external_controller).is_empty(),
-        ),
-        ("secret", !take(&mut general.secret).is_empty()),
-        (
-            "external-controller-cors",
-            take(&mut general.external_controller_cors) != ControllerCors::default(),
-        ),
-    ];
-    for (key, _) in written.into_iter().filter(|(_, written)| *written) {
-        tracing::warn!("[Config] {key}: {MESSAGE}");
-        warnings.push(WarningView {
-            level: "warning",
-            code: "host_owned_key",
-            path: key.to_string(),
-            message: MESSAGE.to_string(),
-        });
+        drop(state);
+        shutdown_guard.finish();
     }
 }
 

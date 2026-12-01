@@ -208,7 +208,7 @@ async fn a_session_ends_when_its_client_closes() {
         let mut io = h.client.connect_tcp(&target()).await.unwrap();
         io.write_all(b"x").await.unwrap();
         io.read_u8().await.unwrap();
-        h.client.close().await;
+        h.client.reset();
         drop(io);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while h.sessions.load(Ordering::SeqCst) == 0 {

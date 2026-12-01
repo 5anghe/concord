@@ -9,6 +9,7 @@ pub mod clock;
 pub mod exchange_query;
 pub mod meta;
 pub mod options;
+pub mod pressure;
 pub mod quota;
 pub mod redirect;
 pub mod sync;
@@ -69,6 +70,9 @@ pub use meta::{
     Special, UdpFlow, next_conn,
 };
 pub use options::{CoreOptions, FindProcessMode, LogLevel, TunnelMode};
+#[cfg(any(test, feature = "testing"))]
+pub use pressure::memory_pressure;
+pub use pressure::{MemoryPressure, under_memory_pressure};
 pub use timing::{ConnStep, ConnTiming};
 
 #[cfg(feature = "io")]

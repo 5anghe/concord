@@ -41,7 +41,8 @@ impl Control {
         }
         let outcome = self
             .engine
-            .init(&params.home, params.sdk_int.unwrap_or(0))
+            .init_async(&params.home, params.sdk_int.unwrap_or(0))
+            .await
             .map_err(core_error);
         match outcome {
             Ok(()) => {
@@ -75,7 +76,7 @@ impl Control {
         &self,
         params: SetPressureParams,
     ) -> Result<Empty, ApiError> {
-        self.engine.mitm().set_pressure(params.level);
+        self.engine.set_pressure(params.level);
         Ok(Empty {})
     }
 

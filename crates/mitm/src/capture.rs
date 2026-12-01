@@ -676,12 +676,10 @@ impl CaptureStore {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn store() -> (Arc<Pressure>, Arc<CaptureStore>) {
-        let pressure = Arc::new(Pressure::with_hold(Duration::from_secs(60)));
+        let pressure = Arc::new(Pressure::default());
         let store = CaptureStore::new(pressure.clone());
         store.set_capture(true);
         (pressure, store)

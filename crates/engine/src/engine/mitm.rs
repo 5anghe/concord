@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwapOption;
 use concord_common::exchange_query::ExchangeQuery;
@@ -37,7 +37,6 @@ pub struct ConnectionExchanges {
 
 /// The MITM engine and the host settings that outlive it.
 pub struct MitmService {
-    pressure: AtomicI32,
     capture: AtomicBool,
     trusted_ca: ArcSwapOption<String>,
     current: ArcSwapOption<Mitm>,
@@ -163,7 +162,6 @@ impl MitmService {
         events: Arc<dyn EventSink>,
     ) -> Self {
         MitmService {
-            pressure: AtomicI32::new(0),
             capture: AtomicBool::new(false),
             trusted_ca: ArcSwapOption::empty(),
             current: ArcSwapOption::empty(),
@@ -182,7 +180,14 @@ impl MitmService {
         self.current.load().as_ref().map(|mitm| mitm.script_hooks())
     }
 
-    pub(crate) fn start(&self, home: &Arc<HomeDir>, tunnel: &Tunnel, running: bool, tasks: Tasks) {
+    pub(crate) fn start(
+        &self,
+        home: &Arc<HomeDir>,
+        tunnel: &Tunnel,
+        running: bool,
+        tasks: Tasks,
+        pressure: &crate::oom::PressureArbiter,
+    ) {
         let mitm = Arc::new(Mitm::new(MitmEnv {
             home: home.clone(),
             trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
@@ -194,7 +199,6 @@ impl MitmService {
         }));
         mitm.set_capture(self.capture.load(Ordering::Relaxed));
         mitm.set_trusted_ca(self.trusted_ca.load_full().as_deref().cloned());
-        mitm.set_pressure(u8::try_from(self.pressure()).unwrap_or(0));
         mitm.set_running(running);
         tunnel.set_interceptor(mitm.interceptor());
         self.modules.store(Some(Arc::new(Modules {
@@ -203,7 +207,11 @@ impl MitmService {
             events: self.events.clone(),
             table: self.table.clone(),
         })));
-        if let Some(previous) = self.current.swap(Some(mitm)) {
+        let previous = pressure.install_mitm(|effective| {
+            mitm.set_pressure(effective);
+            self.current.swap(Some(mitm))
+        });
+        if let Some(previous) = previous {
             previous.apply(None);
         }
     }
@@ -361,17 +369,20 @@ impl MitmService {
         }
     }
 
-    /// `mitm.SetPressure`: 0 (none) to 3 (relay), set by the Android service under memory pressure.
-    pub fn set_pressure(&self, level: i32) {
-        let level = level.clamp(0, 3);
-        self.pressure.store(level, Ordering::Relaxed);
+    pub(crate) fn apply_effective_pressure(&self, level: u8) {
         if let Some(mitm) = self.current.load_full() {
-            mitm.set_pressure(u8::try_from(level).unwrap_or(0));
+            mitm.set_pressure(level);
         }
     }
 
-    pub fn pressure(&self) -> i32 {
-        self.pressure.load(Ordering::Relaxed)
+    #[cfg(test)]
+    pub(crate) fn pressure(&self) -> i32 {
+        i32::from(
+            self.current
+                .load()
+                .as_ref()
+                .map_or(0, |mitm| mitm.pressure_level()),
+        )
     }
 
     pub(crate) fn set_capture(&self, on: bool) {

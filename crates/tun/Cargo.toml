@@ -12,7 +12,7 @@ repository.workspace = true
 doctest = false
 
 [features]
-testing = []
+testing = ["concord-netstack/testing"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }

@@ -33,7 +33,7 @@ pub fn resident_memory() -> u64 {
 }
 
 #[cfg(windows)]
-pub fn resident_memory() -> u64 {
+fn windows_working_set_bytes() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -44,12 +44,13 @@ pub fn resident_memory() -> u64 {
         let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
-        if ok != 0 {
-            counters.WorkingSetSize as u64
-        } else {
-            0
-        }
+        (ok != 0).then_some(counters.WorkingSetSize as u64)
     }
+}
+
+#[cfg(windows)]
+pub fn resident_memory() -> u64 {
+    windows_working_set_bytes().unwrap_or(0)
 }
 
 #[cfg(not(any(
@@ -60,6 +61,308 @@ pub fn resident_memory() -> u64 {
 )))]
 pub fn resident_memory() -> u64 {
     0
+}
+
+/// Parses the resident-set page count (2nd field) from Linux `/proc/self/statm`.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_statm_rss(bytes: &[u8], page_size: u64) -> Option<u64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let pages: u64 = text.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    pages.checked_mul(page_size)
+}
+
+/// Parses a Linux cgroup memory integer (`"max"` maps to `u64::MAX`), matching
+/// `sing/common/memory/memory_linux.go:106-116`.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_cgroup_uint(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text == "max" {
+        return Some(u64::MAX);
+    }
+    text.parse().ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+enum CgroupLimit {
+    Missing,
+    Unlimited,
+    Finite(u64),
+    Error,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+const CGROUP_LIMITS: [(&str, &str); 2] = [
+    ("memory.max", "memory.current"),
+    (
+        "memory/memory.limit_in_bytes",
+        "memory/memory.usage_in_bytes",
+    ),
+];
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn read_cgroup_limit(path: &std::path::Path) -> CgroupLimit {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match parse_cgroup_uint(&text) {
+            Some(u64::MAX) => CgroupLimit::Unlimited,
+            Some(limit) => CgroupLimit::Finite(limit),
+            None => CgroupLimit::Error,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => CgroupLimit::Missing,
+        Err(_) => CgroupLimit::Error,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvailableSupport {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn available_memory_support_in(
+    cgroup_root: &std::path::Path,
+    meminfo_path: &std::path::Path,
+) -> AvailableSupport {
+    use std::io::Read;
+
+    let mut unknown = false;
+    for (limit_rel, _) in CGROUP_LIMITS {
+        match read_cgroup_limit(&cgroup_root.join(limit_rel)) {
+            CgroupLimit::Finite(_) => return AvailableSupport::Supported,
+            CgroupLimit::Error => unknown = true,
+            CgroupLimit::Missing | CgroupLimit::Unlimited => {}
+        }
+    }
+    match std::fs::File::open(meminfo_path).and_then(|mut f| f.read(&mut [0u8; 1])) {
+        Ok(_) => AvailableSupport::Supported,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !unknown => {
+            AvailableSupport::Unsupported
+        }
+        Err(_) => AvailableSupport::Unknown,
+    }
+}
+
+/// Resolves available bytes from Linux cgroup v2/v1 or `meminfo`, matching
+/// `sing/common/memory/memory_linux.go:82-104`: a finite cgroup limit with unreadable usage
+/// returns `Some(0)` rather than falling back to host `MemAvailable`.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn available_memory_in(
+    cgroup_root: &std::path::Path,
+    meminfo_path: &std::path::Path,
+) -> Option<u64> {
+    for (limit_rel, usage_rel) in CGROUP_LIMITS {
+        if let CgroupLimit::Finite(limit) = read_cgroup_limit(&cgroup_root.join(limit_rel)) {
+            let usage = std::fs::read_to_string(cgroup_root.join(usage_rel))
+                .ok()
+                .and_then(|text| parse_cgroup_uint(&text));
+            return Some(match usage {
+                Some(usage) if limit > usage => limit - usage,
+                _ => 0,
+            });
+        }
+    }
+    let meminfo = std::fs::read_to_string(meminfo_path).ok()?;
+    parse_meminfo_available(&meminfo)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_meminfo_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
+/// Process physical memory footprint for memory-pressure decisions, matching
+/// `sing/common/memory` (`statm` RSS on Linux/Android, `TASK_VM_INFO.phys_footprint` on Apple,
+/// `WorkingSetSize` on Windows). Kept separate from [`resident_memory`] so `core.stats.rss`
+/// keeps its existing reporting semantics. Returns `None` when the OS query fails.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn process_memory_footprint() -> Option<u64> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open("/proc/self/statm").ok()?;
+    let mut buf = [0u8; 128];
+    let read = file.read(&mut buf).ok()?;
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes a plain constant and has no pointer arguments.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = u64::try_from(page_size).ok()?;
+    parse_statm_rss(buf.get(..read).unwrap_or_default(), page_size)
+}
+
+#[cfg(target_vendor = "apple")]
+pub fn process_memory_footprint() -> Option<u64> {
+    const TASK_VM_INFO: u32 = 22;
+
+    // Prefix of `struct task_vm_info` through rev1 (`phys_footprint`) from `<mach/task_info.h>`.
+    #[repr(C)]
+    struct TaskVmInfoRev1 {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+    }
+
+    unsafe extern "C" {
+        fn mach_task_self() -> u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut i32,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    const REV1_COUNT: u32 =
+        (std::mem::size_of::<TaskVmInfoRev1>() / std::mem::size_of::<u32>()) as u32;
+
+    // SAFETY: all-zero is a valid `TaskVmInfoRev1`, and `REV1_COUNT` matches its exact size in
+    // 32-bit `natural_t` words.
+    unsafe {
+        let mut info: TaskVmInfoRev1 = std::mem::zeroed();
+        let mut count = REV1_COUNT;
+        let kr = task_info(
+            mach_task_self(),
+            TASK_VM_INFO,
+            std::ptr::from_mut(&mut info).cast(),
+            &raw mut count,
+        );
+        (kr == 0 && count >= REV1_COUNT).then_some(info.phys_footprint)
+    }
+}
+
+#[cfg(windows)]
+pub fn process_memory_footprint() -> Option<u64> {
+    windows_working_set_bytes()
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
+pub fn process_memory_footprint() -> Option<u64> {
+    None
+}
+
+/// Whether this platform exposes an available-memory source (`sing/common/memory`
+/// `AvailableAvailable()`). Returns [`AvailableSupport::Unknown`] on transient probe errors so
+/// callers keep an already-proven `Available` watchdog running.
+///
+/// On Linux/Android this checks the root cgroup paths (`/sys/fs/cgroup/memory.max`,
+/// `/sys/fs/cgroup/memory/memory.limit_in_bytes`) and `/proc/meminfo`, matching
+/// `sing/common/memory/memory_linux.go:56-67` (non-root cgroup paths and `RLIMIT` are not read).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn available_memory_support() -> AvailableSupport {
+    available_memory_support_in(
+        std::path::Path::new("/sys/fs/cgroup"),
+        std::path::Path::new("/proc/meminfo"),
+    )
+}
+
+#[cfg(windows)]
+pub fn available_memory_support() -> AvailableSupport {
+    AvailableSupport::Supported
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn apple_available_from(value: usize) -> Option<u64> {
+    Some(value as u64)
+}
+
+#[cfg(target_os = "ios")]
+fn resolve_os_proc_available_memory() -> Option<unsafe extern "C" fn() -> libc::size_t> {
+    // SAFETY: `dlsym` is given a NUL-terminated symbol name; `os_proc_available_memory` takes
+    // no arguments and returns `size_t` (jetsam headroom on iOS; macOS desktop exports a stub
+    // that always returns 0, so macOS deliberately uses the unsupported branch below).
+    unsafe {
+        let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"os_proc_available_memory".as_ptr());
+        if symbol.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn() -> libc::size_t,
+            >(symbol))
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn available_memory_support() -> AvailableSupport {
+    if resolve_os_proc_available_memory().is_some() {
+        AvailableSupport::Supported
+    } else {
+        AvailableSupport::Unsupported
+    }
+}
+
+/// Ordinary macOS desktop has no per-process available-memory API (macOS's
+/// `os_proc_available_memory` stub returns 0), so without an explicit `memory-limit` no runnable
+/// watchdog policy applies.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios", windows)))]
+pub fn available_memory_support() -> AvailableSupport {
+    AvailableSupport::Unsupported
+}
+
+/// Memory currently available to this process before OS/cgroup pressure, matching
+/// `sing/common/memory` (`Available()`). Returns `Some(0)` when memory is exhausted (including
+/// iOS `os_proc_available_memory() == 0` and finite Linux cgroups with unreadable usage), and
+/// `None` when the platform exposes no figure (e.g. macOS desktop) or a read fails.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn available_memory() -> Option<u64> {
+    available_memory_in(
+        std::path::Path::new("/sys/fs/cgroup"),
+        std::path::Path::new("/proc/meminfo"),
+    )
+}
+
+#[cfg(windows)]
+pub fn available_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: all-zero is a valid `MEMORYSTATUSEX` and `dwLength` carries its exact size.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) != 0 {
+            Some(status.ullAvailPhys)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn available_memory() -> Option<u64> {
+    let func = resolve_os_proc_available_memory()?;
+    // SAFETY: `os_proc_available_memory` takes no arguments and returns available bytes (`0` is
+    // a valid exhausted-memory reading on iOS).
+    apple_available_from(unsafe { func() })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios", windows)))]
+pub fn available_memory() -> Option<u64> {
+    None
 }
 
 #[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "musl"))]
@@ -148,10 +451,136 @@ mod tests {
         assert_eq!(parse_vm_rss("Name:\tcore\n"), None);
     }
 
+    #[test]
+    fn statm_cgroup_and_meminfo_production_paths_match_kernel_formats() {
+        assert_eq!(
+            parse_statm_rss(b"12345 678 200 10 0 400 0\n", 4096),
+            Some(678 * 4096)
+        );
+        assert_eq!(parse_statm_rss(b"12345\n", 4096), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cg = dir.path().join("cgroup");
+        let v1 = cg.join("memory");
+        std::fs::create_dir_all(&v1).unwrap();
+        let meminfo = dir.path().join("meminfo");
+        std::fs::write(
+            &meminfo,
+            "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\n",
+        )
+        .unwrap();
+
+        std::fs::write(cg.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v1.join("memory.limit_in_bytes"), format!("{}\n", u64::MAX)).unwrap();
+        assert_eq!(
+            available_memory_support_in(&cg, &meminfo),
+            AvailableSupport::Supported
+        );
+        assert_eq!(available_memory_in(&cg, &meminfo), Some(8192000 * 1024));
+
+        let missing = dir.path().join("missing-meminfo");
+        let empty_cg = dir.path().join("empty-cg");
+        std::fs::create_dir(&empty_cg).unwrap();
+        assert_eq!(
+            available_memory_support_in(&empty_cg, &missing),
+            AvailableSupport::Unsupported
+        );
+        assert_eq!(
+            available_memory_support_in(&cg, &missing),
+            AvailableSupport::Unsupported
+        );
+        std::fs::write(cg.join("memory.max"), "corrupt\n").unwrap();
+        assert_eq!(
+            available_memory_support_in(&cg, &missing),
+            AvailableSupport::Unknown
+        );
+        assert_eq!(
+            available_memory_support_in(&cg, &meminfo),
+            AvailableSupport::Supported
+        );
+        std::fs::write(cg.join("memory.max"), "max\n").unwrap();
+        let meminfo_as_dir = dir.path().join("meminfo-dir");
+        std::fs::create_dir(&meminfo_as_dir).unwrap();
+        assert_eq!(
+            available_memory_support_in(&empty_cg, &meminfo_as_dir),
+            AvailableSupport::Unknown
+        );
+        let unreadable_v2 = dir.path().join("cg-dir");
+        std::fs::create_dir_all(unreadable_v2.join("memory.max")).unwrap();
+        assert_eq!(
+            available_memory_support_in(&unreadable_v2, &missing),
+            AvailableSupport::Unknown
+        );
+
+        let v2_only = dir.path().join("cg-v2-only");
+        std::fs::create_dir(&v2_only).unwrap();
+        std::fs::write(v2_only.join("memory.max"), "104857600\n").unwrap();
+        assert_eq!(
+            available_memory_support_in(&v2_only, &missing),
+            AvailableSupport::Supported
+        );
+        assert_eq!(
+            available_memory_support_in(&v2_only, &meminfo_as_dir),
+            AvailableSupport::Supported
+        );
+
+        let v1_only = dir.path().join("cg-v1-only");
+        std::fs::create_dir_all(v1_only.join("memory")).unwrap();
+        let limit_64: u64 = 12 * (1 << 30);
+        let usage_64: u64 = 4 * (1 << 30);
+        std::fs::write(
+            v1_only.join("memory/memory.limit_in_bytes"),
+            format!("{limit_64}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            available_memory_support_in(&v1_only, &missing),
+            AvailableSupport::Supported
+        );
+        assert_eq!(
+            available_memory_support_in(&v1_only, &meminfo_as_dir),
+            AvailableSupport::Supported
+        );
+
+        std::fs::write(v1.join("memory.limit_in_bytes"), format!("{limit_64}\n")).unwrap();
+        std::fs::write(v1.join("memory.usage_in_bytes"), format!("{usage_64}\n")).unwrap();
+        assert_eq!(
+            available_memory_in(&cg, &meminfo),
+            Some(limit_64 - usage_64)
+        );
+
+        std::fs::write(cg.join("memory.max"), "104857600\n").unwrap();
+        std::fs::write(cg.join("memory.current"), "41943040\n").unwrap();
+        assert_eq!(available_memory_in(&cg, &meminfo), Some(62914560));
+
+        std::fs::write(cg.join("memory.current"), "200000000\n").unwrap();
+        assert_eq!(available_memory_in(&cg, &meminfo), Some(0));
+
+        std::fs::write(cg.join("memory.current"), "not-a-number\n").unwrap();
+        assert_eq!(available_memory_in(&cg, &meminfo), Some(0));
+        std::fs::remove_file(cg.join("memory.current")).unwrap();
+        assert_eq!(available_memory_in(&cg, &meminfo), Some(0));
+
+        assert_eq!(apple_available_from(0), Some(0));
+        assert_eq!(apple_available_from(4096), Some(4096));
+        assert_eq!(parse_meminfo_available("MemTotal: 100 kB\n"), None);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn the_running_test_has_resident_memory() {
         assert!(resident_memory() > 1024 * 1024);
+        assert!(process_memory_footprint().is_some_and(|bytes| bytes > 1024 * 1024));
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            assert_eq!(available_memory_support(), AvailableSupport::Supported);
+            assert!(available_memory().is_some_and(|bytes| bytes > 0));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(available_memory_support(), AvailableSupport::Unsupported);
+            assert_eq!(available_memory(), None);
+        }
         release_free_memory();
     }
 

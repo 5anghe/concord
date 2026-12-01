@@ -322,6 +322,11 @@ impl Mitm {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pressure_level(&self) -> u8 {
+        self.shared.pressure.level()
+    }
+
     pub fn flush_scripts(&self) {
         #[cfg(feature = "script")]
         if let Some(quickjs) = &self.quickjs {

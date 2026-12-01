@@ -16,6 +16,7 @@ default = ["io"]
 # `config` and `rules` stay free of tokio, so everything async sits behind this.
 io = ["dep:thiserror", "dep:tokio", "dep:tokio-util", "dep:async-trait", "dep:uuid"]
 hyper = ["io", "dep:hyper"]
+testing = []
 
 [dependencies]
 compact_str = { workspace = true }

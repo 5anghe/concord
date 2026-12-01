@@ -1,5 +1,5 @@
 use concord_common::sync::lock;
-use concord_common::{LogLevel, RouteView};
+use concord_common::{LogLevel, RouteStamp, RouteView};
 use concord_config::general::ControllerCors;
 use concord_tun::Congestion;
 
@@ -7,6 +7,7 @@ use super::{Engine, MitmService};
 use crate::apply;
 use crate::faults::ServiceFault;
 use crate::lan;
+use crate::probe::{OutboundIpResult, RouteHit, ServiceItem};
 use crate::views::{
     Capabilities, Features, GeneralView, MemoryStats, RuleView, TunView, WarningView,
 };
@@ -180,6 +181,28 @@ impl Engine {
 
     pub fn tun_fault(&self) -> Option<ServiceFault> {
         self.faults.tun()
+    }
+
+    pub async fn check_routes(&self, routes: Vec<Vec<RouteHit>>) -> (RouteStamp, Vec<bool>) {
+        self.prober.check_routes(&routes).await
+    }
+
+    pub async fn probe_outbound_ip(
+        &self,
+        proxy: String,
+        urls: Vec<String>,
+        timeout: i64,
+    ) -> OutboundIpResult {
+        self.prober.outbound_ip(&proxy, &urls, timeout).await
+    }
+
+    pub async fn probe_services(
+        &self,
+        proxy: String,
+        names: Vec<String>,
+        timeout: i64,
+    ) -> Vec<ServiceItem> {
+        self.prober.services(&proxy, &names, timeout).await
     }
 }
 

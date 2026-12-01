@@ -1405,6 +1405,38 @@
             "null"
           ],
           "description": "The fingerprint of the CA the host has just found the device trusting, empty when it\ntrusts none. While the profile pins a `ca-fingerprint`, TLS is decrypted only when\nthis agrees with it. Absent leaves the profile's choice alone."
+        },
+        "memoryWatchdog": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Process memory watchdog override: `true` enables it; `false` clears the host override\nand falls back to CLI/profile settings; absent keeps what is in force."
+        },
+        "memoryLimit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Process memory limit in bytes: a positive value enables the watchdog and sets the host\noverride; `0` clears the host override and falls back to CLI/profile settings; absent\nkeeps what is in force."
+        },
+        "memorySafetyMargin": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Safety margin in bytes: a positive value enables the watchdog and sets the host\noverride; `0` clears the host override and falls back to CLI/profile settings; absent\nkeeps what is in force."
+        },
+        "memoryReportOnly": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Report-only mode override (publishes pressure and runs lossless pool/allocator release\nwithout closing active connections): `true` enables it; `false` clears the host\noverride and falls back to CLI/profile settings; absent keeps what is in force."
         }
       }
     },

@@ -14,6 +14,88 @@ use crate::lan::LanPatch;
 use crate::resources::GeoUrls;
 
 impl Engine {
+    pub fn set_cli_watchdog_options(&self, options: &concord_common::CoreOptions) {
+        self.cli_watchdog
+            .store(Arc::new(concord_common::CoreOptions {
+                memory_watchdog: options.memory_watchdog,
+                memory_limit: options.memory_limit,
+                memory_safety_margin: options.memory_safety_margin,
+                memory_report_only: options.memory_report_only,
+                ..Default::default()
+            }));
+    }
+
+    pub(super) fn apply_options(&self, options: &concord_common::CoreOptions) {
+        let mut current = (**self.shared.options.current.load()).clone();
+        if !options.test_url.is_empty() {
+            current.test_url.clone_from(&options.test_url);
+        }
+        if options.delay_test_timeout != 0 {
+            current.delay_test_timeout = options.delay_test_timeout;
+        }
+        current.skip_cert_verify = options.skip_cert_verify;
+        current.mitm_capture = options.mitm_capture;
+        self.mitm.set_capture(options.mitm_capture);
+        current.mitm_trusted_ca.clone_from(&options.mitm_trusted_ca);
+        self.mitm.set_trusted_ca(options.mitm_trusted_ca.clone());
+        if options.memory_watchdog.is_some() {
+            current.memory_watchdog = options.memory_watchdog;
+        }
+        if options.memory_limit.is_some() {
+            current.memory_limit = options.memory_limit;
+        }
+        if options.memory_safety_margin.is_some() {
+            current.memory_safety_margin = options.memory_safety_margin;
+        }
+        if options.memory_report_only.is_some() {
+            current.memory_report_only = options.memory_report_only;
+        }
+        self.shared.options.current.store(Arc::new(current));
+    }
+
+    pub(super) fn watchdog_config_for(&self, applied: &Applied) -> crate::oom::WatchdogConfig {
+        crate::oom::WatchdogConfig::from_sources(
+            &self.shared.options.current.load(),
+            &self.cli_watchdog.load(),
+            &applied.general,
+        )
+    }
+
+    pub(super) fn sync_watchdog(&self, applied: &Applied) {
+        if !self.is_running() {
+            self.watchdog.stop_for_listeners();
+            return;
+        }
+        self.watchdog.configure(self.watchdog_config_for(applied));
+    }
+
+    pub(super) async fn reload_watchdog_and_install(
+        &self,
+        origin: Origin,
+        next: Option<crate::oom::WatchdogConfig>,
+        install: impl FnOnce(),
+    ) {
+        let mut probe = None;
+        let mut install = Some(install);
+        loop {
+            let mut seq = self.intent.lock().await;
+            let f = install.take().expect("reload install");
+            #[cfg(test)]
+            if self.test_hooks.skip_reload_handover() {
+                f();
+                return self.publish_change(&mut seq, origin, Change::Applied);
+            }
+            match self.watchdog.try_reload_handover(next, probe.take(), f) {
+                Ok(()) => return self.publish_change(&mut seq, origin, Change::Applied),
+                Err((epoch, retry)) => {
+                    drop(seq);
+                    install = Some(retry);
+                    probe = Some(self.watchdog.run_off_lock_probe(epoch));
+                }
+            }
+        }
+    }
+
     pub async fn update(&self, request: UpdateRequest) -> Result<(), Failure> {
         self.update_as(Origin::Host, request).await.map(|_| ())
     }
@@ -94,6 +176,7 @@ impl Engine {
         if let Some(options) = &request.options {
             self.apply_options(options);
         }
+        self.sync_watchdog(applied);
         self.reconcile_listeners(applied).await;
         let general = &mut applied.general;
         let mut urls = (**self.shared.geo.urls.load()).clone();
@@ -228,4 +311,32 @@ fn geox_url_of(urls: &GeoUrls) -> BTreeMap<String, String> {
         .into_iter()
         .map(|(key, url)| (key.to_string(), url.to_string()))
         .collect()
+}
+
+pub(super) fn host_owns_controller(
+    general: &mut concord_config::general::General,
+    warnings: &mut Vec<crate::views::WarningView>,
+) {
+    const MESSAGE: &str = "the host sets this; the profile's value is ignored";
+    let written = [
+        (
+            "external-controller",
+            !std::mem::take(&mut general.external_controller).is_empty(),
+        ),
+        ("secret", !std::mem::take(&mut general.secret).is_empty()),
+        (
+            "external-controller-cors",
+            std::mem::take(&mut general.external_controller_cors)
+                != concord_config::general::ControllerCors::default(),
+        ),
+    ];
+    for (key, _) in written.into_iter().filter(|(_, written)| *written) {
+        tracing::warn!("[Config] {key}: {MESSAGE}");
+        warnings.push(crate::views::WarningView {
+            level: "warning",
+            code: "host_owned_key",
+            path: key.to_string(),
+            message: MESSAGE.to_string(),
+        });
+    }
 }

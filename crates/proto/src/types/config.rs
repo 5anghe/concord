@@ -102,6 +102,25 @@ dto! {
         /// this agrees with it. Absent leaves the profile's choice alone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mitm_trusted_ca: Option<String>,
+        /// Process memory watchdog override: `true` enables it; `false` clears the host override
+        /// and falls back to CLI/profile settings; absent keeps what is in force.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub memory_watchdog: Option<bool>,
+        /// Process memory limit in bytes: a positive value enables the watchdog and sets the host
+        /// override; `0` clears the host override and falls back to CLI/profile settings; absent
+        /// keeps what is in force.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub memory_limit: Option<u64>,
+        /// Safety margin in bytes: a positive value enables the watchdog and sets the host
+        /// override; `0` clears the host override and falls back to CLI/profile settings; absent
+        /// keeps what is in force.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub memory_safety_margin: Option<u64>,
+        /// Report-only mode override (publishes pressure and runs lossless pool/allocator release
+        /// without closing active connections): `true` enables it; `false` clears the host
+        /// override and falls back to CLI/profile settings; absent keeps what is in force.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub memory_report_only: Option<bool>,
     }
 
     #[derive(Default)]

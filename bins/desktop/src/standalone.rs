@@ -15,12 +15,16 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 pub const USAGE: &str = "\
-Usage: concord run [-c <file>] [-d <directory>]
+Usage: concord run [-c <file>] [-d <directory>] [options]
 
-  -c, -f, --config <file>     The Clash profile to run [default: <directory>/config.yaml]
-  -d, --directory <directory> Home of the working config, geo data and provider caches
-                              [default: ~/.config/concord]
-  -h, --help                  Print this help
+  -c, -f, --config <file>             The Clash profile to run [default: <directory>/config.yaml]
+  -d, --directory <directory>         Home of the working config, geo data and provider caches
+                                      [default: ~/.config/concord]
+      --memory-watchdog               Enable the process memory watchdog (Available mode)
+      --memory-limit <bytes>          Enable the watchdog with a process memory limit in bytes
+      --memory-safety-margin <bytes>  Safety margin in bytes for the memory watchdog
+      --memory-report-only            Log memory pressure without closing connections
+  -h, --help                          Print this help
 
 The profile is copied to <directory>/config.yaml, which the core owns. SIGHUP re-reads it.
 ";
@@ -37,27 +41,64 @@ pub enum Command {
 pub struct Options {
     pub config: Option<PathBuf>,
     pub home: PathBuf,
+    pub memory_watchdog: Option<bool>,
+    pub memory_limit: Option<u64>,
+    pub memory_safety_margin: Option<u64>,
+    pub memory_report_only: Option<bool>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut config = None;
     let mut home = None;
+    let mut memory_watchdog = None;
+    let mut memory_limit = None;
+    let mut memory_safety_margin = None;
+    let mut memory_report_only = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        let slot = match arg.as_str() {
+        match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
-            "-c" | "-f" | "--config" => &mut config,
-            "-d" | "--directory" => &mut home,
+            "-c" | "-f" | "--config" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                config = Some(PathBuf::from(value));
+            }
+            "-d" | "--directory" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                home = Some(PathBuf::from(value));
+            }
+            "--memory-watchdog" => memory_watchdog = Some(true),
+            "--memory-report-only" => memory_report_only = Some(true),
+            "--memory-limit" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                memory_limit = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| format!("{arg}: invalid byte count {value}"))?,
+                );
+            }
+            "--memory-safety-margin" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                memory_safety_margin = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| format!("{arg}: invalid byte count {value}"))?,
+                );
+            }
             _ => return Err(format!("unexpected argument {arg}")),
-        };
-        let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
-        *slot = Some(PathBuf::from(value));
+        }
     }
     let home = match home {
         Some(home) => home,
         None => default_home().ok_or("no home directory is known; pass -d")?,
     };
-    Ok(Command::Run(Options { config, home }))
+    Ok(Command::Run(Options {
+        config,
+        home,
+        memory_watchdog,
+        memory_limit,
+        memory_safety_margin,
+        memory_report_only,
+    }))
 }
 
 fn default_home() -> Option<PathBuf> {
@@ -73,7 +114,7 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
     ));
     let code = match start(&control, &options).await {
         Ok(home) => {
-            serve(&control, options.config.as_deref(), &home).await;
+            serve(&control, &options, &home).await;
             ExitCode::SUCCESS
         }
         Err(message) => {
@@ -100,7 +141,14 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
         })
         .await
         .map_err(|err| err.to_string())?;
-    load(control, options.config.as_deref(), &home).await?;
+    control.set_cli_watchdog_options(concord_proto::types::Options {
+        memory_watchdog: options.memory_watchdog,
+        memory_limit: options.memory_limit,
+        memory_safety_margin: options.memory_safety_margin,
+        memory_report_only: options.memory_report_only,
+        ..Default::default()
+    });
+    load(control, options, &home).await?;
     control
         .engine_start(Empty {})
         .await
@@ -110,9 +158,9 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
 
 /// Checks the profile before it replaces the working copy, so a bad edit followed by SIGHUP
 /// leaves the running config alone.
-async fn load(control: &Control, config: Option<&Path>, home: &Path) -> Result<(), String> {
+async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), String> {
     let working = home.join(CONFIG_FILE);
-    let source = match config {
+    let source = match options.config.as_deref() {
         Some(config) => {
             std::path::absolute(config).map_err(|err| format!("{}: {err}", config.display()))?
         }
@@ -158,7 +206,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-async fn serve(control: &Control, config: Option<&Path>, home: &Path) {
+async fn serve(control: &Control, options: &Options, home: &Path) {
     let terminated = super::termination();
     tokio::pin!(terminated);
     let mut hangup = Hangup::new();
@@ -166,7 +214,7 @@ async fn serve(control: &Control, config: Option<&Path>, home: &Path) {
         tokio::select! {
             () = &mut terminated => return,
             () = hangup.recv() => {
-                match load(control, config, home).await {
+                match load(control, options, home).await {
                     Ok(()) => eprintln!("[INFO] reloaded the config"),
                     Err(message) => eprintln!("[ERROR] reload: {message}"),
                 }
@@ -254,20 +302,147 @@ mod tests {
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
+            memory_watchdog: None,
+            memory_limit: None,
+            memory_safety_margin: None,
+            memory_report_only: None,
         });
         assert_eq!(parse_args(&["-c", "a.yaml", "-d", "home"]), Ok(expected));
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
+            memory_watchdog: Some(true),
+            memory_limit: Some(104_857_600),
+            memory_safety_margin: Some(5_242_880),
+            memory_report_only: Some(true),
         });
         assert_eq!(
-            parse_args(&["--directory", "home", "--config", "a.yaml"]),
+            parse_args(&[
+                "--directory",
+                "home",
+                "--config",
+                "a.yaml",
+                "--memory-watchdog",
+                "--memory-limit",
+                "104857600",
+                "--memory-safety-margin",
+                "5242880",
+                "--memory-report-only",
+            ]),
             Ok(expected)
         );
         let Ok(Command::Run(options)) = parse_args(&["-d", "home", "-f", "a.yaml"]) else {
             panic!("-f is -c")
         };
         assert_eq!(options.config, Some(PathBuf::from("a.yaml")));
+    }
+
+    #[tokio::test]
+    async fn cli_watchdog_options_survive_sighup_and_controller_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile.yaml");
+        std::fs::write(&config, "mixed-port: 0\n").unwrap();
+        let bus = concord_api::EventBus::new();
+        let engine = concord_engine::Engine::new(concord_engine::EngineConfig {
+            sink: bus.clone(),
+            android: false,
+            platform: Arc::new(concord_platform::NativePlatform::new()),
+        });
+        let control = Arc::new(Control::new(
+            engine,
+            bus,
+            concord_api::ControlOptions {
+                privileged: false,
+                capabilities: Vec::new(),
+                build: "test".to_owned(),
+                profile_controller: true,
+            },
+        ));
+        control
+            .core_init(CoreInitParams {
+                home: dir.path().to_string_lossy().into_owned(),
+                sdk_int: None,
+            })
+            .await
+            .unwrap();
+        let options = Options {
+            config: Some(config.clone()),
+            home: dir.path().to_path_buf(),
+            memory_watchdog: Some(true),
+            memory_limit: Some(256 << 20),
+            memory_safety_margin: Some(16 << 20),
+            memory_report_only: Some(true),
+        };
+        control.set_cli_watchdog_options(concord_proto::types::Options {
+            memory_watchdog: options.memory_watchdog,
+            memory_limit: options.memory_limit,
+            memory_safety_margin: options.memory_safety_margin,
+            memory_report_only: options.memory_report_only,
+            ..Default::default()
+        });
+        load(&control, &options, dir.path()).await.unwrap();
+        control.engine_start(Empty {}).await.unwrap();
+
+        let cli_want = concord_engine::WatchdogConfig {
+            enabled: true,
+            memory_limit: 256 << 20,
+            safety_margin: 16 << 20,
+            report_only: true,
+        };
+        assert_eq!(control.engine().watchdog_config(), Some(cli_want));
+
+        // Host patch overrides startup CLI (`host > CLI > YAML`).
+        control
+            .config_patch(concord_proto::types::ConfigPatchParams {
+                options: Some(concord_proto::types::Options {
+                    memory_limit: Some(128 << 20),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let host_want = concord_engine::WatchdogConfig {
+            memory_limit: 128 << 20,
+            ..cli_want
+        };
+        assert_eq!(control.engine().watchdog_config(), Some(host_want));
+
+        // Controller reload preserves both host patch and startup CLI.
+        control
+            .reload_profile_as(
+                concord_api::Origin::Controller,
+                concord_api::Reload::Text(
+                    "mixed-port: 0\nlog-level: info\nmemory-limit: 536870912\n".into(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.engine().watchdog_config(), Some(host_want));
+
+        // SIGHUP reloads YAML while preserving both host patch and startup CLI.
+        std::fs::write(
+            &config,
+            "mixed-port: 0\nlog-level: warning\nmemory-limit: 536870912\n",
+        )
+        .unwrap();
+        load(&control, &options, dir.path()).await.unwrap();
+        assert_eq!(control.engine().watchdog_config(), Some(host_want));
+
+        // Host patch `0` clears the host override and falls back to startup CLI (not YAML).
+        control
+            .config_patch(concord_proto::types::ConfigPatchParams {
+                options: Some(concord_proto::types::Options {
+                    memory_limit: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(control.engine().watchdog_config(), Some(cli_want));
+
+        control.shutdown().await;
     }
 
     #[test]

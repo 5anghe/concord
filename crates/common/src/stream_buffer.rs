@@ -36,6 +36,9 @@ fn cached(size: usize) -> Option<Box<[u8]>> {
 }
 
 fn recycle(storage: Box<[u8]>) {
+    if crate::pressure::under_memory_pressure() {
+        return;
+    }
     let overflow = BUFFERS
         .try_with(|buffers| {
             let mut buffers = buffers.borrow_mut();
@@ -250,6 +253,18 @@ pub struct StreamBuffer {
 }
 
 impl StreamBuffer {
+    /// Returns the buffers no thread is holding to the allocator.
+    pub fn release_shared() {
+        let mut shared = lock(&SHARED);
+        *shared = Vec::new();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn shared_cached() -> usize {
+        lock(&SHARED).len()
+    }
+
     /// Moves the storage and view without allocating; leaves an empty value with no storage.
     pub fn take_owned(&mut self) -> Self {
         std::mem::take(self)
@@ -547,6 +562,7 @@ mod tests {
 
     #[test]
     fn a_buffer_past_a_full_local_cache_reaches_a_shared_pool_a_holder_poisoned() {
+        let _pressure = lock(&crate::pressure::TEST_LOCK);
         const SIZE: usize = 12_345;
         concord_test_support::poison(&SHARED);
         lock(&SHARED).clear();
@@ -559,10 +575,43 @@ mod tests {
         .unwrap();
         let taken = std::thread::spawn(|| cached(SIZE).map(|buffer| buffer.len()));
         assert_eq!(taken.join().unwrap(), Some(SIZE));
+
+        std::thread::spawn(|| {
+            for _ in 0..=LOCAL_LIMIT {
+                recycle(vec![0; SIZE].into_boxed_slice());
+            }
+        })
+        .join()
+        .unwrap();
+        StreamBuffer::release_shared();
+        let taken = std::thread::spawn(|| cached(SIZE).map(|buffer| buffer.len()));
+        assert_eq!(taken.join().unwrap(), None);
+    }
+
+    #[test]
+    fn under_memory_pressure_recycled_buffers_are_dropped_not_cached() {
+        let _pressure = lock(&crate::pressure::TEST_LOCK);
+        const SIZE: usize = 12_347;
+        let publisher = crate::pressure::PressurePublisher::new();
+        publisher.set(crate::pressure::MemoryPressure::Warning);
+        let (local_len, shared_hit) = std::thread::spawn(|| {
+            StreamBuffer::release_shared();
+            for _ in 0..=LOCAL_LIMIT {
+                recycle(vec![0; SIZE].into_boxed_slice());
+            }
+            let local_len = BUFFERS.with(|buffers| buffers.borrow().len());
+            let shared_hit = cached(SIZE).is_some();
+            (local_len, shared_hit)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(local_len, 0);
+        assert!(!shared_hit);
     }
 
     #[test]
     fn an_owned_handoff_recycles_once_in_either_drop_order() {
+        let _pressure = lock(&crate::pressure::TEST_LOCK);
         let options = ReadBufferOptions::for_copy(Default::default(), Default::default()).unwrap();
         for source_first in [true, false] {
             BUFFERS.with(|buffers| buffers.borrow_mut().clear());

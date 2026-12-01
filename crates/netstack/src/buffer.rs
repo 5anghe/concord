@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::io::{IoSlice, IoSliceMut};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
+use concord_common::pressure::under_memory_pressure;
 use concord_common::sync::lock;
 
 use crate::seq::Seq;
@@ -23,11 +24,40 @@ impl Default for ChunkPool {
     }
 }
 
+static POOLS: Mutex<Vec<Weak<ChunkPool>>> = Mutex::new(Vec::new());
+
 impl ChunkPool {
     pub fn with_limit(limit: usize) -> Self {
         ChunkPool {
             free: Mutex::new(Vec::new()),
             limit,
+        }
+    }
+
+    pub fn new_shared(limit: usize) -> Arc<Self> {
+        let pool = Arc::new(Self::with_limit(limit));
+        let mut pools = lock(&POOLS);
+        pools.retain(|weak| weak.strong_count() > 0);
+        pools.push(Arc::downgrade(&pool));
+        pool
+    }
+
+    /// Trims every live shared [`ChunkPool`] created by [`Self::new_shared`].
+    pub fn trim_all() {
+        let live: Vec<Arc<ChunkPool>> = {
+            let mut pools = lock(&POOLS);
+            let mut active = Vec::with_capacity(pools.len());
+            pools.retain(|weak| match weak.upgrade() {
+                Some(pool) => {
+                    active.push(pool);
+                    true
+                }
+                None => false,
+            });
+            active
+        };
+        for pool in live {
+            pool.trim();
         }
     }
 
@@ -38,15 +68,26 @@ impl ChunkPool {
     }
 
     fn give(&self, chunk: Box<[u8]>) {
+        if under_memory_pressure() {
+            return;
+        }
         let mut free = lock(&self.free);
         if free.len() < self.limit {
             free.push(chunk);
         }
     }
 
-    #[cfg(test)]
-    fn cached(&self) -> usize {
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn cached(&self) -> usize {
         lock(&self.free).len()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn seed_cached_chunk(&self) {
+        let chunk = self.take();
+        self.give(chunk);
     }
 
     pub fn trim(&self) {
@@ -539,14 +580,37 @@ mod tests {
         }
     }
 
+    static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn pool_respects_custom_limit() {
+        let _guard = lock(&POOL_TEST_LOCK);
         let pool = ChunkPool::with_limit(POOL_LIMIT_MIN);
         let chunks: Vec<_> = (0..POOL_LIMIT_MIN + 4).map(|_| pool.take()).collect();
         for chunk in chunks {
             pool.give(chunk);
         }
         assert_eq!(pool.cached(), POOL_LIMIT_MIN);
+    }
+
+    #[test]
+    fn pressure_skips_chunk_pooling_and_trim_all_drains_shared_pools() {
+        use concord_common::pressure::{MemoryPressure, PressurePublisher};
+
+        let _guard = lock(&POOL_TEST_LOCK);
+        let publisher = PressurePublisher::new();
+        let pool = ChunkPool::new_shared(POOL_LIMIT_MIN);
+        let chunk = pool.take();
+        publisher.set(MemoryPressure::Warning);
+        pool.give(chunk);
+        assert_eq!(pool.cached(), 0);
+        publisher.set(MemoryPressure::None);
+
+        let chunk = pool.take();
+        pool.give(chunk);
+        assert_eq!(pool.cached(), 1);
+        ChunkPool::trim_all();
+        assert_eq!(pool.cached(), 0);
     }
 
     fn runs_of(held: &[bool]) -> Vec<(u32, u32)> {

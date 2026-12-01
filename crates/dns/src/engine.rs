@@ -227,13 +227,25 @@ impl Resolver {
         }
     }
 
+    pub fn reset_connections_and_clear_cache(&self) {
+        for client in &self.clients {
+            client.reset();
+        }
+        for group in self.groups() {
+            group.clear_cache();
+        }
+        self.system.flush();
+        if let Some(own) = &self.own {
+            own.reset_connections_and_clear_cache();
+        }
+    }
+
     pub fn set_system_servers(&self, servers: Vec<SocketAddr>) {
         if let Some(own) = &self.own {
             own.set_system_servers(servers.clone());
         }
         self.system.set(servers);
-        self.reset_connections();
-        self.clear_cache();
+        self.reset_connections_and_clear_cache();
     }
 
     pub fn set_system_blacklist(&self, ips: Vec<IpAddr>) {

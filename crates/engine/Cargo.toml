@@ -58,7 +58,11 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 aws-lc-rs = { workspace = true }
+concord-common = { workspace = true, features = ["io", "testing"] }
+concord-mitm = { workspace = true, default-features = false, features = ["testing"] }
+concord-proxy = { workspace = true, features = ["testing"] }
 concord-test-support = { workspace = true }
+concord-tun = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 quinn = { workspace = true }

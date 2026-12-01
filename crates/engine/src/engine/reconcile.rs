@@ -97,6 +97,7 @@ impl Engine {
         if let Some(applied) = state.as_ref() {
             self.reconcile_listeners(applied).await;
             self.sync_dns_server(applied).await;
+            self.sync_watchdog(applied);
         }
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
@@ -104,6 +105,7 @@ impl Engine {
 
     pub async fn stop_listeners(&self) {
         let _state = self.state.lock().await;
+        self.watchdog.stop_for_listeners();
         self.set_running(false);
         self.listeners.stop_all().await;
         self.faults.set_listeners(Vec::new());

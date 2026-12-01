@@ -10,6 +10,7 @@ repository.workspace = true
 
 [features]
 server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:ml-kem", "dep:percent-encoding", "dep:regex"]
+testing = ["concord-common/testing", "concord-transport/testing"]
 
 [lib]
 doctest = false

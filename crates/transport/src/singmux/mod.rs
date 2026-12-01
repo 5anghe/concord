@@ -12,9 +12,10 @@ mod wire;
 mod yamux;
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use concord_common::sync::lock;
 use concord_common::{Address, BoxStream, Tasks};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -116,13 +117,29 @@ impl Default for SingMuxOptions {
     }
 }
 
+#[derive(Default)]
+struct SessionPool {
+    epoch: u64,
+    sessions: Vec<Arc<dyn MuxSession>>,
+}
+
+enum PoolPick {
+    Reuse(Arc<dyn MuxSession>, Option<StreamGuard>),
+    NeedDial(u64),
+}
+
 /// The client's socket keeps the system congestion control after the Brutal
 /// exchange: `tcp-brutal` is a Linux module sing-mux ignores when missing.
 pub struct SingMuxClient {
     opts: SingMuxOptions,
     dial: MuxDialFn,
-    sessions: tokio::sync::Mutex<Vec<Arc<dyn MuxSession>>>,
+    dial_gate: tokio::sync::Mutex<()>,
+    pool: Mutex<SessionPool>,
     tasks: Tasks,
+    #[cfg(test)]
+    pool_locks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    dial_gate_locks: std::sync::atomic::AtomicUsize,
 }
 
 impl SingMuxClient {
@@ -136,8 +153,13 @@ impl SingMuxClient {
         Arc::new(SingMuxClient {
             opts,
             dial,
-            sessions: tokio::sync::Mutex::new(Vec::new()),
+            dial_gate: tokio::sync::Mutex::new(()),
+            pool: Mutex::new(SessionPool::default()),
             tasks,
+            #[cfg(test)]
+            pool_locks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            dial_gate_locks: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -163,10 +185,21 @@ impl SingMuxClient {
         )?))
     }
 
-    /// Closes every session; the next stream dials a new one. sing-mux's `Close` is its
-    /// `Reset` (`client.go:256-268`), which leaves the client usable.
-    pub async fn close(&self) {
-        for session in self.sessions.lock().await.drain(..) {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pooled_sessions(&self) -> usize {
+        lock(&self.pool).sessions.len()
+    }
+
+    /// Synchronously advances the pool generation and closes every currently pooled session
+    /// without waiting on any in-flight dial. Any dial that began under an earlier generation
+    /// closes its session instead of installing it, leaving post-reset sessions untouched.
+    pub fn reset(&self) {
+        let evicted = {
+            let mut pool = lock(&self.pool);
+            pool.epoch = pool.epoch.wrapping_add(1);
+            std::mem::take(&mut pool.sessions)
+        };
+        for session in evicted {
             session.close();
         }
     }
@@ -190,45 +223,87 @@ impl SingMuxClient {
         Err(last)
     }
 
-    async fn offer(&self) -> io::Result<(Arc<dyn MuxSession>, Option<StreamGuard>)> {
-        let mut sessions = self.sessions.lock().await;
-        sessions.retain(|session| {
-            if session.is_closed() {
-                session.close();
-                false
-            } else {
-                true
-            }
-        });
-        if self.opts.brutal.is_some()
-            && let Some(first) = sessions.first()
-        {
-            let guard = first.reserve();
-            return Ok((first.clone(), guard));
-        }
-        let best = sessions
+    fn pick_reusable_locked(
+        &self,
+        sessions: &[Arc<dyn MuxSession>],
+    ) -> Option<Arc<dyn MuxSession>> {
+        let session = sessions
             .iter()
             .filter(|session| session.can_take_new_request())
-            .min_by_key(|session| session.streams())
-            .cloned();
-        if let Some(session) = best {
-            let streams = session.streams();
-            let reuse = streams == 0
-                || if self.opts.max_connections > 0 {
-                    sessions.len() >= self.opts.max_connections || streams < self.opts.min_streams
+            .min_by_key(|session| session.streams())?
+            .clone();
+        let streams = session.streams();
+        let reuse = streams == 0
+            || if self.opts.max_connections > 0 {
+                sessions.len() >= self.opts.max_connections || streams < self.opts.min_streams
+            } else {
+                self.opts.max_streams > 0 && streams < self.opts.max_streams
+            };
+        reuse.then_some(session)
+    }
+
+    fn try_pick_reusable(&self) -> PoolPick {
+        #[cfg(test)]
+        self.pool_locks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (pick, closed) = {
+            let mut pool = lock(&self.pool);
+            let mut closed = Vec::new();
+            pool.sessions.retain(|session| {
+                if session.is_closed() {
+                    closed.push(session.clone());
+                    false
                 } else {
-                    self.opts.max_streams > 0 && streams < self.opts.max_streams
-                };
-            if reuse {
+                    true
+                }
+            });
+            let pick = if self.opts.brutal.is_some()
+                && let Some(first) = pool.sessions.first()
+            {
+                PoolPick::Reuse(first.clone(), first.reserve())
+            } else if let Some(session) = self.pick_reusable_locked(&pool.sessions) {
                 let guard = session.reserve();
-                return Ok((session, guard));
-            }
+                PoolPick::Reuse(session, guard)
+            } else {
+                PoolPick::NeedDial(pool.epoch)
+            };
+            (pick, closed)
+        };
+        for session in closed {
+            session.close();
         }
+        pick
+    }
+
+    async fn offer(&self) -> io::Result<(Arc<dyn MuxSession>, Option<StreamGuard>)> {
+        if let PoolPick::Reuse(session, guard) = self.try_pick_reusable() {
+            return Ok((session, guard));
+        }
+        #[cfg(test)]
+        self.dial_gate_locks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _dial = self.dial_gate.lock().await;
+        let dial_epoch = match self.try_pick_reusable() {
+            PoolPick::Reuse(session, guard) => return Ok((session, guard)),
+            PoolPick::NeedDial(epoch) => epoch,
+        };
         let session = tokio::time::timeout(self.opts.tcp_timeout, self.new_session())
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        #[cfg(test)]
+        self.pool_locks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut pool = lock(&self.pool);
+        if pool.epoch != dial_epoch {
+            drop(pool);
+            session.close();
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "mux session reset during dial",
+            ));
+        }
         let guard = session.reserve();
-        sessions.push(session.clone());
+        pool.sessions.push(session.clone());
         Ok((session, guard))
     }
 

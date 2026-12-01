@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -7,9 +6,7 @@ use concord_tunnel::{ConnTable, Tunnel};
 
 /// Stands in for the MITM engine in a build without the `mitm` feature: the engine's own
 /// calls into it do nothing. `concord-api` needs the feature for the MITM methods.
-pub struct MitmService {
-    pressure: AtomicI32,
-}
+pub struct MitmService;
 
 impl MitmService {
     pub(crate) const ENABLED: bool = false;
@@ -19,9 +16,7 @@ impl MitmService {
         _fetcher: Arc<dyn concord_group::Fetcher>,
         _events: Arc<dyn concord_common::EventSink>,
     ) -> Self {
-        MitmService {
-            pressure: AtomicI32::new(0),
-        }
+        MitmService
     }
 
     pub(crate) fn is_started(&self) -> bool {
@@ -40,6 +35,7 @@ impl MitmService {
         _tunnel: &Tunnel,
         _running: bool,
         _tasks: concord_common::Tasks,
+        _pressure: &crate::oom::PressureArbiter,
     ) {
     }
 
@@ -57,13 +53,7 @@ impl MitmService {
 
     pub(crate) fn set_running(&self, _running: bool) {}
 
-    pub fn set_pressure(&self, level: i32) {
-        self.pressure.store(level.clamp(0, 3), Ordering::Relaxed);
-    }
-
-    pub fn pressure(&self) -> i32 {
-        self.pressure.load(Ordering::Relaxed)
-    }
+    pub(crate) fn apply_effective_pressure(&self, _level: u8) {}
 
     pub(crate) fn set_capture(&self, _on: bool) {}
 

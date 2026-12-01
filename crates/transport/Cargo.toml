@@ -14,6 +14,7 @@ doctest = false
 [features]
 # The entry points the targets in `fuzz/` drive.
 fuzzing = []
+testing = []
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }

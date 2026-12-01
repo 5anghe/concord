@@ -489,6 +489,8 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
         Failure::ProviderUpdating { .. } | Failure::GeoUpdating(_) => {
             ApiError::conflict("updating", message)
         }
+        Failure::EngineBusy(state) => ApiError::conflict(state, message),
+        Failure::TeardownOwed => ApiError::conflict("teardown_owed", message),
         Failure::ProviderUpdate { .. } => ApiError::rejected(message, false),
         Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
         Failure::Request {
@@ -658,6 +660,22 @@ mod tests {
             kind(Failure::GeoUpdating(text("ASN")), Blame::Core),
             "conflict"
         );
+        let owed = api_error(Failure::TeardownOwed, Blame::Core);
+        assert_eq!(
+            owed.data,
+            ErrorData::Conflict {
+                state: Some("teardown_owed".into())
+            }
+        );
+        assert_eq!(owed.data.code(), -32012);
+        let busy = api_error(Failure::EngineBusy("initializing"), Blame::Core);
+        assert_eq!(
+            busy.data,
+            ErrorData::Conflict {
+                state: Some("initializing".into())
+            }
+        );
+        assert_eq!(busy.data.code(), -32012);
         assert_eq!(
             kind(
                 Failure::ProviderUpdate {

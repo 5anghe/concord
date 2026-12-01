@@ -425,7 +425,7 @@ mod tests {
     use crate::script::HeaderList;
 
     fn store() -> Arc<CaptureStore> {
-        let store = CaptureStore::new(Arc::new(Pressure::with_hold(Duration::from_secs(60))));
+        let store = CaptureStore::new(Arc::new(Pressure::default()));
         store.set_capture(true);
         store
     }

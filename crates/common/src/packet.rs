@@ -40,6 +40,9 @@ fn take_storage() -> Box<[u8]> {
 }
 
 fn give_storage(storage: Box<[u8]>) {
+    if crate::pressure::under_memory_pressure() {
+        return;
+    }
     let overflow = SLAB
         .try_with(|slab| {
             let mut slab = slab.borrow_mut();
@@ -88,10 +91,14 @@ impl PacketBuf {
 
     /// Returns the buffers no thread is holding to the allocator.
     pub fn release_shared() {
-        {
-            let mut shared = lock(&SHARED);
-            *shared = Vec::new();
-        }
+        let mut shared = lock(&SHARED);
+        *shared = Vec::new();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn shared_cached() -> usize {
+        lock(&SHARED).len()
     }
 
     pub fn from_slice(payload: &[u8]) -> Self {
@@ -409,6 +416,7 @@ mod tests {
 
     #[test]
     fn storage_past_a_full_slab_reaches_a_shared_pool_a_holder_poisoned() {
+        let _pressure = lock(&crate::pressure::TEST_LOCK);
         concord_test_support::poison(&SHARED);
         // Every other test thread starts with an empty slab and pops the shared pool, so
         // one round can lose its storage to them before it looks.
@@ -462,11 +470,32 @@ mod tests {
 
     #[test]
     fn buffers_are_recycled() {
+        let _pressure = lock(&crate::pressure::TEST_LOCK);
         let first = PacketBuf::take();
         let address = first.bytes().as_ptr();
         drop(first);
         let second = PacketBuf::take();
         assert_eq!(second.bytes().as_ptr(), address);
+    }
+
+    #[test]
+    fn under_memory_pressure_drops_do_not_return_to_slab_or_shared_pool() {
+        let _pressure = lock(&crate::pressure::TEST_LOCK);
+        let publisher = crate::pressure::PressurePublisher::new();
+        publisher.set(crate::pressure::MemoryPressure::Warning);
+        let (slab_len, shared_has_ptr) = std::thread::spawn(|| {
+            PacketBuf::release_shared();
+            let buf = vec![0; PacketBuf::CAPACITY].into_boxed_slice();
+            let ptr = buf.as_ptr();
+            give_storage(buf);
+            let slab_len = SLAB.with(|slab| slab.borrow().len());
+            let shared_has_ptr = lock(&SHARED).iter().any(|s| s.as_ptr() == ptr);
+            (slab_len, shared_has_ptr)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(slab_len, 0);
+        assert!(!shared_has_ptr);
     }
 
     fn fill(batch: &mut RecvBatch, count: usize) -> usize {

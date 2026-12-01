@@ -20,6 +20,16 @@ impl EventSink for NoEvents {
     fn publish(&self, _event: CoreEvent) {}
 }
 
+impl Engine {
+    pub(crate) async fn lock_state_for_test(&self) -> tokio::sync::MutexGuard<'_, Option<Applied>> {
+        self.state.lock().await
+    }
+
+    pub(crate) async fn lock_tun_for_test(&self) -> tokio::sync::MutexGuard<'_, Option<TunRunner>> {
+        self.tun.lock().await
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_applies_release_the_runtimes_they_replace() {
     let home = tempfile::tempdir().unwrap();

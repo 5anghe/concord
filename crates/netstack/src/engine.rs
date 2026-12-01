@@ -145,7 +145,7 @@ impl TcpStack {
             free: Vec::new(),
             by_addr: HashMap::new(),
             notifier: Arc::default(),
-            pool: Arc::new(ChunkPool::with_limit(config.pool_limit)),
+            pool: ChunkPool::new_shared(config.pool_limit),
             timers: BinaryHeap::new(),
             touched: Vec::new(),
             blocked: Vec::new(),

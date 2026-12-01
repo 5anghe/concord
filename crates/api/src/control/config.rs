@@ -31,6 +31,10 @@ fn core_options(options: Options) -> CoreOptions {
         delay_test_timeout: options.delay_test_timeout,
         mitm_capture: options.mitm_capture,
         mitm_trusted_ca: options.mitm_trusted_ca,
+        memory_watchdog: options.memory_watchdog,
+        memory_limit: options.memory_limit,
+        memory_safety_margin: options.memory_safety_margin,
+        memory_report_only: options.memory_report_only,
     }
 }
 
@@ -39,6 +43,12 @@ impl Control {
     /// that names no profile reads again, as mihomo's does.
     pub fn set_profile_source(&self, path: PathBuf) {
         *lock(&self.profile_source) = Some(path);
+    }
+
+    /// Startup CLI watchdog defaults (`concord run`): lower precedence than explicit host patches,
+    /// higher than profile YAML, and preserved across `SIGHUP` and controller reloads.
+    pub fn set_cli_watchdog_options(&self, options: Options) {
+        self.engine.set_cli_watchdog_options(&core_options(options));
     }
 
     /// mihomo's `PUT /configs` for a core running on its own: the profile

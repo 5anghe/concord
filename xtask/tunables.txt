@@ -5,6 +5,7 @@ api::control::mitm::PAGE_LIMIT 64  # equals the FlClash host's `mitmQueryPageLim
 desktop::EXIT_CLEANUP_TIMEOUT 3 s  # sing-box bounds cleanup at FatalStopTimeout 10 s (`constant/timeout.go:18`), but the host also waits 10 s for the exit and then reports it unconfirmed. Needs a margin the host and core agree on.
 dns::fakeip::STORED_SIZE 65536  # Listed under Deviations To Resolve (reference-choices.md, "Stored fake-ip pool size"): mihomo bounds a stored pool only by its range because bbolt keeps it on disk; Concord keeps it in memory and writes it whole. No value follows; needs a memory budget.
 engine::fake_ip_store::FLUSH_INTERVAL 30 s  # Retracted unsupported C: coalescing window for explicit sync_all/sync_data fake-ip writes (`crates/engine/src/fake_ip_store.rs:15`); Linux dirty_expire_interval is a weak analogy without a local source citation.
+engine::oom::arbiter::PRESSURE_HOLD 60 s  # Exists because the Android host drops the NONE pressure level; removable once the host reports every level.
 engine::ops::PARSE_STACK_BYTES 33554432  # Analogue Go maxstacksize 1 GB / 250 MB (`runtime/proc.go:160-167`) risks a failed spawn under strict overcommit or on 32-bit. Needs the deepest document a parse must survive.
 engine::probe::DEFAULT_PROBE_TIMEOUT 10 s  # equals the FlClash host's probeTimeoutDuration (FlClash rs `lib/common/constant.dart:82`), which the host always sends; neither side derives 10 s.
 engine::probe::fetch::SCAN_OVERLAP 256  # The longest fixed marker gives 18, but the regex markers (Prime, TikTok) have no length bound. Needs a bounded marker list.
@@ -28,7 +29,6 @@ mitm::limits::DEFAULT_CERTIFICATE_CACHE 1024  # equals the FlClash host's deskto
 mitm::limits::DEFAULT_MAX_BODY_SIZE 4194304  # equals the FlClash host's desktop `max-body-size` (FlClash rs `lib/models/clash_config.dart:2235`), used only before the host sends its limits; neither side derives the value.
 mitm::limits::DEFAULT_SCRIPT_CONCURRENCY 4  # equals the FlClash host's desktop `script-concurrency` (FlClash rs `lib/models/clash_config.dart:2238`), used only before the host sends its limits; neither side derives the value.
 mitm::limits::DEFAULT_SCRIPT_MEMORY 268435456  # equals the FlClash host's desktop `script-memory` (FlClash rs `lib/models/clash_config.dart:2239`), used only before the host sends its limits; neither side derives the value.
-mitm::limits::PRESSURE_HOLD 60 s  # Exists because the Android host drops the NONE pressure level; removable once the host reports every level.
 mitm::quickjs::store::MAX_SIZE 8388608  # The Surge manual caps one value only; removing the total lets the store and its file grow with what scripts keep. Needs a storage budget.
 mitm::rules::index::MOST 32  # Chosen against regex-syntax's `limit_total = 250` to keep the MITM rule index's build time and memory down; aho-corasick's Teddy threshold does not apply to this automaton. Needs a rule-index memory/build budget.
 mitm::script::MAX_SCRIPT_TIMEOUT 60 s  # The Surge manual states no maximum; removing the clamp lets a profile hold a response and a script slot that long. Needs a requirement.

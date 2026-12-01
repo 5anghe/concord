@@ -75,6 +75,10 @@ pub struct General {
     pub external_controller: String,
     pub secret: String,
     pub external_controller_cors: ControllerCors,
+    pub memory_watchdog: bool,
+    pub memory_limit: u64,
+    pub memory_safety_margin: u64,
+    pub memory_report_only: bool,
 }
 
 impl Default for General {
@@ -108,6 +112,10 @@ impl Default for General {
             external_controller: String::new(),
             secret: String::new(),
             external_controller_cors: ControllerCors::default(),
+            memory_watchdog: false,
+            memory_limit: 0,
+            memory_safety_margin: 0,
+            memory_report_only: false,
         }
     }
 }
@@ -199,6 +207,10 @@ impl General {
             f.loose("geo-update-interval", general.geo_update_interval)?;
         general.external_controller = f.string("external-controller")?;
         general.secret = f.string("secret")?;
+        general.memory_watchdog = f.boolean("memory-watchdog")?;
+        general.memory_limit = f.loose("memory-limit", 0)?;
+        general.memory_safety_margin = f.loose("memory-safety-margin", 0)?;
+        general.memory_report_only = f.boolean("memory-report-only")?;
         if let Some(mut cors) = f.sub("external-controller-cors")? {
             let origins = cors.strings("allow-origins")?;
             if !origins.is_empty() {

@@ -45,6 +45,8 @@ pub enum Failure {
     },
     UnknownGeo(String),
     GeoUpdating(String),
+    EngineBusy(&'static str),
+    TeardownOwed,
     Config(ConfigError),
     Io(io::Error),
     Core(String),
@@ -66,6 +68,10 @@ impl std::fmt::Display for Failure {
             Failure::Open { path, source } => write!(f, "open {path}: {}", io_message(source)),
             Failure::UnknownGeo(name) => write!(f, "unknown geo resource: {name}"),
             Failure::GeoUpdating(name) => write!(f, "geo update already in progress: {name}"),
+            Failure::EngineBusy(reason) => write!(f, "engine is busy: {reason}"),
+            Failure::TeardownOwed => {
+                f.write_str("previous engine shutdown was cancelled; call shutdown before init")
+            }
             Failure::Config(err) => write!(f, "{err}"),
             Failure::Io(err) => write!(f, "{err}"),
         }
@@ -91,6 +97,8 @@ impl std::error::Error for Failure {
             | Failure::ProviderUpdating { .. }
             | Failure::UnknownGeo(_)
             | Failure::GeoUpdating(_)
+            | Failure::EngineBusy(_)
+            | Failure::TeardownOwed
             | Failure::Core(_) => None,
         }
     }

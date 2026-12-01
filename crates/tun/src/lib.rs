@@ -27,3 +27,8 @@ pub use stack::{
     Congestion, DnsConfig, FlowSink, HandlerSink, IpStack, NetStack, StackOptions, StackStats,
     StatsSnapshot, Verdict,
 };
+
+/// Releases cached TCP chunk buffers held by all live TUN stacks back to the allocator.
+pub fn trim_pools() {
+    concord_netstack::ChunkPool::trim_all();
+}

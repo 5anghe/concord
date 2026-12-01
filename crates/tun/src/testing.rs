@@ -324,6 +324,14 @@ impl FakeNet {
     }
 }
 
+pub use concord_netstack::ChunkPool;
+
+/// Creates a live [`ChunkPool`] registered in the same global table that [`crate::trim_pools`]
+/// drains, for cross-crate pressure and trimming tests.
+pub fn registered_chunk_pool() -> Arc<ChunkPool> {
+    ChunkPool::new_shared(concord_netstack::POOL_LIMIT_MIN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
