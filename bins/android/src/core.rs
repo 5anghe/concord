@@ -126,7 +126,7 @@ mod tests {
     }
 
     fn call(core: &Core<Silent>, session: u64, inbox: &Inbox<Vec<u8>>, message: &Value) -> Value {
-        assert!(core.hub().send(session, message.to_string().into_bytes()));
+        assert!(core.hub().send(session, message.to_string().as_bytes()));
         serde_json::from_slice(&inbox.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap()
     }
 
@@ -181,7 +181,7 @@ mod tests {
                 first,
                 json!({"method": "$/credit", "params": {"sub": sub, "n": 4}})
                     .to_string()
-                    .into_bytes()
+                    .as_bytes()
             )
         );
         let event: Value =

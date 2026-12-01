@@ -1014,3 +1014,297 @@ async fn a_broken_write_ends_the_connection_and_is_not_reported_through_the_log_
 
     assert_eq!(events.load(Ordering::SeqCst), 0);
 }
+
+/// A transport whose writer holds every message until the gate opens, so the server's
+/// outbox fills the way it does behind a host that stopped reading.
+struct Gated {
+    incoming: mpsc::Receiver<Vec<u8>>,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    open: tokio::sync::watch::Receiver<bool>,
+}
+
+struct GatedWriter {
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    open: tokio::sync::watch::Receiver<bool>,
+}
+
+impl MessageWriter for GatedWriter {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), SendError> {
+        let _ = self.open.wait_for(|open| *open).await;
+        let _ = self.out.send(message);
+        Ok(())
+    }
+}
+
+impl MessageChannel for Gated {
+    type Reader = ScriptedReader;
+    type Writer = GatedWriter;
+
+    fn split(self) -> (ScriptedReader, GatedWriter) {
+        (
+            ScriptedReader(self.incoming),
+            GatedWriter {
+                out: self.out,
+                open: self.open,
+            },
+        )
+    }
+}
+
+struct Stalled {
+    feed: mpsc::Sender<Vec<u8>>,
+    out: mpsc::UnboundedReceiver<Vec<u8>>,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl Stalled {
+    /// Hands one message to the server; the feed holds one, so this returns only while
+    /// the read loop keeps taking messages.
+    async fn feed(&self, message: Value) {
+        timeout(
+            Duration::from_secs(5),
+            self.feed.send(serde_json::to_vec(&message).unwrap()),
+        )
+        .await
+        .expect("the read loop stopped reading")
+        .unwrap();
+    }
+
+    /// Opens the gate and reads every answer until the session goes quiet, then checks that
+    /// it still answers.
+    async fn drain(&mut self) -> Vec<Value> {
+        self.open.send_replace(true);
+        let mut seen = Vec::new();
+        while let Ok(Some(bytes)) = timeout(Duration::from_millis(300), self.out.recv()).await {
+            seen.push(serde_json::from_slice(&bytes).unwrap());
+        }
+        self.feed(json!({"jsonrpc": "2.0", "id": 999, "method": "core.stats"}))
+            .await;
+        let last = timeout(Duration::from_secs(5), self.out.recv())
+            .await
+            .expect("the session stopped answering")
+            .unwrap();
+        let last: Value = serde_json::from_slice(&last).unwrap();
+        assert_eq!(last["id"], 999, "{last}");
+        seen
+    }
+}
+
+async fn stalled(mock: Mock) -> Stalled {
+    let (feed, incoming) = mpsc::channel(1);
+    let (out_tx, out) = mpsc::unbounded_channel();
+    let (open, open_rx) = tokio::sync::watch::channel(false);
+    let server = Server::new(Arc::new(mock));
+    tokio::spawn(async move {
+        server
+            .serve(Gated {
+                incoming,
+                out: out_tx,
+                open: open_rx,
+            })
+            .await;
+    });
+    let stalled = Stalled { feed, out, open };
+    stalled
+        .feed(
+            json!({"jsonrpc": "2.0", "id": 0, "method": "core.hello", "params": {
+            "protocol": {"min": 1, "max": 1}, "client": {"name": "t", "version": "0"}}}),
+        )
+        .await;
+    stalled
+}
+
+async fn until(what: impl Fn() -> bool) {
+    timeout(Duration::from_secs(5), async {
+        while !what() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the condition never held");
+}
+
+#[tokio::test]
+async fn the_read_loop_keeps_reading_while_the_outbox_is_full() {
+    let mut stalled = stalled(Mock::default()).await;
+    for _ in 0..64 {
+        let garbage = timeout(Duration::from_secs(5), stalled.feed.send(b"{".to_vec()))
+            .await
+            .expect("the read loop stopped reading at a refusal");
+        garbage.unwrap();
+    }
+    let cancel = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": 1}});
+    stalled.feed(cancel).await;
+
+    let answers = stalled.drain().await;
+
+    assert!(answers.len() < 64, "{} answers were held", answers.len());
+}
+
+#[tokio::test]
+async fn refused_requests_are_not_held_until_the_outbox_has_room() {
+    let mut stalled = stalled(Mock::default()).await;
+    for id in 1..=100 {
+        stalled
+            .feed(json!({"jsonrpc": "2.0", "id": id, "method": "no.such"}))
+            .await;
+    }
+
+    let answers = stalled.drain().await;
+
+    let refusals = answers
+        .iter()
+        .filter(|answer| answer["error"]["code"] == -32601)
+        .count();
+    assert!(refusals < 100, "every refusal waited for the outbox");
+}
+
+#[tokio::test]
+async fn a_finished_call_keeps_its_slot_until_its_answer_is_in_the_outbox() {
+    let mut stalled = stalled(Mock::default()).await;
+    for id in 1..=300 {
+        stalled
+            .feed(json!({"jsonrpc": "2.0", "id": id, "method": "core.stats"}))
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let answers = stalled.drain().await;
+
+    let answered = answers
+        .iter()
+        .filter(|answer| answer.get("result").is_some())
+        .count();
+    assert!(
+        answered < 300,
+        "{answered} finished calls were all admitted"
+    );
+    assert!(answered >= 200, "only {answered} calls were admitted");
+}
+
+#[tokio::test]
+async fn a_request_past_the_inflight_limit_is_refused_with_its_id() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    for n in 0..200 {
+        client
+            .request("delay.test", json!({"proxy": format!("p{n}")}))
+            .await;
+    }
+    until(|| mock.running.load(Ordering::SeqCst) == 200).await;
+
+    let over = client.call("delay.test", json!({"proxy": "over"})).await;
+
+    assert_eq!(over["error"]["code"], -32016, "{over}");
+    assert_eq!(over["error"]["data"]["target"], "session", "{over}");
+    assert_eq!(mock.running.load(Ordering::SeqCst), 200);
+    assert!(!mock.seen().contains(&"delay over".to_string()));
+
+    mock.release.notify_one();
+    until(|| mock.running.load(Ordering::SeqCst) == 199).await;
+    client
+        .request("delay.test", json!({"proxy": "after"}))
+        .await;
+    until(|| mock.seen().contains(&"delay after".to_string())).await;
+}
+
+#[tokio::test]
+async fn a_second_request_with_an_id_in_flight_is_refused_without_touching_the_first() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "delay.test", "params": {"proxy": "a"}}))
+        .await;
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "delay.test", "params": {"proxy": "b"}}))
+        .await;
+    let refusal = client.next_message().await.unwrap();
+
+    assert_eq!(refusal["id"], Value::Null, "{refusal}");
+    assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+    assert_eq!(mock.seen(), ["delay a"]);
+    mock.release.notify_one();
+    let answer = client.response(7).await;
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
+}
+
+#[tokio::test]
+async fn parameters_in_flight_are_held_to_one_message_of_bytes() {
+    let (mut client, mock, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    client.hello().await;
+    let long = |tag: &str| json!({"options": {"testUrl": format!("{tag}{}", "x".repeat(3000))}});
+    let first = client.request("config.apply", long("a")).await;
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    let second = client.call("config.apply", long("b")).await;
+
+    assert_eq!(second["error"]["code"], -32016, "{second}");
+    assert_eq!(mock.seen().len(), 1);
+    mock.release.notify_one();
+    client.response(first).await;
+    let third = client.request("config.apply", long("c")).await;
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+    mock.release.notify_one();
+    assert!(client.response(third).await.get("result").is_some());
+}
+
+struct Panicking {
+    incoming: mpsc::Receiver<Vec<u8>>,
+}
+
+struct PanickingWriter;
+
+impl MessageWriter for PanickingWriter {
+    async fn send(&mut self, _message: Vec<u8>) -> Result<(), SendError> {
+        panic!("the writer failed");
+    }
+}
+
+impl MessageChannel for Panicking {
+    type Reader = ScriptedReader;
+    type Writer = PanickingWriter;
+
+    fn split(self) -> (ScriptedReader, PanickingWriter) {
+        (ScriptedReader(self.incoming), PanickingWriter)
+    }
+}
+
+#[tokio::test]
+async fn a_writer_that_stops_unexpectedly_ends_the_connection() {
+    let (feed, incoming) = mpsc::channel(1);
+    let server = Server::new(Arc::new(Mock::default()));
+    feed.send(br#"{"jsonrpc":"2.0","id":1,"method":"core.stats"}"#.to_vec())
+        .await
+        .unwrap();
+
+    let served = timeout(Duration::from_secs(5), server.serve(Panicking { incoming })).await;
+
+    assert!(served.is_ok(), "the connection outlived its writer");
+    drop(feed);
+}
+
+#[tokio::test]
+async fn a_reused_id_is_refused_as_a_duplicate_even_when_the_session_is_full() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let mut first = None;
+    for n in 0..200 {
+        let id = client
+            .request("delay.test", json!({"proxy": format!("p{n}")}))
+            .await;
+        first.get_or_insert(id);
+    }
+    let first = first.unwrap();
+    until(|| mock.running.load(Ordering::SeqCst) == 200).await;
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": first, "method": "delay.test", "params": {"proxy": "again"}}))
+        .await;
+    let refusal = client.next_message().await.unwrap();
+
+    assert_eq!(refusal["id"], Value::Null, "{refusal}");
+    assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+    assert!(!mock.seen().contains(&"delay again".to_string()));
+    mock.release.notify_waiters();
+    let answer = client.response(first).await;
+    assert_eq!(answer["result"]["name"], "p0", "{answer}");
+}

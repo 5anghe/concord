@@ -47,7 +47,9 @@ pub unsafe extern "C" fn concord_open_callback(
     guarded(move || hub().map_or(0, |hub| hub.open(receiver)))
 }
 
-/// Copies one message onto a session. Returns 0 when the session does not exist.
+/// Copies one message onto a session. Returns 0 when the session does not exist. A message
+/// longer than the core's message limit is not copied; the session answers it with a
+/// `payload_too_large` error whose id is null and goes on.
 ///
 /// # Safety
 /// `data` must point to `len` readable bytes.
@@ -56,11 +58,11 @@ pub unsafe extern "C" fn concord_send(session: u64, data: *const u8, len: usize)
     if len > 0 && (data.is_null() || len > isize::MAX as usize) {
         return 0;
     }
-    let message = if len == 0 {
-        Vec::new()
+    let message: &[u8] = if len == 0 {
+        &[]
     } else {
         // SAFETY: `data` is non-null, `len <= isize::MAX`, and the caller guarantees `len` readable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+        unsafe { std::slice::from_raw_parts(data, len) }
     };
     guarded(move || i32::from(hub().is_some_and(|hub| hub.send(session, message))))
 }

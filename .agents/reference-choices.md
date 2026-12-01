@@ -46,6 +46,8 @@ commit. xtask's
   (`naive_client.go`, `naive_conn.go`) for the options and as the Go client it is measured against.
 - shadowsocks-rust `v1.25.0` (`ab388c7466d21f979430e33cc9ef10e22fb05955`), the Tokio TCP reference. Its original lock
   uses Tokio 1.53.1 and aws-lc-rs 1.18.0; the source build keeps the upstream full features and release profile.
+- hyper 1.12.0 (`Cargo.lock`), the HTTP/2 server whose per-connection concurrent stream default bounds a control
+  session's requests in flight (`src/proto/h2/server.rs`).
 - Go 1.27.3, the toolchain of the reference builds; Rust 1.100.0 (`rust-toolchain.toml`) and Tokio 1.54.1
   (`Cargo.lock`), Concord's own; Linux v7.0.
 - `fancy-regex 0.20.0`, `regex 1.13.1`, and `regex-automata 0.4.18` (`Cargo.lock`): when upgrading any of these
@@ -1047,6 +1049,7 @@ each row's value to the code.
 | `platform::utun::UTUN_BATCH_FRAME` | 4092 | B | sing-tun 611d83b7 batches only frames up to goDarwinBatchFrameLimit = 4096 - PacketOffset (`stack_go_io_darwin.go:30`), from xnu's 4 KB mbuf cluster (MBIGCLBYTES) limit on sendmsg_x; Concord 4092 matches. |
 | `platform::watch::SETTLE` | 100 ms | B | mihomo watches a file provider with fswatch and passes no WaitTimeout (`component/resource/fetcher.go:215-218`), so a Create or Write reloads once the file has been quiet for DefaultWaitTimeout = 100 ms, each further event restarting the wait (mihomo dep metacubex fswatch v0.1.1 `watcher.go:15`, `:56-59`, `:123-131`). |
 | `proto::MAX_BATCH_BYTES` | 51200 | O | FlClash decodes every event frame on its UI isolate and moves only a response of coreOffloadBytes = 51200 bytes or more off it (FlClash `rs` `lib/core/api/core_client.dart:13-14`, `:296-322`); a batch cut at that size keeps event frames at the host bound for inline decoding. |
+| `rpc::session::MAX_INFLIGHT` | 200 | B | Nearest analogue: hyper 1.12.0 `src/proto/h2/server.rs:69,143-145` sets 200 concurrent peer-initiated streams per connection by default. One admitted Concord request occupies one slot through final reply admission or stream termination; the parameters admitted requests still hold share one message of bytes (`ServerConfig::max_message`), returned when the call has consumed them. |
 | `proxy::anytls::DEFAULT_INTERVAL` | 30 s | B | Default idle-session check interval 30 s when configured value is at or below 5 s: mihomo `transport/anytls/session/client.go:51` (`time.Second * 30`). |
 | `proxy::anytls::MIN_INTERVAL` | 5 s | B | Idle-session check interval floor 5 s: mihomo `transport/anytls/session/client.go:50` (`if idleSessionCheckInterval <= time.Second*5`), same threshold. |
 | `proxy::anytls::session::CHUNK_QUEUE` | 1 | B | sing-anytls holds one pending read buffer per stream and blocks the session reader until the stream takes it (`stream.go:24`, `:59-83`); mihomo uses an unbuffered pipe (`transport/anytls/pipe/io_pipe.go:209-210`). Same depth, same blocking. |

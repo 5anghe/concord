@@ -444,3 +444,26 @@ mod dart {
         assert!(hub().is_some());
     }
 }
+
+#[test]
+fn a_message_past_the_limit_is_answered_without_a_copy_and_the_session_goes_on() {
+    let host = open();
+    let hello = host.hello();
+    let limit = usize::try_from(hello["result"]["limits"]["maxMessage"].as_u64().unwrap()).unwrap();
+    let bytes = vec![b' '; limit + 1];
+    // SAFETY: the pointer and length describe `bytes`.
+    let sent = unsafe { concord_send(host.session, bytes.as_ptr(), limit) };
+    assert_ne!(sent, 0);
+    let at_limit = host.next();
+    assert_eq!(at_limit["error"]["code"], -32700, "{at_limit}");
+
+    // SAFETY: the pointer and length describe `bytes`.
+    let sent = unsafe { concord_send(host.session, bytes.as_ptr(), limit + 1) };
+    assert_ne!(sent, 0);
+    let past = host.next();
+    assert_eq!(past["id"], Value::Null, "{past}");
+    assert_eq!(past["error"]["data"]["kind"], "payload_too_large", "{past}");
+
+    let stats = host.call(2, "core.stats", json!({}));
+    assert!(stats.get("result").is_some(), "{stats}");
+}

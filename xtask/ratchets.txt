@@ -25,7 +25,6 @@ string-errors bins/desktop 3
 string-errors crates/group 5
 string-errors crates/mitm 8
 string-errors crates/proxy 15
-string-errors crates/rpc 1
 string-errors crates/rules 11
 string-errors crates/tls 1
 string-errors crates/tunnel 2

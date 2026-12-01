@@ -51,6 +51,15 @@ the higher of its `level` and the profile's `log-level`, unless it sets `ignoreL
 `/logs` does to match mihomo, whose subscribers get every entry. Engine state and the route
 counters are the Core's; the host keeps no shadow copy.
 
+A session admits at most `rpc::session::MAX_INFLIGHT` requests at a time, each from its arrival until its final
+answer is queued or its stream ends, and the parameters its admitted requests still hold may add up to one message
+(`limits.maxMessage` in the `core.hello` answer). A request past either is answered at once with `unavailable`
+(target `session`) under its own id and never runs; `$/cancel` and `$/credit` are never refused. A request reusing
+the id of an admitted request still in flight is refused with `invalid_request` and a null id, leaving the first
+untouched. A message above `limits.maxMessage` is answered `payload_too_large` with a null id and the session goes on, over IPC and through
+`concord_send` alike, which does not copy it. These refusals do not wait for the host to read: when its answers are
+backed up, the refusal is dropped and the request times out on the host's side.
+
 ## External Controller And State Sync
 
 `config.patch` with `externalController` (and `secret`) opens the Clash REST API at that address through

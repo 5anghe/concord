@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::Arc;
 
 use concord_api::ControlService;
@@ -41,7 +42,7 @@ impl DeliveryFailures {
     fn report(&mut self, message: std::fmt::Arguments<'_>) {
         if !self.reported {
             self.reported = true;
-            eprintln!("[ERROR] {message}");
+            let _ = writeln!(std::io::stderr(), "[ERROR] {message}");
         }
     }
 
@@ -55,6 +56,7 @@ async fn write_loop<W: MessageWriter>(
     mut outbox: mpsc::Receiver<Vec<u8>>,
     broken: CancellationToken,
 ) {
+    let _broken = broken.drop_guard();
     let mut failures = DeliveryFailures::default();
     while let Some(message) = outbox.recv().await {
         match writer.send(message).await {
@@ -66,7 +68,6 @@ async fn write_loop<W: MessageWriter>(
             }
             Err(SendError::Broken(err)) => {
                 failures.report(format_args!("server write error: {err}"));
-                broken.cancel();
                 return;
             }
         }
@@ -84,6 +85,10 @@ impl<S: ControlService> Server<S> {
 
     pub fn service(&self) -> &S {
         &self.service
+    }
+
+    pub fn max_message(&self) -> u64 {
+        self.config.max_message
     }
 
     /// Serves one connection until the peer closes it or a write breaks it.
@@ -116,11 +121,11 @@ impl<S: ControlService> Server<S> {
             };
             match received {
                 Ok(Some(Incoming::Message(bytes))) => {
-                    if let Err(reason) = session.handle(&bytes, &mut tasks) {
-                        session.reject_unparsable(&reason).await;
+                    if let Some(reply) = session.handle(&bytes, &mut tasks) {
+                        session.refuse(reply);
                     }
                 }
-                Ok(Some(Incoming::Oversized { len })) => session.reject_oversized(len).await,
+                Ok(Some(Incoming::Oversized { len })) => session.refuse(session.oversized(len)),
                 Ok(None) => break,
                 Err(err) => {
                     if err.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -139,7 +144,7 @@ impl<S: ControlService> Server<S> {
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -205,6 +210,44 @@ mod tests {
         b.send("broken b2").await;
         b.broken.cancelled().await;
         assert!(!a.broken.is_cancelled());
+    }
+
+    const CLOSED: &str = "CONCORD_RPC_CLOSED_STDERR_SCENARIO";
+
+    async fn one_connection_reporting() {
+        let mut a = Connection::open();
+        a.send("dropped a1").await;
+        a.send("delivered").await;
+        a.send("broken a2").await;
+        a.broken.cancelled().await;
+    }
+
+    /// A report that cannot be written is dropped and the connection carries on.
+    #[test]
+    fn a_report_to_a_closed_stderr_does_not_stop_the_writer() {
+        if std::env::var_os(CLOSED).is_some() {
+            io::Read::read_to_end(&mut io::stdin(), &mut Vec::new()).unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(one_connection_reporting());
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::tests::a_report_to_a_closed_stderr_does_not_stop_the_writer",
+                "--nocapture",
+            ])
+            .env(CLOSED, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
     }
 
     /// Each connection reports the first failure of a run of failures, whatever another

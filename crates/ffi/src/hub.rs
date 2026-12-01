@@ -17,7 +17,7 @@ pub trait Receiver: Send + 'static {
     fn deliver(&mut self, message: Vec<u8>) -> bool;
 }
 
-struct HostReader(mpsc::UnboundedReceiver<Vec<u8>>);
+struct HostReader(mpsc::UnboundedReceiver<Incoming>);
 
 struct HostWriter {
     id: u64,
@@ -26,13 +26,13 @@ struct HostWriter {
 
 struct HostChannel {
     id: u64,
-    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    input: mpsc::UnboundedReceiver<Incoming>,
     receiver: Box<dyn Receiver>,
 }
 
 impl MessageReader for HostReader {
     async fn recv(&mut self) -> io::Result<Option<Incoming>> {
-        Ok(self.0.recv().await.map(Incoming::Message))
+        Ok(self.0.recv().await)
     }
 }
 
@@ -74,7 +74,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Hub {
     handle: Handle,
     server: Arc<Server<Control>>,
-    sessions: Mutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>,
+    sessions: Mutex<HashMap<u64, mpsc::UnboundedSender<Incoming>>>,
     next: AtomicU64,
 }
 
@@ -109,11 +109,21 @@ impl Hub {
         id
     }
 
-    /// One complete message. `false` when the session is gone.
-    pub fn send(&self, session: u64, message: Vec<u8>) -> bool {
+    /// One complete message. `false` when the session is gone. A message above the server's
+    /// limit is not copied: the session answers it `payload_too_large`, as the IPC framing does.
+    pub fn send(&self, session: u64, message: &[u8]) -> bool {
+        if !locked(&self.sessions).contains_key(&session) {
+            return false;
+        }
+        let len = message.len() as u64;
+        let incoming = if len > self.server.max_message() {
+            Incoming::Oversized { len }
+        } else {
+            Incoming::Message(message.to_vec())
+        };
         locked(&self.sessions)
             .get(&session)
-            .is_some_and(|input| input.send(message).is_ok())
+            .is_some_and(|input| input.send(incoming).is_ok())
     }
 
     /// Ends the session, cancelling everything it started. Closing twice is harmless.
