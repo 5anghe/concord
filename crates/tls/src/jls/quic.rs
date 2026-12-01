@@ -6,17 +6,13 @@ use std::io;
 use std::sync::Arc;
 
 use super::JlsAuth;
-use super::cert::JlsCert;
-use super::hello::ParsedClientHello;
 use super::replay::JlsReplays;
 use super::server::{
-    SIG_ECDSA_P256_SHA256, build_encrypted_extensions, build_new_session_ticket_with_extra,
-    build_server_hello, negotiate_alpn, pick_group, pick_suite,
+    AdmitReject, JlsCore, JlsTransport, build_encrypted_extensions,
+    build_new_session_ticket_with_extra, build_server_hello,
 };
-use crate::error::invalid_data;
 use crate::tls13::flight::{AwaitingFinished, ServerFlight};
 use crate::tls13::schedule::{Suite, expand_label, prk_from_secret};
-use crate::tls13::share::server_share;
 use crate::tls13::wire::{HS_FINISHED, MAX_HANDSHAKE};
 
 const HS_CLIENT_HELLO: u8 = 1;
@@ -81,9 +77,13 @@ impl JlsQuicSuite {
 #[derive(Debug, thiserror::Error)]
 pub enum JlsQuicError {
     /// ClientHello did not authenticate for JLS (stranger, wrong user/SNI, non-TLS13,
-    /// missing QUIC transport parameters, or HRR required): emit zero bytes and fall back.
+    /// missing QUIC transport parameters, replay, or HRR required): emit zero bytes and fall back.
     #[error("JLS QUIC client did not authenticate")]
     Unauthenticated,
+    /// Authenticated JLS ClientHello violated a post-auth TLS 1.3 / RFC 9001 rule; close
+    /// locally with `CRYPTO_ERROR(0x100 + alert)` without falling back.
+    #[error("JLS QUIC rejected (alert {alert}): {reason}")]
+    Rejected { alert: u8, reason: &'static str },
     /// Post-authentication TLS 1.3 handshake error (e.g. invalid Client Finished).
     #[error("JLS QUIC protocol error: {0}")]
     Protocol(String),
@@ -108,31 +108,20 @@ pub struct JlsQuicFlight {
 
 /// Immutable QUIC JLS TLS 1.3 server configuration shared across connections.
 pub struct JlsQuicServer {
-    users: Vec<(Arc<str>, JlsAuth)>,
-    server_name: String,
-    alpn: Vec<String>,
-    cert: JlsCert,
-    replays: Arc<JlsReplays>,
+    core: JlsCore,
 }
 
 impl JlsQuicServer {
     pub fn new(options: JlsQuicOptions, replays: Arc<JlsReplays>) -> io::Result<Arc<Self>> {
-        if options.users.is_empty() {
-            return Err(invalid_data("JLS QUIC: at least one user is required"));
-        }
-        let cert = JlsCert::new(options.cert_der, &options.cert_key)?;
-        let users = options
-            .users
-            .into_iter()
-            .map(|auth| (Arc::<str>::from(auth.username.as_str()), auth))
-            .collect();
-        Ok(Arc::new(Self {
-            users,
-            server_name: options.server_name,
-            alpn: options.alpn,
-            cert,
+        let core = JlsCore::new(
+            options.users,
+            options.server_name,
+            options.alpn,
+            options.cert_der,
+            &options.cert_key,
             replays,
-        }))
+        )?;
+        Ok(Arc::new(Self { core }))
     }
 
     pub fn start_handshake(self: &Arc<Self>, server_transport_params: Vec<u8>) -> JlsQuicHandshake {
@@ -151,57 +140,45 @@ impl JlsQuicServer {
         message: &[u8],
         server_tp: &[u8],
     ) -> Result<(JlsQuicFlight, AwaitingFinished), JlsQuicError> {
-        let hello = ParsedClientHello::parse(message).ok_or(JlsQuicError::Unauthenticated)?;
-        if !hello.offers_tls13()
-            || hello.compression_methods != [0]
-            || hello.renegotiation_info_non_empty
-        {
-            return Err(JlsQuicError::Unauthenticated);
-        }
-        let peer_tp = hello
-            .quic_transport_parameters
-            .ok_or(JlsQuicError::Unauthenticated)?;
-        if !self.server_name.is_empty() && hello.server_name.as_deref() != Some(&self.server_name) {
-            return Err(JlsQuicError::Unauthenticated);
-        }
-        let (user, auth) = self
-            .users
-            .iter()
-            .find(|(_, auth)| {
-                auth.verify_client_hello(message, &hello.psk_binder_ranges)
-                    .unwrap_or(false)
-            })
-            .ok_or(JlsQuicError::Unauthenticated)?;
-        if !hello.signature_algorithms.contains(&SIG_ECDSA_P256_SHA256) {
-            return Err(JlsQuicError::Unauthenticated);
-        }
-        let suite = pick_suite(&hello.cipher_suites).ok_or(JlsQuicError::Unauthenticated)?;
-        let (group, client_share) = pick_group(&hello).ok_or(JlsQuicError::Unauthenticated)?;
-        let alpn = negotiate_alpn(&self.alpn, &hello.alpn).ok_or(JlsQuicError::Unauthenticated)?;
+        let prepared = self
+            .core
+            .admit_and_prepare(message, JlsTransport::Quic)
+            .map_err(|reject| match reject {
+                AdmitReject::Unauthenticated => JlsQuicError::Unauthenticated,
+                AdmitReject::PostAuth { alert, reason } => JlsQuicError::Rejected { alert, reason },
+            })?;
 
-        if !self.replays.record_authenticated(hello.random) {
-            return Err(JlsQuicError::Unauthenticated);
-        }
-        let (share, shared) =
-            server_share(group, client_share).map_err(|_| JlsQuicError::Unauthenticated)?;
-        let mut server_hello = build_server_hello(hello.session_id, suite.id(), group, &share)
-            .map_err(|e| JlsQuicError::Protocol(e.to_string()))?;
-        auth.seal_server_hello(&mut server_hello)
+        let mut server_hello = build_server_hello(
+            prepared.session_id,
+            prepared.suite.id(),
+            prepared.group,
+            &prepared.server_share,
+        )
+        .map_err(|e| JlsQuicError::Protocol(e.to_string()))?;
+        prepared
+            .auth
+            .seal_server_hello(&mut server_hello)
             .map_err(|e| JlsQuicError::Protocol(e.to_string()))?;
 
-        let flight = ServerFlight::new(suite, &shared, message, &server_hello);
+        let flight = ServerFlight::new(
+            prepared.suite,
+            &prepared.shared_secret,
+            message,
+            &server_hello,
+        );
         let (client_hs, server_hs) = {
             let (c, s) = flight.handshake_secrets();
             (c.to_vec(), s.to_vec())
         };
         let ee = build_encrypted_extensions(
-            alpn.as_deref(),
+            prepared.alpn.as_deref(),
             Some(server_tp),
-            hello.server_name.is_some(),
+            prepared.server_name_ack,
         )
         .map_err(|e| JlsQuicError::Protocol(e.to_string()))?;
+        let cert = self.core.cert();
         let (messages, awaiting) = flight
-            .messages(&ee, self.cert.der(), &self.cert)
+            .messages(&ee, cert.der(), cert)
             .map_err(|e| JlsQuicError::Protocol(e.to_string()))?;
         let app = awaiting.application_secrets();
         let mut handshake_flight = Vec::new();
@@ -210,10 +187,10 @@ impl JlsQuicServer {
         }
 
         let out = JlsQuicFlight {
-            user: user.clone(),
-            alpn: alpn.map(String::into_bytes),
-            peer_transport_params: peer_tp.to_vec(),
-            suite: JlsQuicSuite::from_tls(suite),
+            user: prepared.user,
+            alpn: prepared.alpn.map(String::into_bytes),
+            peer_transport_params: prepared.peer_transport_params.to_vec(),
+            suite: JlsQuicSuite::from_tls(prepared.suite),
             server_hello,
             handshake_flight,
             client_handshake_secret: client_hs,
@@ -383,9 +360,17 @@ mod tests {
         CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
     };
 
+    use super::super::hello::TLS13;
+    use super::super::server::{
+        ALERT_ILLEGAL_PARAMETER, ALERT_NO_APPLICATION_PROTOCOL, ALERT_PROTOCOL_VERSION,
+        SIG_ECDSA_P256_SHA256,
+    };
     use super::*;
     use crate::tls13::schedule::{finished_verify_data, handshake_secrets};
     use crate::tls13::wire::put_u24;
+
+    /// Valid RFC 9000 QUIC transport parameters encoding `initial_max_data = 1`.
+    const VALID_QUIC_TP: &[u8] = &[0x04, 0x01, 0x01];
 
     fn test_server(users: Vec<JlsAuth>, sni: &str) -> Arc<JlsQuicServer> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
@@ -410,7 +395,9 @@ mod tests {
         sni: &str,
         x25519_pub: &[u8],
         quic_tp: Option<&[u8]>,
-        tls13: bool,
+        versions: &[u16],
+        alpn: Option<&[u8]>,
+        extra_exts: &[u8],
     ) -> Vec<u8> {
         let mut exts = Vec::new();
         // SNI (0x0000)
@@ -424,27 +411,30 @@ mod tests {
             exts.extend_from_slice(&list);
         }
         // supported_groups (0x000a): X25519
-        exts.extend_from_slice(&10u16.to_be_bytes());
-        exts.extend_from_slice(&4u16.to_be_bytes());
-        exts.extend_from_slice(&2u16.to_be_bytes());
-        exts.extend_from_slice(&0x001du16.to_be_bytes());
+        exts.extend_from_slice(&[0, 10, 0, 4, 0, 2, 0x00, 0x1d]);
         // signature_algorithms (0x000d): ecdsa_secp256r1_sha256
         exts.extend_from_slice(&13u16.to_be_bytes());
         exts.extend_from_slice(&4u16.to_be_bytes());
         exts.extend_from_slice(&2u16.to_be_bytes());
         exts.extend_from_slice(&SIG_ECDSA_P256_SHA256.to_be_bytes());
-        // ALPN (0x0010): h3
-        exts.extend_from_slice(&16u16.to_be_bytes());
-        exts.extend_from_slice(&5u16.to_be_bytes());
-        exts.extend_from_slice(&3u16.to_be_bytes());
-        exts.push(2);
-        exts.extend_from_slice(b"h3");
+        // ALPN (0x0010)
+        if let Some(proto) = alpn {
+            let list_len = 1 + proto.len();
+            exts.extend_from_slice(&16u16.to_be_bytes());
+            exts.extend_from_slice(&((2 + list_len) as u16).to_be_bytes());
+            exts.extend_from_slice(&(list_len as u16).to_be_bytes());
+            exts.push(proto.len() as u8);
+            exts.extend_from_slice(proto);
+        }
         // supported_versions (0x002b)
-        if tls13 {
+        if !versions.is_empty() {
+            let vers_len = versions.len() * 2;
             exts.extend_from_slice(&43u16.to_be_bytes());
-            exts.extend_from_slice(&3u16.to_be_bytes());
-            exts.push(2);
-            exts.extend_from_slice(&0x0304u16.to_be_bytes());
+            exts.extend_from_slice(&((1 + vers_len) as u16).to_be_bytes());
+            exts.push(vers_len as u8);
+            for &v in versions {
+                exts.extend_from_slice(&v.to_be_bytes());
+            }
         }
         // key_share (0x0033)
         let entry_len = 4 + x25519_pub.len();
@@ -460,14 +450,13 @@ mod tests {
             exts.extend_from_slice(&(tp.len() as u16).to_be_bytes());
             exts.extend_from_slice(tp);
         }
+        exts.extend_from_slice(extra_exts);
 
         let mut body = Vec::new();
         body.extend_from_slice(&0x0303u16.to_be_bytes());
         body.extend_from_slice(&[0u8; 32]);
         body.push(0); // empty legacy session id in QUIC
-        body.extend_from_slice(&2u16.to_be_bytes());
-        body.extend_from_slice(&0x1301u16.to_be_bytes());
-        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
         body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         body.extend_from_slice(&exts);
 
@@ -486,8 +475,14 @@ mod tests {
         let server = test_server(vec![auth.clone()], "sq.test");
         let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
         let client_pub = client_sk.compute_public_key().unwrap();
-        let mut ch =
-            build_quic_client_hello("sq.test", client_pub.as_ref(), Some(b"\x01\x02"), true);
+        let mut ch = build_quic_client_hello(
+            "sq.test",
+            client_pub.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            Some(b"h3"),
+            &[],
+        );
         auth.seal(&mut ch).unwrap();
 
         let mut hs = server
@@ -500,7 +495,7 @@ mod tests {
         let flight = hs.read_handshake(&ch[25..]).unwrap().unwrap();
         assert_eq!(&*flight.user, "alice");
         assert_eq!(flight.alpn.as_deref(), Some(b"h3".as_slice()));
-        assert_eq!(flight.peer_transport_params, b"\x01\x02");
+        assert_eq!(flight.peer_transport_params, VALID_QUIC_TP);
         assert_eq!(flight.suite, JlsQuicSuite::Aes128Gcm);
         assert!(auth.verify(&flight.server_hello).unwrap());
 
@@ -571,8 +566,14 @@ mod tests {
         let pub_bytes = client_sk.compute_public_key().unwrap();
 
         // Wrong user
-        let mut ch_wrong =
-            build_quic_client_hello("sq.test", pub_bytes.as_ref(), Some(b"\x01"), true);
+        let mut ch_wrong = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            Some(b"h3"),
+            &[],
+        );
         wrong.seal(&mut ch_wrong).unwrap();
         assert!(matches!(
             server.start_handshake(Vec::new()).read_handshake(&ch_wrong),
@@ -580,8 +581,14 @@ mod tests {
         ));
 
         // Wrong SNI
-        let mut ch_sni =
-            build_quic_client_hello("other.test", pub_bytes.as_ref(), Some(b"\x01"), true);
+        let mut ch_sni = build_quic_client_hello(
+            "other.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            Some(b"h3"),
+            &[],
+        );
         auth.seal(&mut ch_sni).unwrap();
         assert!(matches!(
             server.start_handshake(Vec::new()).read_handshake(&ch_sni),
@@ -589,7 +596,14 @@ mod tests {
         ));
 
         // Missing quic_transport_parameters
-        let mut ch_notp = build_quic_client_hello("sq.test", pub_bytes.as_ref(), None, true);
+        let mut ch_notp = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            None,
+            &[TLS13],
+            Some(b"h3"),
+            &[],
+        );
         auth.seal(&mut ch_notp).unwrap();
         assert!(matches!(
             server.start_handshake(Vec::new()).read_handshake(&ch_notp),
@@ -597,12 +611,35 @@ mod tests {
         ));
 
         // Non-JLS TLS 1.3 stranger
-        let ch_stranger =
-            build_quic_client_hello("sq.test", pub_bytes.as_ref(), Some(b"\x01"), true);
+        let ch_stranger = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            Some(b"h3"),
+            &[],
+        );
         assert!(matches!(
             server
                 .start_handshake(Vec::new())
                 .read_handshake(&ch_stranger),
+            Err(JlsQuicError::Unauthenticated)
+        ));
+
+        // Unauthenticated client violating all three post-auth QUIC rules still stays
+        // `Unauthenticated` (silent camouflage fallback, never a TLS alert).
+        let ch_stranger_bad = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13, 0x0303],
+            None,
+            &[0x00, 0x2a, 0x00, 0x00],
+        );
+        assert!(matches!(
+            server
+                .start_handshake(Vec::new())
+                .read_handshake(&ch_stranger_bad),
             Err(JlsQuicError::Unauthenticated)
         ));
 
@@ -626,6 +663,180 @@ mod tests {
         assert!(matches!(
             chunked.read_handshake(&vec![0u8; MAX_HANDSHAKE + 5]),
             Err(JlsQuicError::Unauthenticated)
+        ));
+    }
+
+    #[tokio::test]
+    async fn quic_rejects_authenticated_pre_tls13_version_with_protocol_version_alert() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+
+        let mut ch = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13, 0x0303],
+            Some(b"h3"),
+            &[],
+        );
+        auth.seal(&mut ch).unwrap();
+        assert!(matches!(
+            server.start_handshake(Vec::new()).read_handshake(&ch),
+            Err(JlsQuicError::Rejected {
+                alert: ALERT_PROTOCOL_VERSION,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn quic_rejects_authenticated_early_data_without_psk_and_accepts_with_psk() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+
+        // early_data (0x002a) without pre_shared_key -> illegal_parameter alert (47 / 0x12f).
+        let early_only = [0x00, 0x2a, 0x00, 0x00];
+        let mut ch_no_psk = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            Some(b"h3"),
+            &early_only,
+        );
+        auth.seal(&mut ch_no_psk).unwrap();
+        assert!(matches!(
+            server
+                .start_handshake(Vec::new())
+                .read_handshake(&ch_no_psk),
+            Err(JlsQuicError::Rejected {
+                alert: ALERT_ILLEGAL_PARAMETER,
+                ..
+            })
+        ));
+
+        // early_data paired with psk_key_exchange_modes (RFC 8446 §4.2.9) and last-position
+        // pre_shared_key (0x0029) -> accepted (1-RTT).
+        let mut early_and_psk = early_only.to_vec();
+        early_and_psk.extend_from_slice(&[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]);
+        let psk_body = [
+            0, 7, 0, 1, 0x41, 0, 0, 0, 1, // 1 identity
+            0, 33, 32, // 1 32-byte binder
+        ];
+        let mut psk_ext = vec![0x00, 0x29];
+        psk_ext.extend_from_slice(&((psk_body.len() + 32) as u16).to_be_bytes());
+        psk_ext.extend_from_slice(&psk_body);
+        psk_ext.extend_from_slice(&[0xab; 32]);
+        early_and_psk.extend_from_slice(&psk_ext);
+        let mut ch_with_psk = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            Some(b"h3"),
+            &early_and_psk,
+        );
+        let binder_start = ch_with_psk.len() - 32;
+        let mut auth_data = ch_with_psk.clone();
+        auth_data[6..38].fill(0);
+        auth_data[binder_start..].fill(0);
+        let sealed = auth.seal_random(&auth_data).unwrap();
+        ch_with_psk[6..38].copy_from_slice(&sealed);
+        assert!(
+            server
+                .start_handshake(Vec::new())
+                .read_handshake(&ch_with_psk)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn quic_rejects_authenticated_missing_alpn_with_no_application_protocol_alert() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+
+        let mut ch = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            None,
+            &[],
+        );
+        auth.seal(&mut ch).unwrap();
+        assert!(matches!(
+            server.start_handshake(Vec::new()).read_handshake(&ch),
+            Err(JlsQuicError::Rejected {
+                alert: ALERT_NO_APPLICATION_PROTOCOL,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn quic_post_auth_alert_precedence_matches_jls_tls() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+
+        // Violates all three -> early_data without PSK (illegal_parameter, 47) wins first.
+        let mut all_three = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13, 0x0303],
+            None,
+            &[0x00, 0x2a, 0x00, 0x00],
+        );
+        auth.seal(&mut all_three).unwrap();
+        assert!(matches!(
+            server
+                .start_handshake(Vec::new())
+                .read_handshake(&all_three),
+            Err(JlsQuicError::Rejected {
+                alert: ALERT_ILLEGAL_PARAMETER,
+                ..
+            })
+        ));
+
+        // Violates ALPN + pre-TLS13 -> no_application_protocol (120) wins before protocol_version (70).
+        let mut alpn_and_ver = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13, 0x0303],
+            None,
+            &[],
+        );
+        auth.seal(&mut alpn_and_ver).unwrap();
+        assert!(matches!(
+            server
+                .start_handshake(Vec::new())
+                .read_handshake(&alpn_and_ver),
+            Err(JlsQuicError::Rejected {
+                alert: ALERT_NO_APPLICATION_PROTOCOL,
+                ..
+            })
         ));
     }
 }

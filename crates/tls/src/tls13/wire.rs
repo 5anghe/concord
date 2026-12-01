@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 
 pub(crate) use concord_common::tls_wire::{
@@ -6,6 +7,23 @@ pub(crate) use concord_common::tls_wire::{
 
 use crate::TlsError;
 use crate::error::invalid_data;
+
+/// Lazily-initialized set of seen TLS extension types so absent or empty extension blocks
+/// avoid calling `HashSet::new()` (which initializes thread-local `RandomState`).
+#[derive(Default)]
+pub(crate) struct SeenExtensions(Option<HashSet<u16>>);
+
+impl SeenExtensions {
+    /// Inserts `kind`, returning `true` when it has not been seen yet.
+    pub(crate) fn insert(&mut self, kind: u16) -> bool {
+        self.0.get_or_insert_with(HashSet::new).insert(kind)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> Option<usize> {
+        self.0.as_ref().map(HashSet::len)
+    }
+}
 
 pub(crate) const HS_SERVER_HELLO: u8 = 2;
 pub(crate) const HS_NEW_SESSION_TICKET: u8 = 4;
@@ -164,6 +182,112 @@ impl<'a> KeyShareEntry<'a> {
         let (entry, rest) = Self::parse_with_rest(data).ok()?;
         rest.is_empty().then_some(entry)
     }
+}
+
+/// Validates a non-empty, even-length `u16`-prefixed vector of big-endian `u16` values
+/// (e.g. `supported_groups`, `signature_algorithms`, `signature_algorithms_cert`) with no
+/// trailing bytes, returning the borrowed 2-byte chunks.
+pub(crate) fn u16_list_chunks(data: &[u8]) -> Option<&[[u8; 2]]> {
+    let mut ext = Cursor::new(data);
+    let list = ext.try_vec16()?;
+    if !ext.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
+        return None;
+    }
+    Some(list.as_chunks::<2>().0)
+}
+
+/// Zero-allocation iterator over a client ALPN `ProtocolNameList` (RFC 7301 §3.1).
+/// Yields `Some(proto)` for each non-empty protocol slice, or `None` on truncation
+/// or a zero-length protocol entry.
+pub(crate) struct AlpnProtocols<'a>(Cursor<'a>);
+
+impl<'a> Iterator for AlpnProtocols<'a> {
+    type Item = Option<&'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let Some(proto) = self.0.try_vec8().filter(|p| !p.is_empty()) else {
+            self.0 = Cursor::new(&[]);
+            return Some(None);
+        };
+        Some(Some(proto))
+    }
+}
+
+/// Parses a client ALPN extension payload (`u16` non-empty `ProtocolNameList`, exact).
+pub(crate) fn parse_alpn_list(data: &[u8]) -> Option<AlpnProtocols<'_>> {
+    let mut ext = Cursor::new(data);
+    let list = ext.try_vec16()?;
+    if !ext.is_empty() || list.is_empty() {
+        return None;
+    }
+    Some(AlpnProtocols(Cursor::new(list)))
+}
+
+/// Parses a server-selected ALPN extension payload (RFC 7301 §3.1: `ProtocolNameList`
+/// containing exactly one non-empty protocol and no trailing bytes).
+pub(crate) fn parse_alpn_single(data: &[u8]) -> Option<&[u8]> {
+    let mut protos = parse_alpn_list(data)?;
+    let proto = protos.next()??;
+    protos.next().is_none().then_some(proto)
+}
+
+/// Zero-allocation iterator over `OfferedPsks.identities` (RFC 8446 §4.2.11).
+pub(crate) struct PskIdentities<'a>(Cursor<'a>);
+
+impl<'a> Iterator for PskIdentities<'a> {
+    type Item = Option<&'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let Some(label) = self.0.try_vec16().filter(|id| !id.is_empty()) else {
+            self.0 = Cursor::new(&[]);
+            return Some(None);
+        };
+        if self.0.try_take(4).is_none() {
+            self.0 = Cursor::new(&[]);
+            return Some(None);
+        }
+        Some(Some(label))
+    }
+}
+
+/// Zero-allocation iterator over `OfferedPsks.binders` (RFC 8446 §4.2.11).
+/// Yields borrowed slices into the original message so callers can derive exact byte offsets.
+pub(crate) struct PskBinders<'a>(Cursor<'a>);
+
+impl<'a> Iterator for PskBinders<'a> {
+    type Item = Option<&'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let Some(binder) = self.0.try_vec8().filter(|b| !b.is_empty()) else {
+            self.0 = Cursor::new(&[]);
+            return Some(None);
+        };
+        Some(Some(binder))
+    }
+}
+
+/// Parses a `pre_shared_key` ClientHello extension payload (RFC 8446 §4.2.11: non-empty
+/// identities list followed by non-empty binders list, exact).
+pub(crate) fn parse_psk_offer(data: &[u8]) -> Option<(PskIdentities<'_>, PskBinders<'_>)> {
+    let mut ext = Cursor::new(data);
+    let identities = ext.try_vec16()?;
+    let binders = ext.try_vec16()?;
+    if !ext.is_empty() || identities.is_empty() || binders.is_empty() {
+        return None;
+    }
+    Some((
+        PskIdentities(Cursor::new(identities)),
+        PskBinders(Cursor::new(binders)),
+    ))
 }
 
 trait ServerHelloPolicy {

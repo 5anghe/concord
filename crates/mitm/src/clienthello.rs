@@ -3,8 +3,9 @@ use std::io;
 use concord_common::BoxStream;
 use concord_common::tls_wire::{
     ClientHelloView, EXT_SERVER_NAME as EXTENSION_SERVER_NAME, HANDSHAKE_TYPE_CLIENT_HELLO,
-    HandshakeHeader, RECORD_HEADER_LEN, RECORD_TYPE_HANDSHAKE as TLS_RECORD_TYPE_HANDSHAKE,
-    RecordHeader, SNI_HOST_NAME, ServerNameEntries, split_vec16,
+    HandshakeHeader, MAX_TLS_PLAINTEXT, RECORD_HEADER_LEN,
+    RECORD_TYPE_HANDSHAKE as TLS_RECORD_TYPE_HANDSHAKE, RecordHeader, SNI_HOST_NAME,
+    ServerNameEntries, split_vec16,
 };
 use tokio::io::AsyncReadExt;
 
@@ -89,6 +90,7 @@ fn record_payload_len(header: &[u8]) -> Result<usize, HelloError> {
     if record.content_type != RECORD_TYPE_HANDSHAKE
         || record.major_version != 3
         || record.length == 0
+        || record.length > MAX_TLS_PLAINTEXT
     {
         return Err(HelloError::NotClientHello);
     }
@@ -272,12 +274,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn record_exceeding_max_plaintext_is_refused_at_header() {
+        assert_eq!(
+            record_payload_len(&[RECORD_TYPE_HANDSHAKE, 3, 1, 0x40, 0x00]).unwrap(),
+            MAX_TLS_PLAINTEXT
+        );
+        // Header alone claiming 16,385 bytes (MAX_TLS_PLAINTEXT + 1) must be rejected
+        // immediately at the header (NotClientHello) without trying to read the payload
+        // (dropping `far` right away ensures a regression hits Io(UnexpectedEof) instead of hanging).
+        let (mut far, near) = duplex(64);
+        let header = [RECORD_TYPE_HANDSHAKE, 3, 1, 0x40, 0x01];
+        far.write_all(&header).await.unwrap();
+        drop(far);
+        let mut peeker = Peeker::new(Box::new(near), Vec::new());
+        let result = peek_client_hello(&mut peeker).await;
+        assert!(matches!(result, Err(HelloError::NotClientHello)));
+        assert_eq!(peeker.buf, header);
+    }
+
+    #[tokio::test]
     async fn a_hello_past_the_size_limit_is_refused() {
-        let mut wire = vec![RECORD_TYPE_HANDSHAKE, 3, 1, 0xff, 0xff];
-        wire.push(HANDSHAKE_TYPE_CLIENT_HELLO);
-        wire.extend([0xff; 70_000]);
+        // Use legal <= MAX_TLS_PLAINTEXT records so the total MAX_CLIENT_HELLO_LEN peek
+        // budget (not the per-record 16 KiB limit) is what refuses the ClientHello.
+        let mut body = vec![HANDSHAKE_TYPE_CLIENT_HELLO, 0x01, 0x11, 0x70]; // 70,000 B body
+        body.resize(70_004, 0xff);
+        let mut wire = Vec::new();
+        for chunk in body.chunks(MAX_TLS_PLAINTEXT) {
+            wire.extend_from_slice(&record(chunk));
+        }
         let (result, _) = peek(wire).await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(HelloError::NotClientHello)));
     }
 
     #[test]

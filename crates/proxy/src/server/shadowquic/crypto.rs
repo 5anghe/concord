@@ -128,9 +128,10 @@ impl ServerConfig for JlsQuicServerConfig {
                 .start_handshake(server_tp)
                 .with_ticket_extra(ticket_extra),
             fwd: self.fwd.clone(),
-            orig_dcid,
-            initial_scid,
-            auth: None,
+            route: RouteState::Capturing {
+                orig_dcid,
+                initial_scid,
+            },
             peer_params: None,
             handshake_data: None,
             pending_initial: Vec::new(),
@@ -139,9 +140,22 @@ impl ServerConfig for JlsQuicServerConfig {
             pending_hs_keys: None,
             pending_app_keys: None,
             next_app_secrets: None,
-            decided: false,
         })
     }
+}
+
+/// Mutually exclusive per-session routing state; every transition happens once through
+/// [`JlsQuicSession`]'s helper methods so `Drop` and error arms never duplicate or infer routing.
+enum RouteState {
+    Capturing {
+        orig_dcid: Vec<u8>,
+        initial_scid: Option<[u8; LOCAL_CID_LEN]>,
+    },
+    Authenticated {
+        _lease: AuthHandle,
+    },
+    Rejected,
+    FellBack,
 }
 
 struct JlsQuicSession {
@@ -149,9 +163,7 @@ struct JlsQuicSession {
     initial: Arc<QuicServerConfig>,
     handshake: JlsQuicHandshake,
     fwd: Arc<JlsForwarder>,
-    orig_dcid: Vec<u8>,
-    initial_scid: Option<[u8; LOCAL_CID_LEN]>,
-    auth: Option<AuthHandle>,
+    route: RouteState,
     peer_params: Option<TransportParameters>,
     handshake_data: Option<JlsQuicHandshakeData>,
     pending_initial: Vec<u8>,
@@ -160,22 +172,43 @@ struct JlsQuicSession {
     pending_hs_keys: Option<Keys>,
     pending_app_keys: Option<Keys>,
     next_app_secrets: Option<(JlsQuicSuite, Vec<u8>, Vec<u8>)>,
-    decided: bool,
 }
 
 impl JlsQuicSession {
-    fn fail_unauthenticated(&mut self) -> TransportError {
-        if !self.decided {
-            self.decided = true;
-            self.fwd.fallback(&self.orig_dcid);
+    fn fall_back(&mut self) {
+        if matches!(self.route, RouteState::Capturing { .. })
+            && let RouteState::Capturing { orig_dcid, .. } =
+                std::mem::replace(&mut self.route, RouteState::FellBack)
+        {
+            self.fwd.fallback(&orig_dcid);
         }
+    }
+
+    fn fail_unauthenticated(&mut self) -> TransportError {
+        self.fall_back();
         crypto_error(ALERT_INTERNAL_ERROR, "JLS client unauthenticated")
     }
 
+    fn fail_rejected(&mut self, alert: u8, reason: &'static str) -> TransportError {
+        if matches!(self.route, RouteState::Capturing { .. })
+            && let RouteState::Capturing { orig_dcid, .. } =
+                std::mem::replace(&mut self.route, RouteState::Rejected)
+        {
+            self.fwd.permit_rejected_close(&orig_dcid);
+        }
+        crypto_error(alert, reason)
+    }
+
     fn install_flight(&mut self, flight: JlsQuicFlight) -> Result<bool, TransportError> {
-        let Some(initial_scid) = self.initial_scid else {
+        if !matches!(
+            self.route,
+            RouteState::Capturing {
+                initial_scid: Some(_),
+                ..
+            }
+        ) {
             return Err(self.fail_unauthenticated());
-        };
+        }
         let peer_params = TransportParameters::read(
             Side::Server,
             &mut io::Cursor::new(&flight.peer_transport_params),
@@ -198,8 +231,16 @@ impl JlsQuicSession {
         let next_client = flight.suite.next_secret(&flight.client_app_secret);
         let next_server = flight.suite.next_secret(&flight.server_app_secret);
 
-        self.decided = true;
-        self.auth = Some(self.fwd.authenticate(&self.orig_dcid, initial_scid));
+        let RouteState::Capturing {
+            orig_dcid,
+            initial_scid: Some(initial_scid),
+        } = std::mem::replace(&mut self.route, RouteState::FellBack)
+        else {
+            return Err(self.fail_unauthenticated());
+        };
+        self.route = RouteState::Authenticated {
+            _lease: self.fwd.authenticate(&orig_dcid, initial_scid),
+        };
 
         self.peer_params = Some(peer_params);
         self.handshake_data = Some(JlsQuicHandshakeData { user: flight.user });
@@ -214,10 +255,7 @@ impl JlsQuicSession {
 
 impl Drop for JlsQuicSession {
     fn drop(&mut self) {
-        if !self.decided {
-            self.decided = true;
-            self.fwd.fallback(&self.orig_dcid);
-        }
+        self.fall_back();
     }
 }
 
@@ -262,8 +300,9 @@ impl Session for JlsQuicSession {
                 Ok(false)
             }
             Err(JlsQuicError::Unauthenticated) => Err(self.fail_unauthenticated()),
+            Err(JlsQuicError::Rejected { alert, reason }) => Err(self.fail_rejected(alert, reason)),
             Err(JlsQuicError::Protocol(msg)) => {
-                if !self.decided {
+                if matches!(self.route, RouteState::Capturing { .. }) {
                     return Err(self.fail_unauthenticated());
                 }
                 Err(crypto_error(ALERT_DECRYPT_ERROR, &msg))

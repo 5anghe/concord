@@ -1,11 +1,12 @@
-use std::collections::HashSet;
 use std::io;
 
 use super::super::handshake::HS_SERVER_HELLO;
 use super::super::hello::put_len16;
 use super::hello::{KEY_SHARE, SERVER_NAME, SUPPORTED_VERSIONS};
 use crate::error::invalid_data;
-use crate::tls13::wire::{Cursor, Extensions, KeyShareEntry, ServerHelloView, put_u24};
+use crate::tls13::wire::{
+    Cursor, Extensions, KeyShareEntry, SeenExtensions, ServerHelloView, parse_alpn_single, put_u24,
+};
 
 const STATUS_REQUEST: u16 = 5;
 const SUPPORTED_POINTS: u16 = 11;
@@ -58,9 +59,8 @@ impl<'a> ServerHelloMsg<'a> {
             ..ServerHelloMsg::default()
         };
         // Initialize the deduplication set lazily on the first parsed extension so absent
-        // or empty extension blocks return without touching `HashSet::new()` (which would
-        // initialize thread-local `RandomState` and can read OS entropy on first use).
-        let mut seen = None;
+        // or empty extension blocks return without touching `HashSet::new()`.
+        let mut seen = SeenExtensions::default();
         hello.apply_extensions(view.extensions(), &mut seen)?;
         Some(hello)
     }
@@ -68,11 +68,11 @@ impl<'a> ServerHelloMsg<'a> {
     fn apply_extensions(
         &mut self,
         extensions: Extensions<'a>,
-        seen: &mut Option<HashSet<u16>>,
+        seen: &mut SeenExtensions,
     ) -> Option<()> {
         for ext in extensions {
             let (kind, data) = ext.ok()?;
-            if !seen.get_or_insert_with(HashSet::new).insert(kind) {
+            if !seen.insert(kind) {
                 return None;
             }
             self.extension(kind, data)?;
@@ -88,12 +88,8 @@ impl<'a> ServerHelloMsg<'a> {
             RENEGOTIATION_INFO => self.secure_renegotiation = Some(ext.vec8().ok()?),
             EXTENDED_MASTER_SECRET => self.extended_master_secret = true,
             ALPN => {
-                let mut list = Cursor::new(ext.vec16().ok()?);
-                let protocol = list.vec8().ok()?;
-                if protocol.is_empty() || !list.is_empty() {
-                    return None;
-                }
-                self.alpn_protocol = protocol;
+                self.alpn_protocol = parse_alpn_single(data)?;
+                return Some(());
             }
             SCT => {
                 let mut list = Cursor::new(ext.vec16().ok()?);
@@ -341,30 +337,30 @@ mod tests {
         ] {
             let view = ServerHelloView::parse_go_unmarshal(&message).unwrap();
             let mut hello = ServerHelloMsg::default();
-            let mut seen = None;
+            let mut seen = SeenExtensions::default();
             assert_eq!(
                 hello.apply_extensions(view.extensions(), &mut seen),
                 Some(())
             );
-            assert!(seen.is_none());
+            assert_eq!(seen.len(), None);
             assert!(ServerHelloMsg::unmarshal(&message).is_some());
         }
 
         let truncated_first = server_hello_with(0x1301, Some(&[0]));
         let view = ServerHelloView::parse_go_unmarshal(&truncated_first).unwrap();
         let mut hello = ServerHelloMsg::default();
-        let mut seen = None;
+        let mut seen = SeenExtensions::default();
         assert_eq!(hello.apply_extensions(view.extensions(), &mut seen), None);
-        assert!(seen.is_none());
+        assert_eq!(seen.len(), None);
 
         let with_ext = with(&[extension(KEY_SHARE, &[0, 29])]);
         let view = ServerHelloView::parse_go_unmarshal(&with_ext).unwrap();
         let mut hello = ServerHelloMsg::default();
-        let mut seen = None;
+        let mut seen = SeenExtensions::default();
         assert_eq!(
             hello.apply_extensions(view.extensions(), &mut seen),
             Some(())
         );
-        assert_eq!(seen.as_ref().map(HashSet::len), Some(1));
+        assert_eq!(seen.len(), Some(1));
     }
 }

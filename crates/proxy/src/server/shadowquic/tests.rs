@@ -989,3 +989,364 @@ async fn non_v1_long_header_with_authenticated_cid_is_dropped_and_vn_blocked() {
     assert_eq!(handler.received_count(), 2);
     stop.cancel();
 }
+
+#[tokio::test(start_paused = true)]
+async fn quic_endpoint_initial_close_delivers_post_auth_alerts_and_blocks_stranger() {
+    use aws_lc_rs::agreement::{EphemeralPrivateKey, X25519};
+    use aws_lc_rs::rand::SystemRandom;
+    use bytes::BytesMut;
+    use concord_tls::JlsAuth;
+    use concord_tls::server::{JlsQuicOptions, JlsQuicServer, JlsReplays};
+    use quinn_proto::crypto::{Keys, ServerConfig as _};
+    use quinn_proto::{ConnectionId, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
+    use rcgen::{
+        CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
+    };
+
+    use super::crypto::JlsQuicShared;
+
+    const QUIC_V1: u32 = 0x0000_0001;
+    const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
+
+    fn build_ch(
+        x25519_pub: &[u8],
+        versions: &[u16],
+        alpn: Option<&[u8]>,
+        early_data: bool,
+    ) -> Vec<u8> {
+        let mut exts = Vec::new();
+        // SNI: sq.test
+        let sni = b"sq.test";
+        let mut sni_list = vec![0u8];
+        sni_list.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_list.extend_from_slice(sni);
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&((2 + sni_list.len()) as u16).to_be_bytes());
+        exts.extend_from_slice(&(sni_list.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_list);
+        // supported_groups: X25519
+        exts.extend_from_slice(&[0, 10, 0, 4, 0, 2, 0x00, 0x1d]);
+        // signature_algorithms: ecdsa_secp256r1_sha256
+        exts.extend_from_slice(&13u16.to_be_bytes());
+        exts.extend_from_slice(&4u16.to_be_bytes());
+        exts.extend_from_slice(&2u16.to_be_bytes());
+        exts.extend_from_slice(&SIG_ECDSA_P256_SHA256.to_be_bytes());
+        // ALPN
+        if let Some(proto) = alpn {
+            let list_len = 1 + proto.len();
+            exts.extend_from_slice(&16u16.to_be_bytes());
+            exts.extend_from_slice(&((2 + list_len) as u16).to_be_bytes());
+            exts.extend_from_slice(&(list_len as u16).to_be_bytes());
+            exts.push(proto.len() as u8);
+            exts.extend_from_slice(proto);
+        }
+        // supported_versions
+        let vers_len = versions.len() * 2;
+        exts.extend_from_slice(&43u16.to_be_bytes());
+        exts.extend_from_slice(&((1 + vers_len) as u16).to_be_bytes());
+        exts.push(vers_len as u8);
+        for &v in versions {
+            exts.extend_from_slice(&v.to_be_bytes());
+        }
+        // key_share: X25519
+        let entry_len = 4 + x25519_pub.len();
+        exts.extend_from_slice(&51u16.to_be_bytes());
+        exts.extend_from_slice(&((2 + entry_len) as u16).to_be_bytes());
+        exts.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        exts.extend_from_slice(&0x001du16.to_be_bytes());
+        exts.extend_from_slice(&(x25519_pub.len() as u16).to_be_bytes());
+        exts.extend_from_slice(x25519_pub);
+        // valid RFC 9000 quic_transport_parameters: initial_max_data = 1
+        exts.extend_from_slice(&[0x00, 0x39, 0x00, 0x03, 0x04, 0x01, 0x01]);
+        if early_data {
+            exts.extend_from_slice(&[0x00, 0x2a, 0x00, 0x00]);
+        }
+
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let len = body.len() as u32;
+        let mut msg = vec![1, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    fn seal_client_hello(auth: &JlsAuth, hello: &mut [u8]) {
+        let mut auth_data = hello.to_vec();
+        auth_data[6..38].fill(0);
+        let random = auth.seal_random(&auth_data).unwrap();
+        hello[6..38].copy_from_slice(&random);
+    }
+
+    fn read_varint(bytes: &[u8]) -> (u64, usize) {
+        let len = 1usize << (bytes[0] >> 6);
+        let mut val = u64::from(bytes[0] & 0x3f);
+        for &b in &bytes[1..len] {
+            val = (val << 8) | u64::from(b);
+        }
+        (val, len)
+    }
+
+    /// Encodes a 1200-byte RFC 9000 QUIC v1 Initial datagram carrying `CRYPTO(offset=0, ch)`.
+    fn encrypt_client_initial(keys: &Keys, dcid: &[u8], scid: &[u8], ch: &[u8]) -> Vec<u8> {
+        let tag_len = keys.packet.remote.tag_len();
+        let mut header = vec![0xc0]; // Long Header | Fixed Bit | Initial | 1-byte PN
+        header.extend_from_slice(&QUIC_V1_BYTES);
+        header.push(dcid.len() as u8);
+        header.extend_from_slice(dcid);
+        header.push(scid.len() as u8);
+        header.extend_from_slice(scid);
+        header.push(0); // token length = 0
+        let pn_offset = header.len() + 2; // 2-byte varint length follows
+        let header_len = pn_offset + 1;
+        let payload_len = MIN_QUIC_INITIAL_LEN - header_len - tag_len;
+        let total_len = (1 + payload_len + tag_len) as u16;
+        header.extend_from_slice(&(0x4000u16 | total_len).to_be_bytes());
+        header.push(0); // packet number = 0
+
+        let mut pkt = header;
+        // CRYPTO frame: type 0x06, offset 0x00, 2-byte varint len, ClientHello bytes.
+        pkt.push(0x06);
+        pkt.push(0x00);
+        pkt.extend_from_slice(&(0x4000u16 | (ch.len() as u16)).to_be_bytes());
+        pkt.extend_from_slice(ch);
+        pkt.resize(MIN_QUIC_INITIAL_LEN - tag_len, 0); // PADDING frames
+        pkt.resize(MIN_QUIC_INITIAL_LEN, 0); // AEAD tag slot
+        keys.packet.remote.encrypt(0, &mut pkt, header_len);
+        keys.header.remote.encrypt(pn_offset, &mut pkt);
+        pkt
+    }
+
+    /// Decrypts a server QUIC v1 Initial `CONNECTION_CLOSE` packet and returns its error code.
+    fn decrypt_server_initial_close(keys: &Keys, wire: &[u8]) -> u64 {
+        let mut pkt = wire.to_vec();
+        assert_eq!(pkt[0] & 0xf0, 0xc0, "must be QUIC v1 Initial");
+        assert_eq!(&pkt[1..5], &QUIC_V1_BYTES);
+        let dcid_len = usize::from(pkt[5]);
+        let scid_len = usize::from(pkt[6 + dcid_len]);
+        let tok_pos = 7 + dcid_len + scid_len;
+        let (tok_len, tok_var_len) = read_varint(&pkt[tok_pos..]);
+        let len_pos = tok_pos + tok_var_len + tok_len as usize;
+        let (pkt_len, len_var_len) = read_varint(&pkt[len_pos..]);
+        let pn_offset = len_pos + len_var_len;
+        keys.header.local.decrypt(pn_offset, &mut pkt);
+        let pn_len = usize::from(pkt[0] & 0x03) + 1;
+        let mut pn = 0u64;
+        for &b in &pkt[pn_offset..pn_offset + pn_len] {
+            pn = (pn << 8) | u64::from(b);
+        }
+        let header_len = pn_offset + pn_len;
+        let header = pkt[..header_len].to_vec();
+        let mut payload = BytesMut::from(&pkt[header_len..pn_offset + pkt_len as usize]);
+        keys.packet
+            .local
+            .decrypt(pn, &header, &mut payload)
+            .expect("server initial_close packet must decrypt with Initial keys");
+        let pos = payload.iter().position(|&b| b != 0).expect("non-padding");
+        assert_eq!(payload[pos], 0x1c, "expected CONNECTION_CLOSE frame");
+        let (code, _) = read_varint(&payload[pos + 1..]);
+        code
+    }
+
+    let auth = JlsAuth {
+        username: "alice".into(),
+        password: "secret".into(),
+    };
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    params.serial_number = Some(SerialNumber::from(vec![1]));
+    let cert = params.self_signed(&key).unwrap();
+    let jls = JlsQuicServer::new(
+        JlsQuicOptions {
+            users: vec![auth.clone()],
+            server_name: "sq.test".into(),
+            alpn: vec!["h3".into()],
+            cert_der: cert.der().to_vec(),
+            cert_key: key.serialize_der(),
+        },
+        Arc::new(JlsReplays::default()),
+    )
+    .unwrap();
+    let shared = JlsQuicShared::new(cert.der().to_vec(), key.serialize_der(), jls).unwrap();
+    let (fwd, raw, handler, stop) = make_forwarder(1);
+    let crypto_cfg = Arc::new(shared.bind(fwd.clone()));
+    let srv_cfg = Arc::new(ServerConfig::with_crypto(crypto_cfg.clone()));
+    let fwd_cid = fwd.clone();
+    let mut ep_cfg = EndpointConfig::default();
+    ep_cfg.cid_generator(move || Box::new(fwd_cid.cid_generator()));
+    let mut endpoint = Endpoint::new(Arc::new(ep_cfg), Some(srv_cfg), false, Some([7u8; 32]));
+    let jls_socket = JlsUdpSocket::new(raw.clone(), fwd.clone());
+
+    let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+    let pub_bytes = client_sk.compute_public_key().unwrap();
+
+    // Three authenticated RFC 9001 violations inside the FIRST QUIC Initial:
+    // endpoint.accept() drops the session and emits Endpoint::initial_close with a fresh SCID.
+    // JlsUdpSocket::try_send must deliver that single CONNECTION_CLOSE carrying the exact alert
+    // (0x12f / 0x178 / 0x146), revoke the permit immediately, and never fall back upstream.
+    let cases = [
+        (
+            "early_data_no_psk",
+            [0xa1; 8],
+            [0xc1; 8],
+            vec![0x0304],
+            Some(b"h3".as_slice()),
+            true,
+            0x12fu64, // illegal_parameter (0x100 + 47)
+        ),
+        (
+            "missing_alpn",
+            [0xa2; 8],
+            [0xc2; 8],
+            vec![0x0304],
+            None,
+            false,
+            0x178u64, // no_application_protocol (0x100 + 120)
+        ),
+        (
+            "pre_tls13_version",
+            [0xa3; 8],
+            [0xc3; 8],
+            vec![0x0304, 0x0303],
+            Some(b"h3".as_slice()),
+            false,
+            0x146u64, // protocol_version (0x100 + 70)
+        ),
+    ];
+
+    let now = std::time::Instant::now();
+    for (idx, (label, dcid, client_scid, versions, alpn, early_data, expected_code)) in
+        cases.into_iter().enumerate()
+    {
+        let peer = SocketAddr::from((Ipv4Addr::new(10, 91, 0, (idx + 1) as u8), 42_000));
+        let keys = crypto_cfg
+            .initial_keys(QUIC_V1, &ConnectionId::new(&dcid))
+            .unwrap();
+        let mut ch = build_ch(pub_bytes.as_ref(), &versions, alpn, early_data);
+        seal_client_hello(&auth, &mut ch);
+        let initial_pkt = encrypt_client_initial(&keys, &dcid, &client_scid, &ch);
+
+        assert!(fwd.on_incoming(peer, &initial_pkt), "{label}");
+        assert_eq!(fwd.authenticating_count(), 1, "{label}");
+
+        let mut resp_buf = Vec::new();
+        let incoming = match endpoint.handle(
+            now,
+            peer,
+            None,
+            None,
+            BytesMut::from(initial_pkt.as_slice()),
+            &mut resp_buf,
+        ) {
+            Some(DatagramEvent::NewConnection(inc)) => inc,
+            other => panic!("{label}: expected NewConnection, got {}", other.is_some()),
+        };
+        let accept_err = endpoint
+            .accept(incoming, now, &mut resp_buf, None)
+            .expect_err("authenticated violation must fail accept");
+        let transmit = accept_err
+            .response
+            .expect("endpoint must emit initial_close response");
+        let udp_tx = Transmit {
+            destination: transmit.destination,
+            ecn: None,
+            contents: &resp_buf[..transmit.size],
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        };
+
+        let sent_before = raw.sent().len();
+        jls_socket.try_send(&udp_tx).unwrap();
+        let sent = raw.sent();
+        assert_eq!(
+            sent.len(),
+            sent_before + 1,
+            "{label}: initial_close must pass outbound filter"
+        );
+        assert_eq!(sent[sent_before].0, peer);
+        let code = decrypt_server_initial_close(&keys, &sent[sent_before].1);
+        assert_eq!(code, expected_code, "{label}: wrong wire CRYPTO_ERROR");
+
+        // Permit is strictly one-shot: a second close packet targeting the same client SCID
+        // (even with a different server SCID) is dropped.
+        jls_socket.try_send(&udp_tx).unwrap();
+        let second_close = long_header_with_scid(&client_scid, &[0xef; LOCAL_CID_LEN]);
+        let second_tx = Transmit {
+            destination: transmit.destination,
+            ecn: None,
+            contents: &second_close,
+            segment_size: None,
+            src_ip: transmit.src_ip,
+        };
+        jls_socket.try_send(&second_tx).unwrap();
+        assert_eq!(
+            raw.sent().len(),
+            sent_before + 1,
+            "{label}: second close packet for the same SCID must be dropped"
+        );
+        assert_eq!(fwd.authenticating_count(), 0, "{label}: capture discarded");
+        assert_eq!(fwd.fallback_count(), 0, "{label}: must not fall back");
+    }
+
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(handler.received_count(), 0);
+
+    // Unauthenticated stranger violating all three rules in the first Initial:
+    // Endpoint::initial_close must be dropped by JlsUdpSocket (zero UDP output) and the
+    // captured packet must fall back silently to jls-upstream.
+    let stranger_dcid = [0xa9; 8];
+    let stranger_scid = [0xc9; 8];
+    let stranger_peer = SocketAddr::from((Ipv4Addr::new(10, 91, 0, 99), 42_099));
+    let stranger_keys = crypto_cfg
+        .initial_keys(QUIC_V1, &ConnectionId::new(&stranger_dcid))
+        .unwrap();
+    let stranger_ch = build_ch(pub_bytes.as_ref(), &[0x0304, 0x0303], None, true);
+    let stranger_pkt =
+        encrypt_client_initial(&stranger_keys, &stranger_dcid, &stranger_scid, &stranger_ch);
+    assert!(fwd.on_incoming(stranger_peer, &stranger_pkt));
+
+    let mut resp_buf = Vec::new();
+    let incoming = match endpoint.handle(
+        now,
+        stranger_peer,
+        None,
+        None,
+        BytesMut::from(stranger_pkt.as_slice()),
+        &mut resp_buf,
+    ) {
+        Some(DatagramEvent::NewConnection(inc)) => inc,
+        _ => panic!("stranger: expected NewConnection"),
+    };
+    let accept_err = endpoint
+        .accept(incoming, now, &mut resp_buf, None)
+        .expect_err("stranger must fail accept");
+    let transmit = accept_err.response.expect("endpoint produces close");
+    let udp_tx = Transmit {
+        destination: transmit.destination,
+        ecn: None,
+        contents: &resp_buf[..transmit.size],
+        segment_size: transmit.segment_size,
+        src_ip: transmit.src_ip,
+    };
+    let sent_before = raw.sent().len();
+    jls_socket.try_send(&udp_tx).unwrap();
+    assert_eq!(
+        raw.sent().len(),
+        sent_before,
+        "stranger initial_close must be dropped (zero pre-auth output)"
+    );
+    assert_eq!(fwd.fallback_count(), 1);
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(handler.received_count(), 1);
+
+    stop.cancel();
+}

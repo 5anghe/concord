@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 use super::super::inner::{self, response_from_upstream};
 use super::socket::{UdpRateLimiter, send_raw};
 use super::state::{
-    ForwardState, SpawnJob, classify_datagram, parse_long_header_scid, prepare_formal_fallback,
-    reserve_formal_slot, sign_cid,
+    ForwardState, SpawnJob, classify_datagram, parse_long_header_dcid, parse_long_header_scid,
+    prepare_formal_fallback, reserve_formal_slot, sign_cid,
 };
 use crate::util::lock;
 
@@ -219,6 +219,18 @@ impl JlsForwarder {
         }
     }
 
+    /// Records a post-authentication QUIC rejection for `orig_dcid`: discards its
+    /// authenticating capture (preventing camouflage fallback) and installs a one-shot
+    /// close permit keyed by the client's SCID so `Endpoint::initial_close` (which uses a
+    /// fresh server SCID after dropping the session) can send its single `CONNECTION_CLOSE`.
+    pub(super) fn permit_rejected_close(&self, orig_dcid: &[u8]) {
+        let now = Instant::now();
+        let mut guard = lock(&self.state);
+        if let Some(flow) = guard.drop_authenticating(orig_dcid) {
+            guard.insert_close_permit(flow.client_scid, flow.started, now);
+        }
+    }
+
     /// Activates formal camouflage forwarding for an unauthenticated `orig_dcid` capture.
     pub(super) fn fallback(self: &Arc<Self>, orig_dcid: &[u8]) {
         let now = Instant::now();
@@ -242,6 +254,7 @@ impl JlsForwarder {
         let jobs = {
             let mut guard = lock(&self.state);
             guard.draining_cids.retain(|_, until| *until > now);
+            guard.close_permits.retain(|_, until| *until > now);
             let expired: Vec<Vec<u8>> = guard
                 .authenticating
                 .iter()
@@ -270,8 +283,10 @@ impl JlsForwarder {
     }
 
     /// Enforces zero pre-authentication output per connection on outgoing `quinn` packets.
-    /// Long headers check `authenticated_cids` strictly (never HMAC, so unauthenticated
-    /// `Endpoint::initial_close` is always dropped); 1-RTT short headers check an atomic counter.
+    /// Long headers check `authenticated_cids` or consume a one-shot post-auth close permit
+    /// for a QUIC v1 Initial packet addressed to the authenticated client's SCID (never HMAC,
+    /// so unauthenticated `Endpoint::initial_close` is always dropped); 1-RTT short headers
+    /// check an atomic counter.
     pub(super) fn allow_outgoing(&self, contents: &[u8]) -> bool {
         let Some(&first) = contents.first() else {
             return false;
@@ -280,7 +295,16 @@ impl JlsForwarder {
             let Some(scid) = parse_long_header_scid(contents) else {
                 return false;
             };
-            lock(&self.state).authenticated_cids.contains_key(&scid)
+            let mut guard = lock(&self.state);
+            if guard.authenticated_cids.contains_key(&scid) {
+                return true;
+            }
+            if first & 0xf0 == 0xc0
+                && let Some(dcid) = parse_long_header_dcid(contents)
+            {
+                return guard.take_close_permit(dcid, Instant::now());
+            }
+            false
         } else {
             // Short header (1-RTT; bit 6 may be 0 under RFC 9287 QUIC Bit Greasing):
             // `JlsCidGenerator::validate` disables Stateless Resets, and 1-RTT keys are only

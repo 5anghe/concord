@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
 
@@ -12,7 +11,9 @@ use concord_common::tls_wire::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::tls13::wire::{CLOSE_NOTIFY, Cursor};
+use crate::tls13::wire::{
+    CLOSE_NOTIFY, Cursor, SeenExtensions, parse_alpn_list, parse_psk_offer, u16_list_chunks,
+};
 
 /// `jls-tls` `common.go:68` `maxUselessRecords = 16`.
 pub(super) const MAX_USELESS: usize = 16;
@@ -57,30 +58,16 @@ pub(super) async fn read_client_hello<R: AsyncRead + Unpin + ?Sized>(
     let mut pos = 0usize;
     let mut message = Vec::new();
     let mut useless = 0usize;
-    let mut first = true;
 
     loop {
-        while recorded.len().saturating_sub(pos) < HEADER {
-            // Fast-path non-TLS probes: byte 0 must be Handshake (22) or Alert (21) before
-            // waiting for 5 bytes, so short plaintext probes fall back immediately.
-            if let Some(&byte0) = recorded.get(pos)
-                && byte0 != CT_HANDSHAKE
-                && byte0 != CT_ALERT
-            {
-                return Ok(ReadHello::NotHello { recorded });
-            }
-            if !read_more(client, &mut recorded).await? {
-                return Ok(ReadHello::NotHello { recorded });
-            }
-        }
-        let Ok((header, _)) = RecordHeader::parse(recorded.get(pos..).unwrap_or_default()) else {
+        let Some(header) = read_record_header(client, &mut recorded, pos).await? else {
             return Ok(ReadHello::NotHello { recorded });
         };
-        if (first && header.version() >= FIRST_IMPOSSIBLE_VERSION) || header.length > MAX_CIPHERTEXT
+        if (pos == 0 && header.version() >= FIRST_IMPOSSIBLE_VERSION)
+            || header.length > MAX_CIPHERTEXT
         {
             return Ok(ReadHello::NotHello { recorded });
         }
-        first = false;
         let record_end = pos + HEADER + header.length;
         while recorded.len() < record_end {
             if !read_more(client, &mut recorded).await? {
@@ -130,6 +117,30 @@ pub(super) async fn read_client_hello<R: AsyncRead + Unpin + ?Sized>(
     }
 }
 
+async fn read_record_header<R: AsyncRead + Unpin + ?Sized>(
+    client: &mut R,
+    recorded: &mut Vec<u8>,
+    pos: usize,
+) -> io::Result<Option<RecordHeader>> {
+    loop {
+        let rest = recorded.get(pos..).unwrap_or_default();
+        if let Ok((header, _)) = RecordHeader::parse(rest) {
+            return Ok(Some(header));
+        }
+        // Fast-path non-TLS probes: byte 0 must be Handshake (22) or Alert (21) before
+        // waiting for 5 bytes, so short plaintext probes fall back immediately.
+        if let Some(&byte0) = rest.first()
+            && byte0 != CT_HANDSHAKE
+            && byte0 != CT_ALERT
+        {
+            return Ok(None);
+        }
+        if !read_more(client, recorded).await? {
+            return Ok(None);
+        }
+    }
+}
+
 async fn read_more<R: AsyncRead + Unpin + ?Sized>(
     client: &mut R,
     recorded: &mut Vec<u8>,
@@ -151,7 +162,7 @@ pub(super) struct ParsedClientHello<'a> {
     pub(super) server_name: Option<String>,
     pub(super) supported_groups: Vec<u16>,
     pub(super) signature_algorithms: Vec<u16>,
-    pub(super) alpn: Vec<String>,
+    pub(super) alpn: Vec<&'a [u8]>,
     pub(super) supported_versions: Vec<u16>,
     pub(super) psk_dhe_ke: bool,
     pub(super) key_shares: Vec<(u16, &'a [u8])>,
@@ -199,10 +210,10 @@ impl<'a> ParsedClientHello<'a> {
 
         let base_ptr = message.as_ptr() as usize;
         let mut exts = view.extensions();
-        let mut seen = None;
+        let mut seen = SeenExtensions::default();
         while let Some(ext) = exts.next() {
             let (kind, data) = ext.ok()?;
-            if !seen.get_or_insert_with(HashSet::new).insert(kind) {
+            if !seen.insert(kind) {
                 return None;
             }
             parsed.parse_extension(kind, data, exts.is_empty(), base_ptr, message.len())?;
@@ -226,8 +237,11 @@ impl<'a> ParsedClientHello<'a> {
                 }
                 for entry in list {
                     let (name_type, name_bytes) = entry.ok()?;
+                    if name_bytes.is_empty() {
+                        return None;
+                    }
                     if name_type == HOST_NAME {
-                        if self.server_name.is_some() || name_bytes.is_empty() {
+                        if self.server_name.is_some() {
                             return None;
                         }
                         let name = std::str::from_utf8(name_bytes).ok()?;
@@ -242,17 +256,8 @@ impl<'a> ParsedClientHello<'a> {
             EXT_SUPPORTED_GROUPS => parse_u16_list(data, &mut self.supported_groups)?,
             EXT_SIGNATURE_ALGORITHMS => parse_u16_list(data, &mut self.signature_algorithms)?,
             EXT_ALPN => {
-                let mut ext = Cursor::new(data);
-                let mut list = Cursor::new(ext.vec16().ok()?);
-                if !ext.is_empty() || list.is_empty() {
-                    return None;
-                }
-                while !list.is_empty() {
-                    let proto = list.vec8().ok()?;
-                    if proto.is_empty() {
-                        return None;
-                    }
-                    self.alpn.push(String::from_utf8(proto.to_vec()).ok()?);
+                for proto in parse_alpn_list(data)? {
+                    self.alpn.push(proto?);
                 }
             }
             EXT_SUPPORTED_VERSIONS => {
@@ -318,29 +323,14 @@ impl<'a> ParsedClientHello<'a> {
         base_ptr: usize,
         message_len: usize,
     ) -> Option<()> {
-        let mut ext = Cursor::new(data);
-        let mut identities = Cursor::new(ext.vec16().ok()?);
-        if identities.is_empty() {
-            return None;
-        }
+        let (identities, binders) = parse_psk_offer(data)?;
         let mut identity_count = 0usize;
-        while !identities.is_empty() {
-            let id = identities.vec16().ok()?;
-            let _age = identities.take(4).ok()?;
-            if id.is_empty() {
-                return None;
-            }
+        for id in identities {
+            id?;
             identity_count += 1;
         }
-        let mut binders = Cursor::new(ext.vec16().ok()?);
-        if !ext.is_empty() || binders.is_empty() {
-            return None;
-        }
-        while !binders.is_empty() {
-            let binder = binders.vec8().ok()?;
-            if binder.is_empty() {
-                return None;
-            }
+        for binder in binders {
+            let binder = binder?;
             let start = (binder.as_ptr() as usize).checked_sub(base_ptr)?;
             let end = start.checked_add(binder.len())?;
             if end > message_len {
@@ -366,12 +356,7 @@ impl<'a> ParsedClientHello<'a> {
 }
 
 fn parse_u16_list(data: &[u8], out: &mut Vec<u16>) -> Option<()> {
-    let mut ext = Cursor::new(data);
-    let list = ext.vec16().ok()?;
-    if !ext.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
-        return None;
-    }
-    for &[hi, lo] in list.as_chunks::<2>().0 {
+    for &[hi, lo] in u16_list_chunks(data)? {
         out.push(u16::from_be_bytes([hi, lo]));
     }
     Some(())
@@ -710,10 +695,17 @@ mod tests {
         .concat();
         assert!(ParsedClientHello::parse(&minimal_client_hello(&psk_not_last)).is_none());
 
-        // SNI non-zero name_type with empty bytes is ignored (server_name stays None),
-        // while non-UTF8 or duplicate HOST_NAME is rejected.
+        // SNI empty name is rejected for any name_type before skipping unknown types
+        // (`jls-tls` `handshake_messages.go:485-491`), while non-empty unknown types are skipped.
         let non_host_empty_sni = ext(EXT_SERVER_NAME, &[0, 3, 1, 0, 0]);
-        let non_host_msg = minimal_client_hello(&non_host_empty_sni);
+        assert!(ParsedClientHello::parse(&minimal_client_hello(&non_host_empty_sni)).is_none());
+        let empty_then_host = ext(
+            EXT_SERVER_NAME,
+            &[0, 12, 1, 0, 0, 0, 0, 6, b'a', b'.', b't', b'e', b's', b't'],
+        );
+        assert!(ParsedClientHello::parse(&minimal_client_hello(&empty_then_host)).is_none());
+        let non_host_nonempty_sni = ext(EXT_SERVER_NAME, &[0, 4, 1, 0, 1, b'x']);
+        let non_host_msg = minimal_client_hello(&non_host_nonempty_sni);
         let parsed = ParsedClientHello::parse(&non_host_msg).unwrap();
         assert_eq!(parsed.server_name, None);
         let bad_utf8_sni = ext(EXT_SERVER_NAME, &[0, 4, 0, 0, 1, 0xff]);
@@ -731,21 +723,29 @@ mod tests {
         .concat();
         let full_msg = minimal_client_hello(&full_exts);
         let full = ParsedClientHello::parse(&full_msg).unwrap();
-        assert_eq!(full.alpn, ["h2", "a"]);
+        assert_eq!(full.alpn, [b"h2".as_slice(), b"a".as_slice()]);
         assert!(full.offers_tls13());
         assert!(full.psk_dhe_ke);
         assert!(full.early_data);
         assert_eq!(full.quic_transport_parameters, Some(&[9, 8][..]));
         assert!(full.renegotiation_info_non_empty);
 
-        // ALPN empty list, empty protocol, or invalid UTF-8 rejected.
+        // ALPN empty list or empty protocol is rejected; opaque non-UTF-8 protocols are preserved
+        // (RFC 7301 §3.1, `jls-tls` `handshake_messages.go:574-586`).
         assert!(ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_ALPN, &[0, 0]))).is_none());
         assert!(
             ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_ALPN, &[0, 1, 0]))).is_none()
         );
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_ALPN, &[0, 2, 1, 0xff])))
-                .is_none()
+        let binary_alpn_msg = minimal_client_hello(&ext(EXT_ALPN, &[0, 5, 1, 0xff, 2, b'h', b'2']));
+        let binary_alpn = ParsedClientHello::parse(&binary_alpn_msg).unwrap();
+        assert_eq!(binary_alpn.alpn, [&[0xff][..], b"h2".as_slice()]);
+        assert_eq!(
+            super::super::server::negotiate_alpn(
+                &["h2".to_owned()],
+                &binary_alpn.alpn,
+                super::super::server::JlsTransport::Tcp,
+            ),
+            Some(Some("h2".to_owned()))
         );
     }
 }

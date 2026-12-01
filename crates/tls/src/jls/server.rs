@@ -32,6 +32,10 @@ pub(super) const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
 const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 const TLS_LEGACY_VERSION: u16 = 0x0303;
 const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
+/// TLS alert descriptions matching `jls-tls` `alert.go`, RFC 8446 §6.2, and RFC 9001 §4.8.
+pub(super) const ALERT_ILLEGAL_PARAMETER: u8 = 47;
+pub(super) const ALERT_PROTOCOL_VERSION: u8 = 70;
+pub(super) const ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
 /// `jls-tls` `common.go:83` `maxSessionTicketLifetime = 7 * 24 * time.Hour`.
 const TICKET_LIFETIME_SECS: u32 = 7 * 24 * 3600;
 /// `jls-tls` `ticket.go:112-177,334`: AES IV (16) + SessionState fixed header (25) + HMAC-SHA256 (32).
@@ -76,37 +80,192 @@ pub struct JlsAccepted {
     pub alpn: Option<Vec<u8>>,
 }
 
-/// Pure-Rust TCP JLS TLS 1.3 server (`mihomo/transport/jls/jls.go`, `metacubex/jls-tls`).
-pub struct JlsServer {
+/// Transport context for shared JLS ClientHello admission (`jls-tls` `c.quic != nil`).
+#[derive(Clone, Copy)]
+pub(super) enum JlsTransport {
+    Tcp,
+    Quic,
+}
+
+/// Shared JLS TLS 1.3 server configuration, replay filter, and ClientHello admission
+/// (`jls-tls` `handshake_server_tls13.go:105-297`, `jls.go:306-389`).
+pub(super) struct JlsCore {
     users: Vec<(Arc<str>, JlsAuth)>,
     server_name: String,
     alpn: Vec<String>,
-    rate_limit_bps: u64,
     cert: JlsCert,
     replays: Arc<JlsReplays>,
 }
 
-impl JlsServer {
-    pub fn new(options: JlsServerOptions, replays: Arc<JlsReplays>) -> io::Result<Self> {
-        if options.users.is_empty() {
+pub(super) struct PreparedHello<'a> {
+    pub(super) user: Arc<str>,
+    pub(super) auth: &'a JlsAuth,
+    pub(super) session_id: &'a [u8],
+    pub(super) suite: Suite,
+    pub(super) group: u16,
+    pub(super) server_share: Vec<u8>,
+    pub(super) shared_secret: Vec<u8>,
+    pub(super) alpn: Option<String>,
+    pub(super) server_name_ack: bool,
+    pub(super) psk_dhe_ke: bool,
+    pub(super) peer_transport_params: &'a [u8],
+}
+
+pub(super) enum AdmitReject {
+    /// Failed pre-auth checks, JLS authentication, replay protection, or suite/group/key-share
+    /// preparation; both TCP and QUIC fall back silently without emitting bytes.
+    Unauthenticated,
+    /// Passed JLS authentication and replay protection, then violated a post-auth TLS 1.3 /
+    /// RFC 9001 rule; TCP still falls back silently, QUIC closes with `alert` (`0x100 + alert`).
+    PostAuth { alert: u8, reason: &'static str },
+}
+
+impl JlsCore {
+    pub(super) fn new(
+        users: Vec<JlsAuth>,
+        server_name: String,
+        alpn: Vec<String>,
+        cert_der: Vec<u8>,
+        cert_key: &[u8],
+        replays: Arc<JlsReplays>,
+    ) -> io::Result<Self> {
+        if users.is_empty() {
             return Err(invalid_data("JLS: at least one user is required"));
         }
-        let mut users = Vec::with_capacity(options.users.len());
-        for auth in options.users {
+        let mut indexed = Vec::with_capacity(users.len());
+        for auth in users {
             if auth.username.is_empty() || auth.password.is_empty() {
                 return Err(invalid_data("JLS: username and password are required"));
             }
             let name: Arc<str> = Arc::from(auth.username.as_str());
-            users.push((name, auth));
+            indexed.push((name, auth));
         }
-        let cert = JlsCert::new(options.cert_der, &options.cert_key)?;
-        Ok(JlsServer {
-            users,
-            server_name: options.server_name,
-            alpn: options.alpn,
-            rate_limit_bps: options.rate_limit_bps,
+        let cert = JlsCert::new(cert_der, cert_key)?;
+        Ok(Self {
+            users: indexed,
+            server_name,
+            alpn,
             cert,
             replays,
+        })
+    }
+
+    /// Runs the unified JLS TLS 1.3 ClientHello admission, replay recording, and key-share
+    /// preparation shared between TCP and QUIC (`jls-tls` `handshake_server_tls13.go:105-297`,
+    /// `jls.go:306-389`, `handshake_server.go:328-355`).
+    pub(super) fn admit_and_prepare<'a>(
+        &'a self,
+        message: &'a [u8],
+        transport: JlsTransport,
+    ) -> Result<PreparedHello<'a>, AdmitReject> {
+        let hello = ParsedClientHello::parse(message).ok_or(AdmitReject::Unauthenticated)?;
+        if !hello.offers_tls13()
+            || hello.compression_methods != [0]
+            || hello.renegotiation_info_non_empty
+        {
+            return Err(AdmitReject::Unauthenticated);
+        }
+        let peer_transport_params = match transport {
+            JlsTransport::Tcp => {
+                if hello.early_data || hello.quic_transport_parameters.is_some() {
+                    return Err(AdmitReject::Unauthenticated);
+                }
+                &[][..]
+            }
+            JlsTransport::Quic => hello
+                .quic_transport_parameters
+                .ok_or(AdmitReject::Unauthenticated)?,
+        };
+        if !self.server_name.is_empty() && hello.server_name.as_deref() != Some(&self.server_name) {
+            return Err(AdmitReject::Unauthenticated);
+        }
+        let (user, auth) = self
+            .users
+            .iter()
+            .find(|(_, auth)| {
+                auth.verify_client_hello(message, &hello.psk_binder_ranges)
+                    .unwrap_or(false)
+            })
+            .ok_or(AdmitReject::Unauthenticated)?;
+        if !self.replays.record_authenticated(hello.random) {
+            return Err(AdmitReject::Unauthenticated);
+        }
+
+        // Post-auth rules follow `jls-tls` `handshake_server_tls13.go` precedence:
+        // 1) `early_data` without `pre_shared_key` (:164-168, RFC 8446 §4.2.10) -> illegal_parameter
+        // 2) signature algorithm / suite / group / key-share (:183-265)
+        // 3) ALPN negotiation (:267-271, `handshake_server.go:328-335`, RFC 9001 §8.1) -> no_application_protocol
+        // 4) QUIC `supported_versions` older than TLS 1.3 (:274-281, RFC 9001 §4.2) -> protocol_version
+        if matches!(transport, JlsTransport::Quic)
+            && hello.early_data
+            && hello.psk_binder_ranges.is_empty()
+        {
+            return Err(AdmitReject::PostAuth {
+                alert: ALERT_ILLEGAL_PARAMETER,
+                reason: "JLS QUIC: early_data without pre_shared_key",
+            });
+        }
+        if !hello.signature_algorithms.contains(&SIG_ECDSA_P256_SHA256) {
+            return Err(AdmitReject::Unauthenticated);
+        }
+        let suite = pick_suite(&hello.cipher_suites).ok_or(AdmitReject::Unauthenticated)?;
+        let (group, client_share) = pick_group(&hello).ok_or(AdmitReject::Unauthenticated)?;
+        let (server_share, shared_secret) =
+            server_share(group, client_share).map_err(|_| AdmitReject::Unauthenticated)?;
+        let alpn = negotiate_alpn(&self.alpn, &hello.alpn, transport).ok_or(match transport {
+            JlsTransport::Tcp => AdmitReject::Unauthenticated,
+            JlsTransport::Quic => AdmitReject::PostAuth {
+                alert: ALERT_NO_APPLICATION_PROTOCOL,
+                reason: "JLS QUIC: no matching application protocol",
+            },
+        })?;
+        if matches!(transport, JlsTransport::Quic)
+            && hello.supported_versions.iter().any(|&v| v < TLS13)
+        {
+            return Err(AdmitReject::PostAuth {
+                alert: ALERT_PROTOCOL_VERSION,
+                reason: "JLS QUIC: offered TLS version older than 1.3",
+            });
+        }
+        Ok(PreparedHello {
+            user: user.clone(),
+            auth,
+            session_id: hello.session_id,
+            suite,
+            group,
+            server_share,
+            shared_secret,
+            alpn,
+            server_name_ack: hello.server_name.is_some(),
+            psk_dhe_ke: hello.psk_dhe_ke,
+            peer_transport_params,
+        })
+    }
+
+    pub(super) fn cert(&self) -> &JlsCert {
+        &self.cert
+    }
+}
+
+/// Pure-Rust TCP JLS TLS 1.3 server (`mihomo/transport/jls/jls.go`, `metacubex/jls-tls`).
+pub struct JlsServer {
+    core: JlsCore,
+    rate_limit_bps: u64,
+}
+
+impl JlsServer {
+    pub fn new(options: JlsServerOptions, replays: Arc<JlsReplays>) -> io::Result<Self> {
+        let core = JlsCore::new(
+            options.users,
+            options.server_name,
+            options.alpn,
+            options.cert_der,
+            &options.cert_key,
+            replays,
+        )?;
+        Ok(JlsServer {
+            core,
+            rate_limit_bps: options.rate_limit_bps,
         })
     }
 
@@ -137,32 +296,30 @@ impl JlsServer {
             }
         };
 
-        let Some(matched) = self.match_hello(&message) else {
-            return self.fall_back(client, recorded, dial_dest).await;
-        };
-
-        if !self.replays.record_authenticated(matched.random) {
-            return self.fall_back(client, recorded, dial_dest).await;
-        }
-
-        let Ok((share, shared)) = server_share(matched.group, matched.client_share) else {
+        let Ok(prepared) = self.core.admit_and_prepare(&message, JlsTransport::Tcp) else {
             return self.fall_back(client, recorded, dial_dest).await;
         };
 
         let mut server_hello = build_server_hello(
-            matched.session_id,
-            matched.suite.id(),
-            matched.group,
-            &share,
+            prepared.session_id,
+            prepared.suite.id(),
+            prepared.group,
+            &prepared.server_share,
         )?;
-        matched.auth.seal_server_hello(&mut server_hello)?;
+        prepared.auth.seal_server_hello(&mut server_hello)?;
 
-        let flight = ServerFlight::new(matched.suite, &shared, &message, &server_hello);
+        let flight = ServerFlight::new(
+            prepared.suite,
+            &prepared.shared_secret,
+            &message,
+            &server_hello,
+        );
         let mut server_key = flight.server_key()?;
         let client_key = flight.client_key()?;
         let ee =
-            build_encrypted_extensions(matched.alpn.as_deref(), None, matched.server_name_ack)?;
-        let (messages, awaiting) = flight.messages(&ee, self.cert.der(), &self.cert)?;
+            build_encrypted_extensions(prepared.alpn.as_deref(), None, prepared.server_name_ack)?;
+        let cert = self.core.cert();
+        let (messages, awaiting) = flight.messages(&ee, cert.der(), cert)?;
         let mut server_app_key = awaiting.server_application_key()?;
 
         let mut wire = record(CT_HANDSHAKE, &server_hello)?;
@@ -170,8 +327,8 @@ impl JlsServer {
         for msg in &messages {
             wire.extend_from_slice(&server_key.seal(CT_HANDSHAKE, msg)?);
         }
-        if matched.psk_dhe_ke {
-            let ticket = build_new_session_ticket(matched.suite.hash().len())?;
+        if prepared.psk_dhe_ke {
+            let ticket = build_new_session_ticket(prepared.suite.hash().len())?;
             wire.extend_from_slice(&server_app_key.seal(CT_HANDSHAKE, &ticket)?);
         }
         client.write_all(&wire).await?;
@@ -184,11 +341,17 @@ impl JlsServer {
         };
         let finished =
             client_finished_direct(&mut client, rest, due, super::hello::MAX_USELESS).await?;
-        let alpn = matched.alpn.map(String::into_bytes);
-        let stream = established(client, matched.suite, matched.group, alpn.clone(), finished)?;
+        let alpn = prepared.alpn.map(String::into_bytes);
+        let stream = established(
+            client,
+            prepared.suite,
+            prepared.group,
+            alpn.clone(),
+            finished,
+        )?;
         Ok(JlsAccepted {
             stream,
-            user: matched.user,
+            user: prepared.user,
             alpn,
         })
     }
@@ -207,60 +370,6 @@ impl JlsServer {
         let _ = relay_fallback(client, dest, recorded, self.rate_limit_bps).await;
         Err(io::Error::other("JLS: connection relayed to fallback"))
     }
-
-    fn match_hello<'a>(&'a self, message: &'a [u8]) -> Option<MatchedHello<'a>> {
-        let hello = ParsedClientHello::parse(message)?;
-        if !hello.offers_tls13() {
-            return None;
-        }
-        if hello.compression_methods != [0] {
-            return None;
-        }
-        if hello.renegotiation_info_non_empty
-            || hello.early_data
-            || hello.quic_transport_parameters.is_some()
-        {
-            return None;
-        }
-        if !self.server_name.is_empty() && hello.server_name.as_deref() != Some(&self.server_name) {
-            return None;
-        }
-        let (user, auth) = self.users.iter().find(|(_, auth)| {
-            auth.verify_client_hello(message, &hello.psk_binder_ranges)
-                .unwrap_or(false)
-        })?;
-        if !hello.signature_algorithms.contains(&SIG_ECDSA_P256_SHA256) {
-            return None;
-        }
-        let suite = pick_suite(&hello.cipher_suites)?;
-        let (group, client_share) = pick_group(&hello)?;
-        let alpn = negotiate_alpn(&self.alpn, &hello.alpn)?;
-        Some(MatchedHello {
-            user: user.clone(),
-            auth,
-            random: hello.random,
-            session_id: hello.session_id,
-            suite,
-            group,
-            client_share,
-            alpn,
-            server_name_ack: hello.server_name.is_some(),
-            psk_dhe_ke: hello.psk_dhe_ke,
-        })
-    }
-}
-
-struct MatchedHello<'a> {
-    user: Arc<str>,
-    auth: &'a JlsAuth,
-    random: [u8; 32],
-    session_id: &'a [u8],
-    suite: Suite,
-    group: u16,
-    client_share: &'a [u8],
-    alpn: Option<String>,
-    server_name_ack: bool,
-    psk_dhe_ke: bool,
 }
 
 fn is_aes_gcm_preferred(ciphers: &[u16]) -> bool {
@@ -272,7 +381,7 @@ fn is_aes_gcm_preferred(ciphers: &[u16]) -> bool {
     false
 }
 
-pub(super) fn pick_suite(offered: &[u16]) -> Option<Suite> {
+fn pick_suite(offered: &[u16]) -> Option<Suite> {
     let order = if is_aes_gcm_preferred(offered) {
         &SUITES_AES_FIRST
     } else {
@@ -286,7 +395,7 @@ pub(super) fn pick_suite(offered: &[u16]) -> Option<Suite> {
 
 /// Group selection matching `jls-tls/handshake_server_tls13.go:210-247` (PQ first, then
 /// groups with a client key share, refusing HRR).
-pub(super) fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, &'a [u8])> {
+fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, &'a [u8])> {
     let mut groups: Vec<u16> = PREFERRED_GROUPS
         .iter()
         .copied()
@@ -303,17 +412,26 @@ pub(super) fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, &'a 
 }
 
 /// ALPN negotiation matching `jls-tls/handshake_server.go:328-355`.
-pub(super) fn negotiate_alpn(server: &[String], client: &[String]) -> Option<Option<String>> {
+/// Under QUIC (RFC 9001 §8.1), an empty client ALPN list is rejected whenever the server
+/// configures ALPN protocols.
+pub(super) fn negotiate_alpn(
+    server: &[String],
+    client: &[&[u8]],
+    transport: JlsTransport,
+) -> Option<Option<String>> {
     if server.is_empty() || client.is_empty() {
+        if matches!(transport, JlsTransport::Quic) && !server.is_empty() {
+            return None;
+        }
         return Some(None);
     }
     let mut http11_fallback = false;
     for s in server {
-        for c in client {
-            if s == c {
+        for &c in client {
+            if s.as_bytes() == c {
                 return Some(Some(s.clone()));
             }
-            if s == "h2" && c == "http/1.1" {
+            if s == "h2" && c == b"http/1.1" {
                 http11_fallback = true;
             }
         }

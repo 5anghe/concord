@@ -27,7 +27,8 @@ use crate::tls13::stream::Tls13Stream;
 pub(crate) use crate::tls13::wire::{
     Cursor, Extensions, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS,
     HS_FINISHED, HS_SERVER_HELLO, KeyShareEntry, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE,
-    ServerHelloView, certificate_verify_message, truncated_io_error,
+    SeenExtensions, ServerHelloView, certificate_verify_message, parse_alpn_single,
+    truncated_io_error,
 };
 use crate::{RealityOptions, TlsError, TlsOptions, TrustStore};
 
@@ -231,15 +232,41 @@ async fn fill_handshake(
     }
 }
 
-fn parse_alpn(extensions: &[u8]) -> io::Result<Option<Vec<u8>>> {
+/// Parses an `EncryptedExtensions` handshake body matching Go's
+/// `encryptedExtensionsMsg.unmarshal` (`jls-tls` `handshake_messages.go:1055-1120`,
+/// `utls v1.8.8` `handshake_messages.go:1091-1150`, RFC 7301 §3.1, RFC 8446 §4.2):
+/// rejects trailing bytes after the extensions vector, rejects duplicate extensions,
+/// requires ALPN (if present) to carry a single non-empty protocol with no trailing bytes,
+/// requires empty bodies for `server_name` ack (0) and `early_data` (42), and validates
+/// every remaining extension frame to the end.
+fn parse_encrypted_extensions(body: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut cursor = Cursor::new(body);
+    let extensions = cursor.vec16()?;
+    if !cursor.is_empty() {
+        return Err(invalid_data("REALITY: malformed EncryptedExtensions"));
+    }
+    let mut seen = SeenExtensions::default();
+    let mut alpn = None;
     for ext in Extensions::new(extensions) {
         let (kind, data) = ext.map_err(truncated_io_error)?;
-        if kind == 16 {
-            let mut list = Cursor::new(Cursor::new(data).vec16()?);
-            return Ok(Some(list.vec8()?.to_vec()));
+        if !seen.insert(kind) {
+            return Err(invalid_data(
+                "REALITY: duplicate EncryptedExtensions extension",
+            ));
+        }
+        match kind {
+            16 => {
+                let proto = parse_alpn_single(data)
+                    .ok_or_else(|| invalid_data("REALITY: malformed ALPN extension"))?;
+                alpn = Some(proto.to_vec());
+            }
+            0 | 42 if !data.is_empty() => {
+                return Err(invalid_data("REALITY: malformed EncryptedExtensions"));
+            }
+            _ => {}
         }
     }
-    Ok(None)
+    Ok(alpn)
 }
 
 fn parse_certificates(body: &[u8]) -> io::Result<Vec<Vec<u8>>> {
@@ -428,8 +455,7 @@ impl HandshakeCore {
             };
             match (message.kind, stage) {
                 (HS_ENCRYPTED_EXTENSIONS, Stage::Start) => {
-                    let mut cursor = Cursor::new(&message.body);
-                    flight.alpn = parse_alpn(cursor.vec16()?)?;
+                    flight.alpn = parse_encrypted_extensions(&message.body)?;
                     stage = Stage::EncryptedExtensions;
                 }
                 (HS_CERTIFICATE, Stage::EncryptedExtensions) => {
@@ -1159,5 +1185,74 @@ mod tests {
             AuthPayload::decode(plain),
             AuthPayload::for_client(unix, short_id)
         );
+    }
+
+    #[test]
+    fn parse_encrypted_extensions_enforces_single_alpn_and_walks_remaining_extensions() {
+        fn wrap_ee(exts: &[u8]) -> Vec<u8> {
+            let mut out = u16::try_from(exts.len()).unwrap().to_be_bytes().to_vec();
+            out.extend_from_slice(exts);
+            out
+        }
+        fn ext(kind: u16, data: &[u8]) -> Vec<u8> {
+            let mut out = kind.to_be_bytes().to_vec();
+            out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+
+        // Empty extensions block and valid single ALPN followed by empty server_name ack,
+        // empty early_data, and an unknown extension pass.
+        assert_eq!(parse_encrypted_extensions(&wrap_ee(&[])).unwrap(), None);
+        let valid_alpn = ext(16, &[0, 3, 2, b'h', b'2']);
+        let valid_sni_ack = ext(0, &[]);
+        let valid_early_data = ext(42, &[]);
+        let unknown_ext = ext(0x9999, &[0xde, 0xad]);
+        let ok_body = wrap_ee(
+            &[
+                valid_alpn.clone(),
+                valid_sni_ack.clone(),
+                valid_early_data,
+                unknown_ext,
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            parse_encrypted_extensions(&ok_body).unwrap(),
+            Some(b"h2".to_vec())
+        );
+
+        // Multiple ALPN entries rejected (RFC 7301 §3.1).
+        let multi_alpn = wrap_ee(&ext(16, &[0, 6, 2, b'h', b'2', 2, b'h', b'3']));
+        assert!(parse_encrypted_extensions(&multi_alpn).is_err());
+
+        // Empty ALPN list or empty protocol entry rejected.
+        assert!(parse_encrypted_extensions(&wrap_ee(&ext(16, &[0, 0]))).is_err());
+        assert!(parse_encrypted_extensions(&wrap_ee(&ext(16, &[0, 1, 0]))).is_err());
+
+        // Trailing bytes inside ALPN extension rejected.
+        let alpn_trailing = wrap_ee(&ext(16, &[0, 3, 2, b'h', b'2', 0xff]));
+        assert!(parse_encrypted_extensions(&alpn_trailing).is_err());
+
+        // Truncated extension frame after a valid ALPN is caught (no early return).
+        let mut after_alpn_truncated = valid_alpn.clone();
+        after_alpn_truncated.extend_from_slice(&[0x00, 0x00, 0x00, 0x05, 0xaa]);
+        assert!(parse_encrypted_extensions(&wrap_ee(&after_alpn_truncated)).is_err());
+
+        // Well-framed known EE extensions with non-empty bodies after ALPN are rejected
+        // (`utls:1126-1128,1144-1146`, `jls-tls:1096-1098,1104-1108,1114-1116`).
+        let bad_early_data = wrap_ee(&[valid_alpn.clone(), ext(42, &[0x00])].concat());
+        assert!(parse_encrypted_extensions(&bad_early_data).is_err());
+        let bad_sni_ack = wrap_ee(&[valid_alpn, ext(0, &[0x00])].concat());
+        assert!(parse_encrypted_extensions(&bad_sni_ack).is_err());
+
+        // Duplicate extension rejected.
+        let dup_ext = wrap_ee(&[valid_sni_ack.clone(), valid_sni_ack].concat());
+        assert!(parse_encrypted_extensions(&dup_ext).is_err());
+
+        // Trailing bytes after top-level EncryptedExtensions vector rejected.
+        let mut top_trailing = ok_body;
+        top_trailing.push(0x00);
+        assert!(parse_encrypted_extensions(&top_trailing).is_err());
     }
 }

@@ -33,11 +33,12 @@ fn verify_cid_mac(key: &hmac::Key, cid: &[u8; LOCAL_CID_LEN]) -> bool {
 }
 
 use super::forwarder::{
-    AUTH_DRAIN_TTL, AUTH_PER_CLIENT_RATE_PER_SEC, AUTH_RATE_PER_SEC, CID_NONCE_LEN, CID_TAG_LEN,
-    FALLBACK_QUEUE, FORWARD_PER_CLIENT_RATE_PER_SEC, FORWARD_RATE_PER_SEC, LOCAL_CID_LEN,
-    MAX_AUTHENTICATING_CONNS, MAX_AUTHENTICATING_CONNS_PER_CLIENT, MAX_CAPTURE_BYTES_PER_CLIENT,
-    MAX_CAPTURE_BYTES_PER_CONN, MAX_CAPTURE_BYTES_PER_SERVER, MAX_DCID_LEN, MAX_DRAINING_CIDS,
-    MAX_FORWARD_CONNS, MAX_FORWARD_CONNS_PER_CLIENT, MAX_TENTATIVE_CLIENTS, MAX_TENTATIVE_FORWARDS,
+    AUTH_CAPTURE_TTL, AUTH_DRAIN_TTL, AUTH_PER_CLIENT_RATE_PER_SEC, AUTH_RATE_PER_SEC,
+    CID_NONCE_LEN, CID_TAG_LEN, FALLBACK_QUEUE, FORWARD_PER_CLIENT_RATE_PER_SEC,
+    FORWARD_RATE_PER_SEC, LOCAL_CID_LEN, MAX_AUTHENTICATING_CONNS,
+    MAX_AUTHENTICATING_CONNS_PER_CLIENT, MAX_CAPTURE_BYTES_PER_CLIENT, MAX_CAPTURE_BYTES_PER_CONN,
+    MAX_CAPTURE_BYTES_PER_SERVER, MAX_DCID_LEN, MAX_DRAINING_CIDS, MAX_FORWARD_CONNS,
+    MAX_FORWARD_CONNS_PER_CLIENT, MAX_TENTATIVE_CLIENTS, MAX_TENTATIVE_FORWARDS,
     MAX_TENTATIVE_PATHS_PER_CLIENT, MIN_DCID_LEN, MIN_QUIC_INITIAL_LEN, QUIC_V1_BYTES,
     TENTATIVE_PER_CLIENT_RATE_PER_SEC, TENTATIVE_RATE_PER_SEC, UpstreamTarget,
 };
@@ -121,6 +122,8 @@ impl ClientBudget {
 
 pub(super) struct AuthenticatingFlow {
     pub(super) peer: SocketAddr,
+    /// Client's Initial SCID (becomes the DCID of a post-auth `Endpoint::initial_close`).
+    pub(super) client_scid: Vec<u8>,
     pub(super) packets: Vec<Vec<u8>>,
     pub(super) bytes: usize,
     pub(super) overflow: bool,
@@ -145,6 +148,9 @@ pub(super) struct ForwardState {
     pub(super) last_auth_closed: Option<Instant>,
     /// Recently closed authenticated `initial_scid`s kept for `AUTH_DRAIN_TTL` to absorb late `CONNECTION_CLOSE`.
     pub(super) draining_cids: HashMap<[u8; LOCAL_CID_LEN], Instant>,
+    /// One-shot outgoing Initial close permits keyed by client SCID (the close packet's DCID)
+    /// for authenticated ClientHellos rejected post-auth (`Endpoint::initial_close` uses a fresh SCID).
+    pub(super) close_permits: HashMap<Vec<u8>, Instant>,
     /// Pre-authentication QUIC v1 Initial captures keyed by client `orig_dcid`.
     pub(super) authenticating: HashMap<Vec<u8>, AuthenticatingFlow>,
     pub(super) captured_bytes_total: usize,
@@ -170,6 +176,7 @@ impl ForwardState {
             authenticated_count: 0,
             last_auth_closed: None,
             draining_cids: HashMap::new(),
+            close_permits: HashMap::new(),
             authenticating: HashMap::new(),
             captured_bytes_total: 0,
             tentatives: HashMap::new(),
@@ -225,6 +232,30 @@ impl ForwardState {
             self.draining_cids.remove(&oldest);
         }
         self.draining_cids.insert(cid, now + AUTH_DRAIN_TTL);
+    }
+
+    pub(super) fn insert_close_permit(
+        &mut self,
+        client_scid: Vec<u8>,
+        started: Instant,
+        now: Instant,
+    ) {
+        self.close_permits.retain(|_, until| *until > now);
+        if !self.close_permits.contains_key(&client_scid)
+            && self.close_permits.len() >= MAX_AUTHENTICATING_CONNS
+        {
+            return;
+        }
+        let until = started + AUTH_CAPTURE_TTL;
+        if until > now {
+            self.close_permits.insert(client_scid, until);
+        }
+    }
+
+    pub(super) fn take_close_permit(&mut self, dcid: &[u8], now: Instant) -> bool {
+        self.close_permits
+            .remove(dcid)
+            .is_some_and(|until| until > now)
     }
 
     fn is_known_server_cid(&self, cid: &[u8; LOCAL_CID_LEN], now: Instant) -> bool {
@@ -407,6 +438,9 @@ fn start_authenticating(
     let reserved = guard.reserve_capture(ip, data.len(), now);
     let flow = AuthenticatingFlow {
         peer,
+        client_scid: parse_long_header_scid_bytes(data)
+            .unwrap_or_default()
+            .to_vec(),
         packets: if reserved {
             vec![data.to_vec()]
         } else {
@@ -593,24 +627,26 @@ pub(super) fn parse_quic_v1_initial(data: &[u8]) -> Option<Vec<u8>> {
     Some(data.get(6..6 + dcid_len)?.to_vec())
 }
 
-fn parse_long_header_dcid(data: &[u8]) -> Option<&[u8]> {
+pub(super) fn parse_long_header_dcid(data: &[u8]) -> Option<&[u8]> {
     let dcid_len = usize::from(*data.get(5)?);
     data.get(6..6 + dcid_len)
 }
 
-pub(super) fn parse_long_header_scid(data: &[u8]) -> Option<[u8; LOCAL_CID_LEN]> {
+fn parse_long_header_scid_bytes(data: &[u8]) -> Option<&[u8]> {
     if data.get(1..5) != Some(&QUIC_V1_BYTES) {
         return None;
     }
     let dcid_len = usize::from(*data.get(5)?);
     let scid_len_pos = 6 + dcid_len;
     let scid_len = usize::from(*data.get(scid_len_pos)?);
-    if scid_len != LOCAL_CID_LEN {
+    if scid_len > MAX_DCID_LEN {
         return None;
     }
-    data.get(scid_len_pos + 1..scid_len_pos + 1 + LOCAL_CID_LEN)?
-        .try_into()
-        .ok()
+    data.get(scid_len_pos + 1..scid_len_pos + 1 + scid_len)
+}
+
+pub(super) fn parse_long_header_scid(data: &[u8]) -> Option<[u8; LOCAL_CID_LEN]> {
+    parse_long_header_scid_bytes(data)?.try_into().ok()
 }
 
 fn parse_short_header_dcid(data: &[u8]) -> Option<[u8; LOCAL_CID_LEN]> {
