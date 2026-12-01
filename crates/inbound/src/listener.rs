@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use concord_common::serve::{OnUdp, Protocol, QuicService};
-use concord_common::{Address, InboundKind, Special};
+use concord_common::serve::{OnUdp, Protocol, UdpEndpointService};
+use concord_common::{Address, Special};
 
 use crate::ListenerKind;
 
@@ -92,8 +92,8 @@ pub(crate) enum Udp {
     Plain,
     /// A transparent socket, whose failure only warns, as mihomo's redirect and TProxy do.
     Transparent,
-    /// Handed whole to a protocol of this kind and socket key; another binds the port anew.
-    Endpoint(InboundKind, u64),
+    /// Handed whole to a protocol; its running owner decides on reload whether the socket stays.
+    Endpoint,
 }
 
 impl Sockets {
@@ -116,16 +116,14 @@ impl Service {
                 match &protocol.udp {
                     None => Udp::None,
                     Some(OnUdp::Datagram(_)) => Udp::Plain,
-                    Some(OnUdp::Endpoint(service)) => {
-                        Udp::Endpoint(protocol.kind, service.socket_key())
-                    }
+                    Some(OnUdp::Endpoint(_)) => Udp::Endpoint,
                 },
             ),
         };
         Sockets { tcp, udp }
     }
 
-    pub(crate) fn endpoint(&self) -> Option<&Arc<dyn QuicService>> {
+    pub(crate) fn endpoint(&self) -> Option<&UdpEndpointService> {
         match self {
             Service::Protocol(Protocol {
                 udp: Some(OnUdp::Endpoint(service)),

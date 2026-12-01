@@ -5,13 +5,13 @@ use super::*;
 fn masqueraded(
     masquerade: concord_config::listener::Masquerade,
     home: &Arc<HomeDir>,
-) -> Arc<Hysteria2> {
+) -> UdpEndpointService {
     let mut config = config(&[("alice", "secret")]);
     config.masquerade = Some(masquerade);
-    Arc::new(new_server(&config, home))
+    quic::endpoint(new_server(&config, home))
 }
 
-fn proxied(target: &str) -> Arc<Hysteria2> {
+fn proxied(target: &str) -> UdpEndpointService {
     let target = concord_config::listener::Masquerade::Proxy(target.parse().unwrap());
     masqueraded(target, &home())
 }

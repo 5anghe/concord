@@ -29,7 +29,7 @@ mod vmess;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, QuicService, StreamService};
+use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
 use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
 use concord_config::listener::{ClientAuth, ListenerKind, Security, ServerTls, SimpleObfsMode};
 use concord_platform::HomeDir;
@@ -236,11 +236,11 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
     }))
 }
 
-fn quic_protocol<S: QuicService + 'static>(kind: InboundKind, service: S) -> Protocol {
+fn quic_protocol<S: quic::QuicServer>(kind: InboundKind, service: S) -> Protocol {
     Protocol {
         kind,
         stream: None,
-        udp: Some(OnUdp::Endpoint(Arc::new(service))),
+        udp: Some(OnUdp::Endpoint(quic::endpoint(service))),
     }
 }
 

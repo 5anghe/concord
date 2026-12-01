@@ -7,17 +7,18 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
+use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_common::{Address, InboundKind, PacketBuf};
 use concord_config::listener::TuicServer;
 use concord_quic::{CONN_WINDOW, ObfsSpec, SERVER_STREAMS, STREAM_WINDOW, Sessions, Transport};
-use quinn::{Incoming, VarInt};
+use quinn::{AsyncUdpSocket, Incoming, VarInt};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::certs::ServerCerts;
 use super::mux::{Mux, MuxServe};
 use super::packets::{IdleSession, UdpSender};
-use super::quic::{self, QuicServer};
+use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerError, TlsSetup, bounded, flows, packets};
 use crate::tuic::udp::{Relay, Sender, UdpMode};
 use crate::tuic::wire::{
@@ -40,7 +41,7 @@ pub(super) struct Tuic {
     users: HashMap<[u8; 16], (String, Arc<str>)>,
     auth_timeout: Duration,
     max_packet: usize,
-    config: quinn::ServerConfig,
+    config: Arc<quinn::ServerConfig>,
     mux: Arc<MuxServe>,
     _certs: ServerCerts,
 }
@@ -102,7 +103,7 @@ impl Tuic {
                 ms => Duration::from_millis(ms),
             },
             max_packet: frame - overhead,
-            config,
+            config: Arc::new(config),
             mux: MuxServe::new(&server.mux),
             _certs: tls.certs,
         })
@@ -137,23 +138,24 @@ impl Tuic {
     }
 }
 
-impl QuicService for Tuic {
-    fn run(
-        self: Arc<Self>,
-        socket: std::net::UdpSocket,
-        current: watch::Receiver<Current>,
-    ) -> std::io::Result<ServeFuture> {
-        quic::run(self, socket, current)
-    }
-}
-
 impl QuicServer for Tuic {
-    fn config(&self) -> quinn::ServerConfig {
-        self.config.clone()
-    }
+    type SocketState = ();
 
     fn obfs(&self) -> &ObfsSpec {
         &ObfsSpec::None
+    }
+
+    fn bind_socket(
+        &self,
+        raw: Arc<dyn AsyncUdpSocket>,
+        _cx: &Arc<InboundCx>,
+        _stop: CancellationToken,
+    ) -> BoundSocket<()> {
+        BoundSocket::plain(raw)
+    }
+
+    fn server_config(&self, _state: &()) -> quinn::ServerConfig {
+        (*self.config).clone()
     }
 
     fn connection(
@@ -161,9 +163,10 @@ impl QuicServer for Tuic {
         incoming: Incoming,
         peer: Peer,
         cx: Arc<InboundCx>,
+        _state: (),
     ) -> ServeFuture {
         Box::pin(async move {
-            let Ok(connecting) = incoming.accept() else {
+            let Ok(connecting) = incoming.accept_with(self.config.clone()) else {
                 return;
             };
             let Ok((conn, established)) = connecting.into_0rtt() else {
@@ -473,7 +476,7 @@ mod tests {
 
     use super::super::packets::UDP_IDLE;
     use super::super::quic_testing::{
-        Running, close_and_drain, close_code, tls_setup, unnamed_tls,
+        Flows, Running, client_endpoint, close_and_drain, close_code, tls_setup, unnamed_tls,
     };
     use super::*;
     use crate::util::lock;
@@ -497,7 +500,7 @@ mod tests {
     }
 
     fn running() -> Running {
-        Running::start(Arc::new(Tuic::new(&config(), tls_setup()).unwrap()))
+        Running::start(quic::endpoint(Tuic::new(&config(), tls_setup()).unwrap()))
     }
 
     async fn send_uni(conn: &quinn::Connection, command: &[u8]) {
@@ -663,7 +666,7 @@ mod tests {
     }
 
     fn start_tracked(cfg: &TuicServer) -> (Running, TaskTracker) {
-        Running::start_tracked(Arc::new(Tuic::new(cfg, tls_setup()).unwrap()))
+        Running::start_tracked(quic::endpoint(Tuic::new(cfg, tls_setup()).unwrap()))
     }
 
     fn v5_packet(assoc: u32, payload: &[u8]) -> Vec<u8> {
@@ -710,7 +713,7 @@ mod tests {
         send_uni(&conn, &auth_v5(&conn, "pw")).await;
         let seen = running.flows.datagrams(1).await;
         assert!(!seen.is_empty());
-        drop(running.current);
+        drop(running.endpoint);
     }
 
     #[tokio::test]
@@ -737,7 +740,7 @@ mod tests {
         .await
         .expect("connection and UDP session tasks lingered waiting for auth_timeout");
         assert!(start.elapsed() < Duration::from_secs(3));
-        drop(running.current);
+        drop(running.endpoint);
     }
 
     #[tokio::test]
@@ -844,11 +847,11 @@ mod tests {
             "late handle_uni after close spawned session/writer tasks"
         );
         assert!(conn.sessions.register(|_| Some(78)).is_none());
-        drop((s_pkt, client_conn, running.current));
+        drop((s_pkt, client_conn, running.endpoint));
     }
 
     fn running_with(cfg: &TuicServer) -> Running {
-        Running::start(Arc::new(Tuic::new(cfg, tls_setup()).unwrap()))
+        Running::start(quic::endpoint(Tuic::new(cfg, tls_setup()).unwrap()))
     }
 
     #[tokio::test]
@@ -902,7 +905,7 @@ mod tests {
                 .unwrap();
             assert_eq!(stopped, Some(VarInt::from_u32(0)));
         }
-        drop((s_auth, s_head, s_body, running.current));
+        drop((s_auth, s_head, s_body, running.endpoint));
     }
 
     #[tokio::test]
@@ -966,5 +969,69 @@ mod tests {
             transport.contains(&expected),
             "server should retain quinn's local 10 MB send_window cap ({expected}): {transport}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unit test binds loopback UDP socket directly"
+    )]
+    async fn queued_incoming_uses_reloaded_tls_config_on_accept_with() {
+        let mut cfg_v1 = config();
+        cfg_v1.alpn = vec!["h3-v1".into()];
+        let mut cfg_v2 = config();
+        cfg_v2.alpn = vec!["h3-v2".into()];
+
+        let v1 = Tuic::new(&cfg_v1, tls_setup()).unwrap();
+        let v2 = Arc::new(Tuic::new(&cfg_v2, tls_setup()).unwrap());
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(v1.server_config(&())),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let client = client_endpoint("127.0.0.1:0".parse().unwrap(), b"h3-v2");
+        let connecting = client.connect(addr, "localhost").unwrap();
+
+        // Incoming is queued by Quinn before reload while the endpoint still holds v1's config.
+        let incoming = tokio::time::timeout(Duration::from_secs(3), endpoint.accept())
+            .await
+            .expect("endpoint should queue incoming")
+            .expect("endpoint should stay open");
+        let flows = Arc::new(Flows::default());
+        let cx = Arc::new(InboundCx {
+            name: "tuic-reload".into(),
+            special: None,
+            handler: flows.clone(),
+            tasks: Tasks::default(),
+        });
+        let peer = Peer {
+            src: incoming.remote_address(),
+            local: addr,
+        };
+        let serve = tokio::spawn(v2.connection(incoming, peer, cx, ()));
+
+        let conn = tokio::time::timeout(Duration::from_secs(3), connecting)
+            .await
+            .expect("handshake should settle")
+            .expect("accept_with must apply reloaded v2 TLS config to pre-reload Incoming");
+        let protocol = conn
+            .handshake_data()
+            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|d| d.protocol);
+        assert_eq!(protocol.as_deref(), Some(b"h3-v2".as_slice()));
+
+        send_uni(&conn, &auth_v5(&conn, "pw")).await;
+        conn.send_datagram(v5_packet(1, b"ok").into()).unwrap();
+        assert_eq!(flows.datagrams(1).await.len(), 1);
+
+        conn.close(VarInt::from_u32(0), b"");
+        endpoint.close(VarInt::from_u32(0), b"");
+        let _ = tokio::time::timeout(Duration::from_secs(3), serve).await;
     }
 }

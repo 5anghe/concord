@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use concord_common::serve::{ReloadOutcome, UdpEndpointService};
 use concord_common::{ClockOffset, PacketSession, Tasks};
 use concord_platform::HomeDir;
 use indexmap::IndexMap;
@@ -63,8 +64,8 @@ fn config(users: &[(&str, &str)]) -> Hysteria2Server {
     }
 }
 
-fn server(users: &[(&str, &str)]) -> Arc<Hysteria2> {
-    Arc::new(new_server(&config(users), &home()))
+fn server(users: &[(&str, &str)]) -> UdpEndpointService {
+    quic::endpoint(new_server(&config(users), &home()))
 }
 
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -142,10 +143,16 @@ async fn a_kept_port_takes_new_users_for_new_connections_and_keeps_open_ones() {
     let mut open_requests = h3(&open).await;
     assert_eq!(authenticate(&mut open_requests, "one").await, AUTH_OK);
 
-    running.current.send_replace(Current {
-        service: server(&[("bob", "two")]),
-        cx: running.cx.clone(),
-    });
+    assert_eq!(
+        running.reload(&server(&[("bob", "two")])),
+        ReloadOutcome::Applied,
+    );
+    let mut obfs_cfg = config(&[("bob", "two")]);
+    obfs_cfg.obfs = Hysteria2Obfs::Salamander("obfs-pw".into());
+    assert_eq!(
+        running.reload(&quic::endpoint(new_server(&obfs_cfg, &home()))),
+        ReloadOutcome::Rebind,
+    );
     requests_tcp(&open).await;
     let opened = running.flows.wait_for(1).await;
     assert_eq!(opened.first().unwrap().1.as_deref(), Some("alice"));
@@ -306,7 +313,7 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
         }
     });
 
-    let service = server(&[("alice", "secret")]);
+    let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
     let raw_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = raw_udp.local_addr().unwrap();
     let seen_ports = Arc::new(Mutex::new(Vec::new()));
@@ -317,7 +324,7 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
     let tasks = Tasks::default();
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
-        Some(service.config()),
+        Some(service.server_config(&())),
         wrapped,
         Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
     )
@@ -340,7 +347,7 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
                     src: incoming.remote_address(),
                     local: server_addr,
                 };
-                service.connection(incoming, peer, inbound_cx).await;
+                service.connection(incoming, peer, inbound_cx, ()).await;
             }
         }
     });
@@ -425,13 +432,13 @@ async fn ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr() {
     use super::super::quic_testing::Flows;
 
     for (rx_header, expect_brutal) in [("10000", true), ("0", false)] {
-        let service = server(&[("alice", "secret")]);
+        let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
         let raw_udp = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let server_addr = raw_udp.local_addr().unwrap();
         let tasks = Tasks::default();
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
-            Some(service.config()),
+            Some(service.server_config(&())),
             quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
             Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
         )
@@ -646,7 +653,7 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
             }
         });
 
-        let service = server(&[("alice", "secret")]);
+        let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
         let raw_udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let server_addr = raw_udp.local_addr().unwrap();
         let peer_ip = Arc::new(Mutex::new(None));
@@ -657,7 +664,7 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
         let tasks = Tasks::default();
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
-            Some(service.config()),
+            Some(service.server_config(&())),
             wrapped,
             Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
         )
@@ -825,7 +832,8 @@ fn socket_key_changes_with_gecko_and_realm_opts() {
         max_packet_size: 1100,
     };
     let gecko = new_server(&gecko_cfg, &home());
-    assert_ne!(base.socket_key(), gecko.socket_key());
+    assert!(base.same_socket(&new_server(&config(&[("bob", "other")]), &home())));
+    assert!(!base.same_socket(&gecko));
 
     let mut realm_cfg = gecko_cfg.clone();
     realm_cfg.realm = Some(Box::new(concord_config::listener::Hysteria2ServerRealm {
@@ -841,7 +849,7 @@ fn socket_key_changes_with_gecko_and_realm_opts() {
         proxy: String::new(),
     }));
     let with_realm = new_server(&realm_cfg, &home());
-    assert_ne!(gecko.socket_key(), with_realm.socket_key());
+    assert!(!gecko.same_socket(&with_realm));
 }
 
 #[test]

@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
-use tokio::sync::watch;
 
 use crate::addr::Address;
 use crate::flow::FlowHandler;
@@ -38,7 +37,7 @@ pub enum OnUdp {
     /// Each datagram on its own, through the listener's socket.
     Datagram(Arc<dyn DatagramService>),
     /// The socket whole.
-    Endpoint(Arc<dyn QuicService>),
+    Endpoint(UdpEndpointService),
 }
 
 impl Protocol {
@@ -100,32 +99,84 @@ pub trait DatagramService: Send + Sync + 'static {
     fn open(&self, packet: &mut PacketBuf, client: SocketAddr) -> Option<Opened>;
 }
 
-/// A protocol that takes the listener's UDP socket whole, as a QUIC server does: it reads
-/// and writes the socket itself and keeps the connections on it.
-pub trait QuicService: Any + Send + Sync {
-    /// Opens the endpoint on `socket` and returns what serves it. A reload that keeps the
-    /// port leaves it running and sends the service built in this one's place through
-    /// `current`, which is of the same type: connections opened from then on take it, open
-    /// ones keep theirs. Once the sender of `current` is dropped the endpoint closes, and
-    /// the future ends when it has let go of the port.
-    fn run(
+/// Whether a running UDP endpoint accepted a reloaded service on its existing socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    Applied,
+    Rebind,
+}
+
+/// Typed reload callback returned by [`UdpEndpoint::start`]; dropping it stops the endpoint.
+pub type UdpReload<S> = Box<dyn Fn(Arc<S>, Arc<InboundCx>) -> ReloadOutcome + Send + Sync>;
+
+/// A protocol that takes the listener's UDP socket whole (QUIC servers, Mieru UDP): it reads
+/// and writes the socket itself and owns in-place reloads through the [`UdpReload`] handle.
+pub trait UdpEndpoint: Send + Sync + Sized + 'static {
+    fn start(
         self: Arc<Self>,
         socket: std::net::UdpSocket,
-        current: watch::Receiver<Current>,
-    ) -> std::io::Result<ServeFuture>;
+        cx: Arc<InboundCx>,
+    ) -> io::Result<(UdpReload<Self>, ServeFuture)>;
+}
 
-    /// What the socket itself carries, such as an obfuscation key, which a running endpoint
-    /// cannot change: a reload that changes it binds the port anew.
-    fn socket_key(&self) -> u64 {
-        0
+/// Type-erased UDP endpoint service handed from a protocol builder to the listener layer.
+#[derive(Clone)]
+pub struct UdpEndpointService(Arc<dyn ErasedEndpoint>);
+
+impl UdpEndpointService {
+    pub fn new<S: UdpEndpoint>(service: S) -> Self {
+        Self(Arc::new(Arc::new(service)))
+    }
+
+    pub fn start(
+        &self,
+        socket: std::net::UdpSocket,
+        cx: Arc<InboundCx>,
+    ) -> io::Result<(RunningUdpEndpoint, ServeFuture)> {
+        self.0.start(socket, cx)
     }
 }
 
-/// What a running endpoint serves now.
-#[derive(Clone)]
-pub struct Current {
-    pub service: Arc<dyn QuicService>,
-    pub cx: Arc<InboundCx>,
+type ErasedReload = Box<dyn Fn(&dyn Any, Arc<InboundCx>) -> ReloadOutcome + Send + Sync>;
+
+/// Live handle to a started [`UdpEndpointService`]; dropping it closes the endpoint.
+pub struct RunningUdpEndpoint(ErasedReload);
+
+impl RunningUdpEndpoint {
+    pub fn reload(&self, next: &UdpEndpointService, cx: Arc<InboundCx>) -> ReloadOutcome {
+        (self.0)(next.0.as_any(), cx)
+    }
+}
+
+trait ErasedEndpoint: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+
+    fn start(
+        &self,
+        socket: std::net::UdpSocket,
+        cx: Arc<InboundCx>,
+    ) -> io::Result<(RunningUdpEndpoint, ServeFuture)>;
+}
+
+impl<S: UdpEndpoint> ErasedEndpoint for Arc<S> {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn start(
+        &self,
+        socket: std::net::UdpSocket,
+        cx: Arc<InboundCx>,
+    ) -> io::Result<(RunningUdpEndpoint, ServeFuture)> {
+        let (reload, fut) = self.clone().start(socket, cx)?;
+        let handle = RunningUdpEndpoint(Box::new(move |next, cx| {
+            match next.downcast_ref::<Arc<S>>() {
+                Some(next) => reload(next.clone(), cx),
+                None => ReloadOutcome::Rebind,
+            }
+        }));
+        Ok((handle, fut))
+    }
 }
 
 pub struct Opened {
@@ -140,4 +191,114 @@ pub struct Opened {
 pub trait DatagramSeal: Send + Sync + 'static {
     /// The datagram that carries `payload`, the reply from `from`, back to the client.
     fn seal(&self, payload: &[u8], from: &Address) -> io::Result<PacketBuf>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::flow::UdpReply;
+    use crate::meta::{FlowMeta, UdpFlow};
+    use crate::packet::UdpPayload;
+    use crate::stream::BoxStream;
+
+    struct NullHandler;
+
+    impl FlowHandler for NullHandler {
+        fn handle_tcp(&self, _meta: FlowMeta, _stream: BoxStream) {}
+        fn handle_udp(
+            &self,
+            _flow: UdpFlow<'_>,
+            _payload: UdpPayload<'_>,
+            _reply: &Arc<dyn UdpReply>,
+        ) {
+        }
+    }
+
+    fn test_cx(name: &str) -> Arc<InboundCx> {
+        Arc::new(InboundCx {
+            name: Arc::from(name),
+            special: None,
+            handler: Arc::new(NullHandler),
+            tasks: Tasks::default(),
+        })
+    }
+
+    struct EpA {
+        key: u64,
+        reloads: Arc<AtomicUsize>,
+    }
+
+    impl UdpEndpoint for EpA {
+        fn start(
+            self: Arc<Self>,
+            _socket: std::net::UdpSocket,
+            _cx: Arc<InboundCx>,
+        ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+            let key = self.key;
+            let reloads = self.reloads.clone();
+            let reload = Box::new(move |next: Arc<Self>, _| {
+                reloads.fetch_add(1, Ordering::Relaxed);
+                if next.key == key {
+                    ReloadOutcome::Applied
+                } else {
+                    ReloadOutcome::Rebind
+                }
+            });
+            Ok((reload, Box::pin(std::future::ready(()))))
+        }
+    }
+
+    struct EpB;
+
+    impl UdpEndpoint for EpB {
+        fn start(
+            self: Arc<Self>,
+            _socket: std::net::UdpSocket,
+            _cx: Arc<InboundCx>,
+        ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+            Ok((
+                Box::new(|_, _| ReloadOutcome::Applied),
+                Box::pin(std::future::ready(())),
+            ))
+        }
+    }
+
+    #[test]
+    fn typed_reload_applies_matching_type_and_requests_rebind_on_mismatch() {
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let first = UdpEndpointService::new(EpA {
+            key: 1,
+            reloads: reloads.clone(),
+        });
+        let same_key = UdpEndpointService::new(EpA {
+            key: 1,
+            reloads: reloads.clone(),
+        });
+        let diff_key = UdpEndpointService::new(EpA {
+            key: 2,
+            reloads: reloads.clone(),
+        });
+        let other = UdpEndpointService::new(EpB);
+
+        #[allow(clippy::disallowed_methods, reason = "loopback test socket")]
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+        let (running, _fut) = first.start(socket, test_cx("a")).expect("start endpoint");
+
+        assert_eq!(
+            running.reload(&same_key, test_cx("a")),
+            ReloadOutcome::Applied
+        );
+        assert_eq!(reloads.load(Ordering::Relaxed), 1);
+
+        assert_eq!(
+            running.reload(&diff_key, test_cx("a")),
+            ReloadOutcome::Rebind
+        );
+        assert_eq!(reloads.load(Ordering::Relaxed), 2);
+
+        assert_eq!(running.reload(&other, test_cx("b")), ReloadOutcome::Rebind);
+        assert_eq!(reloads.load(Ordering::Relaxed), 2);
+    }
 }

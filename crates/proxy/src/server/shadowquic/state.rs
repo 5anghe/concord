@@ -37,10 +37,10 @@ use super::forwarder::{
     CID_NONCE_LEN, CID_TAG_LEN, FALLBACK_QUEUE, FORWARD_PER_CLIENT_RATE_PER_SEC,
     FORWARD_RATE_PER_SEC, LOCAL_CID_LEN, MAX_AUTHENTICATING_CONNS,
     MAX_AUTHENTICATING_CONNS_PER_CLIENT, MAX_CAPTURE_BYTES_PER_CLIENT, MAX_CAPTURE_BYTES_PER_CONN,
-    MAX_CAPTURE_BYTES_PER_SERVER, MAX_DCID_LEN, MAX_DRAINING_CIDS, MAX_FORWARD_CONNS,
-    MAX_FORWARD_CONNS_PER_CLIENT, MAX_TENTATIVE_CLIENTS, MAX_TENTATIVE_FORWARDS,
-    MAX_TENTATIVE_PATHS_PER_CLIENT, MIN_DCID_LEN, MIN_QUIC_INITIAL_LEN, QUIC_V1_BYTES,
-    TENTATIVE_PER_CLIENT_RATE_PER_SEC, TENTATIVE_RATE_PER_SEC, UpstreamTarget,
+    MAX_CAPTURE_BYTES_PER_SERVER, MAX_DCID_LEN, MAX_FORWARD_CONNS, MAX_FORWARD_CONNS_PER_CLIENT,
+    MAX_TENTATIVE_CLIENTS, MAX_TENTATIVE_FORWARDS, MAX_TENTATIVE_PATHS_PER_CLIENT, MIN_DCID_LEN,
+    MIN_QUIC_INITIAL_LEN, QUIC_V1_BYTES, TENTATIVE_PER_CLIENT_RATE_PER_SEC, TENTATIVE_RATE_PER_SEC,
+    UpstreamTarget,
 };
 
 pub(super) struct SpawnJob {
@@ -144,10 +144,8 @@ pub(super) struct ForwardState {
     /// Per-socket HMAC key used to recognize statelessly tagged CIDs (including `NEW_CONNECTION_ID`).
     cid_mac_key: hmac::Key,
     pub(super) authenticated_count: usize,
-    /// When `authenticated_count` last dropped to 0, so migrated extra CIDs drain for `AUTH_DRAIN_TTL`.
+    /// When `authenticated_count` last dropped to 0, so closed HMAC-signed server CIDs drain for `AUTH_DRAIN_TTL`.
     pub(super) last_auth_closed: Option<Instant>,
-    /// Recently closed authenticated `initial_scid`s kept for `AUTH_DRAIN_TTL` to absorb late `CONNECTION_CLOSE`.
-    pub(super) draining_cids: HashMap<[u8; LOCAL_CID_LEN], Instant>,
     /// One-shot outgoing Initial close permits keyed by client SCID (the close packet's DCID)
     /// for authenticated ClientHellos rejected post-auth (`Endpoint::initial_close` uses a fresh SCID).
     pub(super) close_permits: HashMap<Vec<u8>, Instant>,
@@ -175,7 +173,6 @@ impl ForwardState {
             cid_mac_key,
             authenticated_count: 0,
             last_auth_closed: None,
-            draining_cids: HashMap::new(),
             close_permits: HashMap::new(),
             authenticating: HashMap::new(),
             captured_bytes_total: 0,
@@ -220,20 +217,6 @@ impl ForwardState {
         Some(flow)
     }
 
-    pub(super) fn insert_draining_cid(&mut self, cid: [u8; LOCAL_CID_LEN], now: Instant) {
-        self.draining_cids.retain(|_, until| *until > now);
-        if self.draining_cids.len() >= MAX_DRAINING_CIDS
-            && let Some(oldest) = self
-                .draining_cids
-                .iter()
-                .min_by_key(|(_, until)| **until)
-                .map(|(k, _)| *k)
-        {
-            self.draining_cids.remove(&oldest);
-        }
-        self.draining_cids.insert(cid, now + AUTH_DRAIN_TTL);
-    }
-
     pub(super) fn insert_close_permit(
         &mut self,
         client_scid: Vec<u8>,
@@ -259,12 +242,7 @@ impl ForwardState {
     }
 
     fn is_known_server_cid(&self, cid: &[u8; LOCAL_CID_LEN], now: Instant) -> bool {
-        if self.authenticated_cids.contains_key(cid)
-            || self
-                .draining_cids
-                .get(cid)
-                .is_some_and(|until| *until > now)
-        {
+        if self.authenticated_cids.contains_key(cid) {
             return true;
         }
         let mac_window_active = self.authenticated_count > 0

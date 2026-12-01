@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
+use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_common::{Address, InboundKind, PacketBuf};
 use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
 use concord_quic::{
@@ -34,7 +34,7 @@ use self::realm::RealmConfig;
 use super::certs::ServerCerts;
 use super::mux::{Mux, MuxServe};
 use super::packets::{IdleSession, UdpSender};
-use super::quic::{self, QuicServer};
+use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets};
 use crate::hysteria2::udp::{HEADROOM, Sender};
 use crate::hysteria2::wire::{
@@ -184,39 +184,32 @@ impl Hysteria2 {
     }
 }
 
-impl QuicService for Hysteria2 {
-    fn run(
-        self: Arc<Self>,
-        socket: std::net::UdpSocket,
-        current: watch::Receiver<Current>,
-    ) -> std::io::Result<ServeFuture> {
-        quic::run(self, socket, current)
-    }
-
-    fn socket_key(&self) -> u64 {
-        self.socket_key
-    }
-}
-
 impl QuicServer for Hysteria2 {
-    fn config(&self) -> quinn::ServerConfig {
-        self.connection_config(None)
-    }
+    type SocketState = ();
 
     fn obfs(&self) -> &ObfsSpec {
         &self.obfs
     }
 
-    fn wrap_raw(
+    fn same_socket(&self, next: &Self) -> bool {
+        self.socket_key == next.socket_key
+    }
+
+    fn bind_socket(
         &self,
         raw: Arc<dyn AsyncUdpSocket>,
         cx: &Arc<InboundCx>,
         stop: CancellationToken,
-    ) -> Arc<dyn AsyncUdpSocket> {
-        match &self.realm {
+    ) -> BoundSocket<()> {
+        let socket = match &self.realm {
             Some(realm) => realm.start(raw, cx, stop),
             None => raw,
-        }
+        };
+        BoundSocket::plain(socket)
+    }
+
+    fn server_config(&self, _state: &()) -> quinn::ServerConfig {
+        self.connection_config(None)
     }
 
     fn connection(
@@ -224,6 +217,7 @@ impl QuicServer for Hysteria2 {
         incoming: Incoming,
         peer: Peer,
         cx: Arc<InboundCx>,
+        _state: (),
     ) -> ServeFuture {
         Box::pin(async move {
             let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic()));

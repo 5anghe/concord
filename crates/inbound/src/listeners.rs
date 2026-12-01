@@ -3,11 +3,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use concord_common::serve::{Current, InboundCx};
+use concord_common::serve::{InboundCx, ReloadOutcome, RunningUdpEndpoint};
 use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -45,13 +45,13 @@ struct Port {
     tasks: Tasks,
     cancel: CancellationToken,
     handles: Vec<JoinHandle<()>>,
-    /// What the protocol that took the UDP socket whole serves.
-    endpoint: Option<watch::Sender<Current>>,
+    /// Live owner of the protocol that took the UDP socket whole.
+    endpoint: Option<RunningUdpEndpoint>,
 }
 
 impl Port {
-    /// Returns once the port's sockets are closed, so it can be bound again; an endpoint
-    /// ends when the sender of what it serves is dropped.
+    /// Returns once the port's sockets are closed, so it can be bound again; dropping
+    /// `endpoint` stops the running UDP endpoint.
     async fn stop(self) {
         drop(self.endpoint);
         self.cancel.cancel();
@@ -166,16 +166,19 @@ impl Listeners {
                     Some(at) => {
                         let port = previous.swap_remove(at);
                         let live = self.live(want, key.bind.mark, &port.tasks);
-                        if let (Some(current), Some(service)) =
-                            (&port.endpoint, want.service.endpoint())
-                        {
-                            current.send_replace(Current {
-                                service: service.clone(),
-                                cx: live.cx.clone(),
-                            });
+                        let keep = match (&port.endpoint, want.service.endpoint()) {
+                            (Some(running), Some(service)) => {
+                                running.reload(service, live.cx.clone()) == ReloadOutcome::Applied
+                            }
+                            _ => true,
+                        };
+                        if keep {
+                            port.slot.store(live);
+                            kept.push(port);
+                        } else {
+                            dropped.push(port);
+                            pending.push((index, key));
                         }
-                        port.slot.store(live);
-                        kept.push(port);
                     }
                     None => pending.push((index, key)),
                 }
@@ -285,10 +288,8 @@ impl Listeners {
         };
         let tcp_local = tcp.as_ref().map(|tcp| tcp.local_addr()).transpose()?;
         let udp = match (sockets.udp, tcp_local) {
-            (Udp::Plain | Udp::Endpoint(..), Some(local)) => {
-                Some(bind_udp(local, None, bind.mark)?)
-            }
-            (Udp::Plain | Udp::Endpoint(..), None) => Some(bind_udp_alone(&bind)?),
+            (Udp::Plain | Udp::Endpoint, Some(local)) => Some(bind_udp(local, None, bind.mark)?),
+            (Udp::Plain | Udp::Endpoint, None) => Some(bind_udp_alone(&bind)?),
             _ => None,
         };
         let local = match (tcp_local, &udp) {
@@ -309,13 +310,9 @@ impl Listeners {
         let mut endpoint = None;
         match (udp, want.service.endpoint()) {
             (Some(socket), Some(service)) => {
-                let (current, serving) = watch::channel(Current {
-                    service: service.clone(),
-                    cx: live.cx.clone(),
-                });
-                let run = service.clone().run(socket.into_std()?, serving)?;
+                let (running, run) = service.start(socket.into_std()?, live.cx.clone())?;
                 handles.push(tasks.spawn(run));
-                endpoint = Some(current);
+                endpoint = Some(running);
             }
             (Some(socket), None) => {
                 let out = UdpOut::new(Arc::new(socket), tasks.clone());

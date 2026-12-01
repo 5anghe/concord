@@ -11,7 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use concord_common::addr::Address;
 use concord_common::packet::{recv_packet, send_packet};
-use concord_common::serve::{Current, InboundCx, OnUdp, Peer};
+use concord_common::serve::{InboundCx, OnUdp, Peer, ReloadOutcome};
 use concord_common::{
     BoxStream, ClockOffset, DialCx, FlowHandler, FlowMeta, InboundKind, Initiator, PacketBuf,
     Tasks, UdpFlow, UdpPayload, UdpReply,
@@ -23,7 +23,6 @@ use indexmap::IndexMap;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
 
 use super::auth::{ReplayCache, Replays, SourceUserCache, Users};
 use super::stream::{drain_after_error_with, drain_params_with};
@@ -494,11 +493,7 @@ async fn udp_server_serves_tcp_udp_low_entropy_and_hot_reloads_users() {
         handler: handler.clone(),
         tasks: tasks.clone(),
     });
-    let (tx, rx) = watch::channel(Current {
-        service: endpoint.clone(),
-        cx: cx.clone(),
-    });
-    let run = endpoint.run(std_sock, rx).unwrap();
+    let (running, run) = endpoint.start(std_sock, cx.clone()).unwrap();
     let server_task = tokio::spawn(run);
 
     let env = test_env();
@@ -550,10 +545,7 @@ async fn udp_server_serves_tcp_udp_low_entropy_and_hot_reloads_users() {
     let Some(OnUdp::Endpoint(next_endpoint)) = second_proto.udp else {
         panic!("expected OnUdp::Endpoint");
     };
-    tx.send_replace(Current {
-        service: next_endpoint,
-        cx,
-    });
+    assert_eq!(running.reload(&next_endpoint, cx), ReloadOutcome::Applied);
     tokio::task::yield_now().await;
 
     let bob = build_client(
@@ -580,7 +572,7 @@ async fn udp_server_serves_tcp_udp_low_entropy_and_hot_reloads_users() {
         assert_eq!(tcp_seen[1].inbound.user.as_deref(), Some("bob"));
     }
 
-    drop(tx);
+    drop(running);
     tokio::time::timeout(Duration::from_secs(2), server_task)
         .await
         .expect("udp endpoint should stop promptly when watch closes")
@@ -714,11 +706,8 @@ async fn udp_cross_peer_replay_rejected_even_with_active_session() {
         handler: handler.clone(),
         tasks: tasks.clone(),
     });
-    let (tx, rx) = watch::channel(Current {
-        service: endpoint.clone(),
-        cx,
-    });
-    let server_task = tokio::spawn(endpoint.run(std_sock, rx).unwrap());
+    let (running, run) = endpoint.start(std_sock, cx).unwrap();
+    let server_task = tokio::spawn(run);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -784,7 +773,7 @@ async fn udp_cross_peer_replay_rejected_even_with_active_session() {
         "replayed datagram from another peer must not open a third session"
     );
 
-    drop(tx);
+    drop(running);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
 
@@ -928,11 +917,8 @@ async fn udp_garbage_flood_does_not_evict_replay_nonce() {
         handler: handler.clone(),
         tasks: tasks.clone(),
     });
-    let (tx, rx) = watch::channel(Current {
-        service: endpoint.clone(),
-        cx,
-    });
-    let server_task = tokio::spawn(endpoint.run(std_sock, rx).unwrap());
+    let (running, run) = endpoint.start(std_sock, cx).unwrap();
+    let server_task = tokio::spawn(run);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -985,7 +971,7 @@ async fn udp_garbage_flood_does_not_evict_replay_nonce() {
         "garbage flood must not evict captured UDP OPEN_REQUEST from replay cache"
     );
 
-    drop(tx);
+    drop(running);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
 
@@ -1121,4 +1107,86 @@ async fn tcp_read_loop_aead_failure_drains_before_closing() {
         .await
         .expect("connection should close once drain completes");
     assert!(matches!(res, Ok(0) | Err(_)));
+}
+
+#[tokio::test]
+async fn udp_reload_dispatches_ready_packet_to_updated_handler() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let key = derive_key(&hash_password("pw-alice", "alice"), now);
+    let socks_req = [5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
+
+    for round in 0u32..20 {
+        let clock = Arc::new(ClockOffset::default());
+        let kept = Arc::new(Replays::default());
+        let cfg = server_cfg(MieruTransport::Udp, &[("alice", "pw-alice")], "", false, 0);
+        let Some(OnUdp::Endpoint(ep1)) = build(&cfg, &kept, &clock).unwrap().udp else {
+            panic!("expected OnUdp::Endpoint");
+        };
+        let Some(OnUdp::Endpoint(ep2)) = build(&cfg, &kept, &clock).unwrap().udp else {
+            panic!("expected OnUdp::Endpoint");
+        };
+
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = std_sock.local_addr().unwrap();
+        let h1 = Arc::new(EchoHandler::default());
+        let h2 = Arc::new(EchoHandler::default());
+        let tasks = Tasks::default();
+        let cx1 = Arc::new(InboundCx {
+            name: "mieru-udp-cx1".into(),
+            special: None,
+            handler: h1.clone(),
+            tasks: tasks.clone(),
+        });
+        let cx2 = Arc::new(InboundCx {
+            name: "mieru-udp-cx2".into(),
+            special: None,
+            handler: h2.clone(),
+            tasks: tasks.clone(),
+        });
+
+        let (running, run) = ep1.start(std_sock, cx1).unwrap();
+        let server_task = tokio::spawn(run);
+        tokio::task::yield_now().await;
+
+        let cipher = PacketCipher::new(&key, "alice", random_nonce_pattern());
+        let mut open = Vec::new();
+        frame::write_session(
+            &mut cipher.sealer(),
+            meta::OPEN_REQUEST,
+            100 + round,
+            0,
+            &socks_req,
+            &[],
+            &mut open,
+        )
+        .unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(&open, local).unwrap();
+        assert_eq!(running.reload(&ep2, cx2), ReloadOutcome::Applied);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while lock(&h1.tcp_meta).is_empty() && lock(&h2.tcp_meta).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "round {round}: timed out waiting for Mieru UDP dispatch"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            lock(&h1.tcp_meta).len(),
+            0,
+            "round {round}: ready packet after reload must not dispatch to stale handler"
+        );
+        assert_eq!(
+            lock(&h2.tcp_meta).len(),
+            1,
+            "round {round}: ready packet after reload must dispatch to updated handler"
+        );
+
+        drop(running);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
 }

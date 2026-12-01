@@ -8,13 +8,11 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::any::Any;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use concord_common::InboundKind;
-use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
+use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_config::listener::ShadowQuicServer;
 use concord_quic::{
     BbrProfile, Brutal, CONN_WINDOW, DatagramHub, ObfsSpec, QuicStream, SERVER_STREAMS,
@@ -25,7 +23,6 @@ use concord_tls::server::{JlsQuicOptions, JlsQuicServer, JlsReplays};
 use quinn::congestion::ControllerFactory;
 use quinn::{AsyncUdpSocket, Incoming, RecvStream, SendStream};
 use tokio::io::AsyncReadExt;
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use self::crypto::{JlsQuicHandshakeData, JlsQuicShared};
@@ -55,7 +52,6 @@ const BRUTAL_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct ShadowQuic {
     shared_crypto: Arc<JlsQuicShared>,
     upstream: UpstreamTarget,
-    socket_key: u64,
     congestion: String,
     send_bps: u64,
     receive_bps: u64,
@@ -104,14 +100,10 @@ impl ShadowQuic {
                 .then(|| Arc::from(server.jls_upstream.proxy.as_str())),
             rate_limit: server.jls_upstream.rate_limit,
         };
-        let mut hasher = DefaultHasher::new();
-        upstream.hash(&mut hasher);
-        let socket_key = hasher.finish();
 
         Ok(Self {
             shared_crypto,
             upstream,
-            socket_key,
             congestion: server.congestion.clone(),
             send_bps: parse_bps(&server.up),
             receive_bps: parse_bps(&server.down),
@@ -195,27 +187,15 @@ impl ShadowQuic {
     }
 }
 
-impl QuicService for ShadowQuic {
-    fn run(
-        self: Arc<Self>,
-        socket: std::net::UdpSocket,
-        current: watch::Receiver<Current>,
-    ) -> std::io::Result<ServeFuture> {
-        quic::run(self, socket, current)
-    }
-
-    fn socket_key(&self) -> u64 {
-        self.socket_key
-    }
-}
-
 impl QuicServer for ShadowQuic {
-    fn config(&self) -> quinn::ServerConfig {
-        unreachable!("ShadowQuic builds per-socket configs via bind_socket/reload_config")
-    }
+    type SocketState = Arc<JlsForwarder>;
 
     fn obfs(&self) -> &ObfsSpec {
         &ObfsSpec::None
+    }
+
+    fn same_socket(&self, next: &Self) -> bool {
+        self.upstream == next.upstream
     }
 
     fn bind_socket(
@@ -223,25 +203,21 @@ impl QuicServer for ShadowQuic {
         raw: Arc<dyn AsyncUdpSocket>,
         cx: &Arc<InboundCx>,
         stop: CancellationToken,
-    ) -> BoundSocket {
+    ) -> BoundSocket<Arc<JlsForwarder>> {
         let fwd = JlsForwarder::new(&raw, self.upstream.clone(), cx.clone(), stop);
         let mut endpoint_config = quinn::EndpointConfig::default();
         let cid_fwd = fwd.clone();
         endpoint_config.cid_generator(move || Box::new(cid_fwd.cid_generator()));
-        let server_config = self.connection_config(&fwd, None);
         let socket = Arc::new(JlsUdpSocket::new(raw, fwd.clone()));
         BoundSocket {
             socket,
             endpoint_config,
-            server_config: Some(server_config),
-            cookie: Some(fwd),
+            state: fwd,
         }
     }
 
-    fn reload_config(&self, cookie: &Arc<dyn Any + Send + Sync>) -> Option<quinn::ServerConfig> {
-        let fwd = cookie.clone().downcast::<JlsForwarder>().ok()?;
-        fwd.update_upstream(self.upstream.clone());
-        Some(self.connection_config(&fwd, None))
+    fn server_config(&self, fwd: &Arc<JlsForwarder>) -> quinn::ServerConfig {
+        self.connection_config(fwd, None)
     }
 
     fn connection(
@@ -249,21 +225,9 @@ impl QuicServer for ShadowQuic {
         incoming: Incoming,
         peer: Peer,
         cx: Arc<InboundCx>,
-    ) -> ServeFuture {
-        self.connection_for_socket(incoming, peer, cx, None)
-    }
-
-    fn connection_for_socket(
-        self: Arc<Self>,
-        incoming: Incoming,
-        peer: Peer,
-        cx: Arc<InboundCx>,
-        cookie: Option<Arc<dyn Any + Send + Sync>>,
+        fwd: Arc<JlsForwarder>,
     ) -> ServeFuture {
         Box::pin(async move {
-            let Some(fwd) = cookie.and_then(|c| c.downcast::<JlsForwarder>().ok()) else {
-                return;
-            };
             let controllers = SwitchFactory::new(self.initial_controller());
             let config = Arc::new(self.connection_config(&fwd, Some(controllers.clone())));
             let Ok(connecting) = incoming.accept_with(config) else {

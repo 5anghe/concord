@@ -70,9 +70,7 @@ pub(super) const AUTH_CAPTURE_TTL: Duration = Duration::from_secs(5);
 /// `jls-quic-go` `connection.go:2369` & `config.go:67`: retention window for closed
 /// authenticated CIDs so trailing `CONNECTION_CLOSE` packets never leak to `jls-upstream`.
 pub(super) const AUTH_DRAIN_TTL: Duration = Duration::from_secs(5);
-/// Bounds the closed authenticated CID draining table (`jls_forwarder.go:30`).
-pub(super) const MAX_DRAINING_CIDS: usize = 1024;
-/// Periodic background sweep cadence for expired captures and draining CIDs.
+/// Periodic background sweep cadence for expired captures and close permits.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// Per-flow upload queue depth for tentative and formal camouflage forwarders.
 pub(super) const FALLBACK_QUEUE: usize = 64;
@@ -91,7 +89,7 @@ pub(super) const CID_TAG_LEN: usize = 8;
 /// without maintaining an evictable `extra_cids` table or recording unauthenticated `initial_close` CIDs.
 pub(super) const LOCAL_CID_LEN: usize = CID_NONCE_LEN + CID_TAG_LEN;
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct UpstreamTarget {
     pub(super) addr: String,
     pub(super) proxy: Option<Arc<str>>,
@@ -100,7 +98,7 @@ pub(super) struct UpstreamTarget {
 
 /// Connection-scoped authentication lease owned by `JlsQuicSession`.
 /// Dropping it (handshake failure, timeout, `accept_with` error, or normal close) immediately
-/// revokes local CID output permission and moves the CID into the bounded draining table.
+/// revokes local CID output permission while the stateless HMAC drain window absorbs trailing packets.
 pub(super) struct AuthHandle {
     fwd: Arc<JlsForwarder>,
     orig_dcid: Vec<u8>,
@@ -115,7 +113,7 @@ impl Drop for AuthHandle {
 }
 
 /// Per-socket QUIC JLS forwarder and connection-scoped auth registry.
-pub(super) struct JlsForwarder {
+pub(in crate::server) struct JlsForwarder {
     raw: Weak<dyn AsyncUdpSocket>,
     local_v6: bool,
     cx: Arc<InboundCx>,
@@ -160,10 +158,6 @@ impl JlsForwarder {
         fwd
     }
 
-    pub(super) fn update_upstream(&self, upstream: UpstreamTarget) {
-        lock(&self.state).upstream = upstream;
-    }
-
     pub(super) fn cid_generator(self: &Arc<Self>) -> JlsCidGenerator {
         JlsCidGenerator {
             cid_mac_key: self.cid_mac_key.clone(),
@@ -179,7 +173,6 @@ impl JlsForwarder {
     ) -> AuthHandle {
         let mut guard = lock(&self.state);
         let _ = guard.drop_authenticating(orig_dcid);
-        guard.draining_cids.remove(&initial_scid);
         *guard.authenticated_cids.entry(initial_scid).or_insert(0) += 1;
         *guard
             .authenticated_orig_dcids
@@ -196,13 +189,11 @@ impl JlsForwarder {
     }
 
     fn release_authenticated(&self, orig_dcid: &[u8], initial_scid: [u8; LOCAL_CID_LEN]) {
-        let now = Instant::now();
         let mut guard = lock(&self.state);
         if let Some(count) = guard.authenticated_cids.get_mut(&initial_scid) {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 guard.authenticated_cids.remove(&initial_scid);
-                guard.insert_draining_cid(initial_scid, now);
             }
         }
         if let Some(count) = guard.authenticated_orig_dcids.get_mut(orig_dcid) {
@@ -215,7 +206,7 @@ impl JlsForwarder {
         self.authenticated_atomic
             .store(guard.authenticated_count, Ordering::Release);
         if guard.authenticated_count == 0 {
-            guard.last_auth_closed = Some(now);
+            guard.last_auth_closed = Some(Instant::now());
         }
     }
 
@@ -249,11 +240,10 @@ impl JlsForwarder {
         }
     }
 
-    /// Sweeps expired authenticating captures (sending them to fallback) and expired draining CIDs.
+    /// Sweeps expired authenticating captures (sending them to fallback) and expired close permits.
     pub(super) fn sweep_expired(self: &Arc<Self>, now: Instant) {
         let jobs = {
             let mut guard = lock(&self.state);
-            guard.draining_cids.retain(|_, until| *until > now);
             guard.close_permits.retain(|_, until| *until > now);
             let expired: Vec<Vec<u8>> = guard
                 .authenticating
@@ -502,10 +492,6 @@ impl JlsForwarder {
         lock(&self.state).fallbacks.len()
     }
 
-    pub(super) fn draining_count(&self) -> usize {
-        lock(&self.state).draining_cids.len()
-    }
-
     pub(super) fn client_count(&self) -> usize {
         lock(&self.state).clients.len()
     }
@@ -520,5 +506,13 @@ impl JlsForwarder {
 
     pub(super) fn release_fallback_for_test(&self, peer: SocketAddr) {
         self.finish_fallback(peer);
+    }
+
+    pub(super) fn lock_state_for_test(&self) -> std::sync::MutexGuard<'_, ForwardState> {
+        lock(&self.state)
+    }
+
+    pub(super) fn last_auth_closed_for_test(&self) -> Option<Instant> {
+        lock(&self.state).last_auth_closed
     }
 }

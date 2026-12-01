@@ -13,7 +13,7 @@ mod tests;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use concord_common::serve::{InboundCx, OnUdp, Peer, Protocol};
+use concord_common::serve::{InboundCx, OnUdp, Peer, Protocol, UdpEndpointService};
 use concord_common::{ClockOffset, FlowMeta, InboundKind, Network};
 use concord_config::listener::{MieruServer, MieruTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -100,7 +100,9 @@ pub(super) fn build(
         MieruTransport::Udp => Ok(Protocol {
             kind: InboundKind::Mieru,
             stream: None,
-            udp: Some(OnUdp::Endpoint(Arc::new(MieruUdp::new(shared)))),
+            udp: Some(OnUdp::Endpoint(UdpEndpointService::new(MieruUdp::new(
+                shared,
+            )))),
         }),
     }
 }

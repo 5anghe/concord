@@ -21,9 +21,8 @@ use super::forwarder::{
     AUTH_CAPTURE_TTL, AUTH_DRAIN_TTL, FALLBACK_QUEUE, FORWARD_IDLE_TIMEOUT, JlsForwarder,
     LOCAL_CID_LEN, MAX_AUTHENTICATING_CONNS, MAX_AUTHENTICATING_CONNS_PER_CLIENT,
     MAX_CAPTURE_BYTES_PER_CLIENT, MAX_CAPTURE_BYTES_PER_CONN, MAX_CAPTURE_BYTES_PER_SERVER,
-    MAX_DRAINING_CIDS, MAX_FORWARD_CONNS, MAX_FORWARD_CONNS_PER_CLIENT, MAX_TENTATIVE_CLIENTS,
-    MAX_TENTATIVE_FORWARDS, MAX_TENTATIVE_PATHS_PER_CLIENT, MIN_QUIC_INITIAL_LEN, QUIC_V1_BYTES,
-    UpstreamTarget,
+    MAX_FORWARD_CONNS, MAX_FORWARD_CONNS_PER_CLIENT, MAX_TENTATIVE_CLIENTS, MAX_TENTATIVE_FORWARDS,
+    MAX_TENTATIVE_PATHS_PER_CLIENT, MIN_QUIC_INITIAL_LEN, QUIC_V1_BYTES, UpstreamTarget,
 };
 use super::socket::{JlsUdpSocket, UdpRateLimiter};
 use super::state::parse_quic_v1_initial;
@@ -324,15 +323,17 @@ async fn nat_rebinding_routes_1rtt_packets_by_cid_and_never_forwards_upstream() 
 
 #[tokio::test(start_paused = true)]
 async fn draining_cid_absorbs_trailing_packets_and_expires_after_ttl() {
+    use quinn_proto::ConnectionIdGenerator;
+
     let (fwd, _raw, _handler, stop) = make_forwarder(1);
     let peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 3), 42_000));
     let dcid = [0x44; 8];
-    let scid = [0xc4; LOCAL_CID_LEN];
+    let mut cid_gen = fwd.cid_generator();
+    let scid: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
 
     assert!(fwd.on_incoming(peer, &v1_initial(&dcid)));
     let handle = fwd.authenticate(&dcid, scid);
     drop(handle);
-    assert_eq!(fwd.draining_count(), 1);
 
     // Trailing CONNECTION_CLOSE for scid stays in quinn rather than leaking to upstream.
     assert!(fwd.on_incoming(peer, &short_header(&scid)));
@@ -340,7 +341,6 @@ async fn draining_cid_absorbs_trailing_packets_and_expires_after_ttl() {
 
     tokio::time::advance(AUTH_DRAIN_TTL + Duration::from_millis(100)).await;
     fwd.sweep_expired(Instant::now());
-    assert_eq!(fwd.draining_count(), 0);
 
     // Once drained past TTL, an unknown short-header packet enters tentative forwarding.
     assert!(!fwd.on_incoming(peer, &short_header(&scid)));
@@ -766,8 +766,8 @@ async fn failed_initial_flood_never_evicts_authenticated_cid_from_quinn_routing(
 }
 
 #[tokio::test(start_paused = true)]
-async fn fallback_queue_and_draining_table_stay_bounded() {
-    // 1. FALLBACK_QUEUE (64): without yielding, initial packet + 64 queued fit; excess dropped.
+async fn fallback_queue_stays_bounded() {
+    // FALLBACK_QUEUE (64): without yielding, initial packet + 64 queued fit; excess dropped.
     let (fwd, _raw, handler, stop) = make_forwarder(1);
     let peer = SocketAddr::from((Ipv4Addr::new(10, 80, 0, 1), 12_000));
     let dcid = [0x92; 8];
@@ -783,29 +783,6 @@ async fn fallback_queue_and_draining_table_stay_bounded() {
     }
     assert_eq!(handler.received_count(), 1 + FALLBACK_QUEUE);
     stop.cancel();
-
-    // 2. MAX_DRAINING_CIDS (1024): oldest draining CID is evicted when inserting #1025.
-    let (fwd2, _r2, _h2, stop2) = make_forwarder(1);
-    let mut oldest_cid = [0u8; LOCAL_CID_LEN];
-    let mut newest_cid = [0u8; LOCAL_CID_LEN];
-    for idx in 0..=MAX_DRAINING_CIDS {
-        let mut scid = [0u8; LOCAL_CID_LEN];
-        scid[..4].copy_from_slice(&(idx as u32).to_be_bytes());
-        if idx == 0 {
-            oldest_cid = scid;
-        }
-        newest_cid = scid;
-        let h = fwd2.authenticate(&[idx as u8; 8], scid);
-        drop(h);
-        tokio::time::advance(Duration::from_millis(1)).await;
-    }
-    assert_eq!(fwd2.draining_count(), MAX_DRAINING_CIDS);
-    // Newest CID is still draining (delivered to quinn); oldest CID was evicted (enters tentative).
-    assert!(fwd2.on_incoming(peer, &short_header(&newest_cid)));
-    assert_eq!(fwd2.tentative_count(), 0);
-    assert!(!fwd2.on_incoming(peer, &short_header(&oldest_cid)));
-    assert_eq!(fwd2.tentative_count(), 1);
-    stop2.cancel();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1348,5 +1325,170 @@ async fn quic_endpoint_initial_close_delivers_post_auth_alerts_and_blocks_strang
     }
     assert_eq!(handler.received_count(), 1);
 
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stateless_hmac_cids_drain_past_1024_closures_and_reject_forged_cids() {
+    use quinn_proto::ConnectionIdGenerator;
+
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    let peer = SocketAddr::from((Ipv4Addr::new(10, 92, 0, 1), 43_000));
+    let mut cid_gen = fwd.cid_generator();
+
+    let first_cid: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
+    let migrated_cid: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
+    let forged_cid = [0x99; LOCAL_CID_LEN];
+
+    // Before any session authenticates, HMAC-signed CIDs do not route to quinn.
+    assert!(!fwd.on_incoming(peer, &short_header(&first_cid)));
+    assert_eq!(fwd.tentative_count(), 1);
+
+    // Close 1025 authenticated sessions using real HMAC-signed server CIDs within AUTH_DRAIN_TTL.
+    let mut last_cid = first_cid;
+    for idx in 0..=1024usize {
+        let scid = if idx == 0 {
+            first_cid
+        } else {
+            cid_gen.generate_cid()[..].try_into().unwrap()
+        };
+        last_cid = scid;
+        let mut dcid = [0u8; 8];
+        dcid[..4].copy_from_slice(&(idx as u32).to_be_bytes());
+        let h = fwd.authenticate(&dcid, scid);
+        drop(h);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+
+    // All closed HMAC-signed CIDs (oldest, newest, and migrated) stay in quinn during drain,
+    // without evicting older CIDs, while forged unsigned CIDs still enter tentative forwarding.
+    let tentatives_before = fwd.tentative_count();
+    assert!(fwd.on_incoming(peer, &short_header(&first_cid)));
+    assert!(fwd.on_incoming(peer, &short_header(&last_cid)));
+    assert!(fwd.on_incoming(peer, &short_header(&migrated_cid)));
+    assert_eq!(fwd.tentative_count(), tentatives_before);
+
+    let stranger_peer = SocketAddr::from((Ipv4Addr::new(10, 92, 0, 2), 43_001));
+    assert!(!fwd.on_incoming(stranger_peer, &short_header(&forged_cid)));
+    assert_eq!(fwd.tentative_count(), tentatives_before + 1);
+
+    // Once AUTH_DRAIN_TTL elapses after the last close, HMAC CIDs stop routing to quinn.
+    tokio::time::advance(AUTH_DRAIN_TTL + Duration::from_millis(100)).await;
+    let late_peer = SocketAddr::from((Ipv4Addr::new(10, 92, 0, 3), 43_002));
+    assert!(!fwd.on_incoming(late_peer, &short_header(&first_cid)));
+    assert!(!fwd.on_incoming(
+        SocketAddr::from((Ipv4Addr::new(10, 92, 0, 4), 43_003)),
+        &short_header(&migrated_cid),
+    ));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn shadowquic_reload_keeps_same_upstream_and_rebinds_on_upstream_change() {
+    use concord_common::serve::ReloadOutcome;
+    use concord_config::listener::{JlsUser, ShadowQuicJlsUpstream, ShadowQuicServer};
+    use concord_tls::server::JlsReplays;
+
+    use super::ShadowQuic;
+    use crate::server::quic;
+    use crate::server::quic_testing::Running;
+
+    fn sq_cfg(user: &str, upstream_addr: &str) -> ShadowQuicServer {
+        ShadowQuicServer {
+            users: vec![JlsUser {
+                username: user.into(),
+                password: "pw".into(),
+            }],
+            jls_upstream: ShadowQuicJlsUpstream {
+                addr: upstream_addr.into(),
+                sni: "sq.test".into(),
+                proxy: String::new(),
+                rate_limit: 0,
+            },
+            alpn: vec!["h3".into()],
+            zero_rtt: false,
+            congestion: String::new(),
+            up: String::new(),
+            down: String::new(),
+            ignore_client_bandwidth: false,
+            max_idle_ms: 0,
+            max_datagram_frame_size: 0,
+            recv_window_conn: 0,
+            recv_window: 0,
+            disable_mtu_discovery: false,
+            cwnd: 0,
+            bbr_profile: String::new(),
+            mux: Default::default(),
+        }
+    }
+
+    let replays = Arc::new(JlsReplays::default());
+    let first = quic::endpoint(
+        ShadowQuic::new(&sq_cfg("alice", "198.51.100.10:443"), replays.clone()).unwrap(),
+    );
+    let same_upstream = quic::endpoint(
+        ShadowQuic::new(&sq_cfg("bob", "198.51.100.10:443"), replays.clone()).unwrap(),
+    );
+    let diff_upstream =
+        quic::endpoint(ShadowQuic::new(&sq_cfg("bob", "198.51.100.11:443"), replays).unwrap());
+
+    let running = Running::start(first);
+    assert_eq!(running.reload(&same_upstream), ReloadOutcome::Applied);
+    assert_eq!(running.reload(&diff_upstream), ReloadOutcome::Rebind);
+    running.stop_and_rebind().await;
+}
+
+#[tokio::test]
+async fn concurrent_auth_close_records_drain_timestamp_inside_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use quinn_proto::ConnectionIdGenerator;
+
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    let mut cid_gen = fwd.cid_generator();
+    let scid_a: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
+    let scid_b: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
+
+    let handle_a = fwd.authenticate(&[1; 8], scid_a);
+    let handle_b = fwd.authenticate(&[2; 8], scid_b);
+
+    let guard = fwd.lock_state_for_test();
+    let entered_a = Arc::new(AtomicBool::new(false));
+    let entered_a_flag = entered_a.clone();
+    let thread_a = std::thread::spawn(move || {
+        entered_a_flag.store(true, Ordering::Release);
+        drop(handle_a);
+    });
+    while !entered_a.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    let t_first_unlock = tokio::time::Instant::now();
+    drop(guard);
+    thread_a.join().unwrap();
+    assert!(fwd.last_auth_closed_for_test().is_none());
+
+    let guard = fwd.lock_state_for_test();
+    let entered_b = Arc::new(AtomicBool::new(false));
+    let entered_b_flag = entered_b.clone();
+    let thread_b = std::thread::spawn(move || {
+        entered_b_flag.store(true, Ordering::Release);
+        drop(handle_b);
+    });
+    while !entered_b.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    let t_final_unlock = tokio::time::Instant::now();
+    drop(guard);
+    thread_b.join().unwrap();
+
+    let recorded = fwd
+        .last_auth_closed_for_test()
+        .expect("final close must record last_auth_closed");
+    assert!(
+        recorded >= t_final_unlock && t_final_unlock > t_first_unlock,
+        "last_auth_closed ({recorded:?}) must be captured inside the lock after unlock ({t_final_unlock:?})"
+    );
     stop.cancel();
 }

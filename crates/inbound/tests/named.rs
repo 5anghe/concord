@@ -6,17 +6,23 @@
 mod common;
 
 use std::io;
-use std::net::{SocketAddr, TcpListener as StdListener};
+use std::net::{SocketAddr, TcpListener as StdListener, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
-use concord_common::Tasks;
+use concord_common::serve::{
+    InboundCx, OnUdp, Protocol, ReloadOutcome, ServeFuture, UdpEndpoint, UdpEndpointService,
+    UdpReload,
+};
+use concord_common::{InboundKind, Tasks};
 use concord_inbound::{
     ListenError, ListenSpec, ListenerId, Listeners, NamedListener, ProxyAuth, Service,
 };
 use concord_test_support::free_port;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::watch;
 
 fn named(name: &str, bind: SocketAddr, service: Service) -> NamedListener {
     NamedListener {
@@ -136,4 +142,196 @@ async fn a_listener_listed_twice_runs_once_and_its_port_is_still_released() {
     }
     listeners.stop_all().await;
     assert!(StdListener::bind(addr).is_ok(), "the port is still held");
+}
+
+struct EchoEndpoint {
+    tag: &'static [u8],
+    key: u64,
+    starts: Arc<AtomicUsize>,
+}
+
+impl UdpEndpoint for EchoEndpoint {
+    fn start(
+        self: Arc<Self>,
+        socket: StdUdpSocket,
+        cx: Arc<InboundCx>,
+    ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        socket.set_nonblocking(true)?;
+        let socket = UdpSocket::from_std(socket)?;
+        let key = self.key;
+        let (tx, mut rx) = watch::channel((self, cx));
+        let reload: UdpReload<Self> = Box::new(move |next, cx| {
+            if next.key != key || tx.send((next, cx)).is_err() {
+                return ReloadOutcome::Rebind;
+            }
+            ReloadOutcome::Applied
+        });
+        let fut = Box::pin(async move {
+            let (mut serving, mut cx) = rx.borrow_and_update().clone();
+            let mut buf = [0u8; 64];
+            loop {
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        (serving, cx) = rx.borrow_and_update().clone();
+                    }
+                    got = socket.recv_from(&mut buf) => {
+                        let Ok((n, from)) = got else { return; };
+                        let mut reply = serving.tag.to_vec();
+                        reply.push(b':');
+                        reply.extend_from_slice(cx.name.as_bytes());
+                        reply.push(b':');
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = socket.send_to(&reply, from).await;
+                    }
+                }
+            }
+        });
+        Ok((reload, fut))
+    }
+}
+
+struct AltEndpoint {
+    starts: Arc<AtomicUsize>,
+}
+
+impl UdpEndpoint for AltEndpoint {
+    fn start(
+        self: Arc<Self>,
+        socket: StdUdpSocket,
+        _cx: Arc<InboundCx>,
+    ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        socket.set_nonblocking(true)?;
+        let socket = UdpSocket::from_std(socket)?;
+        let (tx, mut rx) = watch::channel(());
+        let reload: UdpReload<Self> = Box::new(move |_, _| {
+            let _ = &tx;
+            ReloadOutcome::Applied
+        });
+        let fut = Box::pin(async move {
+            let mut buf = [0u8; 64];
+            loop {
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    got = socket.recv_from(&mut buf) => {
+                        let Ok((n, from)) = got else { return; };
+                        let mut reply = b"alt:".to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = socket.send_to(&reply, from).await;
+                    }
+                }
+            }
+        });
+        Ok((reload, fut))
+    }
+}
+
+fn endpoint_service(tag: &'static [u8], key: u64, starts: &Arc<AtomicUsize>) -> Service {
+    Service::Protocol(Protocol {
+        kind: InboundKind::Hysteria2,
+        stream: None,
+        udp: Some(OnUdp::Endpoint(UdpEndpointService::new(EchoEndpoint {
+            tag,
+            key,
+            starts: starts.clone(),
+        }))),
+    })
+}
+
+fn alt_endpoint_service(starts: &Arc<AtomicUsize>) -> Service {
+    Service::Protocol(Protocol {
+        kind: InboundKind::Hysteria2,
+        stream: None,
+        udp: Some(OnUdp::Endpoint(UdpEndpointService::new(AltEndpoint {
+            starts: starts.clone(),
+        }))),
+    })
+}
+
+async fn udp_roundtrip(addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(payload, addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.recv_from(&mut buf),
+    )
+    .await
+    .expect("UDP echo timed out")
+    .unwrap();
+    buf[..n].to_vec()
+}
+
+#[tokio::test]
+async fn an_endpoint_keeps_its_socket_on_compatible_reload_rebinds_on_change_and_releases_on_stop()
+{
+    let addr = loopback(free_port());
+    let starts = Arc::new(AtomicUsize::new(0));
+    let alt_starts = Arc::new(AtomicUsize::new(0));
+    let (listeners, fake) = (Listeners::new(), Fake::echo());
+
+    assert!(
+        apply(
+            &listeners,
+            vec![named("ep", addr, endpoint_service(b"v1", 1, &starts))],
+            &fake,
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    assert_eq!(udp_roundtrip(addr, b"hi").await, b"v1:ep:hi");
+
+    // Compatible reload updates service state in place without rebinding the UDP socket.
+    assert!(
+        apply(
+            &listeners,
+            vec![named("ep", addr, endpoint_service(b"v2", 1, &starts))],
+            &fake,
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    assert_eq!(udp_roundtrip(addr, b"ok").await, b"v2:ep:ok");
+
+    // Incompatible socket key stops the old endpoint and binds the same port anew.
+    assert!(
+        apply(
+            &listeners,
+            vec![named("ep", addr, endpoint_service(b"v3", 2, &starts))],
+            &fake,
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    assert_eq!(udp_roundtrip(addr, b"rebound").await, b"v3:ep:rebound");
+
+    // Different endpoint type returns Rebind from the type-erased handle and rebinds cleanly.
+    assert!(
+        apply(
+            &listeners,
+            vec![named("ep", addr, alt_endpoint_service(&alt_starts))],
+            &fake,
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(alt_starts.load(Ordering::Relaxed), 1);
+    assert_eq!(udp_roundtrip(addr, b"swap").await, b"alt:swap");
+
+    listeners.stop_all().await;
+    assert!(
+        StdUdpSocket::bind(addr).is_ok(),
+        "the UDP port is still held"
+    );
 }

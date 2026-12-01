@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -6,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant as StdInstant;
 
 use concord_common::addr::unmap;
-use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
+use concord_common::serve::{InboundCx, Peer, ReloadOutcome, ServeFuture, UdpEndpoint, UdpReload};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -37,18 +36,27 @@ impl MieruUdp {
     }
 }
 
-impl QuicService for MieruUdp {
-    fn run(
+impl UdpEndpoint for MieruUdp {
+    fn start(
         self: Arc<Self>,
         socket: std::net::UdpSocket,
-        current: watch::Receiver<Current>,
-    ) -> io::Result<ServeFuture> {
+        cx: Arc<InboundCx>,
+    ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
         socket.set_nonblocking(true)?;
         let socket = Arc::new(UdpSocket::from_std(socket)?);
         let bound = socket.local_addr()?;
-        Ok(Box::pin(async move {
-            udp_loop(self, socket, bound, current).await;
-        }))
+        let (tx, current) = watch::channel((self.shared.clone(), cx));
+        let reload: UdpReload<Self> = Box::new(move |next, cx| {
+            if tx.send((next.shared.clone(), cx)).is_ok() {
+                ReloadOutcome::Applied
+            } else {
+                ReloadOutcome::Rebind
+            }
+        });
+        let fut = Box::pin(async move {
+            udp_loop(socket, bound, current).await;
+        });
+        Ok((reload, fut))
     }
 }
 
@@ -144,16 +152,15 @@ pub(super) async fn send_datagram(
 }
 
 async fn udp_loop(
-    first: Arc<MieruUdp>,
     socket: Arc<UdpSocket>,
     bound: SocketAddr,
-    mut current: watch::Receiver<Current>,
+    mut current: watch::Receiver<(Arc<Shared>, Arc<InboundCx>)>,
 ) {
     let bound_v6 = bound.is_ipv6();
     let local = SocketAddr::new(unmap(bound.ip()), bound.port());
     let die = CancellationToken::new();
     let table = Arc::new(Mutex::new(SessionTable::default()));
-    let mut serving = first;
+    let mut shared = current.borrow_and_update().0.clone();
     let mut buf = vec![0u8; 2048];
     let mut clean = tokio::time::interval(TICK);
 
@@ -163,11 +170,7 @@ async fn udp_loop(
                 if changed.is_err() {
                     break;
                 }
-                let service = current.borrow_and_update().service.clone();
-                let Ok(next) = (service as Arc<dyn Any + Send + Sync>).downcast::<MieruUdp>() else {
-                    break;
-                };
-                serving = next;
+                shared = current.borrow_and_update().0.clone();
             }
             _ = clean.tick() => {
                 lock(&table).prune_closed();
@@ -186,9 +189,9 @@ async fn udp_loop(
                 };
                 let peer = SocketAddr::new(unmap(from.ip()), from.port());
                 let Some(raw) = buf.get(..len) else { continue };
-                let cx = current.borrow().cx.clone();
+                let cx = current.borrow().1.clone();
                 let dispatch = DispatchCx {
-                    shared: &serving.shared,
+                    shared: &shared,
                     socket: &socket,
                     bound_v6,
                     local,

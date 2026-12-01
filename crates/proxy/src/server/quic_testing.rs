@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::packet::UdpPayload;
-use concord_common::serve::{Current, InboundCx, QuicService};
+use concord_common::serve::{InboundCx, ReloadOutcome, RunningUdpEndpoint, UdpEndpointService};
 use concord_common::{
     Address, BoxStream, ClockOffset, FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpReply,
 };
@@ -19,7 +19,7 @@ use concord_platform::HomeDir;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 
 use super::certs::SelfSigned;
 use super::{Carried, Keep, ServerEnv, TlsSetup};
@@ -128,22 +128,22 @@ impl FlowHandler for Flows {
     }
 }
 
-/// An endpoint serving on loopback; dropping `current` stops it.
+/// An endpoint serving on loopback; dropping `endpoint` stops it.
 pub(super) struct Running {
     pub(super) addr: SocketAddr,
-    pub(super) current: watch::Sender<Current>,
+    pub(super) endpoint: RunningUdpEndpoint,
     pub(super) flows: Arc<Flows>,
     pub(super) cx: Arc<InboundCx>,
     serving: tokio::task::JoinHandle<()>,
 }
 
 impl Running {
-    pub(super) fn start(service: Arc<dyn QuicService>) -> Running {
+    pub(super) fn start(service: UdpEndpointService) -> Running {
         Self::start_tracked(service).0
     }
 
     pub(super) fn start_tracked(
-        service: Arc<dyn QuicService>,
+        service: UdpEndpointService,
     ) -> (Running, tokio_util::task::TaskTracker) {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
@@ -156,16 +156,12 @@ impl Running {
             handler: flows.clone(),
             tasks: Tasks::current(tracker.clone(), stop),
         });
-        let (current, serving) = watch::channel(Current {
-            service: service.clone(),
-            cx: cx.clone(),
-        });
-        let run = service.run(socket, serving).unwrap();
+        let (endpoint, run) = service.start(socket, cx.clone()).unwrap();
         let serving = cx.tasks.spawn(run);
         (
             Running {
                 addr,
-                current,
+                endpoint,
                 flows,
                 cx,
                 serving,
@@ -174,9 +170,13 @@ impl Running {
         )
     }
 
+    pub(super) fn reload(&self, next: &UdpEndpointService) -> ReloadOutcome {
+        self.endpoint.reload(next, self.cx.clone())
+    }
+
     /// Stops the endpoint as a reload does and asserts its port can be bound at once.
     pub(super) async fn stop_and_rebind(self) {
-        drop(self.current);
+        drop(self.endpoint);
         tokio::time::timeout(Duration::from_secs(5), self.serving)
             .await
             .unwrap()
