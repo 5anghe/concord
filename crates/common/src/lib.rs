@@ -9,6 +9,7 @@ pub mod clock;
 pub mod exchange_query;
 pub mod meta;
 pub mod options;
+pub mod quota;
 pub mod redirect;
 pub mod sync;
 mod timing;
