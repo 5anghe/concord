@@ -17,7 +17,7 @@ use self::forward::Upstreams;
 use self::head::{Headers, RequestHead, read_request_head};
 use self::target::parse_authority;
 use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer, dst_address};
-use crate::spec::{Authenticator, HostCredential};
+use crate::spec::{Authenticated, CredentialPolicy};
 
 pub(crate) struct Session<S> {
     rd: ReadHalf<S>,
@@ -54,7 +54,9 @@ fn connection_headers(out: &mut Vec<u8>, close: bool) {
 fn status_response(minor: u8, status: u16, keep_alive: bool) -> Vec<u8> {
     let mut out = format!("HTTP/1.{minor} {status} {}\r\n", status_text(status)).into_bytes();
     if status == 407 {
-        out.extend_from_slice(b"Proxy-Authenticate: Basic\r\n");
+        out.extend_from_slice(
+            b"Proxy-Authenticate: Basic realm=\"concord\", charset=\"UTF-8\"\r\n",
+        );
     }
     out.extend_from_slice(b"Content-Length: 0\r\n");
     connection_headers(&mut out, !keep_alive);
@@ -62,58 +64,31 @@ fn status_response(minor: u8, status: u16, keep_alive: bool) -> Vec<u8> {
     out
 }
 
-enum Verdict {
-    Granted,
-    Refused(u16),
+fn split_basic(plain: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = plain.iter().position(|&byte| byte == b':')?;
+    let (user, rest) = plain.split_at_checked(colon)?;
+    Some((user, rest.get(1..)?))
 }
 
-/// The user is the decoded Basic username even when no authenticator is
-/// configured, so `in-user` is set whenever a client offers credentials.
-fn authenticate(
-    headers: &Headers,
-    auth: Option<&Authenticator>,
-    host: Option<&HostCredential>,
-) -> (Verdict, Client) {
-    let credential = headers
+fn authenticate(headers: &Headers, creds: CredentialPolicy<'_>) -> Option<Client> {
+    let plain = headers
         .get("Proxy-Authorization")
         .and_then(|value| {
             let (scheme, rest) = value.split_at_checked(6)?;
             scheme.eq_ignore_ascii_case(b"Basic ").then_some(rest)
         })
-        .unwrap_or_default();
-    if credential.is_empty() && auth.is_some() {
-        return (Verdict::Refused(407), Client::default());
-    }
-    let decoded = STANDARD
-        .decode(credential)
-        .ok()
-        .map(|plain| String::from_utf8_lossy(&plain).into_owned())
-        .and_then(|plain| {
-            plain
-                .split_once(':')
-                .map(|(user, pass)| (user.to_owned(), pass.to_owned()))
-        });
-    let (user, pass) = decoded.clone().unwrap_or_default();
-    if decoded.is_some() && host.is_some_and(|host| host.matches(&user, &pass)) {
-        return (Verdict::Granted, Client::host());
-    }
-    let granted = match auth {
-        None => true,
-        Some(auth) => decoded.is_some() && auth.verify(&user, &pass),
-    };
-    if granted {
-        (Verdict::Granted, Client::named(&user))
-    } else {
-        (Verdict::Refused(403), Client::named(&user))
-    }
+        .filter(|credential| !credential.is_empty())
+        .and_then(|credential| STANDARD.decode(credential).ok());
+    creds
+        .authenticate(plain.as_deref().and_then(split_basic))
+        .map(Authenticated::into_client)
 }
 
 pub(crate) async fn serve<S: Stream>(
     ctx: Arc<ListenCtx>,
     stream: S,
     peer: Peer,
-    auth: Option<&Authenticator>,
-    host: Option<&HostCredential>,
+    creds: CredentialPolicy<'_>,
 ) {
     let (rd, wr) = tokio::io::split(stream);
     let mut session = Session {
@@ -123,9 +98,7 @@ pub(crate) async fn serve<S: Stream>(
         upstreams: Upstreams::new(ctx.clone(), peer),
         client: Client::default(),
     };
-    let mut trusted = auth.is_none();
     let mut served = false;
-    let mut last_client = Client::default();
 
     loop {
         let read = read_request_head(&mut session.rd, &mut session.rbuf);
@@ -145,25 +118,25 @@ pub(crate) async fn serve<S: Stream>(
             .get("Proxy-Connection")
             .is_some_and(|value| value.trim_ascii().eq_ignore_ascii_case(b"keep-alive"));
 
-        let (verdict, client) = authenticate(&head.headers, auth, host);
-        let refusal = match verdict {
-            Verdict::Granted => {
-                trusted = true;
-                None
-            }
-            Verdict::Refused(status) => Some(status),
-        };
-        session.client = client.clone();
-
-        if !trusted {
-            let status = refusal.unwrap_or(403);
-            let reply = status_response(head.minor, status, keep_alive);
-            if session.wr.write_all(&reply).await.is_err() || !keep_alive {
+        let Some(client) = authenticate(&head.headers, creds) else {
+            let client_close = head.headers.has_token("Connection", "close")
+                || head.headers.has_token("Proxy-Connection", "close");
+            // Unread request body bytes would desync the next keep-alive request head.
+            let no_body = matches!(
+                body::request_framing(&head.headers),
+                Ok(body::Framing::None | body::Framing::Length(0))
+            );
+            let keep = keep_alive && !client_close && head.minor >= 1 && no_body;
+            let reply = status_response(head.minor, 407, keep);
+            if session.wr.write_all(&reply).await.is_err() || !keep {
                 return;
             }
             continue;
+        };
+        if client != session.client {
+            session.upstreams.clear();
+            session.client = client;
         }
-
         if head.method == "CONNECT" {
             connect(&ctx, session, peer, head).await;
             return;
@@ -171,10 +144,6 @@ pub(crate) async fn serve<S: Stream>(
         if head.headers.has_token("Connection", "upgrade") {
             let _ = session.upgrade(head).await;
             return;
-        }
-        if client != last_client {
-            session.upstreams.clear();
-            last_client = client;
         }
         served = true;
         match session.forward(head, keep_alive).await {
@@ -241,45 +210,35 @@ mod tests {
 
     #[test]
     fn credentials_are_decoded_even_without_an_authenticator() {
+        let open = CredentialPolicy::from_parts(None, None);
         let h = headers(&[("Proxy-Authorization", &basic("alice", "pw"))]);
-        let (verdict, client) = authenticate(&h, None, None);
-        assert!(matches!(verdict, Verdict::Granted));
-        assert_eq!(client, Client::named("alice"));
-        let (verdict, client) = authenticate(&headers(&[]), None, None);
-        assert!(matches!(verdict, Verdict::Granted));
-        assert_eq!(client, Client::default());
+        assert_eq!(authenticate(&h, open), Some(Client::named("alice")));
+        assert_eq!(authenticate(&headers(&[]), open), Some(Client::default()));
     }
 
     #[test]
-    fn a_missing_credential_is_407_and_a_wrong_one_is_403() {
+    fn missing_malformed_and_wrong_credentials_are_refused() {
         let spec = crate::ListenSpec {
             authentication: vec![("alice".into(), "pw".into())],
             ..Default::default()
         };
         let policy = crate::spec::Policy::from_spec(&spec);
-        let auth = policy.authenticator(std::net::Ipv4Addr::LOCALHOST.into());
-        let (verdict, _) = authenticate(&headers(&[]), auth, None);
-        assert!(matches!(verdict, Verdict::Refused(407)));
+        let creds = CredentialPolicy::from_parts(
+            policy.authenticator(std::net::Ipv4Addr::LOCALHOST.into()),
+            None,
+        );
+        assert_eq!(authenticate(&headers(&[]), creds), None);
         let h = headers(&[("Proxy-Authorization", &basic("alice", "bad"))]);
-        assert!(matches!(
-            authenticate(&h, auth, None).0,
-            Verdict::Refused(403)
-        ));
+        assert_eq!(authenticate(&h, creds), None);
         let h = headers(&[("Proxy-Authorization", "Basic !!!")]);
-        assert!(matches!(
-            authenticate(&h, auth, None).0,
-            Verdict::Refused(403)
-        ));
+        assert_eq!(authenticate(&h, creds), None);
         let h = headers(&[("proxy-authorization", &basic("alice", "pw").to_lowercase())]);
-        assert!(matches!(
-            authenticate(&h, auth, None).0,
-            Verdict::Refused(403)
-        ));
+        assert_eq!(authenticate(&h, creds), None);
         let h = headers(&[(
             "Proxy-Authorization",
             &basic("alice", "pw").replace("Basic", "bAsIc"),
         )]);
-        assert!(matches!(authenticate(&h, auth, None).0, Verdict::Granted));
+        assert_eq!(authenticate(&h, creds), Some(Client::named("alice")));
     }
 
     fn host_policy(users: &[(&str, &str)]) -> crate::spec::Policy {
@@ -298,10 +257,9 @@ mod tests {
         let loopback = std::net::Ipv4Addr::LOCALHOST.into();
         let h = headers(&[("Proxy-Authorization", &basic("host", "secret"))]);
         for policy in [host_policy(&[]), host_policy(&[("alice", "pw")])] {
-            let (auth, host) = (policy.authenticator(loopback), policy.host(loopback));
-            let (verdict, client) = authenticate(&h, auth, host);
-            assert!(matches!(verdict, Verdict::Granted));
-            assert_eq!(client, Client::host());
+            let creds =
+                CredentialPolicy::from_parts(policy.authenticator(loopback), policy.host(loopback));
+            assert_eq!(authenticate(&h, creds), Some(Client::host()));
         }
     }
 
@@ -313,22 +271,61 @@ mod tests {
         let right = headers(&[("Proxy-Authorization", &basic("host", "secret"))]);
 
         let open = host_policy(&[]);
-        let (verdict, client) = authenticate(&wrong, None, open.host(loopback));
-        assert!(matches!(verdict, Verdict::Granted));
-        assert_eq!(client, Client::named("host"));
-        let (verdict, client) = authenticate(&right, None, open.host(lan));
-        assert!(matches!(verdict, Verdict::Granted));
-        assert_eq!(client, Client::named("host"));
+        assert_eq!(
+            authenticate(
+                &wrong,
+                CredentialPolicy::from_parts(None, open.host(loopback))
+            ),
+            Some(Client::named("host"))
+        );
+        assert_eq!(
+            authenticate(&right, CredentialPolicy::from_parts(None, open.host(lan))),
+            Some(Client::named("host"))
+        );
 
         let closed = host_policy(&[("alice", "pw")]);
-        let auth = closed.authenticator(loopback);
-        let (verdict, client) = authenticate(&wrong, auth, closed.host(loopback));
-        assert!(matches!(verdict, Verdict::Refused(403)));
-        assert!(!client.host);
-        let (verdict, client) = authenticate(&right, closed.authenticator(lan), closed.host(lan));
-        assert!(matches!(verdict, Verdict::Refused(403)));
-        assert!(!client.host);
-        let (verdict, _) = authenticate(&headers(&[]), auth, closed.host(loopback));
-        assert!(matches!(verdict, Verdict::Refused(407)));
+        let loopback_creds =
+            CredentialPolicy::from_parts(closed.authenticator(loopback), closed.host(loopback));
+        let lan_creds = CredentialPolicy::from_parts(closed.authenticator(lan), closed.host(lan));
+        assert_eq!(authenticate(&wrong, loopback_creds), None);
+        assert_eq!(authenticate(&right, lan_creds), None);
+        assert_eq!(authenticate(&headers(&[]), loopback_creds), None);
+    }
+
+    #[test]
+    fn invalid_utf8_credentials_do_not_match_replacement_char() {
+        let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+        let policy = crate::spec::Policy::from_spec(&crate::ListenSpec {
+            authentication: vec![("u\u{FFFD}".into(), "p\u{FFFD}".into())],
+            host_credential: Some(("h\u{FFFD}".into(), "s\u{FFFD}".into())),
+            ..Default::default()
+        });
+        let creds =
+            CredentialPolicy::from_parts(policy.authenticator(loopback), policy.host(loopback));
+        let raw_header = |plain: &[u8]| {
+            headers(&[(
+                "Proxy-Authorization",
+                &format!("Basic {}", STANDARD.encode(plain)),
+            )])
+        };
+
+        assert_eq!(
+            authenticate(&raw_header("u\u{FFFD}:p\u{FFFD}".as_bytes()), creds),
+            Some(Client::named("u\u{FFFD}"))
+        );
+
+        for forged in [
+            &b"u\xff:p\xff"[..],
+            &b"u\xef\xbf\xbd:p\xff"[..],
+            &b"u\xfe:p\xef\xbf\xbd"[..],
+            &b"h\xff:s\xff"[..],
+        ] {
+            assert_eq!(authenticate(&raw_header(forged), creds), None, "{forged:?}");
+        }
+
+        assert_eq!(
+            authenticate(&raw_header("h\u{FFFD}:s\u{FFFD}".as_bytes()), creds),
+            Some(Client::host())
+        );
     }
 }

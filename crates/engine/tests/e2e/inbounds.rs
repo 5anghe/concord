@@ -1868,3 +1868,220 @@ async fn vless_xhttp_listeners_serve_all_modes_and_rebind_after_stop() {
     drop(bound);
     rig.engine.shutdown().await;
 }
+
+async fn http_tiny_origin() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    buf.drain(..end);
+                    if stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn read_http_head_and_body(stream: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(PATIENCE, stream.read_exact(&mut byte))
+            .await
+            .expect("HTTP head timed out")
+            .unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let len = head
+        .to_ascii_lowercase()
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: ").map(str::to_owned))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        timeout(PATIENCE, stream.read_exact(&mut body))
+            .await
+            .expect("HTTP body timed out")
+            .unwrap();
+    }
+    (head, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_keep_alive_routes_by_authenticated_user_and_rejects_spoofed_credentials() {
+    let origin = http_tiny_origin().await;
+    let rig = Rig::new();
+    rig.apply(
+        "authentication:\n  - alice:apw\n  - bob:bpw\n\
+         rules:\n  - IN-USER,alice,DIRECT\n  - IN-USER,bob,REJECT\n  - MATCH,REJECT\n",
+    )
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, rig.mixed))
+        .await
+        .unwrap();
+    let req = |path: &str, auth: Option<&str>| {
+        let auth = auth.map_or_else(String::new, |h| {
+            format!("Proxy-Authorization: Basic {h}\r\n")
+        });
+        format!(
+            "GET http://{origin}{path} HTTP/1.1\r\nHost: {origin}\r\nProxy-Connection: keep-alive\r\n{auth}\r\n"
+        )
+    };
+
+    // Valid alice -> routed via IN-USER,alice,DIRECT
+    stream
+        .write_all(req("/1", Some("YWxpY2U6YXB3")).as_bytes())
+        .await
+        .unwrap();
+    let (head, body) = read_http_head_and_body(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, b"ok");
+
+    // Wrong password for bob -> 407, never enters router
+    stream
+        .write_all(req("/2", Some("Ym9iOndyb25n")).as_bytes())
+        .await
+        .unwrap();
+    let (head, _) = read_http_head_and_body(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 407"), "{head}");
+
+    // Missing credentials -> 407, never enters router
+    stream.write_all(req("/3", None).as_bytes()).await.unwrap();
+    let (head, _) = read_http_head_and_body(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 407"), "{head}");
+
+    // Valid bob -> clears alice's idle upstream and hits IN-USER,bob,REJECT (502)
+    stream
+        .write_all(req("/4", Some("Ym9iOmJwdw==")).as_bytes())
+        .await
+        .unwrap();
+    let (head, _) = read_http_head_and_body(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+
+    rig.engine.shutdown().await;
+}
+
+async fn socks5_auth_associate(
+    port: u16,
+    user: &str,
+    pass: &str,
+    declared: SocketAddr,
+) -> (TcpStream, SocketAddr) {
+    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    control.write_all(&[5, 1, 2]).await.unwrap();
+    let mut choice = [0u8; 2];
+    control.read_exact(&mut choice).await.unwrap();
+    assert_eq!(choice, [5, 2]);
+    let mut auth = vec![1, user.len() as u8];
+    auth.extend_from_slice(user.as_bytes());
+    auth.push(pass.len() as u8);
+    auth.extend_from_slice(pass.as_bytes());
+    control.write_all(&auth).await.unwrap();
+    let mut auth_reply = [0u8; 2];
+    control.read_exact(&mut auth_reply).await.unwrap();
+    assert_eq!(auth_reply, [1, 0]);
+
+    let SocketAddr::V4(v4) = declared else {
+        panic!("IPv4 expected");
+    };
+    let mut req = vec![5, 3, 0, 1];
+    req.extend_from_slice(&v4.ip().octets());
+    req.extend_from_slice(&v4.port().to_be_bytes());
+    control.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0);
+    let relay = SocketAddr::from((
+        Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]),
+        u16::from_be_bytes([reply[8], reply[9]]),
+    ));
+    (control, relay)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socks5_udp_associations_isolate_tunnel_nat_and_in_user_routing() {
+    let echo = udp_echo().await;
+    let SocketAddr::V4(echo_v4) = echo else {
+        panic!("IPv4 echo expected");
+    };
+    let rig = Rig::new();
+    rig.apply(
+        "authentication:\n  - alice:apw\n  - bob:bpw\n\
+         rules:\n  - IN-USER,alice,DIRECT\n  - IN-USER,bob,REJECT\n  - MATCH,REJECT\n",
+    )
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+
+    let mut packet = vec![0, 0, 0, 1];
+    packet.extend_from_slice(&echo_v4.ip().octets());
+    packet.extend_from_slice(&echo_v4.port().to_be_bytes());
+    packet.extend_from_slice(b"ping");
+
+    // Concurrent same-IP associations: alice echoes (DIRECT), bob is rejected (REJECT).
+    let unspec: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    let (alice_ctrl, alice_relay) = socks5_auth_associate(rig.mixed, "alice", "apw", unspec).await;
+    let (bob_ctrl, bob_relay) = socks5_auth_associate(rig.mixed, "bob", "bpw", unspec).await;
+    let shared_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let bob_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+
+    shared_sock.send_to(&packet, alice_relay).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (len, _) = timeout(PATIENCE, shared_sock.recv_from(&mut buf))
+        .await
+        .expect("alice UDP echo timed out")
+        .unwrap();
+    assert!(buf[..len].ends_with(b"ping"));
+
+    bob_sock.send_to(&packet, bob_relay).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(200), bob_sock.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "bob should be rejected by IN-USER,bob,REJECT"
+    );
+
+    // Close alice and open bob reusing alice's exact client UDP port: must not hit alice's NAT flow.
+    drop(alice_ctrl);
+    drop(bob_ctrl);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (_bob_reuse_ctrl, bob_reuse_relay) =
+        socks5_auth_associate(rig.mixed, "bob", "bpw", shared_sock.local_addr().unwrap()).await;
+    shared_sock.send_to(&packet, bob_reuse_relay).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(200), shared_sock.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "bob reusing alice's UDP endpoint must not hit alice's NAT flow"
+    );
+
+    rig.engine.shutdown().await;
+}

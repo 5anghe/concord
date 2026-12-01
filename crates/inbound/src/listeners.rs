@@ -18,9 +18,10 @@ use crate::ctx::{
     Auth, Client, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Shared, Slot, unmap_addr,
 };
 use crate::listener::{ListenerId, NamedListener, ProxyAuth, Service, Sockets, Tcp, Udp};
-use crate::spec::{Authenticator, Keepalive, ListenSpec, Policy};
+use crate::socks_udp::AssocGate;
+use crate::spec::{Authenticator, CredentialPolicy, Keepalive, ListenSpec, Policy};
 use crate::transparent::{Transparent, handle_redir, handle_tproxy};
-use crate::udp::{Associations, UdpOut};
+use crate::udp::UdpOut;
 use crate::{ListenError, ListenerKind};
 use crate::{http, socks};
 
@@ -41,7 +42,6 @@ struct Port {
     key: PortKey,
     local: SocketAddr,
     slot: Arc<Slot>,
-    assoc: Arc<Associations>,
     tasks: Tasks,
     cancel: CancellationToken,
     handles: Vec<JoinHandle<()>>,
@@ -83,6 +83,7 @@ pub struct Listeners {
     shared: Arc<Shared>,
     transparent: Option<Arc<dyn Transparent>>,
     running: Mutex<HashMap<ListenerId, Vec<Port>>>,
+    assoc_gate: AssocGate,
 }
 
 impl Default for Listeners {
@@ -97,6 +98,7 @@ impl Listeners {
             shared: Arc::new(Shared::new(Policy::from_spec(&ListenSpec::default()))),
             transparent: None,
             running: Mutex::new(HashMap::new()),
+            assoc_gate: AssocGate::default(),
         }
     }
 
@@ -163,7 +165,7 @@ impl Listeners {
                 match previous.iter().position(|port| port.key == key) {
                     Some(at) => {
                         let port = previous.swap_remove(at);
-                        let live = self.live(want, &port.assoc, &port.tasks);
+                        let live = self.live(want, key.bind.mark, &port.tasks);
                         if let (Some(current), Some(service)) =
                             (&port.endpoint, want.service.endpoint())
                         {
@@ -238,13 +240,12 @@ impl Listeners {
             .unwrap_or_default()
     }
 
-    fn live(&self, want: &Want, assoc: &Arc<Associations>, tasks: &Tasks) -> Arc<Live> {
+    fn live(&self, want: &Want, mark: u32, tasks: &Tasks) -> Arc<Live> {
         let ctx = |name: &Arc<str>| {
             Arc::new(ListenCtx {
                 shared: self.shared.clone(),
                 name: name.clone(),
                 special: want.special.clone(),
-                assoc: assoc.clone(),
             })
         };
         let auth = match want.service.auth() {
@@ -257,6 +258,8 @@ impl Listeners {
             udp: ctx(&want.udp_name),
             auth,
             service: want.service.clone(),
+            mark,
+            assoc_gate: self.assoc_gate.clone(),
             cx: Arc::new(InboundCx {
                 name: want.name.clone(),
                 special: want.special.clone(),
@@ -299,8 +302,7 @@ impl Listeners {
             }
         };
 
-        let assoc = Arc::new(Associations::default());
-        let live = self.live(want, &assoc, tasks);
+        let live = self.live(want, bind.mark, tasks);
         let slot = Arc::new(Slot::new(live.clone()));
         let cancel = CancellationToken::new();
         let mut handles = Vec::new();
@@ -357,7 +359,6 @@ impl Listeners {
             key,
             local,
             slot,
-            assoc,
             tasks: tasks.clone(),
             cancel,
             handles,
@@ -461,6 +462,23 @@ async fn first_byte(stream: &TcpStream) -> Option<u8> {
     }
 }
 
+async fn serve_socks(
+    live: &Live,
+    stream: TcpStream,
+    peer: Peer,
+    bind_local: SocketAddr,
+    creds: CredentialPolicy<'_>,
+) {
+    match first_byte(&stream).await {
+        Some(4) => socks::handle_socks4(&live.tcp, stream, peer, creds).await,
+        Some(5) => socks::handle_socks5(live, stream, peer, bind_local, creds).await,
+        Some(_) if matches!(&*live.service, Service::Mixed { .. }) => {
+            http::serve(live.tcp.clone(), stream, peer, creds).await;
+        }
+        _ => {}
+    }
+}
+
 async fn serve_conn(
     live: Arc<Live>,
     stream: TcpStream,
@@ -479,29 +497,17 @@ async fn serve_conn(
     let policy = ctx.shared.policy();
     let ip = peer.src.ip();
     let proxy = live.service.auth().is_some();
-    if proxy && matches!(live.auth, Auth::Global) && !policy.admits(ip) {
+    if proxy && !live.auth.lan_check().allows(&policy, ip) {
         return;
     }
     configure(&stream, policy.keepalive);
-    let (auth, host) = match &live.auth {
-        Auth::Global => (policy.authenticator(ip), policy.host(ip)),
-        Auth::Open => (None, None),
-        Auth::Own(own) => (Some(own), None),
-    };
+    let creds = live.auth.credentials(&policy, ip);
 
     match &*live.service {
-        Service::Mixed { .. } => match first_byte(&stream).await {
-            Some(4) => socks::handle_socks4(ctx, stream, peer, auth).await,
-            Some(5) => socks::handle_socks5(ctx, stream, peer, auth, host).await,
-            Some(_) => http::serve(ctx.clone(), stream, peer, auth, host).await,
-            None => {}
-        },
-        Service::Http(_) => http::serve(ctx.clone(), stream, peer, auth, host).await,
-        Service::Socks { .. } => match first_byte(&stream).await {
-            Some(4) => socks::handle_socks4(ctx, stream, peer, auth).await,
-            Some(5) => socks::handle_socks5(ctx, stream, peer, auth, host).await,
-            _ => {}
-        },
+        Service::Mixed { .. } | Service::Socks { .. } => {
+            serve_socks(&live, stream, peer, local, creds).await
+        }
+        Service::Http(_) => http::serve(ctx.clone(), stream, peer, creds).await,
         Service::Redir { .. } => {
             if let Some(transparent) = transparent {
                 handle_redir(ctx, stream, peer, transparent.as_ref()).await;

@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
@@ -85,6 +85,13 @@ fn first_bound<T>(
     Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
 }
 
+fn apply_mark(socket: &Socket, mark: u32) -> io::Result<()> {
+    if mark != 0 {
+        concord_platform::set_routing_mark(socket, mark)?;
+    }
+    Ok(())
+}
+
 fn new_socket(
     addr: SocketAddr,
     ty: Type,
@@ -99,9 +106,7 @@ fn new_socket(
         Err(err) => return Err(err),
     };
     concord_platform::prepare_listener(&socket, addr.is_ipv6() && wildcard)?;
-    if mark != 0 {
-        concord_platform::set_routing_mark(&socket, mark)?;
-    }
+    apply_mark(&socket, mark)?;
     Ok(socket)
 }
 
@@ -127,8 +132,6 @@ pub(crate) fn bind_tcp(
     })
 }
 
-/// Binds the address the TCP listener actually got, so the SOCKS5 reply that
-/// names the TCP local address also names the UDP port.
 pub(crate) fn bind_udp(
     tcp_local: SocketAddr,
     transparent: Option<&dyn Transparent>,
@@ -151,6 +154,28 @@ fn finish_udp(
     socket.bind(&SockAddr::from(tcp_local))?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
+}
+
+pub(crate) fn ephemeral_addr(local: SocketAddr) -> SocketAddr {
+    match local {
+        SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(*v4.ip(), 0)),
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, 0)),
+            None => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), 0, 0, v6.scope_id())),
+        },
+    }
+}
+
+/// Ephemeral UDP relay socket for one SOCKS5 UDP association without `SO_REUSEADDR`.
+pub(crate) fn bind_udp_ephemeral(
+    addr: SocketAddr,
+    mark: u32,
+) -> io::Result<(UdpSocket, SocketAddr)> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+    apply_mark(&socket, mark)?;
+    let udp = finish_udp(socket, addr, None)?;
+    let bound = udp.local_addr()?;
+    Ok((udp, bound))
 }
 
 /// A UDP port with no TCP port beside it, such as a UDP-only tunnel. No TCP port holds the
@@ -250,5 +275,26 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn ephemeral_addr_preserves_ipv6_scope_and_unmaps_v4_mapped() {
+        let link_local = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 7890, 7, 42));
+        let bound = ephemeral_addr(link_local);
+        assert_eq!(
+            bound,
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 0, 0, 42))
+        );
+
+        let mapped = SocketAddr::V6(SocketAddrV6::new(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            7890,
+            0,
+            0,
+        ));
+        assert_eq!(
+            ephemeral_addr(mapped),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        );
     }
 }

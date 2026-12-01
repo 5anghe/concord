@@ -105,8 +105,9 @@ impl Sockets {
 impl Service {
     pub(crate) fn sockets(&self) -> Sockets {
         let (tcp, udp) = match self {
-            Service::Http(_) => (Tcp::Plain, Udp::None),
-            Service::Socks { udp, .. } | Service::Mixed { udp, .. } => (Tcp::Plain, plain(*udp)),
+            Service::Http(_) | Service::Socks { .. } | Service::Mixed { .. } => {
+                (Tcp::Plain, Udp::None)
+            }
             Service::Redir { udp } => (Tcp::Redirect, transparent(*udp)),
             Service::TProxy { udp } => (Tcp::TProxy, transparent(*udp)),
             Service::Tunnel { tcp, udp, .. } => (stream(*tcp), plain(*udp)),

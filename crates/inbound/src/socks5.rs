@@ -5,28 +5,37 @@ use concord_common::Address;
 use concord_common::addr::unmap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::ctx::{Client, dst_address};
-use crate::spec::{Authenticator, HostCredential};
+use crate::ctx::dst_address;
+use crate::spec::{AuthMode, Authenticated, CredentialPolicy};
 
 const ATYP_IPV4: u8 = 1;
 const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 const CMD_CONNECT: u8 = 1;
 const CMD_UDP_ASSOCIATE: u8 = 3;
+pub(crate) const REP_GENERAL_FAILURE: u8 = 1;
+pub(crate) const REP_NOT_ALLOWED: u8 = 2;
+pub(crate) const REP_COMMAND_NOT_SUPPORTED: u8 = 7;
+pub(crate) const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 8;
 
 /// A UDP header is three bytes and an address of at most 1 + 1 + 255 + 2.
 pub(crate) const MAX_UDP_HEADER: usize = 3 + 1 + 1 + 255 + 2;
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UdpBindTarget {
+    Socket(SocketAddr),
+    UnsupportedAtyp,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
-    Connect,
-    UdpAssociate,
+    Connect(Address),
+    UdpAssociate(UdpBindTarget),
 }
 
 pub(crate) struct Request {
     pub(crate) command: Command,
-    pub(crate) target: Address,
-    pub(crate) client: Client,
+    pub(crate) auth: Authenticated,
 }
 
 fn refused(message: &'static str) -> io::Error {
@@ -81,13 +90,19 @@ pub(crate) fn write_addr(out: &mut Writer<'_>, addr: &Address) {
     out.put(&addr.port().to_be_bytes());
 }
 
-async fn read_addr<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Address> {
+enum WireAddr {
+    Socket(SocketAddr),
+    Domain(String, u16),
+    UnsupportedAtyp,
+}
+
+async fn read_wire_addr<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<WireAddr> {
     match io.read_u8().await? {
         ATYP_IPV4 => {
             let mut octets = [0u8; 4];
             io.read_exact(&mut octets).await?;
             let port = io.read_u16().await?;
-            Ok(Address::Socket(SocketAddr::new(
+            Ok(WireAddr::Socket(SocketAddr::new(
                 Ipv4Addr::from(octets).into(),
                 port,
             )))
@@ -96,7 +111,7 @@ async fn read_addr<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Address> {
             let mut octets = [0u8; 16];
             io.read_exact(&mut octets).await?;
             let port = io.read_u16().await?;
-            Ok(Address::from(SocketAddr::new(
+            Ok(WireAddr::Socket(SocketAddr::new(
                 Ipv6Addr::from(octets).into(),
                 port,
             )))
@@ -109,28 +124,38 @@ async fn read_addr<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Address> {
                 .ok_or_else(|| refused("invalid domain length"))?;
             io.read_exact(name).await?;
             let port = io.read_u16().await?;
-            if name.is_empty() {
-                return Err(refused("empty domain name"));
-            }
-            Ok(dst_address(&String::from_utf8_lossy(name), port))
+            Ok(WireAddr::Domain(
+                String::from_utf8_lossy(name).into_owned(),
+                port,
+            ))
         }
-        _ => Err(refused("address type not supported")),
+        _ => Ok(WireAddr::UnsupportedAtyp),
     }
 }
 
-enum Method<'a> {
-    None,
-    Password(Option<&'a Authenticator>),
+async fn read_addr<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Address> {
+    match read_wire_addr(io).await? {
+        WireAddr::Socket(sock) => Ok(Address::from(sock)),
+        WireAddr::Domain(name, _) if name.is_empty() => Err(refused("empty domain name")),
+        WireAddr::Domain(name, port) => Ok(dst_address(&name, port)),
+        WireAddr::UnsupportedAtyp => Err(refused("address type not supported")),
+    }
 }
 
-/// `transport/socks5.ServerHandshake`: the offered methods are only counted,
-/// and any other command, or an unknown address type, is closed with no
-/// reply. The reply to CONNECT and UDP ASSOCIATE is [`reply_success`], sent
-/// by the caller before the outbound is dialed.
+async fn read_udp_bind_target<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<UdpBindTarget> {
+    Ok(match read_wire_addr(io).await? {
+        WireAddr::Socket(sock) => UdpBindTarget::Socket(sock),
+        WireAddr::Domain(..) | WireAddr::UnsupportedAtyp => UdpBindTarget::UnsupportedAtyp,
+    })
+}
+
+/// `transport/socks5.ServerHandshake`: password auth is selected whenever required or
+/// when the client offers only method `0x02`; any other command, or an unknown address
+/// type on CONNECT, closes with no reply. UDP ASSOCIATE preserves wire ATYP so
+/// unsupported types receive `0x08`.
 pub(crate) async fn server_handshake<S>(
     io: &mut S,
-    auth: Option<&Authenticator>,
-    host: Option<&HostCredential>,
+    creds: CredentialPolicy<'_>,
 ) -> io::Result<Request>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -144,75 +169,59 @@ where
         .ok_or_else(|| refused("invalid method count"))?;
     io.read_exact(methods).await?;
 
-    let method = match auth {
-        Some(auth) => Method::Password(Some(auth)),
-        None if methods == [2] => Method::Password(None),
-        None => Method::None,
-    };
-
-    let mut client = Client::default();
-    match method {
-        Method::None => io.write_all(&[5, 0]).await?,
-        Method::Password(auth) => {
-            io.write_all(&[5, 2]).await?;
-            let mut header = [0u8; 2];
-            io.read_exact(&mut header).await?;
-            let user_len = usize::from(header[1]);
-            if user_len == 0 {
-                io.write_all(&[1, 1]).await?;
-                return Err(refused("auth failed"));
-            }
-            let mut buf = [0u8; 255];
-            let name = buf
-                .get_mut(..user_len)
-                .ok_or_else(|| refused("invalid user length"))?;
-            io.read_exact(name).await?;
-            let user = String::from_utf8_lossy(name).into_owned();
-
-            let pass_len = usize::from(io.read_u8().await?);
-            if pass_len == 0 {
-                io.write_all(&[1, 1]).await?;
-                return Err(refused("auth failed"));
-            }
-            let pass = buf
-                .get_mut(..pass_len)
-                .ok_or_else(|| refused("invalid password length"))?;
-            io.read_exact(pass).await?;
-            let pass = String::from_utf8_lossy(pass);
-
-            client = if host.is_some_and(|host| host.matches(&user, &pass)) {
-                Client::host()
-            } else if auth.is_some_and(|auth| !auth.verify(&user, &pass)) {
-                io.write_all(&[1, 1]).await?;
-                return Err(refused("auth failed"));
-            } else {
-                Client::named(&user)
-            };
-            io.write_all(&[1, 0]).await?;
+    let auth = if matches!(creds.mode(), AuthMode::Required(_)) || methods == [2] {
+        io.write_all(&[5, 2]).await?;
+        let mut header = [0u8; 2];
+        io.read_exact(&mut header).await?;
+        let user_len = usize::from(header[1]);
+        if user_len == 0 {
+            io.write_all(&[1, 1]).await?;
+            return Err(refused("auth failed"));
         }
-    }
+        let mut user_buf = [0u8; 255];
+        let user = user_buf
+            .get_mut(..user_len)
+            .ok_or_else(|| refused("invalid user length"))?;
+        io.read_exact(user).await?;
+
+        let pass_len = usize::from(io.read_u8().await?);
+        if pass_len == 0 {
+            io.write_all(&[1, 1]).await?;
+            return Err(refused("auth failed"));
+        }
+        let mut pass_buf = [0u8; 255];
+        let pass = pass_buf
+            .get_mut(..pass_len)
+            .ok_or_else(|| refused("invalid password length"))?;
+        io.read_exact(pass).await?;
+
+        let Some(auth) = creds.authenticate(Some((user, pass))) else {
+            io.write_all(&[1, 1]).await?;
+            return Err(refused("auth failed"));
+        };
+        io.write_all(&[1, 0]).await?;
+        auth
+    } else {
+        io.write_all(&[5, 0]).await?;
+        Authenticated::Unverified(None)
+    };
 
     let mut request = [0u8; 3];
     io.read_exact(&mut request).await?;
     let command = match request[1] {
-        CMD_CONNECT => Command::Connect,
-        CMD_UDP_ASSOCIATE => Command::UdpAssociate,
+        CMD_CONNECT => Command::Connect(read_addr(io).await?),
+        CMD_UDP_ASSOCIATE => Command::UdpAssociate(read_udp_bind_target(io).await?),
         _ => {
             read_addr(io).await?;
             return Err(refused("command not supported"));
         }
     };
-    let target = read_addr(io).await?;
 
-    Ok(Request {
-        command,
-        target,
-        client,
-    })
+    Ok(Request { command, auth })
 }
 
-/// A UDP client sends its first datagram as soon as it reads this, so a UDP
-/// ASSOCIATE registers before it is sent.
+/// A UDP client sends its first datagram as soon as it reads this, so UDP
+/// ASSOCIATE binds its relay socket before sending the success reply.
 pub(crate) async fn reply_success<S>(io: &mut S, local: SocketAddr) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -226,6 +235,14 @@ where
         write_addr(&mut out, &bound);
     }
     io.write_all(reply.get(..len).unwrap_or_default()).await
+}
+
+pub(crate) async fn reply_error<S>(io: &mut S, rep: u8) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    io.write_all(&[5, rep, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .await
 }
 
 /// Splits `RSV RSV FRAG ATYP DST.ADDR DST.PORT` off a datagram. Reserved
@@ -262,10 +279,11 @@ pub(crate) fn decode_udp(packet: &[u8]) -> Option<(Address, usize)> {
             let len = usize::from(len);
             let name = tail.get(..len)?;
             let (port, _) = tail.get(len..)?.split_first_chunk::<2>()?;
-            (
-                dst_address(&String::from_utf8_lossy(name), u16::from_be_bytes(*port)),
-                1 + len + 2,
-            )
+            let host = String::from_utf8_lossy(name);
+            if host.trim_end_matches('.').is_empty() {
+                return None;
+            }
+            (dst_address(&host, u16::from_be_bytes(*port)), 1 + len + 2)
         }
         _ => return None,
     };
@@ -288,20 +306,24 @@ mod tests {
         "127.0.0.1:7890".parse().unwrap()
     }
 
-    async fn run(client: &[u8], auth: Option<&Authenticator>) -> (io::Result<Request>, Vec<u8>) {
+    async fn run(
+        client: &[u8],
+        auth: Option<&crate::spec::Authenticator>,
+    ) -> (io::Result<Request>, Vec<u8>) {
         run_as(client, auth, None).await
     }
 
     async fn run_as(
         client: &[u8],
-        auth: Option<&Authenticator>,
-        host: Option<&HostCredential>,
+        auth: Option<&crate::spec::Authenticator>,
+        host: Option<&crate::spec::HostCredential>,
     ) -> (io::Result<Request>, Vec<u8>) {
         let (mut near, far) = tokio::io::duplex(1024);
         let mut far = far;
         near.write_all(client).await.unwrap();
         near.shutdown().await.unwrap();
-        let result = match server_handshake(&mut far, auth, host).await {
+        let creds = CredentialPolicy::from_parts(auth, host);
+        let result = match server_handshake(&mut far, creds).await {
             Ok(request) => reply_success(&mut far, local()).await.map(|()| request),
             Err(err) => Err(err),
         };
@@ -319,9 +341,8 @@ mod tests {
         )
         .await;
         let request = result.unwrap();
-        assert_eq!(request.command, Command::Connect);
-        assert_eq!(request.target, Address::new("a.b", 443));
-        assert_eq!(request.client, Client::default());
+        assert_eq!(request.command, Command::Connect(Address::new("a.b", 443)));
+        assert_eq!(request.auth, Authenticated::Unverified(None));
         assert_eq!(reply, [5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0x1e, 0xd2]);
     }
 
@@ -330,8 +351,14 @@ mod tests {
         let wire = [5, 1, 2, 1, 1, b'u', 1, b'p', 5, 1, 0, 1, 1, 2, 3, 4, 0, 80];
         let (result, reply) = run(&wire, None).await;
         let request = result.unwrap();
-        assert_eq!(request.client, Client::named("u"));
-        assert_eq!(request.target, Address::new("1.2.3.4", 80));
+        assert_eq!(
+            request.auth,
+            Authenticated::Unverified(Some(std::sync::Arc::from("u")))
+        );
+        assert_eq!(
+            request.command,
+            Command::Connect(Address::new("1.2.3.4", 80))
+        );
         assert_eq!(reply.get(..4), Some(&[5, 2, 1, 0][..]));
     }
 
@@ -347,7 +374,10 @@ mod tests {
             auth,
         )
         .await;
-        assert_eq!(result.unwrap().client, Client::named("u"));
+        assert_eq!(
+            result.unwrap().auth,
+            Authenticated::VerifiedUser(Some(std::sync::Arc::from("u")))
+        );
         assert_eq!(reply.get(..4), Some(&[5, 2, 1, 0][..]));
     }
 
@@ -362,7 +392,7 @@ mod tests {
         let (auth, host) = (policy.authenticator(loopback), policy.host(loopback));
         let wire = [5, 1, 2, 1, 1, b'h', 1, b's', 5, 1, 0, 1, 9, 9, 9, 9, 0, 1];
         let (result, reply) = run_as(&wire, auth, host).await;
-        assert_eq!(result.unwrap().client, Client::host());
+        assert_eq!(result.unwrap().auth, Authenticated::Host);
         assert_eq!(reply.get(..4), Some(&[5, 2, 1, 0][..]));
         let (result, reply) = run_as(&[5, 1, 2, 1, 1, b'h', 1, b'x'], auth, host).await;
         assert!(result.is_err());
@@ -406,8 +436,13 @@ mod tests {
             .await
             .unwrap();
         let v6: SocketAddr = "[::1]:7890".parse().unwrap();
-        let request = server_handshake(&mut far, None, None).await.unwrap();
-        assert_eq!(request.command, Command::UdpAssociate);
+        let request = server_handshake(&mut far, CredentialPolicy::from_parts(None, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            request.command,
+            Command::UdpAssociate(UdpBindTarget::Socket("0.0.0.0:0".parse().unwrap()))
+        );
         reply_success(&mut far, v6).await.unwrap();
         drop(far);
         let mut reply = Vec::new();
@@ -415,6 +450,43 @@ mod tests {
         assert_eq!(reply.get(2..5), Some(&[5, 0, 0][..]));
         assert_eq!(reply.get(5), Some(&4));
         assert_eq!(reply.len(), 2 + 3 + 1 + 16 + 2);
+    }
+
+    #[tokio::test]
+    async fn udp_associate_preserves_unsupported_wire_atyp_for_numeric_domain_and_unknown_type() {
+        let numeric_domain = [
+            5,
+            1,
+            0,
+            5,
+            3,
+            0,
+            ATYP_DOMAIN,
+            9,
+            b'1',
+            b'2',
+            b'7',
+            b'.',
+            b'0',
+            b'.',
+            b'0',
+            b'.',
+            b'1',
+            0,
+            0,
+        ];
+        let (result, _) = run(&numeric_domain, None).await;
+        assert_eq!(
+            result.unwrap().command,
+            Command::UdpAssociate(UdpBindTarget::UnsupportedAtyp)
+        );
+
+        let unknown_atyp = [5, 1, 0, 5, 3, 0, 9, 1, 2, 3, 4, 0, 80];
+        let (result, _) = run(&unknown_atyp, None).await;
+        assert_eq!(
+            result.unwrap().command,
+            Command::UdpAssociate(UdpBindTarget::UnsupportedAtyp)
+        );
     }
 
     #[test]
@@ -442,6 +514,8 @@ mod tests {
         assert!(decode_udp(&[0, 1, 0, 1, 1, 2, 3, 4, 0, 80]).is_none());
         assert!(decode_udp(&[1, 0, 0, 1, 1, 2, 3, 4, 0, 80]).is_none());
         assert!(decode_udp(&[0, 0, 0, 1, 1, 2, 3, 4, 0]).is_none());
+        assert!(decode_udp(&[0, 0, 0, 3, 0, 0, 80]).is_none());
+        assert!(decode_udp(&[0, 0, 0, 3, 1, b'.', 0, 80]).is_none());
         assert!(decode_udp(&[0, 0, 0, 3, 9, b'a', 0, 80]).is_none());
         assert!(decode_udp(&[0, 0, 0, 7, 1, 2, 3, 4, 0, 80]).is_none());
         assert!(decode_udp(&[0, 0, 0, 1]).is_none());
@@ -466,5 +540,85 @@ mod tests {
     #[test]
     fn an_overlong_domain_cannot_be_encoded() {
         assert!(addr_len(&Address::new(&"a".repeat(256), 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_credentials_do_not_match_replacement_char() {
+        let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+        let policy = Policy::from_spec(&ListenSpec {
+            authentication: vec![("u\u{FFFD}".into(), "p\u{FFFD}".into())],
+            host_credential: Some(("h\u{FFFD}".into(), "s\u{FFFD}".into())),
+            ..Default::default()
+        });
+        let (auth, host) = (policy.authenticator(loopback), policy.host(loopback));
+        let wire = |user: &[u8], pass: &[u8]| {
+            let mut buf = vec![5, 1, 2, 1, user.len() as u8];
+            buf.extend_from_slice(user);
+            buf.push(pass.len() as u8);
+            buf.extend_from_slice(pass);
+            buf.extend_from_slice(&[5, 1, 0, 1, 1, 2, 3, 4, 0, 80]);
+            buf
+        };
+
+        let (ok, _) = run_as(
+            &wire("u\u{FFFD}".as_bytes(), "p\u{FFFD}".as_bytes()),
+            auth,
+            host,
+        )
+        .await;
+        assert_eq!(
+            ok.unwrap().auth,
+            Authenticated::VerifiedUser(Some(std::sync::Arc::from("u\u{FFFD}")))
+        );
+
+        let (ok_host, _) = run_as(
+            &wire("h\u{FFFD}".as_bytes(), "s\u{FFFD}".as_bytes()),
+            auth,
+            host,
+        )
+        .await;
+        assert_eq!(ok_host.unwrap().auth, Authenticated::Host);
+
+        for (user, pass) in [
+            (&b"u\xff"[..], &b"p\xff"[..]),
+            ("u\u{FFFD}".as_bytes(), &b"p\xff"[..]),
+            (&b"u\xfe"[..], "p\u{FFFD}".as_bytes()),
+            (&b"h\xff"[..], &b"s\xff"[..]),
+        ] {
+            let (res, reply) = run_as(&wire(user, pass), auth, host).await;
+            assert!(res.is_err(), "{user:?}:{pass:?}");
+            assert_eq!(reply, [5, 2, 1, 1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn required_auth_selects_password_even_when_client_offers_no_auth_and_password() {
+        let policy = Policy::from_spec(&ListenSpec {
+            authentication: vec![("alice".into(), "pw".into())],
+            ..Default::default()
+        });
+        let auth = policy.authenticator(std::net::Ipv4Addr::LOCALHOST.into());
+
+        // Client offers both No-Auth (0x00) and Username/Password (0x02): Required mode must choose 0x02.
+        let mut ok_wire = vec![5, 2, 0, 2, 1, 5];
+        ok_wire.extend_from_slice(b"alice");
+        ok_wire.push(2);
+        ok_wire.extend_from_slice(b"pw");
+        ok_wire.extend_from_slice(&[5, 1, 0, 1, 1, 2, 3, 4, 0, 80]);
+        let (result, reply) = run_as(&ok_wire, auth, None).await;
+        let req = result.expect("valid password must succeed when both 0x00 and 0x02 are offered");
+        assert_eq!(
+            req.auth,
+            Authenticated::VerifiedUser(Some(std::sync::Arc::from("alice")))
+        );
+        assert_eq!(reply, [5, 2, 1, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0x1e, 0xd2]);
+
+        let mut bad_wire = vec![5, 2, 0, 2, 1, 5];
+        bad_wire.extend_from_slice(b"alice");
+        bad_wire.push(3);
+        bad_wire.extend_from_slice(b"bad");
+        let (result, reply) = run_as(&bad_wire, auth, None).await;
+        assert!(result.is_err());
+        assert_eq!(reply, [5, 2, 1, 1]);
     }
 }

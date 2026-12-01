@@ -22,6 +22,7 @@ pub struct Fake {
     on_tcp: Box<TcpFn>,
     pub flows: Mutex<Vec<FlowMeta>>,
     pub datagrams: Mutex<Vec<(FlowMeta, Vec<u8>)>>,
+    pub conns: Mutex<Vec<u64>>,
     pub replies: Mutex<Vec<Arc<dyn UdpReply>>>,
 }
 
@@ -31,6 +32,7 @@ impl Fake {
             on_tcp: Box::new(on_tcp),
             flows: Mutex::new(Vec::new()),
             datagrams: Mutex::new(Vec::new()),
+            conns: Mutex::new(Vec::new()),
             replies: Mutex::new(Vec::new()),
         })
     }
@@ -67,6 +69,7 @@ impl FlowHandler for Fake {
         let meta = flow.meta();
         let payload = payload.as_slice().to_vec();
         lock(&self.datagrams).push((meta.clone(), payload.clone()));
+        lock(&self.conns).push(flow.conn);
         lock(&self.replies).push(reply.clone());
         let reply = reply.clone();
         let from = meta.dst;

@@ -566,6 +566,68 @@ Concord already takes these from the references; keep them unless the reference 
   backstop for a caller that bypasses the config. `serve.rs`, `fallback.rs` and `limit.rs` hold it;
   `crates/tls/src/tests/reality_probe.rs` sends both servers the same inputs.
 
+- [language-neutral] **HTTP proxy per-request authentication and raw-byte credential matching** follow sing-box
+  `v1.15.0-alpha.13` (`sing` `03a6cce6` `protocol/http/handshake.go:32-66`), RFC 7235 §3.2/§4.3, RFC 7617 §2, and
+  RFC 9112 §9.3/§9.6: when authentication is required for the peer (open listeners and `skip-auth-prefixes` sources
+  still accept unauthenticated requests), every request on a keep-alive HTTP proxy connection is verified independently
+  without a connection-level `trusted` bypass, missing or wrong credentials receive `407 Proxy Authentication Required`
+  with `Proxy-Authenticate: Basic realm="concord", charset="UTF-8"`, failed credentials never reach routing, and a
+  refused request keeps the connection alive only for HTTP/1.1 `Proxy-Connection: keep-alive` requests with no body
+  (`Framing::None` or `Content-Length: 0`), closing on HTTP/1.0, non-zero/chunked bodies, or framing errors
+  (`protocol/http/handshake.go:43`). Beyond `sing` `03a6cce6` `protocol/http/handshake.go:37-54` (which checks only HTTP
+  version, `Proxy-Connection: keep-alive`, and body length), Concord also closes after `407` even with
+  `Content-Length: 0` when the client sends standard `Connection: close` (RFC 9112 §9.6) or legacy
+  `Proxy-Connection: close` (Concord compatibility handling for the non-standard header noted in RFC 9112 Appendix
+  C.2.2). HTTP Basic, SOCKS5
+  (RFC 1929), and SOCKS4 credential comparisons match raw wire bytes rather than lossy UTF-8, matching mihomo Alpha
+  `3c0d10a5` `listener/http/utils.go:78-90`, `transport/socks5/socks5.go:145-166`, and
+  `transport/socks4/socks4.go:66-99`.
+  `keep_alive_authenticates_every_request_and_never_routes_bad_credentials`,
+  `keep_alive_upgrade_authenticates_independently`, `rejected_request_with_body_closes_keep_alive_connection`,
+  `rejected_zero_length_request_allows_keep_alive_retry_while_http10_and_chunked_close`, and
+  `invalid_utf8_credentials_do_not_match_replacement_char` hold it.
+
+- [language-neutral] **SOCKS5 UDP ASSOCIATE per-association relay and lifecycle** follow sing-box
+  `v1.15.0-alpha.13` (`sing` `03a6cce6` `protocol/socks/handshake.go:230-283`, `sing-box` `constant/timeout.go:12`,
+  `protocol/socks/inbound.go:40-45`, `protocol/mixed/inbound.go:45-50`) and RFC 1928 §4, §5, §6, §7 for the dedicated
+  ephemeral UDP relay socket, `BND.ADDR:BND.PORT` reply, 300 s inbound association timeout, and inbound teardown when
+  the TCP control connection closes. Two intentional scope notes distinguish Concord from `sing`: (1) the 300 s inbound
+  timer covers first-packet wait and subsequent inactivity refreshed only by accepted uplink datagrams (whereas `sing`
+  `03a6cce6` `common/canceler/packet.go:43-56` and `packet_timeout.go:32-58` refresh on both reads and writes), and is
+  separate from `concord-tunnel`'s 60 s default UDP idle sweep (`crates/tunnel/src/runtime.rs:33`); (2) beyond `sing`,
+  Concord validates declared endpoints and access policy upfront — rejecting wire `ATYP_DOMAIN` (including numeric IP
+  text), unknown `ATYP`, and incompatible cross-family declarations with `0x08`, strictly limiting cross-family port-0
+  fallback to loopback-on-loopback, rejecting multicast and IPv4 limited broadcast with `0x02`, and on global-auth
+  listeners enforcing `lan-allowed-ips`/`lan-disallowed-ips` plus snapshotted handshake-auth cross-IP rules (a `Host`
+  handshake may declare another IP only if it is loopback; an unverified open or `skip-auth` handshake may declare
+  another IP only if that target IP does not require authentication under the current policy; a verified-user handshake
+  may declare any admitted same-family unicast IP; violations receive `0x02`), latching the first valid datagram on
+  port 0 without additional UDP authentication, capping concurrent associations at `MAX_ASSOCS` with `0x01`, and
+  replying `0x07` when `udp: false`. Closing the TCP control connection atomically revokes reply admission under
+  `RelayOut`'s state lock and drops the sole relay `UdpSocket`; known limitation: any already-established tunnel UDP
+  session retires via the tunnel's 60 s idle sweep or on its next downlink write-back `BrokenPipe`.
+  `concurrent_same_ip_associations_keep_distinct_users_and_flow_ids`,
+  `unassociated_client_on_same_ip_is_rejected`,
+  `closing_control_connection_rejects_in_flight_replies_and_frees_relay_port`,
+  `reusing_client_udp_endpoint_in_new_association_gets_new_conn_and_user`,
+  `named_socks_listener_with_udp_disabled_rejects_udp_associate`,
+  `ipv6_and_dual_stack_udp_associate_round_trip`,
+  `cross_family_loopback_zero_port_and_invalid_declarations`,
+  `dynamic_lan_deny_drops_bound_datagrams_and_reload_preserves_unverified_skip_auth`,
+  `authenticated_handshake_allows_cross_ip_after_policy_reload`,
+  `socks5_udp_associate_returns_0x01_on_cap_and_bind_error_and_recovers`,
+  `invalid_packets_do_not_claim_port_or_refresh_while_valid_packets_extend_timeout`,
+  `continuously_readable_control_does_not_starve_deadline_or_udp_progress`,
+  `continuous_udp_and_writable_stress_guarantees_round_robin_progress_and_control_eof`,
+  `eof_cancels_writable_driver_before_waking_parked_senders`,
+  `eof_cancels_recv_driver_before_receiving_ready_datagram`,
+  `stop_revokes_write_back_admission_before_relay_drop`,
+  `cancelling_running_relay_future_revokes_reply_wakes_parked_and_releases_resources`,
+  `commit_point_expiry_drops_already_read_datagram_without_binding_or_renewing`,
+  `relay_out_close_waits_for_in_flight_poll_send_and_revokes_admission`,
+  `wake_all_releases_waiters_lock_before_invoking_wakers`, and
+  `ordinary_udp_future_drop_does_not_cancel_shared_tcp_accept_token` hold it.
+
 ## Deliberate Differences
 
 | Area | Kind | Reference and reason | Measurement |
@@ -757,6 +819,8 @@ each row's value to the code.
 | `inbound::accept::MAX_BACKOFF` | 1 s | B | Accept-error backoff ceiling; Go `net/http/server.go:3585` (Server.Serve tempDelay max 1 s), same doubling loop. |
 | `inbound::accept::MIN_BACKOFF` | 5 ms | B | Accept-error backoff start; Go `net/http/server.go:3581` (Server.Serve tempDelay starts at 5 ms, doubles). |
 | `inbound::bind::LISTEN_BACKLOG` | 2147483647 | C | Linux lowers a listen backlog to `net.core.somaxconn` (`net/socket.c::__sys_listen_socket`), XNU to `kern.ipc.somaxconn` (`bsd/kern/uipc_socket.c::solisten`), and Windows takes `SOMAXCONN` = 0x7fffffff as the provider's maximum (Go `syscall/types_windows.go:649`); asking for the most gives each system's limit, which is what Go passes after reading it (`net/sock_linux.go:33-52`, `net/sock_bsd.go:14-31`). |
+| `inbound::socks_udp::ASSOC_IDLE_TIMEOUT` | 300 s | B | sing-box `v1.15.0-alpha.13` `constant/timeout.go:12` (`UDPTimeout = 5 * time.Minute`), defaulted in `protocol/socks/inbound.go:40-45` and `protocol/mixed/inbound.go:45-50` and passed to `sing` `03a6cce6` `protocol/socks/handshake.go:258-281`; Concord uses the same 300 s value for the inbound association timer (refreshed by accepted uplink datagrams only, independent of `concord-tunnel`'s 60 s default UDP sweep). |
+| `inbound::socks_udp::MAX_ASSOCS` | 16384 | B | Analogue: `sing` `03a6cce6` `protocol/socks/handshake.go:230-283` bounds SOCKS5 UDP associations by timeout only; the nearest UDP table bound in the sing family is sing-tun `611d83b7`'s non-iOS default `UDPNATMax` = 16384 (`stack_go.go:109-115`, `udp_nat.go:114-123`), which `tunnel::udp::MAX_FLOWS` already takes. This caps association count; OS file-descriptor or ephemeral-port limits may bind earlier. |
 | `common::serve::HANDSHAKE_TIMEOUT` | 15 s | B | sing-box bounds reading a request head by TCPTimeout = 15 s (`constant/timeout.go:9`, used as ReadHeaderTimeout at `transport/v2rayhttp/server.go:65`); same value. |
 | `proxy::server::ss::UDP_SESSION_IDLE` | 300 s | B | mihomo `v1.19.33` gives its Shadowsocks services `sing.UDPTimeout` = 5 min (`listener/sing/sing.go:32`, passed at `listener/sing_shadowsocks/server.go:58`) as their UDP session expiry; same value. |
 | `proxy::server::vmess::WINDOW` | 120 s | B | sing-vmess `v0.2.5` accepts timestamps within 120 s of its clock (`service.go:211`); same value. Each AuthID is kept until its timestamp is more than this behind the clock. |
@@ -1282,7 +1346,7 @@ tunables. `module::*` covers every constant in that module and its submodules th
 | `mitm::hooks::DNS_PORT` | The port a DNS server listens on, 53 (RFC 1035 §4.2) |
 | `engine::probe::region::*` | Record width of the packed ISO 3166 alpha-3 + alpha-2 table (3 + 2 characters) |
 | `group::public_suffix::*` | Layout of the public suffix table `xtask/src/public_suffix.rs` writes: golang.org/x/net v0.35.0 `publicsuffix/table.go:9-19` (5-byte nodes holding a children index, a 16-bit text offset and a 6-bit text length; 32-bit children entries holding a wildcard bit, a 2-bit node type and 14-bit hi and lo node indexes) with the 1-bit ICANN field given to the children index, now 11 bits; node types normal 0 and exception 1 (`table.go:22-26`); `TLDS` is the top level's first-byte index, computed from that table at compile time |
-| `inbound::socks5::*` | RFC 1928 §4 ATYP domain name = 3; RFC 1928 §4 ATYP IPv4 = 1; RFC 1928 §4 ATYP IPv6 = 4; RFC 1928 §4 CMD CONNECT = 1; RFC 1928 §4 CMD UDP ASSOCIATE = 3; RFC 1928 §7 maximum UDP request header: RSV 2 + FRAG 1 + ATYP 1 + len 1 + 255-byte domain + port 2 |
+| `inbound::socks5::*` | RFC 1928 §4 ATYP domain name = 3; RFC 1928 §4 ATYP IPv4 = 1; RFC 1928 §4 ATYP IPv6 = 4; RFC 1928 §4 CMD CONNECT = 1; RFC 1928 §4 CMD UDP ASSOCIATE = 3; RFC 1928 §6 REP general failure = 1, REP connection not allowed by ruleset = 2, REP command not supported = 7, REP address type not supported = 8; RFC 1928 §7 maximum UDP request header: RSV 2 + FRAG 1 + ATYP 1 + len 1 + 255-byte domain + port 2 |
 | `mitm::hostlist::*` | IANA well-known port for https, 443 (RFC 9110 §4.2.2); IANA well-known port for http, 80 (RFC 9110 §4.2.1) |
 | `mitm::target::*` | IANA well-known port for https, 443 (RFC 9110 §4.2.2); IANA well-known port for http, 80 (RFC 9110 §4.2.1) |
 | `proxy::masque::datagram::HEADER_MAX` | 9 bytes: RFC 9000 §16 maximum QUIC variable integer width (8), plus the zero Context ID (1) of RFC 9484 §4.4; Quarter Stream ID is defined in RFC 9297 §2.1 |

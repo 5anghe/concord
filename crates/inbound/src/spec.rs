@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::addr::unmap;
@@ -136,8 +137,13 @@ impl Authenticator {
         })
     }
 
-    pub(crate) fn verify(&self, user: &str, pass: &str) -> bool {
-        self.users.get(user).is_some_and(|known| known == pass)
+    pub(crate) fn verify(&self, user: &[u8], pass: &[u8]) -> bool {
+        let Ok(user) = std::str::from_utf8(user) else {
+            return false;
+        };
+        self.users
+            .get(user)
+            .is_some_and(|known| known.as_bytes() == pass)
     }
 }
 
@@ -148,8 +154,88 @@ pub(crate) struct HostCredential {
 }
 
 impl HostCredential {
-    pub(crate) fn matches(&self, user: &str, pass: &str) -> bool {
-        self.user == user && self.pass == pass
+    pub(crate) fn matches(&self, user: &[u8], pass: &[u8]) -> bool {
+        self.user.as_bytes() == user && self.pass.as_bytes() == pass
+    }
+}
+
+/// Result of authenticating a proxy handshake: carries the client identity once so
+/// `Host` has a single representation across handshake and policy checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Authenticated {
+    Unverified(Option<Arc<str>>),
+    VerifiedUser(Option<Arc<str>>),
+    Host,
+}
+
+impl Authenticated {
+    pub(crate) fn into_client(self) -> crate::ctx::Client {
+        match self {
+            Self::Unverified(user) | Self::VerifiedUser(user) => {
+                crate::ctx::Client { user, host: false }
+            }
+            Self::Host => crate::ctx::Client::host(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AuthMode<'a> {
+    Open,
+    Required(&'a Authenticator),
+}
+
+impl<'a> AuthMode<'a> {
+    pub(crate) fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated> {
+        let user_of = |raw: &[u8]| crate::ctx::user_of(&String::from_utf8_lossy(raw));
+        match self {
+            Self::Open => Some(Authenticated::Unverified(
+                credentials.and_then(|(u, _)| user_of(u)),
+            )),
+            Self::Required(auth) => {
+                let (user, pass) = credentials?;
+                auth.verify(user, pass)
+                    .then(|| Authenticated::VerifiedUser(user_of(user)))
+            }
+        }
+    }
+}
+
+/// Authentication policy shared by HTTP and SOCKS inbounds.
+#[derive(Clone, Copy)]
+pub(crate) enum CredentialPolicy<'a> {
+    Plain(AuthMode<'a>),
+    WithHost {
+        mode: AuthMode<'a>,
+        host: &'a HostCredential,
+    },
+}
+
+impl<'a> CredentialPolicy<'a> {
+    pub(crate) fn from_parts(
+        auth: Option<&'a Authenticator>,
+        host: Option<&'a HostCredential>,
+    ) -> Self {
+        let mode = auth.map_or(AuthMode::Open, AuthMode::Required);
+        match host {
+            Some(host) => Self::WithHost { mode, host },
+            None => Self::Plain(mode),
+        }
+    }
+
+    pub(crate) fn mode(self) -> AuthMode<'a> {
+        match self {
+            Self::Plain(mode) | Self::WithHost { mode, .. } => mode,
+        }
+    }
+
+    pub(crate) fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated> {
+        match self {
+            Self::WithHost { host, .. } if credentials.is_some_and(|(u, p)| host.matches(u, p)) => {
+                Some(Authenticated::Host)
+            }
+            Self::Plain(mode) | Self::WithHost { mode, .. } => mode.authenticate(credentials),
+        }
     }
 }
 
@@ -323,7 +409,7 @@ mod tests {
         for loopback in ["127.0.0.1", "127.8.9.1", "::1"] {
             let host = policy.host(loopback.parse().unwrap());
             assert!(
-                host.is_some_and(|host| host.matches("h", "s")),
+                host.is_some_and(|host| host.matches(b"h", b"s")),
                 "{loopback}"
             );
         }

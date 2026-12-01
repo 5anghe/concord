@@ -9,6 +9,7 @@ mod listeners;
 mod socks;
 mod socks4;
 mod socks5;
+mod socks_udp;
 mod spec;
 mod tproxy_udp;
 mod transparent;

@@ -1,12 +1,10 @@
-use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use concord_common::Tasks;
-use concord_common::addr::unmap;
 use concord_common::serve::{DatagramSeal, DatagramService};
 use concord_common::sync::lock;
 use concord_common::{Address, InboundInfo, InboundKind, PacketBuf, UdpFlow, UdpPayload, UdpReply};
@@ -17,9 +15,35 @@ use tokio_util::sync::CancellationToken;
 use crate::accept::next_backoff;
 use crate::ctx::{ListenCtx, Slot, unmap_addr};
 use crate::listener::Service;
-use crate::socks5::{MAX_UDP_HEADER, Writer, addr_len, decode_udp, write_addr};
 
-const DRAIN_BATCH: usize = 64;
+pub(crate) const DRAIN_BATCH: usize = 64;
+
+pub(crate) fn poll_try_send(
+    res: io::Result<usize>,
+    on_block: impl FnOnce(),
+) -> Poll<io::Result<()>> {
+    match res {
+        Ok(_) => Poll::Ready(Ok(())),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            on_block();
+            Poll::Pending
+        }
+        Err(err) => Poll::Ready(Err(err)),
+    }
+}
+
+pub(crate) fn queue_waker(waiters: &mut Vec<Waker>, waker: &Waker) -> bool {
+    let first = waiters.is_empty();
+    if !waiters.iter().any(|queued| queued.will_wake(waker)) {
+        waiters.push(waker.clone());
+    }
+    first
+}
+
+pub(crate) fn wake_all(waiters: &Mutex<Vec<Waker>>) {
+    let woken = std::mem::take(&mut *lock(waiters));
+    woken.into_iter().for_each(Waker::wake);
+}
 
 /// The one UDP socket of a listener. Many flows write back through it, and a
 /// tokio socket keeps only the latest waker per direction, so a send that would
@@ -54,61 +78,20 @@ impl UdpOut {
             }
             (_, target) => target,
         };
-        match self.socket.try_send_to(data, target) {
-            Ok(_) => Poll::Ready(Ok(())),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                self.park(cx.waker());
-                Poll::Pending
-            }
-            Err(err) => Poll::Ready(Err(err)),
-        }
+        poll_try_send(self.socket.try_send_to(data, target), || {
+            self.park(cx.waker());
+        })
     }
 
     fn park(self: &Arc<Self>, waker: &Waker) {
-        let mut waiters = lock(&self.waiters);
-        let first = waiters.is_empty();
-        if !waiters.iter().any(|queued| queued.will_wake(waker)) {
-            waiters.push(waker.clone());
-        }
-        drop(waiters);
+        let first = queue_waker(&mut lock(&self.waiters), waker);
         if first {
             let out = self.clone();
             self.tasks.spawn(async move {
                 let _ = out.socket.writable().await;
-                let woken = std::mem::take(&mut *lock(&out.waiters));
-                woken.into_iter().for_each(Waker::wake);
+                wake_all(&out.waiters);
             });
         }
-    }
-}
-
-/// Holds the socket weakly: a session that outlives its listener must not keep
-/// the port bound, and its next datagram arrives through the new listener.
-struct SocksUdpReply {
-    out: Weak<UdpOut>,
-    client: SocketAddr,
-}
-
-impl UdpReply for SocksUdpReply {
-    fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        from: &Address,
-    ) -> Poll<io::Result<()>> {
-        let Some(out) = self.out.upgrade() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
-        let header = match addr_len(from) {
-            Ok(len) => 3 + len,
-            Err(err) => return Poll::Ready(Err(err)),
-        };
-        let mut packet = PacketBuf::with_headroom(header.min(MAX_UDP_HEADER));
-        packet.extend_from_slice(payload);
-        let mut writer = Writer::new(packet.prepend(header));
-        writer.put(&[0, 0, 0]);
-        write_addr(&mut writer, from);
-        out.poll_send(cx, packet.as_slice(), self.client)
     }
 }
 
@@ -151,74 +134,6 @@ impl UdpReply for SealedReply {
         match self.seal.seal(payload, from) {
             Ok(packet) => out.poll_send(cx, packet.as_slice(), self.client),
             Err(err) => Poll::Ready(Err(err)),
-        }
-    }
-}
-
-struct Assoc {
-    count: usize,
-    user: Option<Arc<str>>,
-    replies: HashMap<SocketAddr, Arc<SocksUdpReply>>,
-}
-
-/// Which client hosts hold a SOCKS5 UDP association, kept alive by their TCP
-/// control connection. A datagram from any other host is dropped.
-#[derive(Default)]
-pub(crate) struct Associations {
-    hosts: Mutex<HashMap<IpAddr, Assoc>>,
-}
-
-pub(crate) struct AssocGuard {
-    assoc: Arc<Associations>,
-    ip: IpAddr,
-}
-
-impl Associations {
-    pub(crate) fn register(self: &Arc<Self>, ip: IpAddr, user: Option<Arc<str>>) -> AssocGuard {
-        let ip = unmap(ip);
-        let mut hosts = lock(&self.hosts);
-        let entry = hosts.entry(ip).or_insert_with(|| Assoc {
-            count: 0,
-            user: None,
-            replies: HashMap::new(),
-        });
-        entry.count += 1;
-        entry.user = user;
-        AssocGuard {
-            assoc: self.clone(),
-            ip,
-        }
-    }
-
-    fn reply_for(
-        &self,
-        out: &Arc<UdpOut>,
-        client: SocketAddr,
-    ) -> Option<(Arc<SocksUdpReply>, Option<Arc<str>>)> {
-        let mut hosts = lock(&self.hosts);
-        let entry = hosts.get_mut(&unmap(client.ip()))?;
-        let reply = entry
-            .replies
-            .entry(client)
-            .or_insert_with(|| {
-                Arc::new(SocksUdpReply {
-                    out: Arc::downgrade(out),
-                    client,
-                })
-            })
-            .clone();
-        Some((reply, entry.user.clone()))
-    }
-}
-
-impl Drop for AssocGuard {
-    fn drop(&mut self) {
-        let mut hosts = lock(&self.assoc.hosts);
-        if let Some(entry) = hosts.get_mut(&self.ip) {
-            entry.count -= 1;
-            if entry.count == 0 {
-                hosts.remove(&self.ip);
-            }
         }
     }
 }
@@ -269,7 +184,6 @@ fn dispatch(
     let live = slot.load();
     let ctx = &live.udp;
     match &*live.service {
-        Service::Socks { .. } | Service::Mixed { .. } => socks(ctx, out, local, packet, from),
         Service::Tunnel { target, .. } => {
             let reply: Arc<dyn UdpReply> = Arc::new(RawReply {
                 out: Arc::downgrade(out),
@@ -294,25 +208,6 @@ fn dispatch(
         }
         _ => {}
     }
-}
-
-fn socks(
-    ctx: &ListenCtx,
-    out: &Arc<UdpOut>,
-    local: Option<SocketAddr>,
-    mut packet: PacketBuf,
-    from: SocketAddr,
-) {
-    let Some((dst, header)) = decode_udp(packet.as_slice()) else {
-        return;
-    };
-    let Some((reply, user)) = ctx.assoc.reply_for(out, from) else {
-        return;
-    };
-    packet.consume(header);
-    let reply: Arc<dyn UdpReply> = reply;
-    let inbound = ctx.inbound(InboundKind::Socks5, local, user);
-    deliver(ctx, &inbound, from, 0, dst, packet, &reply);
 }
 
 fn opened(
@@ -345,9 +240,21 @@ fn deliver(
     packet: PacketBuf,
     reply: &Arc<dyn UdpReply>,
 ) {
+    deliver_unmapped(ctx, inbound, unmap_addr(from), conn, dst, packet, reply);
+}
+
+pub(crate) fn deliver_unmapped(
+    ctx: &ListenCtx,
+    inbound: &InboundInfo,
+    src: SocketAddr,
+    conn: u64,
+    dst: Address,
+    packet: PacketBuf,
+    reply: &Arc<dyn UdpReply>,
+) {
     let flow = UdpFlow {
         inbound,
-        src: unmap_addr(from),
+        src,
         conn,
         dst,
         dscp: 0,
@@ -420,22 +327,22 @@ mod tests {
             count.clone(),
             crate::spec::Policy::from_spec(&crate::spec::ListenSpec::default()),
         );
-        let assoc = Arc::new(Associations::default());
-        let _guard = assoc.register(client.local_addr().unwrap().ip(), None);
         let ctx = Arc::new(ListenCtx {
             shared: shared.clone(),
             name: Arc::from("test"),
             special: None,
-            assoc,
         });
         let slot = Arc::new(Slot::new(Arc::new(crate::ctx::Live {
             tcp: ctx.clone(),
             udp: ctx,
             auth: crate::ctx::Auth::Open,
-            service: Arc::new(Service::Socks {
-                auth: crate::listener::ProxyAuth::Open,
+            service: Arc::new(Service::Tunnel {
+                tcp: false,
                 udp: true,
+                target: Address::new("127.0.0.1", 53),
             }),
+            mark: 0,
+            assoc_gate: crate::socks_udp::AssocGate::default(),
             cx: Arc::new(concord_common::serve::InboundCx {
                 name: Arc::from("test"),
                 special: None,
@@ -501,5 +408,136 @@ mod tests {
             }
             assert_eq!(counter.0.load(Ordering::SeqCst), round);
         }
+    }
+
+    #[test]
+    fn wake_all_releases_waiters_lock_before_invoking_wakers() {
+        use std::sync::atomic::AtomicBool;
+
+        struct TryLockWaker {
+            waiters: Arc<Mutex<Vec<Waker>>>,
+            unlocked: AtomicBool,
+        }
+
+        impl Wake for TryLockWaker {
+            fn wake(self: Arc<Self>) {
+                if self.waiters.try_lock().is_ok() {
+                    self.unlocked.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let waiters = Arc::new(Mutex::new(Vec::new()));
+        let probe = Arc::new(TryLockWaker {
+            waiters: waiters.clone(),
+            unlocked: AtomicBool::new(false),
+        });
+        lock(&waiters).push(Waker::from(probe.clone()));
+        wake_all(&waiters);
+        assert!(
+            probe.unlocked.load(Ordering::SeqCst),
+            "wake_all must release waiters lock before invoking Waker::wake"
+        );
+        assert!(lock(&waiters).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_udp_future_drop_does_not_cancel_shared_tcp_accept_token() {
+        struct NotifyUdp(tokio::sync::Notify);
+
+        impl concord_common::FlowHandler for NotifyUdp {
+            fn handle_tcp(
+                &self,
+                _meta: concord_common::FlowMeta,
+                _stream: concord_common::BoxStream,
+            ) {
+            }
+
+            fn handle_udp(
+                &self,
+                _flow: UdpFlow<'_>,
+                _payload: UdpPayload<'_>,
+                _reply: &Arc<dyn UdpReply>,
+            ) {
+                self.0.notify_one();
+            }
+        }
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(addr).await.unwrap();
+
+        let notify_udp = Arc::new(NotifyUdp(tokio::sync::Notify::new()));
+        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
+            &crate::spec::ListenSpec::default(),
+        )));
+        shared.update(
+            notify_udp.clone(),
+            crate::spec::Policy::from_spec(&crate::spec::ListenSpec::default()),
+        );
+        let ctx = Arc::new(ListenCtx {
+            shared: shared.clone(),
+            name: Arc::from("test"),
+            special: None,
+        });
+        let slot = Arc::new(Slot::new(Arc::new(crate::ctx::Live {
+            tcp: ctx.clone(),
+            udp: ctx,
+            auth: crate::ctx::Auth::Open,
+            service: Arc::new(Service::Tunnel {
+                tcp: true,
+                udp: true,
+                target: Address::new("127.0.0.1", 53),
+            }),
+            mark: 0,
+            assoc_gate: crate::socks_udp::AssocGate::default(),
+            cx: Arc::new(concord_common::serve::InboundCx {
+                name: Arc::from("test"),
+                special: None,
+                handler: shared.handler(),
+                tasks: Tasks::default(),
+            }),
+        })));
+
+        let cancel = CancellationToken::new();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let accepted_tx = Arc::new(Mutex::new(Some(accepted_tx)));
+        let tcp_task = tokio::spawn(crate::accept::accept_loop(tcp, cancel.clone(), {
+            let accepted_tx = accepted_tx.clone();
+            move |_stream, _peer| {
+                if let Some(tx) = lock(&accepted_tx).take() {
+                    let _ = tx.send(());
+                }
+            }
+        }));
+        let udp_task = tokio::spawn(run(
+            slot,
+            UdpOut::new(Arc::new(udp), Tasks::default()),
+            cancel.clone(),
+        ));
+
+        // Prove udp::run is actively running via an actual handle_udp callback before aborting it.
+        let udp_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let notified = notify_udp.0.notified();
+        udp_client.send_to(b"ping", addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("ordinary UDP listener did not process probe datagram");
+
+        udp_task.abort();
+        let _ = udp_task.await;
+        assert!(
+            !cancel.is_cancelled(),
+            "dropping ordinary UDP future must not cancel the shared TCP accept token"
+        );
+
+        let _conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("TCP accept loop stopped after ordinary UDP task exited")
+            .unwrap();
+
+        cancel.cancel();
+        tcp_task.await.unwrap();
     }
 }

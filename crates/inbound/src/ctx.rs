@@ -11,8 +11,8 @@ use concord_common::{
 };
 
 use crate::listener::Service;
-use crate::spec::{Authenticator, Policy};
-use crate::udp::Associations;
+use crate::socks_udp::AssocGate;
+use crate::spec::{Authenticator, CredentialPolicy, Policy};
 
 struct Unset;
 
@@ -51,13 +51,27 @@ impl Shared {
     }
 }
 
-/// One listener's view: its inbound name (`in-name`), its `rule` and `proxy`, and the UDP
-/// associations its SOCKS5 control connections open.
+/// One listener's view: its inbound name (`in-name`) and its `rule` and `proxy`.
 pub(crate) struct ListenCtx {
     pub(crate) shared: Arc<Shared>,
     pub(crate) name: Arc<str>,
     pub(crate) special: Option<Arc<Special>>,
-    pub(crate) assoc: Arc<Associations>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LanCheck {
+    Bypass,
+    Global,
+}
+
+impl LanCheck {
+    pub(crate) fn allows(self, policy: &Policy, ip: std::net::IpAddr) -> bool {
+        matches!(self, Self::Bypass) || policy.admits(ip)
+    }
+
+    pub(crate) fn enforces_policy_auth(self, policy: &Policy, ip: std::net::IpAddr) -> bool {
+        matches!(self, Self::Global) && policy.authenticator(ip).is_some()
+    }
 }
 
 pub(crate) enum Auth {
@@ -65,6 +79,28 @@ pub(crate) enum Auth {
     Global,
     Open,
     Own(Authenticator),
+}
+
+impl Auth {
+    pub(crate) fn lan_check(&self) -> LanCheck {
+        match self {
+            Self::Global => LanCheck::Global,
+            Self::Open | Self::Own(_) => LanCheck::Bypass,
+        }
+    }
+
+    pub(crate) fn credentials<'a>(
+        &'a self,
+        policy: &'a Policy,
+        ip: std::net::IpAddr,
+    ) -> CredentialPolicy<'a> {
+        let (auth, host) = match self {
+            Auth::Global => (policy.authenticator(ip), policy.host(ip)),
+            Auth::Open => (None, None),
+            Auth::Own(own) => (Some(own), None),
+        };
+        CredentialPolicy::from_parts(auth, host)
+    }
 }
 
 /// What one port serves now; a reload that keeps the port swaps it whole.
@@ -75,6 +111,8 @@ pub(crate) struct Live {
     pub(crate) udp: Arc<ListenCtx>,
     pub(crate) auth: Auth,
     pub(crate) service: Arc<Service>,
+    pub(crate) mark: u32,
+    pub(crate) assoc_gate: AssocGate,
     pub(crate) cx: Arc<InboundCx>,
 }
 
@@ -102,13 +140,6 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn named(user: &str) -> Self {
-        Client {
-            user: user_of(user),
-            host: false,
-        }
-    }
-
     pub(crate) fn host() -> Self {
         Client {
             user: None,
@@ -129,15 +160,24 @@ impl ListenCtx {
         dst: Address,
         client: Client,
     ) -> FlowMeta {
-        let mut inbound = self.inbound(kind, Some(peer.local), client.user);
-        inbound.host = client.host;
         FlowMeta {
             dscp: 0,
             network: Network::Tcp,
-            inbound,
+            inbound: self.inbound_for(kind, Some(peer.local), &client),
             src: peer.src,
             dst,
         }
+    }
+
+    pub(crate) fn inbound_for(
+        &self,
+        kind: InboundKind,
+        local: Option<SocketAddr>,
+        client: &Client,
+    ) -> InboundInfo {
+        let mut inbound = self.inbound(kind, local, client.user.clone());
+        inbound.host = client.host;
+        inbound
     }
 
     pub(crate) fn inbound(
@@ -170,4 +210,14 @@ pub(crate) fn dst_address(host: &str, port: u16) -> Address {
 
 pub(crate) fn user_of(user: &str) -> Option<Arc<str>> {
     (!user.is_empty()).then(|| Arc::from(user))
+}
+
+#[cfg(test)]
+impl Client {
+    pub(crate) fn named(user: &str) -> Self {
+        Client {
+            user: user_of(user),
+            host: false,
+        }
+    }
 }

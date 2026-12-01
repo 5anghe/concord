@@ -415,13 +415,19 @@ fn cases() -> Vec<Case> {
     all.extend(ech_cases());
     all.extend(shadowquic_cases());
     all.extend(xhttp_cases());
+    all.push(case(
+        "socks-users",
+        "type: socks, udp: true, users: [{username: gina, password: pw}]",
+        "type: socks5, username: gina, password: pw, udp: true",
+        Some("gina"),
+    ));
     all.push(Case {
         udp: false,
         ..case(
-            "socks-users",
-            "type: socks, users: [{username: gina, password: pw}]",
-            "type: socks5, username: gina, password: pw",
-            Some("gina"),
+            "http-users",
+            "type: http, users: [{username: hank, password: pw}]",
+            "type: http, username: hank, password: pw",
+            Some("hank"),
         )
     });
     match std::env::var("CONCORD_CASE") {

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use concord_common::Address;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::ctx::{dst_address, user_of};
-use crate::spec::Authenticator;
+use crate::ctx::dst_address;
+use crate::spec::AuthMode;
 
 const CMD_CONNECT: u8 = 1;
 const GRANTED: u8 = 90;
@@ -42,10 +42,7 @@ fn is_reserved(ip: Ipv4Addr) -> bool {
 /// `transport/socks4.ServerHandshake`. SOCKS4 has no password, so with
 /// authentication configured the user id is verified against an empty password.
 /// The reply goes out before the outbound is dialed, and also when auth fails.
-pub(crate) async fn server_handshake<S>(
-    io: &mut S,
-    auth: Option<&Authenticator>,
-) -> io::Result<Request>
+pub(crate) async fn server_handshake<S>(io: &mut S, mode: AuthMode<'_>) -> io::Result<Request>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -61,7 +58,7 @@ where
     let ip = Ipv4Addr::new(i1, i2, i3, i4);
     let port = u16::from_be_bytes([p1, p2]);
 
-    let user = String::from_utf8_lossy(&read_until_null(io).await?).into_owned();
+    let user_bytes = read_until_null(io).await?;
     let host = if is_reserved(ip) {
         String::from_utf8_lossy(&read_until_null(io).await?).into_owned()
     } else {
@@ -73,30 +70,36 @@ where
         dst_address(&host, port)
     };
 
-    let granted = auth.is_none_or(|auth| auth.verify(&user, ""));
-    let code = if granted { GRANTED } else { IDENTD_MISMATCHED };
+    let (code, outcome) = match mode.authenticate(Some((&user_bytes, b""))) {
+        Some(auth) => (
+            GRANTED,
+            Ok(Request {
+                target,
+                user: auth.into_client().user,
+            }),
+        ),
+        None => (
+            IDENTD_MISMATCHED,
+            Err(refused(
+                "request rejected because the client program and identd report different user-ids",
+            )),
+        ),
+    };
     io.write_all(&[0, code, p1, p2, i1, i2, i3, i4]).await?;
-    if !granted {
-        return Err(refused(
-            "request rejected because the client program and identd report different user-ids",
-        ));
-    }
-    Ok(Request {
-        target,
-        user: user_of(&user),
-    })
+    outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{ListenSpec, Policy};
+    use crate::spec::{Authenticator, ListenSpec, Policy};
 
     async fn run(client: &[u8], auth: Option<&Authenticator>) -> (io::Result<Request>, Vec<u8>) {
         let (mut near, mut far) = tokio::io::duplex(1024);
         near.write_all(client).await.unwrap();
         near.shutdown().await.unwrap();
-        let result = server_handshake(&mut far, auth).await;
+        let mode = auth.map_or(AuthMode::Open, AuthMode::Required);
+        let result = server_handshake(&mut far, mode).await;
         drop(far);
         let mut reply = Vec::new();
         near.read_to_end(&mut reply).await.unwrap();
@@ -159,5 +162,28 @@ mod tests {
         let (result, reply) = run(&long, None).await;
         assert!(result.is_err());
         assert!(reply.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_user_id_does_not_match_replacement_char() {
+        let policy = Policy::from_spec(&ListenSpec {
+            authentication: vec![("u\u{FFFD}".into(), String::new())],
+            ..Default::default()
+        });
+        let auth = policy.authenticator(std::net::Ipv4Addr::LOCALHOST.into());
+        let wire = |user: &[u8]| {
+            let mut buf = vec![4, 1, 0, 80, 1, 2, 3, 4];
+            buf.extend_from_slice(user);
+            buf.push(0);
+            buf
+        };
+
+        let (ok, reply) = run(&wire("u\u{FFFD}".as_bytes()), auth).await;
+        assert_eq!(ok.unwrap().user.as_deref(), Some("u\u{FFFD}"));
+        assert_eq!(reply, [0, 90, 0, 80, 1, 2, 3, 4]);
+
+        let (forged, reply) = run(&wire(b"u\xff"), auth).await;
+        assert!(forged.is_err());
+        assert_eq!(reply, [0, 93, 0, 80, 1, 2, 3, 4]);
     }
 }
