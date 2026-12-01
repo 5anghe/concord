@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -340,6 +340,51 @@ impl PayloadSource {
                 }
                 Ok((gate, CacheSync::Updated { hash, value }))
             }
+        }
+    }
+}
+
+/// Runs a blocking local read while keeping ownership of the provider's serialization gate so
+/// cancelling the awaiting caller cannot release the gate before the blocking read completes.
+pub async fn read_local_locked<T: Send + 'static>(
+    gate: tokio::sync::OwnedMutexGuard<()>,
+    read: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<(tokio::sync::OwnedMutexGuard<()>, io::Result<T>), tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let res = read();
+        (gate, res)
+    })
+    .await
+}
+
+/// True when a local cache file's modification time is older than `interval`.
+pub fn is_stale(modified: Option<SystemTime>, interval: Duration) -> bool {
+    modified
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age > interval)
+}
+
+/// Normalized failure from an initial local-cache load, letting callers decide once per source
+/// type whether to return the error (`File`) or fall back to network (`Http`).
+pub enum LocalMiss<E> {
+    Missing(io::Error),
+    Unreadable(io::Error),
+    Failed(E),
+}
+
+impl<E> LocalMiss<E> {
+    pub fn from_io(err: io::Error) -> Self {
+        if err.kind() == io::ErrorKind::NotFound {
+            LocalMiss::Missing(err)
+        } else {
+            LocalMiss::Unreadable(err)
+        }
+    }
+
+    pub fn into_error(self, map_io: impl FnOnce(io::Error) -> E) -> E {
+        match self {
+            LocalMiss::Missing(err) | LocalMiss::Unreadable(err) => map_io(err),
+            LocalMiss::Failed(err) => err,
         }
     }
 }

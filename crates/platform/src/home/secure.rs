@@ -174,7 +174,7 @@ pub fn truncate_file(base: &Path, names: &[OsString], owner: Owner, len: u64) ->
     file.sync_data()
 }
 
-fn clear_nonblock(file: &File) -> io::Result<()> {
+pub(super) fn clear_nonblock(file: &File) -> io::Result<()> {
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is a valid open file descriptor owned by `file`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };

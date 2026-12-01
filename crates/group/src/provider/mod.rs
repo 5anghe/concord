@@ -24,7 +24,8 @@ use crate::check::{Check, CheckParams, Source};
 use crate::deps::{Built, NodeFactory};
 use crate::error::{GroupError, ProviderError};
 use crate::fetch::{
-    CacheSync, FetchBudget, FetchRequest, PayloadRef, PayloadSource, download_spilled,
+    CacheSync, FetchBudget, FetchRequest, LocalMiss, PayloadRef, PayloadSource, download_spilled,
+    is_stale, read_local_locked,
 };
 use crate::health::StatusRanges;
 use crate::node::{Ghost, Item, Leaf, Node};
@@ -419,8 +420,17 @@ impl ProxyProvider {
 
     async fn load_source(&self, source: PayloadSource) -> Result<Refresh, ProviderError> {
         let gate = self.gate.clone().lock_owned().await;
+        self.load_source_locked(gate, source, None).await
+    }
+
+    async fn load_source_locked(
+        &self,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        source: PayloadSource,
+        updated_at: Option<SystemTime>,
+    ) -> Result<Refresh, ProviderError> {
         let current = self.state().hash;
-        let (_gate, outcome) = match source
+        let (_gate, outcome) = source
             .sync_cache(
                 &self.name,
                 gate,
@@ -429,44 +439,37 @@ impl ProxyProvider {
                 async |source| self.parse_source(source).await,
                 ProviderError::from_io,
             )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                self.state().failures += 1;
-                return Err(err);
-            }
-        };
+            .await?;
         match outcome {
             CacheSync::Unchanged => {
-                let mut state = self.state();
-                state.updated_at = Some(SystemTime::now());
-                state.failures = 0;
+                self.state().updated_at = Some(SystemTime::now());
                 Ok(Refresh::Unchanged)
             }
             CacheSync::Updated { hash, value: items } => {
                 self.apply(items);
                 let mut state = self.state();
-                state.updated_at = Some(SystemTime::now());
+                state.updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
                 state.hash = Some(hash);
-                state.failures = 0;
                 Ok(Refresh::Updated)
             }
         }
     }
 
     async fn pull(&self) -> Result<Refresh, ProviderError> {
-        let fetched: Result<PayloadSource, ProviderError> = match &self.vehicle {
+        match &self.vehicle {
             Vehicle::File { path } => {
+                let gate = self.gate.clone().lock_owned().await;
                 let (home, path, limit) = (
                     self.shared.home.clone(),
                     path.clone(),
                     self.budget().decoded_bytes,
                 );
-                blocking(move || home.read_bounded(&path, limit))
+                let (gate, res) = read_local_locked(gate, move || home.read_bounded(&path, limit))
                     .await
-                    .and_then(|res| res.map_err(ProviderError::from_io))
-                    .map(PayloadSource::local)
+                    .map_err(|err| ProviderError::Io(err.to_string()))?;
+                let bytes = res.map_err(ProviderError::from_io)?;
+                self.load_source_locked(gate, PayloadSource::local(bytes), None)
+                    .await
             }
             Vehicle::Inline { .. } => Err(ProviderError::Io(
                 "an inline provider has no content to read".into(),
@@ -485,36 +488,74 @@ impl ProxyProvider {
                     budget: *budget,
                     timeout: HTTP_TIMEOUT,
                 };
-                download_spilled(
+                let (head, spilled) = download_spilled(
                     &*self.shared.fetcher,
                     request,
                     &self.shared.home,
                     self.shared.home.root(),
                 )
                 .await
-                .map_err(ProviderError::Fetch)
-                .and_then(|(head, spilled)| {
-                    if let Some(userinfo) = head
-                        .header("subscription-userinfo")
-                        .filter(|text| !text.is_empty())
-                    {
-                        self.save_info(userinfo);
-                    }
-                    if !head.is_success() {
-                        return Err(ProviderError::status(head.status));
-                    }
-                    Ok(PayloadSource::downloaded(spilled, path.clone()))
-                })
+                .map_err(ProviderError::Fetch)?;
+                if let Some(userinfo) = head
+                    .header("subscription-userinfo")
+                    .filter(|text| !text.is_empty())
+                {
+                    self.save_info(userinfo);
+                }
+                if !head.is_success() {
+                    return Err(ProviderError::status(head.status));
+                }
+                self.load_source(PayloadSource::downloaded(spilled, path.clone()))
+                    .await
             }
-        };
-        let source = match fetched {
-            Ok(source) => source,
-            Err(err) => {
-                self.state().failures += 1;
-                return Err(err);
+        }
+    }
+
+    /// Reads and publishes the local cache under `gate`. Blocking-task `JoinError` is treated as
+    /// a local read failure (matching `RuleProviders`: `File` returns an error, `Http` falls back
+    /// to network).
+    async fn load_local_initial(
+        &self,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        path: PathBuf,
+    ) -> Result<bool, LocalMiss<ProviderError>> {
+        let (home, limit) = (self.shared.home.clone(), self.budget().decoded_bytes);
+        let (gate, local) =
+            read_local_locked(gate, move || home.read_bounded_with_mtime(&path, limit))
+                .await
+                .map_err(|err| LocalMiss::Unreadable(std::io::Error::other(err)))?;
+        let (bytes, modified) = local.map_err(LocalMiss::from_io)?;
+        let refresh = self
+            .load_source_locked(gate, PayloadSource::local(bytes), modified)
+            .await
+            .map_err(LocalMiss::Failed)?;
+        Ok(matches!(refresh, Refresh::Updated) && is_stale(modified, self.interval()))
+    }
+
+    async fn initial_once(&self) -> Result<bool, ProviderError> {
+        if let Some(path) = self.file_path().cloned() {
+            let gate = self.gate.clone().lock_owned().await;
+            if self.state().hash.is_some() {
+                return Ok(false);
             }
-        };
-        self.load_source(source).await
+            self.restore_info();
+            match self.load_local_initial(gate, path.clone()).await {
+                Ok(stale) => return Ok(stale),
+                Err(miss) => {
+                    if let LocalMiss::Unreadable(err) = &miss {
+                        tracing::warn!(
+                            "[Provider] {} local cache unreadable ({}): {err}",
+                            self.name,
+                            path.display()
+                        );
+                    }
+                    if matches!(self.vehicle, Vehicle::File { .. }) {
+                        return Err(miss.into_error(ProviderError::from_io));
+                    }
+                }
+            }
+        }
+        self.pull().await.map(|_| false)
     }
 
     /// Loads what is on disk, then the network if there is nothing usable.
@@ -523,39 +564,9 @@ impl ProxyProvider {
         if matches!(self.vehicle, Vehicle::Inline { .. }) {
             return Ok(false);
         }
-        self.restore_info();
-        if let Some(path) = self.file_path().cloned() {
-            let (home, read_path, limit) = (
-                self.shared.home.clone(),
-                path.clone(),
-                self.budget().decoded_bytes,
-            );
-            let local = blocking(move || home.read_bounded_with_mtime(&read_path, limit)).await?;
-            match local {
-                Ok((bytes, modified)) => {
-                    let loaded = self.load_source(PayloadSource::local(bytes)).await;
-                    if modified.is_some() {
-                        self.state().updated_at = modified;
-                    }
-                    if loaded.is_ok() {
-                        let interval = self.interval();
-                        let stale = modified
-                            .and_then(|at| at.elapsed().ok())
-                            .is_some_and(|age| age > interval);
-                        return Ok(stale);
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    tracing::warn!(
-                        "[Provider] {} local cache unreadable ({}): {err}",
-                        self.name,
-                        path.display()
-                    );
-                }
-            }
-        }
-        self.pull().await.map(|_| false)
+        let outcome = self.initial_once().await;
+        self.record_outcome(&outcome);
+        outcome
     }
 
     pub fn interval(&self) -> Duration {
@@ -606,12 +617,21 @@ impl ProxyProvider {
         });
     }
 
+    fn record_outcome<T>(&self, outcome: &Result<T, ProviderError>) {
+        let mut state = self.state();
+        match outcome {
+            Ok(_) => state.failures = 0,
+            Err(_) => state.failures = state.failures.saturating_add(1),
+        }
+    }
+
     async fn reported(
         &self,
         work: impl Future<Output = Result<Refresh, ProviderError>>,
     ) -> Result<Refresh, ProviderError> {
         let fetch = Fetch::start(|phase| self.report(phase));
         let outcome = work.await;
+        self.record_outcome(&outcome);
         fetch.finish(ResourcePhase::of(&outcome));
         outcome
     }
@@ -665,7 +685,7 @@ impl ProxyProvider {
         .await?
     }
 
-    async fn update_with_log(&self) {
+    pub(crate) async fn update_with_log(&self) {
         match self.reported(self.pull()).await {
             Ok(Refresh::Unchanged) => {
                 tracing::debug!("[Provider] {}'s content doesn't change", self.name);
@@ -673,6 +693,11 @@ impl ProxyProvider {
             Ok(Refresh::Updated) => tracing::info!("[Provider] {}'s content update", self.name),
             Err(err) => tracing::warn!("[Provider] {} pull error: {err}", self.name),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failure_count(&self) -> u32 {
+        self.state().failures
     }
 
     fn pull_delay(&self, interval: Duration) -> Duration {

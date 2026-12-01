@@ -2,6 +2,7 @@ mod bounded;
 pub mod framed;
 mod string_map;
 pub use string_map::StringMapFile;
+mod plain;
 #[cfg(unix)]
 mod reclaim;
 #[cfg(unix)]
@@ -559,7 +560,7 @@ impl HomeDir {
 
     pub fn open_read(&self, path: impl AsRef<Path>) -> io::Result<File> {
         match self.resolve(path)? {
-            Resolved::Plain(confined) => File::open(confined),
+            Resolved::Plain(confined) => plain::open_read(&confined),
             #[cfg(unix)]
             Resolved::Unix { base, names, .. } => secure::open_read(&base, &names),
             #[cfg(windows)]
@@ -650,25 +651,7 @@ impl HomeDir {
             .into_owned();
         let temp = self.temp_name(&name);
         match self.resolve_confined(confined).map_err(kept)? {
-            Resolved::Plain(confined) => {
-                let parent = confined
-                    .parent()
-                    .ok_or_else(|| kept(invalid("path has no parent")))?;
-                std::fs::create_dir_all(parent).map_err(kept)?;
-                let temp_path = parent.join(&temp);
-                let renamed = (|| {
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&temp_path)?;
-                    fill(&mut file)?;
-                    file.sync_all()?;
-                    drop(file);
-                    std::fs::rename(&temp_path, &confined)
-                })();
-                let discard = || drop(std::fs::remove_file(&temp_path));
-                settle(renamed, discard, || sync_parent_dir(parent))
-            }
+            Resolved::Plain(confined) => plain::write_file(&confined, &temp, fill),
             #[cfg(unix)]
             Resolved::Unix { base, names, owner } => {
                 secure::write_file(&base, &names, &temp, *owner, fill)
@@ -949,5 +932,56 @@ mod tests {
 
         let mut wrong_owner = HomeDir::with_owner(&link, uid + 1, gid);
         assert!(wrong_owner.validate_root().is_err());
+    }
+
+    #[test]
+    fn plain_write_file_keeps_foreign_temp_when_create_new_fails_and_cleans_owned_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.yaml");
+        std::fs::write(&target, b"old-target").unwrap();
+
+        let foreign = dir.path().join("collision.tmp");
+        std::fs::write(&foreign, b"foreign-temp").unwrap();
+        let err = plain::write_file(&target, std::ffi::OsStr::new("collision.tmp"), |file| {
+            file.write_all(b"new-target")
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&err, ReplaceError::Kept(io_err) if io_err.kind() == io::ErrorKind::AlreadyExists),
+            "expected Kept(AlreadyExists), got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"foreign-temp",
+            "pre-existing temp entry not created by this call must not be removed"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-target");
+
+        let owned = dir.path().join("owned.tmp");
+        let err = plain::write_file(&target, std::ffi::OsStr::new("owned.tmp"), |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("write failed"))
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReplaceError::Kept(_)));
+        assert!(
+            !owned.exists(),
+            "exclusively created temp file must be removed when fill fails"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_rejects_fifo_without_blocking() {
+        let (dir, home) = home();
+        let fifo = dir.path().join("pipe.yaml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let err = home.read_bounded("pipe.yaml", 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
     }
 }

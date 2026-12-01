@@ -399,6 +399,8 @@ impl HostResolver for NoResolver {
     }
 }
 
+type FactoryBuilder = Box<dyn FnOnce(Arc<Book>) -> Arc<dyn NodeFactory>>;
+
 pub struct Rig {
     pub out: Arc<Outbounds>,
     pub moved: Arc<Moves>,
@@ -438,11 +440,36 @@ impl Rig {
         Rig::try_on(&profile(yaml), store, None, tasks).unwrap_or_else(|err| panic!("build: {err}"))
     }
 
+    pub fn with_factory(
+        yaml: &str,
+        factory: impl FnOnce(Arc<Book>) -> Arc<dyn NodeFactory> + 'static,
+    ) -> Rig {
+        let store = Arc::new(SelectionStore::new());
+        Rig::try_on_with_factory(
+            &profile(yaml),
+            store,
+            None,
+            concord_common::Tasks::default(),
+            Some(Box::new(factory)),
+        )
+        .unwrap_or_else(|err| panic!("build: {err}"))
+    }
+
     fn try_on(
         profile: &Profile,
         store: Arc<SelectionStore>,
         keep: Option<&Rig>,
         tasks: concord_common::Tasks,
+    ) -> Result<Rig, crate::GroupError> {
+        Rig::try_on_with_factory(profile, store, keep, tasks, None)
+    }
+
+    fn try_on_with_factory(
+        profile: &Profile,
+        store: Arc<SelectionStore>,
+        keep: Option<&Rig>,
+        tasks: concord_common::Tasks,
+        custom_factory: Option<FactoryBuilder>,
     ) -> Result<Rig, crate::GroupError> {
         let dir = tempfile::tempdir().unwrap();
         let home = Arc::new(HomeDir::new(dir.path()));
@@ -452,6 +479,10 @@ impl Rig {
         let fetcher = Arc::new(FakeFetcher::default());
         let defaults = Arc::new(Defaults::default());
         let env_events = events.clone();
+        let factory = match custom_factory {
+            Some(make) => make(book.clone()),
+            None => Arc::new(FakeFactory { book: book.clone() }),
+        };
         let deps = GroupDeps {
             selections: store.clone(),
             env: Arc::new(move |nodes| DialEnv {
@@ -470,7 +501,7 @@ impl Rig {
             options: defaults.clone(),
             home: home.clone(),
             trust: TrustStore::new(b"", Vec::new()),
-            factory: Arc::new(FakeFactory { book: book.clone() }),
+            factory,
             tasks,
         };
         let out = Outbounds::build(&mut profile.clone(), deps)?;

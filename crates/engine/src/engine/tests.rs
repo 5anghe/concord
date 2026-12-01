@@ -953,16 +953,21 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         raw: Default::default(),
     };
     let rp_store = Arc::new(RuleSetStore::new());
-    let providers = RuleProviders::new(
-        &[def],
-        &rp_store,
-        &engine.shared.geo,
-        home.clone(),
-        engine.shared.fetcher.clone(),
-        Arc::new(concord_common::NullSink),
-        engine.shared.route.clone(),
-    )
-    .unwrap();
+    let make_providers = || {
+        RuleProviders::new(
+            std::slice::from_ref(&def),
+            &rp_store,
+            &engine.shared.geo,
+            home.clone(),
+            engine.shared.fetcher.clone(),
+            Arc::new(concord_common::NullSink),
+            engine.shared.route.clone(),
+        )
+        .unwrap()
+    };
+    let providers = make_providers();
+    let fresh_hardlink = make_providers();
+    let fresh_symlink = make_providers();
     assert!(providers.initial(&providers.list[0]).await.is_ok());
     assert!(providers.pull(&providers.list[0]).await.is_ok());
 
@@ -970,7 +975,10 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     std::fs::remove_file(rp_sub.join("list.yaml")).unwrap();
     std::fs::hard_link(dir.path().join("orig_rules.yaml"), rp_sub.join("list.yaml")).unwrap();
     assert!(
-        providers.initial(&providers.list[0]).await.is_err(),
+        fresh_hardlink
+            .initial(&fresh_hardlink.list[0])
+            .await
+            .is_err(),
         "RuleProviders::initial must reject hard link when elevated"
     );
     assert!(
@@ -983,7 +991,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     std::fs::write(outside.path().join("list.yaml"), rule_body).unwrap();
     symlink(outside.path(), &rp_sub).unwrap();
     assert!(
-        providers.initial(&providers.list[0]).await.is_err(),
+        fresh_symlink.initial(&fresh_symlink.list[0]).await.is_err(),
         "RuleProviders::initial must reject post-init symlink parent swap"
     );
     assert!(

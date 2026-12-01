@@ -859,3 +859,294 @@ proxy-groups:
     }
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+struct PauseFactory {
+    inner: FakeFactory,
+    pause_name: &'static str,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl NodeFactory for PauseFactory {
+    fn builtin(&self, which: Builtin) -> Arc<dyn Outbound> {
+        self.inner.builtin(which)
+    }
+
+    fn build_def(
+        &self,
+        def: &concord_config::proxy::ProxyDef,
+    ) -> Result<Arc<dyn Outbound>, BuildFailure> {
+        self.inner.build_def(def)
+    }
+
+    fn build_map(&self, map: &serde_json::Map<String, serde_json::Value>) -> Result<Built, String> {
+        if map.get("name").and_then(serde_json::Value::as_str) == Some(self.pause_name) {
+            self.entered.notify_one();
+            let mut open = lock(&self.release.0);
+            while !*open {
+                open = self.release.1.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        self.inner.build_map(map)
+    }
+}
+
+struct NotifyWaker(Arc<tokio::sync::Notify>);
+
+impl std::task::Wake for NotifyWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+#[test]
+fn proxy_provider_file_and_initial_reads_do_not_regress_concurrent_side_load() {
+    use std::future::Future as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    // Run both `initial()` and File `pull()` (`update_with_log`) concurrently against `side_load(B)`
+    // using an explicit manual-poll + waker handshake (independent of blocking queue order/sharding):
+    // while `side_load(B)` occupies the sole blocking thread inside `build_map` (holding `gate`),
+    // polling `file_fut` once spawns a second blocking thread iff a pre-gate file read ran; in that
+    // case we wait via waker handshake for the read of A to finish and advance `file_fut` onto `gate`
+    // before releasing `side_load(B)`.
+    for is_initial in [true, false] {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let spawned_cb = spawned.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .thread_name_fn(move || {
+                let n = spawned_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                format!("prov-proxy-test-{n}")
+            })
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_f = entered.clone();
+            let release_f = release.clone();
+            let rig = Rig::with_factory(FILE_PROVIDER, move |book| {
+                Arc::new(PauseFactory {
+                    inner: FakeFactory { book },
+                    pause_name: "new-b",
+                    entered: entered_f,
+                    release: release_f,
+                })
+            });
+            let body_a = list(&["old-a"]);
+            let body_b = list(&["new-b"]);
+            write_file(&rig, &body_a);
+            let provider = rig.out.provider("p").unwrap();
+
+            let p_side = provider.clone();
+            let b_bytes = body_b.clone().into_bytes();
+            let side_task = tokio::spawn(async move { p_side.side_load(b_bytes).await });
+            entered.notified().await;
+
+            let p_file = provider.clone();
+            let file_fut = async move {
+                if is_initial {
+                    p_file.initial().await.unwrap();
+                } else {
+                    p_file.update_with_log().await;
+                }
+            };
+            tokio::pin!(file_fut);
+
+            let woken = Arc::new(tokio::sync::Notify::new());
+            let waker = std::task::Waker::from(Arc::new(NotifyWaker(woken.clone())));
+            let mut cx = std::task::Context::from_waker(&waker);
+            let before_poll = spawned.load(Ordering::SeqCst);
+            assert!(file_fut.as_mut().poll(&mut cx).is_pending());
+            if spawned.load(Ordering::SeqCst) > before_poll {
+                woken.notified().await;
+                assert!(file_fut.as_mut().poll(&mut cx).is_pending());
+            }
+
+            *lock(&release.0) = true;
+            release.1.notify_all();
+
+            side_task.await.unwrap().unwrap();
+            file_fut.await;
+
+            assert_eq!(
+                std::fs::read(provider.path()).unwrap(),
+                body_b.as_bytes(),
+                "is_initial={is_initial}: disk must hold B"
+            );
+            assert_eq!(
+                names(&rig, "g"),
+                ["new-b"],
+                "is_initial={is_initial}: live nodes must stay B and not regress to A"
+            );
+            let ver = provider.version();
+            provider.side_load(body_b.into_bytes()).await.unwrap();
+            assert_eq!(
+                provider.version(),
+                ver,
+                "is_initial={is_initial}: cached hash must remain md5(B)"
+            );
+        });
+    }
+}
+
+#[tokio::test]
+async fn proxy_provider_initial_skips_cache_and_network_when_already_published() {
+    for yaml in [HTTP_PROVIDER, FILE_PROVIDER] {
+        let rig = Rig::new(yaml);
+        let provider = rig.out.provider("p").unwrap();
+        let body_b = list(&["new-b"]);
+        provider
+            .side_load(body_b.clone().into_bytes())
+            .await
+            .unwrap();
+        let updated_at_b = provider.updated_at();
+        let version_b = provider.version();
+
+        std::fs::remove_file(provider.path()).unwrap();
+        rig.fetcher
+            .serve_with("http://sub.test/list", 200, &[], &list(&["stale-a"]));
+
+        let stale = provider.initial().await.unwrap();
+        assert!(!stale, "already-published initial must return Ok(false)");
+        assert!(
+            lock(&rig.fetcher.requests).is_empty(),
+            "already-published initial must not issue HTTP requests"
+        );
+        assert_eq!(names(&rig, "g"), ["new-b"]);
+        assert_eq!(provider.version(), version_b);
+        assert_eq!(provider.updated_at(), updated_at_b);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_provider_fifo_read_fails_fast_and_releases_gate() {
+    let rig = Rig::new(FILE_PROVIDER);
+    let provider = rig.out.provider("p").unwrap();
+    let target = std::path::PathBuf::from(provider.path());
+    let status = std::process::Command::new("mkfifo")
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mkfifo failed: {status}");
+
+    let err = tokio::time::timeout(Duration::from_secs(2), provider.initial())
+        .await
+        .expect("FIFO read must fail fast without hanging")
+        .unwrap_err();
+    assert!(matches!(err, ProviderError::Read(_)), "{err:?}");
+
+    let body_b = list(&["after-fifo"]);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.side_load(body_b.clone().into_bytes()),
+    )
+    .await
+    .expect("gate must remain available after FIFO rejection")
+    .unwrap();
+    assert_eq!(names(&rig, "g"), ["after-fifo"]);
+    assert_eq!(std::fs::read(&target).unwrap(), body_b.as_bytes());
+}
+
+#[test]
+fn proxy_provider_failure_count_settles_once_per_attempt() {
+    use std::sync::{Condvar, Mutex};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let yaml = "proxy-providers:
+  p:
+    type: http
+    url: http://sub.test/list
+    path: proxies/sub.yaml
+    interval: 3600
+    size-limit: 128
+proxy-groups:
+  - {name: g, type: select, use: [p]}
+";
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_f = entered.clone();
+        let release_f = release.clone();
+        let rig = Rig::with_factory(yaml, move |book| {
+            Arc::new(PauseFactory {
+                inner: FakeFactory { book },
+                pause_name: "paused",
+                entered: entered_f,
+                release: release_f,
+            })
+        });
+        let provider = rig.out.provider("p").unwrap();
+
+        // 1. Corrupt local cache + failed HTTP fetch during `initial()` must count as 1 failure, not 2.
+        let target = std::path::PathBuf::from(provider.path());
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"proxies: [not-a-valid-map").unwrap();
+        rig.fetcher.serve_with("http://sub.test/list", 500, &[], "");
+        assert!(provider.initial().await.is_err());
+        assert_eq!(
+            provider.failure_count(),
+            1,
+            "initial() with bad local cache + failed HTTP pull must settle as 1 failure"
+        );
+
+        // 2. Oversized `side_load()` after acquiring claim must increment failure count by 1.
+        let oversized = list(&["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"]);
+        assert!(oversized.len() > 128);
+        assert!(matches!(
+            provider.side_load(oversized.into_bytes()).await,
+            Err(ProviderError::Budget(_))
+        ));
+        assert_eq!(
+            provider.failure_count(),
+            2,
+            "side_load() budget failure after claim must increment failures"
+        );
+
+        // 3. Claim conflict (`Updating`) must not increment failures; subsequent `Updated` clears to 0.
+        let body_paused = list(&["paused"]);
+        let p_side = provider.clone();
+        let side_task =
+            tokio::spawn(async move { p_side.side_load(body_paused.into_bytes()).await });
+        entered.notified().await;
+        assert!(matches!(
+            provider.update().await,
+            Err(ProviderError::Updating)
+        ));
+        assert!(matches!(
+            provider.side_load(list(&["other"]).into_bytes()).await,
+            Err(ProviderError::Updating)
+        ));
+        assert_eq!(
+            provider.failure_count(),
+            2,
+            "claim conflict must not alter failure count"
+        );
+        *lock(&release.0) = true;
+        release.1.notify_all();
+        side_task.await.unwrap().unwrap();
+        assert_eq!(provider.failure_count(), 0, "Updated must clear failures");
+
+        // 4. Fail once, then succeed with `Unchanged` -> must also clear failures to 0.
+        rig.fetcher.serve_with("http://sub.test/list", 503, &[], "");
+        assert!(provider.update().await.is_err());
+        assert_eq!(provider.failure_count(), 1);
+        provider
+            .side_load(list(&["paused"]).into_bytes())
+            .await
+            .unwrap();
+        assert_eq!(provider.failure_count(), 0, "Unchanged must clear failures");
+    });
+}

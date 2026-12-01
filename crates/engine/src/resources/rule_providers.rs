@@ -10,7 +10,10 @@ use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
 use concord_config::provider::{RuleBehavior, RuleProviderDef, RuleSource};
-use concord_group::{CacheSync, FetchBudget, FetchRequest, Fetcher, PayloadRef, PayloadSource};
+use concord_group::{
+    CacheSync, FetchBudget, FetchRequest, Fetcher, LocalMiss, PayloadRef, PayloadSource, is_stale,
+    read_local_locked,
+};
 use concord_platform::HomeDir;
 use concord_rules::{
     Behavior, CompileEnv, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetHandle, RuleSetStore,
@@ -283,6 +286,16 @@ impl RuleProviders {
         source: PayloadSource,
     ) -> Result<Refresh, RuleLoadError> {
         let gate = provider.gate.clone().lock_owned().await;
+        self.load_source_locked(provider, gate, source, None).await
+    }
+
+    async fn load_source_locked(
+        &self,
+        provider: &RuleProvider,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        source: PayloadSource,
+        updated_at: Option<SystemTime>,
+    ) -> Result<Refresh, RuleLoadError> {
         let (_gate, outcome) = source
             .sync_cache(
                 &provider.def.name,
@@ -306,17 +319,41 @@ impl RuleProviders {
                     tracing::warn!("[Provider] {}: {warning}", provider.def.name);
                 }
                 provider.handle.store(parsed.set);
-                provider.remember(Some(hash), SystemTime::now());
+                provider.remember(Some(hash), updated_at.unwrap_or_else(SystemTime::now));
                 self.route.moved();
                 Ok(Refresh::Updated)
             }
         }
     }
 
+    /// Reads and publishes the local cache under `gate`. Blocking-task `JoinError` is treated as
+    /// a local read failure (matching `ProxyProvider`: `File` returns an error, `Http` falls back
+    /// to network).
+    async fn load_local_initial(
+        &self,
+        provider: &RuleProvider,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        path: PathBuf,
+    ) -> Result<bool, LocalMiss<RuleLoadError>> {
+        let (home, limit) = (self.home.clone(), provider.budget().decoded_bytes);
+        let (gate, local) =
+            read_local_locked(gate, move || home.read_bounded_with_mtime(&path, limit))
+                .await
+                .map_err(|err| LocalMiss::Unreadable(std::io::Error::other(err)))?;
+        let (bytes, modified) = local.map_err(LocalMiss::from_io)?;
+        let refresh = self
+            .load_source_locked(provider, gate, PayloadSource::local(bytes), modified)
+            .await
+            .map_err(LocalMiss::Failed)?;
+        let interval = Duration::from_secs(u64::from(provider.def.interval));
+        Ok(matches!(refresh, Refresh::Updated) && is_stale(modified, interval))
+    }
+
     /// True means what is on disk is older than the update interval.
     pub(crate) async fn initial(&self, provider: &RuleProvider) -> Result<bool, RuleLoadError> {
         if let RuleSource::Inline { payload } = &provider.def.source {
             let parsed = self.parse_entries(provider, payload).await;
+            let _gate = provider.gate.clone().lock_owned().await;
             for warning in &parsed.warnings {
                 tracing::warn!("[Provider] {}: {warning}", provider.def.name);
             }
@@ -324,52 +361,43 @@ impl RuleProviders {
             provider.remember(None, SystemTime::now());
             return Ok(false);
         }
-        if !provider.def.fallback.is_empty() {
-            let parsed = self.parse_entries(provider, &provider.def.fallback).await;
-            for warning in &parsed.warnings {
-                tracing::warn!("[Provider] {}: {warning}", provider.def.name);
+        // Parse fallback outside `gate` only so geo-fault fetches do not block concurrent commits.
+        let fallback = if !provider.def.fallback.is_empty() && provider.current_hash().is_none() {
+            Some(self.parse_entries(provider, &provider.def.fallback).await)
+        } else {
+            None
+        };
+        {
+            let gate = provider.gate.clone().lock_owned().await;
+            if provider.current_hash().is_some() {
+                return Ok(false);
             }
-            provider.handle.store(parsed.set);
-        }
-        if let Some(path) = &provider.path {
-            let home = self.home.clone();
-            let read_path = path.clone();
-            let limit = provider.budget().decoded_bytes;
-            let local = tokio::task::spawn_blocking(move || {
-                home.read_bounded_with_mtime(&read_path, limit)
-            })
-            .await;
-            match local {
-                Ok(Ok((bytes, modified))) => {
-                    let loaded = self
-                        .load_source(provider, PayloadSource::local(bytes))
-                        .await;
-                    if let Some(at) = modified {
-                        provider.remember(None, at);
-                    }
-                    match loaded {
-                        Ok(_) => {
-                            let interval = Duration::from_secs(u64::from(provider.def.interval));
-                            return Ok(provider.since_update() > interval);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
+            if let Some(parsed) = fallback {
+                for warning in &parsed.warnings {
+                    tracing::warn!("[Provider] {}: {warning}", provider.def.name);
+                }
+                provider.handle.store(parsed.set);
+            }
+            if let Some(path) = provider.path.clone() {
+                match self.load_local_initial(provider, gate, path.clone()).await {
+                    Ok(stale) => return Ok(stale),
+                    Err(miss) => {
+                        match &miss {
+                            LocalMiss::Missing(_) => {}
+                            LocalMiss::Unreadable(err) => tracing::warn!(
+                                "[Provider] {} local cache unreadable ({}): {err}",
+                                provider.def.name,
+                                path.display()
+                            ),
+                            LocalMiss::Failed(err) => tracing::warn!(
                                 "[Provider] {} read local file: {err}",
                                 provider.def.name
-                            );
+                            ),
+                        }
+                        if matches!(provider.def.source, RuleSource::File { .. }) {
+                            return Err(miss.into_error(RuleLoadError::from_io));
                         }
                     }
-                }
-                Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        "[Provider] {} local cache unreadable ({}): {err}",
-                        provider.def.name,
-                        path.display()
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!("[Provider] {} read local file: {err}", provider.def.name);
                 }
             }
         }
@@ -380,6 +408,7 @@ impl RuleProviders {
     pub async fn pull(&self, provider: &RuleProvider) -> Result<Refresh, ResourceError> {
         let source = match &provider.def.source {
             RuleSource::Inline { .. } => {
+                let _gate = provider.gate.clone().lock_owned().await;
                 provider.remember(None, SystemTime::now());
                 return Ok(Refresh::Unchanged);
             }
@@ -388,13 +417,18 @@ impl RuleProviders {
                     .path
                     .clone()
                     .ok_or_else(|| ResourceError::Other("no path".to_string()))?;
+                let gate = provider.gate.clone().lock_owned().await;
                 let home = self.home.clone();
                 let limit = provider.budget().decoded_bytes;
-                let bytes = tokio::task::spawn_blocking(move || home.read_bounded(&path, limit))
+                let (gate, res) = read_local_locked(gate, move || home.read_bounded(&path, limit))
                     .await
-                    .map_err(|err| ResourceError::Load(Box::new(RuleLoadError::from(err))))?
-                    .map_err(|err| ResourceError::Load(Box::new(RuleLoadError::from_io(err))))?;
-                PayloadSource::local(bytes)
+                    .map_err(|err| ResourceError::Load(Box::new(RuleLoadError::from(err))))?;
+                let bytes =
+                    res.map_err(|err| ResourceError::Load(Box::new(RuleLoadError::from_io(err))))?;
+                return self
+                    .load_source_locked(provider, gate, PayloadSource::local(bytes), None)
+                    .await
+                    .map_err(|err| ResourceError::Load(Box::new(err)));
             }
             RuleSource::Http(http) => {
                 let path = provider
@@ -473,12 +507,11 @@ impl RuleProviders {
         outcome
     }
 
-    pub fn claim(&self, provider: &RuleProvider) -> bool {
-        !provider.updating.swap(true, Ordering::AcqRel)
-    }
-
-    pub fn release(&self, provider: &RuleProvider) {
-        provider.updating.store(false, Ordering::Release);
+    pub fn claim<'a>(&self, provider: &'a RuleProvider) -> Option<RuleClaim<'a>> {
+        if provider.updating.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(RuleClaim(&provider.updating))
     }
 
     /// `answered` holds back every step of each first load, as
@@ -584,21 +617,29 @@ impl RuleProviders {
     }
 
     async fn pull_with_log(&self, provider: &RuleProvider) -> bool {
-        if !self.claim(provider) {
+        let Some(_claim) = self.claim(provider) else {
             return false;
-        }
+        };
         let pulled = self.reported(provider, self.pull(provider)).await;
         if let Err(err) = &pulled {
             tracing::warn!("[Provider] {} pull error: {err}", provider.def.name);
         }
-        self.release(provider);
         pulled.is_ok()
+    }
+}
+
+pub(crate) struct RuleClaim<'a>(&'a AtomicBool);
+
+impl Drop for RuleClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -879,5 +920,377 @@ mod tests {
             }
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    struct BarrierFetcher {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Fetcher for BarrierFetcher {
+        async fn get_into(
+            &self,
+            _: FetchRequest,
+            _: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Err(FetchError::new(FetchErrorKind::Connection, "barrier done"))
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_provider_initial_fallback_does_not_overwrite_concurrent_side_load() {
+        use concord_common::NullSink;
+        use concord_config::provider::HttpSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let geo_store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+        geo.set_home(home.clone());
+        let store = Arc::new(RuleSetStore::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fetcher = Arc::new(BarrierFetcher {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let defs = vec![RuleProviderDef {
+            name: "rp".to_string(),
+            behavior: RuleBehavior::Classical,
+            format: RuleFormat::Text,
+            interval: 3600,
+            source: RuleSource::Http(HttpSource {
+                url: "http://rules.test/rp.txt".to_string(),
+                path: "rules/rp.txt".to_string(),
+                proxy: String::new(),
+                header: Default::default(),
+                size_limit: 0,
+            }),
+            fallback: vec![
+                "GEOIP,CN".to_string(),
+                "DOMAIN,fallback.example".to_string(),
+            ],
+            path_in_bundle: String::new(),
+            raw: Default::default(),
+        }];
+        let providers =
+            Arc::new(RuleProviders::new(&defs, &store, &geo, home, fetcher, sink, route).unwrap());
+        let rp = providers.get("rp").unwrap().clone();
+
+        let p_init = providers.clone();
+        let rp_init = rp.clone();
+        let init_task = tokio::spawn(async move { p_init.initial(&rp_init).await });
+        entered.notified().await;
+
+        let real_body = b"DOMAIN,real.example\n";
+        providers.side_load(&rp, real_body.to_vec()).await.unwrap();
+        release.notify_one();
+        init_task.await.unwrap().unwrap();
+
+        let target = dir.path().join("rules/rp.txt");
+        assert_eq!(std::fs::read(&target).unwrap(), real_body);
+        assert_eq!(rp.current_hash(), Some(super::md5_of(real_body)));
+        assert!(
+            rp.handle.match_domain("real.example", &geo_store),
+            "live matcher must keep side_load(B), not fallback"
+        );
+        assert!(
+            !rp.handle.match_domain("fallback.example", &geo_store),
+            "fallback must not overwrite an already-published ruleset"
+        );
+    }
+
+    struct NotifyWaker(Arc<tokio::sync::Notify>);
+
+    impl std::task::Wake for NotifyWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    #[test]
+    fn rule_provider_file_pull_and_initial_do_not_regress_concurrent_side_load() {
+        use std::future::Future as _;
+        use std::sync::Condvar;
+        use std::sync::atomic::Ordering;
+
+        use concord_common::NullSink;
+
+        // Park every already-spawned blocking thread in a holder so `num_idle_threads == 0`.
+        // Polling `file_fut` once then synchronously spawns a fresh blocking thread iff a pre-gate
+        // file read ran (independent of locked vs sharded blocking queue); if so, wait via waker
+        // handshake for the read of A to finish and advance `file_fut` onto `gate` before releasing
+        // `side_load(B)`.
+        for is_initial in [true, false] {
+            let spawned = Arc::new(AtomicUsize::new(0));
+            let spawned_cb = spawned.clone();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .thread_name_fn(move || {
+                    let n = spawned_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                    format!("prov-rule-test-{n}")
+                })
+                .build()
+                .unwrap();
+
+            rt.block_on(async move {
+                let dir = tempfile::tempdir().unwrap();
+                let target = dir.path().join("rules/rp.txt");
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                let body_a = b"DOMAIN,old-a.example\n";
+                let body_b = b"GEOIP,CN\nDOMAIN,new-b.example\n";
+                std::fs::write(&target, body_a).unwrap();
+
+                let home = Arc::new(HomeDir::new(dir.path()));
+                let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+                let route = Arc::new(RouteCounters::new(sink.clone()));
+                let geo_store = Arc::new(GeoStore::new(dir.path()));
+                let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+                geo.set_home(home.clone());
+                let store = Arc::new(RuleSetStore::default());
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                let fetcher = Arc::new(BarrierFetcher {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                });
+                let defs = vec![RuleProviderDef {
+                    name: "rp".to_string(),
+                    behavior: RuleBehavior::Classical,
+                    format: RuleFormat::Text,
+                    interval: 0,
+                    source: RuleSource::File {
+                        path: "rules/rp.txt".to_string(),
+                    },
+                    fallback: Vec::new(),
+                    path_in_bundle: String::new(),
+                    raw: Default::default(),
+                }];
+                let providers = Arc::new(
+                    RuleProviders::new(&defs, &store, &geo, home, fetcher, sink, route).unwrap(),
+                );
+                let rp = providers.get("rp").unwrap().clone();
+
+                let p_side = providers.clone();
+                let rp_side = rp.clone();
+                let side_task =
+                    tokio::spawn(async move { p_side.side_load(&rp_side, body_b.to_vec()).await });
+                entered.notified().await;
+
+                let hold_release = Arc::new((Mutex::new(false), Condvar::new()));
+                let mut holders = Vec::new();
+                while holders.len() < spawned.load(Ordering::SeqCst) {
+                    let hold_entered = Arc::new(tokio::sync::Notify::new());
+                    let ent = hold_entered.clone();
+                    let rel = hold_release.clone();
+                    holders.push(tokio::task::spawn_blocking(move || {
+                        ent.notify_one();
+                        let mut open = lock(&rel.0);
+                        while !*open {
+                            open = rel.1.wait(open).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }));
+                    hold_entered.notified().await;
+                }
+
+                let p_file = providers.clone();
+                let rp_file = rp.clone();
+                let file_fut = async move {
+                    if is_initial {
+                        p_file.initial(&rp_file).await.unwrap();
+                    } else {
+                        p_file.pull(&rp_file).await.unwrap();
+                    }
+                };
+                tokio::pin!(file_fut);
+
+                let woken = Arc::new(tokio::sync::Notify::new());
+                let waker = std::task::Waker::from(Arc::new(NotifyWaker(woken.clone())));
+                let mut cx = std::task::Context::from_waker(&waker);
+                let before_poll = spawned.load(Ordering::SeqCst);
+                assert!(file_fut.as_mut().poll(&mut cx).is_pending());
+                if spawned.load(Ordering::SeqCst) > before_poll {
+                    woken.notified().await;
+                    assert!(file_fut.as_mut().poll(&mut cx).is_pending());
+                }
+
+                *lock(&hold_release.0) = true;
+                hold_release.1.notify_all();
+                for h in holders {
+                    h.await.unwrap();
+                }
+
+                release.notify_one();
+                side_task.await.unwrap().unwrap();
+                file_fut.await;
+
+                assert_eq!(
+                    std::fs::read(&target).unwrap(),
+                    body_b,
+                    "is_initial={is_initial}: disk must hold B"
+                );
+                assert_eq!(
+                    rp.current_hash(),
+                    Some(super::md5_of(body_b)),
+                    "is_initial={is_initial}: hash must remain md5(B)"
+                );
+                assert!(
+                    rp.handle.match_domain("new-b.example", &geo_store),
+                    "is_initial={is_initial}: matcher must stay B"
+                );
+                assert!(
+                    !rp.handle.match_domain("old-a.example", &geo_store),
+                    "is_initial={is_initial}: matcher must not regress to A"
+                );
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_provider_initial_skips_cache_and_network_when_already_published() {
+        use concord_common::NullSink;
+        use concord_config::provider::HttpSource;
+        use tokio::io::AsyncWriteExt as _;
+
+        struct CountingFetch(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for CountingFetch {
+            async fn get_into(
+                &self,
+                _: FetchRequest,
+                sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+            ) -> Result<FetchHead, FetchError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sink.write_all(b"DOMAIN,stale-a.example\n")
+                    .await
+                    .map_err(FetchError::from_io)?;
+                Ok(FetchHead {
+                    status: 200,
+                    headers: Vec::new(),
+                })
+            }
+        }
+
+        let sources = [
+            RuleSource::Http(HttpSource {
+                url: "http://rules.test/rp.txt".to_string(),
+                path: "rules/rp.txt".to_string(),
+                proxy: String::new(),
+                header: Default::default(),
+                size_limit: 0,
+            }),
+            RuleSource::File {
+                path: "rules/rp.txt".to_string(),
+            },
+        ];
+        for source in sources {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Arc::new(HomeDir::new(dir.path()));
+            let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+            let route = Arc::new(RouteCounters::new(sink.clone()));
+            let geo_store = Arc::new(GeoStore::new(dir.path()));
+            let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+            let store = Arc::new(RuleSetStore::default());
+            let fetcher = Arc::new(CountingFetch(AtomicUsize::new(0)));
+            let defs = vec![RuleProviderDef {
+                name: "rp".to_string(),
+                behavior: RuleBehavior::Classical,
+                format: RuleFormat::Text,
+                interval: 3600,
+                source,
+                fallback: vec!["DOMAIN,fallback.example".to_string()],
+                path_in_bundle: String::new(),
+                raw: Default::default(),
+            }];
+            let providers =
+                RuleProviders::new(&defs, &store, &geo, home, fetcher.clone(), sink, route)
+                    .unwrap();
+            let rp = providers.get("rp").unwrap();
+
+            let body_b = b"DOMAIN,real.example\n";
+            providers.side_load(rp, body_b.to_vec()).await.unwrap();
+            let hash_b = rp.current_hash();
+            let updated_at_b = rp.updated_at();
+
+            std::fs::remove_file(dir.path().join("rules/rp.txt")).unwrap();
+            let stale = providers.initial(rp).await.unwrap();
+            assert!(!stale, "already-published initial must return Ok(false)");
+            assert_eq!(
+                fetcher.0.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "already-published initial must not issue HTTP requests"
+            );
+            assert_eq!(rp.current_hash(), hash_b);
+            assert_eq!(rp.updated_at(), updated_at_b);
+            assert!(rp.handle.match_domain("real.example", &geo_store));
+            assert!(!rp.handle.match_domain("fallback.example", &geo_store));
+            assert!(!rp.handle.match_domain("stale-a.example", &geo_store));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rule_provider_fifo_read_fails_fast_and_releases_gate() {
+        use concord_common::NullSink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("rules/rp.txt");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let geo_store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+        let store = Arc::new(RuleSetStore::default());
+        let defs = vec![RuleProviderDef {
+            name: "rp".to_string(),
+            behavior: RuleBehavior::Domain,
+            format: RuleFormat::Text,
+            interval: 0,
+            source: RuleSource::File {
+                path: "rules/rp.txt".to_string(),
+            },
+            fallback: Vec::new(),
+            path_in_bundle: String::new(),
+            raw: Default::default(),
+        }];
+        let providers =
+            RuleProviders::new(&defs, &store, &geo, home, Arc::new(NoFetch), sink, route).unwrap();
+        let rp = providers.get("rp").unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), providers.initial(rp))
+            .await
+            .expect("FIFO initial read must fail fast without hanging")
+            .unwrap_err();
+        assert!(
+            matches!(&err, super::RuleLoadError::Write(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied),
+            "{err:?}"
+        );
+
+        let body_b = b"after-fifo.example\n";
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            providers.side_load(rp, body_b.to_vec()),
+        )
+        .await
+        .expect("gate must remain available after FIFO rejection")
+        .unwrap();
+        assert!(rp.handle.match_domain("after-fifo.example", &geo_store));
+        assert_eq!(std::fs::read(&target).unwrap(), body_b);
     }
 }
