@@ -33,8 +33,10 @@ const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 const TLS_LEGACY_VERSION: u16 = 0x0303;
 const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 /// TLS alert descriptions matching `jls-tls` `alert.go`, RFC 8446 §6.2, and RFC 9001 §4.8.
+pub(super) const ALERT_HANDSHAKE_FAILURE: u8 = 40;
 pub(super) const ALERT_ILLEGAL_PARAMETER: u8 = 47;
 pub(super) const ALERT_PROTOCOL_VERSION: u8 = 70;
+pub(super) const ALERT_MISSING_EXTENSION: u8 = 109;
 pub(super) const ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
 /// `jls-tls` `common.go:83` `maxSessionTicketLifetime = 7 * 24 * time.Hour`.
 const TICKET_LIFETIME_SECS: u32 = 7 * 24 * 3600;
@@ -112,8 +114,9 @@ pub(super) struct PreparedHello<'a> {
 }
 
 pub(super) enum AdmitReject {
-    /// Failed pre-auth checks, JLS authentication, replay protection, or suite/group/key-share
-    /// preparation; both TCP and QUIC fall back silently without emitting bytes.
+    /// Failed pre-auth checks, JLS authentication, or replay protection, or needed a
+    /// HelloRetryRequest, which revokes JLS authentication (`jls-tls`
+    /// `handshake_server_tls13.go:240-246`); both TCP and QUIC fall back silently.
     Unauthenticated,
     /// Passed JLS authentication and replay protection, then violated a post-auth TLS 1.3 /
     /// RFC 9001 rule; TCP still falls back silently, QUIC closes with `alert` (`0x100 + alert`).
@@ -158,74 +161,106 @@ impl JlsCore {
         message: &'a [u8],
         transport: JlsTransport,
     ) -> Result<PreparedHello<'a>, AdmitReject> {
-        let hello = ParsedClientHello::parse(message).ok_or(AdmitReject::Unauthenticated)?;
-        if !hello.offers_tls13()
-            || hello.compression_methods != [0]
-            || hello.renegotiation_info_non_empty
-        {
-            return Err(AdmitReject::Unauthenticated);
-        }
-        let peer_transport_params = match transport {
-            JlsTransport::Tcp => {
-                if hello.early_data || hello.quic_transport_parameters.is_some() {
-                    return Err(AdmitReject::Unauthenticated);
-                }
-                &[][..]
-            }
-            JlsTransport::Quic => hello
-                .quic_transport_parameters
-                .ok_or(AdmitReject::Unauthenticated)?,
-        };
-        if !self.server_name.is_empty() && hello.server_name.as_deref() != Some(&self.server_name) {
-            return Err(AdmitReject::Unauthenticated);
-        }
-        let (user, auth) = self
-            .users
-            .iter()
-            .find(|(_, auth)| {
-                auth.verify_client_hello(message, &hello.psk_binder_ranges)
-                    .unwrap_or(false)
-            })
+        let (hello, user, auth) = self
+            .authenticate(message, transport)
             .ok_or(AdmitReject::Unauthenticated)?;
-        if !self.replays.record_authenticated(hello.random) {
-            return Err(AdmitReject::Unauthenticated);
-        }
+        self.negotiate(hello, user, auth, transport)
+    }
 
-        // Post-auth rules follow `jls-tls` `handshake_server_tls13.go` precedence:
-        // 1) `early_data` without `pre_shared_key` (:164-168, RFC 8446 §4.2.10) -> illegal_parameter
-        // 2) signature algorithm / suite / group / key-share (:183-265)
-        // 3) ALPN negotiation (:267-271, `handshake_server.go:328-335`, RFC 9001 §8.1) -> no_application_protocol
-        // 4) QUIC `supported_versions` older than TLS 1.3 (:274-281, RFC 9001 §4.2) -> protocol_version
+    /// Checks made before and during JLS authentication (`jls-tls`
+    /// `handshake_server_tls13.go:113-148`, `jls.go:306-331`), then records the random.
+    /// Returns no alert: whatever fails here falls back.
+    fn authenticate<'a>(
+        &'a self,
+        message: &'a [u8],
+        transport: JlsTransport,
+    ) -> Option<(ParsedClientHello<'a>, &'a Arc<str>, &'a JlsAuth)> {
+        let hello = ParsedClientHello::parse(message)?;
+        if !hello.offers_tls13() || hello.compression_methods != [0] {
+            return None;
+        }
+        if matches!(transport, JlsTransport::Tcp)
+            && (hello.early_data || hello.quic_transport_parameters.is_some())
+        {
+            return None;
+        }
+        if !self.server_name.is_empty() && hello.server_name.as_deref() != Some(&self.server_name) {
+            return None;
+        }
+        let (user, auth) = self.users.iter().find(|(_, auth)| {
+            auth.verify_client_hello(message, &hello.psk_binder_ranges)
+                .unwrap_or(false)
+        })?;
+        self.replays
+            .record_authenticated(hello.random)
+            .then_some((hello, user, auth))
+    }
+
+    /// Checks after JLS authentication, in `jls-tls` order (`handshake_server_tls13.go:158-286`,
+    /// then `pickCertificate` `:494-512`).
+    fn negotiate<'a>(
+        &'a self,
+        hello: ParsedClientHello<'a>,
+        user: &Arc<str>,
+        auth: &'a JlsAuth,
+        transport: JlsTransport,
+    ) -> Result<PreparedHello<'a>, AdmitReject> {
+        if hello.renegotiation_info_non_empty {
+            return Err(post_auth(
+                ALERT_HANDSHAKE_FAILURE,
+                "JLS: non-empty renegotiation_info",
+            ));
+        }
         if matches!(transport, JlsTransport::Quic)
             && hello.early_data
             && hello.psk_binder_ranges.is_empty()
         {
-            return Err(AdmitReject::PostAuth {
-                alert: ALERT_ILLEGAL_PARAMETER,
-                reason: "JLS QUIC: early_data without pre_shared_key",
-            });
+            return Err(post_auth(
+                ALERT_ILLEGAL_PARAMETER,
+                "JLS QUIC: early_data without pre_shared_key",
+            ));
+        }
+        let suite = pick_suite(&hello.cipher_suites).ok_or(post_auth(
+            ALERT_HANDSHAKE_FAILURE,
+            "JLS: no cipher suite supported by both sides",
+        ))?;
+        let (group, client_share) = pick_group(&hello).ok_or(post_auth(
+            ALERT_HANDSHAKE_FAILURE,
+            "JLS: no key exchange supported by both sides",
+        ))?;
+        let client_share = client_share.ok_or(AdmitReject::Unauthenticated)?;
+        let (server_share, shared_secret) = server_share(group, client_share)
+            .map_err(|_| post_auth(ALERT_ILLEGAL_PARAMETER, "JLS: invalid client key share"))?;
+        let alpn = negotiate_alpn(&self.alpn, &hello.alpn, transport).ok_or(post_auth(
+            ALERT_NO_APPLICATION_PROTOCOL,
+            "JLS: no matching application protocol",
+        ))?;
+        let peer_transport_params = match transport {
+            JlsTransport::Tcp => &[][..],
+            JlsTransport::Quic => {
+                if hello.supported_versions.iter().any(|&v| v < TLS13) {
+                    return Err(post_auth(
+                        ALERT_PROTOCOL_VERSION,
+                        "JLS QUIC: offered TLS version older than 1.3",
+                    ));
+                }
+                hello.quic_transport_parameters.ok_or(post_auth(
+                    ALERT_MISSING_EXTENSION,
+                    "JLS QUIC: missing quic_transport_parameters",
+                ))?
+            }
+        };
+        if hello.signature_algorithms.is_empty() {
+            return Err(post_auth(
+                ALERT_MISSING_EXTENSION,
+                "JLS: missing signature_algorithms",
+            ));
         }
         if !hello.signature_algorithms.contains(&SIG_ECDSA_P256_SHA256) {
-            return Err(AdmitReject::Unauthenticated);
-        }
-        let suite = pick_suite(&hello.cipher_suites).ok_or(AdmitReject::Unauthenticated)?;
-        let (group, client_share) = pick_group(&hello).ok_or(AdmitReject::Unauthenticated)?;
-        let (server_share, shared_secret) =
-            server_share(group, client_share).map_err(|_| AdmitReject::Unauthenticated)?;
-        let alpn = negotiate_alpn(&self.alpn, &hello.alpn, transport).ok_or(match transport {
-            JlsTransport::Tcp => AdmitReject::Unauthenticated,
-            JlsTransport::Quic => AdmitReject::PostAuth {
-                alert: ALERT_NO_APPLICATION_PROTOCOL,
-                reason: "JLS QUIC: no matching application protocol",
-            },
-        })?;
-        if matches!(transport, JlsTransport::Quic)
-            && hello.supported_versions.iter().any(|&v| v < TLS13)
-        {
-            return Err(AdmitReject::PostAuth {
-                alert: ALERT_PROTOCOL_VERSION,
-                reason: "JLS QUIC: offered TLS version older than 1.3",
-            });
+            return Err(post_auth(
+                ALERT_HANDSHAKE_FAILURE,
+                "JLS: no usable signature algorithm",
+            ));
         }
         Ok(PreparedHello {
             user: user.clone(),
@@ -393,27 +428,29 @@ fn pick_suite(offered: &[u16]) -> Option<Suite> {
         .and_then(|id| Suite::from_id(*id))
 }
 
-/// Group selection matching `jls-tls/handshake_server_tls13.go:210-247` (PQ first, then
-/// groups with a client key share, refusing HRR).
-fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, &'a [u8])> {
+/// Group selection matching `jls-tls/handshake_server_tls13.go:210-246` (PQ first, then
+/// groups with a client key share). `None` means no shared group; a selected group without a
+/// client share would need a HelloRetryRequest.
+fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, Option<&'a [u8]>)> {
     let mut groups: Vec<u16> = PREFERRED_GROUPS
         .iter()
         .copied()
         .filter(|group| hello.supported_groups.contains(group))
         .collect();
-    if groups.is_empty() {
-        return None;
-    }
     groups.sort_by_key(|group| usize::from(hello.key_share(*group).is_none()));
     groups.sort_by_key(|group| usize::from(*group != GROUP_X25519_MLKEM768));
     let selected = *groups.first()?;
-    let share = hello.key_share(selected)?;
-    Some((selected, share))
+    Some((selected, hello.key_share(selected)))
+}
+
+const fn post_auth(alert: u8, reason: &'static str) -> AdmitReject {
+    AdmitReject::PostAuth { alert, reason }
 }
 
 /// ALPN negotiation matching `jls-tls/handshake_server.go:328-355`.
 /// Under QUIC (RFC 9001 §8.1), an empty client ALPN list is rejected whenever the server
-/// configures ALPN protocols.
+/// configures ALPN protocols, and the h2 server / http/1.1 client allowance (`:342-352`) is
+/// TCP-only, where jls-tls also applies it to QUIC.
 pub(super) fn negotiate_alpn(
     server: &[String],
     client: &[&[u8]],
@@ -436,7 +473,7 @@ pub(super) fn negotiate_alpn(
             }
         }
     }
-    http11_fallback.then_some(None)
+    (http11_fallback && matches!(transport, JlsTransport::Tcp)).then_some(None)
 }
 
 /// Builds a TLS 1.3 ServerHello with Go's exact extension order (`supported_versions`,
@@ -1144,5 +1181,18 @@ mod tests {
         // when offered first, Go prefers ChaCha20-Poly1305 (0x1303) over AES-GCM.
         assert_eq!(pick_suite(&[0xc027, 0x1301, 0x1303]).unwrap().id(), 0x1303);
         assert_eq!(pick_suite(&[0x1301, 0xc027, 0x1303]).unwrap().id(), 0x1301);
+    }
+
+    /// `jls-tls` `handshake_server.go:342-352` lets an http/1.1 client reach an h2-only server
+    /// without ALPN; RFC 9001 §8.1 requires QUIC to close instead.
+    #[test]
+    fn http11_client_reaches_h2_server_without_alpn_on_tcp_only() {
+        let server = ["h2".to_owned()];
+        let client = [b"http/1.1".as_slice()];
+        assert_eq!(
+            negotiate_alpn(&server, &client, JlsTransport::Tcp),
+            Some(None)
+        );
+        assert_eq!(negotiate_alpn(&server, &client, JlsTransport::Quic), None);
     }
 }

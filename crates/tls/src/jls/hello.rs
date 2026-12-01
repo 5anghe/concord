@@ -33,6 +33,8 @@ const EXT_KEY_SHARE: u16 = 51;
 const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 57;
 const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 const PSK_MODE_DHE: u8 = 1;
+/// RFC 8446 §4.2.11 `opaque PskBinderEntry<32..255>`.
+const MIN_PSK_BINDER: usize = 32;
 pub(super) const TLS13: u16 = 0x0304;
 
 pub(super) enum ReadHello {
@@ -63,9 +65,7 @@ pub(super) async fn read_client_hello<R: AsyncRead + Unpin + ?Sized>(
         let Some(header) = read_record_header(client, &mut recorded, pos).await? else {
             return Ok(ReadHello::NotHello { recorded });
         };
-        if (pos == 0 && header.version() >= FIRST_IMPOSSIBLE_VERSION)
-            || header.length > MAX_CIPHERTEXT
-        {
+        if header.version() >= FIRST_IMPOSSIBLE_VERSION || header.length > MAX_CIPHERTEXT {
             return Ok(ReadHello::NotHello { recorded });
         }
         let record_end = pos + HEADER + header.length;
@@ -124,16 +124,17 @@ async fn read_record_header<R: AsyncRead + Unpin + ?Sized>(
 ) -> io::Result<Option<RecordHeader>> {
     loop {
         let rest = recorded.get(pos..).unwrap_or_default();
-        if let Ok((header, _)) = RecordHeader::parse(rest) {
-            return Ok(Some(header));
-        }
-        // Fast-path non-TLS probes: byte 0 must be Handshake (22) or Alert (21) before
-        // waiting for 5 bytes, so short plaintext probes fall back immediately.
-        if let Some(&byte0) = rest.first()
-            && byte0 != CT_HANDSHAKE
-            && byte0 != CT_ALERT
+        // `jls-tls` `conn.go:673-680` refuses a record that is neither Handshake nor Alert
+        // before awaiting its payload; Concord decides on byte 0 alone, before the header is
+        // complete.
+        if rest
+            .first()
+            .is_some_and(|&byte0| !matches!(byte0, CT_HANDSHAKE | CT_ALERT))
         {
             return Ok(None);
+        }
+        if let Ok((header, _)) = RecordHeader::parse(rest) {
+            return Ok(Some(header));
         }
         if !read_more(client, recorded).await? {
             return Ok(None);
@@ -330,7 +331,7 @@ impl<'a> ParsedClientHello<'a> {
             identity_count += 1;
         }
         for binder in binders {
-            let binder = binder?;
+            let binder = binder.filter(|b| b.len() >= MIN_PSK_BINDER)?;
             let start = (binder.as_ptr() as usize).checked_sub(base_ptr)?;
             let end = start.checked_add(binder.len())?;
             if end > message_len {
@@ -442,6 +443,74 @@ mod tests {
         .unwrap();
         drop(writer);
         res
+    }
+
+    /// Like [`feed_open`], but lets the reader consume each chunk before the next one arrives.
+    async fn feed_open_split(chunks: &[&[u8]]) -> ReadHello {
+        let (mut writer, mut reader) = duplex(64 * 1024);
+        let read = tokio::spawn(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                read_client_hello(&mut reader),
+            )
+            .await
+        });
+        for chunk in chunks {
+            let _ = writer.write_all(chunk).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let res = read
+            .await
+            .unwrap()
+            .expect("cap must trigger immediately without waiting for EOF")
+            .unwrap();
+        drop(writer);
+        res
+    }
+
+    /// `jls-tls` `conn.go:673-680` checks each record header while `haveVers` is false
+    /// (`handshake_server.go:194` sets it after the ClientHello), so the outcome does not depend
+    /// on how the header is split across reads.
+    #[tokio::test(start_paused = true)]
+    async fn record_headers_fall_back_before_payload_split_or_not() {
+        let partial = record(CT_HANDSHAKE, &minimal_client_hello(&[])[..10]);
+        let bad_headers: [[u8; HEADER]; 4] = [
+            [23, 3, 3, 0, 100],
+            [20, 3, 3, 0, 1],
+            [24, 3, 3, 0, 100],
+            [CT_HANDSHAKE, 0x16, 3, 0, 10],
+        ];
+        for bad in bad_headers {
+            for prefix in [&[][..], &partial[..]] {
+                let wire = [prefix, &bad[..]].concat();
+                let one_shot = feed_open(&wire).await;
+                let split = feed_open_split(&[prefix, &bad[..1], &bad[1..]]).await;
+                for result in [one_shot, split] {
+                    match result {
+                        ReadHello::NotHello { recorded } => {
+                            assert!(recorded.len() > prefix.len(), "{bad:?}");
+                            assert!(wire.starts_with(&recorded), "{bad:?}");
+                        }
+                        ReadHello::ClientHello { .. } => panic!("{bad:?} must fall back"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plausible_record_headers_wait_for_their_payload() {
+        for header in [[CT_HANDSHAKE, 3, 1, 0, 100], [CT_ALERT, 3, 3, 0, 2]] {
+            let (mut writer, mut reader) = duplex(1024);
+            writer.write_all(&header).await.unwrap();
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                read_client_hello(&mut reader),
+            )
+            .await;
+            assert!(read.is_err(), "{header:?} must wait for its payload");
+            drop(writer);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -565,27 +634,40 @@ mod tests {
             )))
             .is_none()
         );
+        let psk = |identities: &[&[u8]], binders: &[&[u8]]| {
+            let mut ids = Vec::new();
+            for id in identities {
+                ids.extend_from_slice(&u16::try_from(id.len()).unwrap().to_be_bytes());
+                ids.extend_from_slice(id);
+                ids.extend_from_slice(&[0, 0, 0, 1]);
+            }
+            let mut list = Vec::new();
+            for binder in binders {
+                list.push(u8::try_from(binder.len()).unwrap());
+                list.extend_from_slice(binder);
+            }
+            let mut data = u16::try_from(ids.len()).unwrap().to_be_bytes().to_vec();
+            data.extend_from_slice(&ids);
+            data.extend_from_slice(&u16::try_from(list.len()).unwrap().to_be_bytes());
+            data.extend_from_slice(&list);
+            minimal_client_hello(&ext(EXT_PRE_SHARED_KEY, &data))
+        };
+        let binder = [0xaa; MIN_PSK_BINDER];
         // Mismatched PSK identity/binder count (2 identities, 1 binder) rejected.
         assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(
-                EXT_PRE_SHARED_KEY,
-                &[
-                    0, 14, 0, 1, 0x41, 0, 0, 0, 1, 0, 1, 0x42, 0, 0, 0, 2, 0, 3, 2, 0xaa, 0xbb,
-                ],
-            )))
+            ParsedClientHello::parse(&psk(
+                &[b"A".as_slice(), b"B".as_slice()],
+                &[binder.as_slice()]
+            ))
             .is_none()
         );
+        // RFC 8446 §4.2.11 `PskBinderEntry<32..255>`: a 31-byte binder is rejected.
+        assert!(ParsedClientHello::parse(&psk(&[b"A".as_slice()], &[&binder[1..]])).is_none());
         // Valid PSK identity + binder succeeds.
-        let valid_psk = minimal_client_hello(&ext(
-            EXT_PRE_SHARED_KEY,
-            &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 3, 2, 0xaa, 0xbb],
-        ));
+        let valid_psk = psk(&[b"A".as_slice()], &[binder.as_slice()]);
         let parsed = ParsedClientHello::parse(&valid_psk).unwrap();
         assert_eq!(parsed.psk_binder_ranges.len(), 1);
-        assert_eq!(
-            &valid_psk[parsed.psk_binder_ranges[0].clone()],
-            &[0xaa, 0xbb]
-        );
+        assert_eq!(&valid_psk[parsed.psk_binder_ranges[0].clone()], &binder[..]);
 
         // Empty supported_groups, signature_algorithms, or key_share data rejected.
         assert!(

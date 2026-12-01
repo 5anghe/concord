@@ -76,8 +76,8 @@ impl JlsQuicSuite {
 /// Why a QUIC JLS handshake step failed.
 #[derive(Debug, thiserror::Error)]
 pub enum JlsQuicError {
-    /// ClientHello did not authenticate for JLS (stranger, wrong user/SNI, non-TLS13,
-    /// missing QUIC transport parameters, replay, or HRR required): emit zero bytes and fall back.
+    /// ClientHello did not authenticate for JLS (stranger, wrong user/SNI, non-TLS13, replay,
+    /// or HRR required): emit zero bytes and fall back.
     #[error("JLS QUIC client did not authenticate")]
     Unauthenticated,
     /// Authenticated JLS ClientHello violated a post-auth TLS 1.3 / RFC 9001 rule; close
@@ -362,10 +362,11 @@ mod tests {
 
     use super::super::hello::TLS13;
     use super::super::server::{
-        ALERT_ILLEGAL_PARAMETER, ALERT_NO_APPLICATION_PROTOCOL, ALERT_PROTOCOL_VERSION,
-        SIG_ECDSA_P256_SHA256,
+        ALERT_HANDSHAKE_FAILURE, ALERT_ILLEGAL_PARAMETER, ALERT_MISSING_EXTENSION,
+        ALERT_NO_APPLICATION_PROTOCOL, ALERT_PROTOCOL_VERSION, SIG_ECDSA_P256_SHA256,
     };
     use super::*;
+    use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
     use crate::tls13::schedule::{finished_verify_data, handshake_secrets};
     use crate::tls13::wire::put_u24;
 
@@ -373,6 +374,10 @@ mod tests {
     const VALID_QUIC_TP: &[u8] = &[0x04, 0x01, 0x01];
 
     fn test_server(users: Vec<JlsAuth>, sni: &str) -> Arc<JlsQuicServer> {
+        test_server_with_alpn(users, sni, &["h3"])
+    }
+
+    fn test_server_with_alpn(users: Vec<JlsAuth>, sni: &str, alpn: &[&str]) -> Arc<JlsQuicServer> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
@@ -382,7 +387,7 @@ mod tests {
             JlsQuicOptions {
                 users,
                 server_name: sni.to_owned(),
-                alpn: vec!["h3".into()],
+                alpn: alpn.iter().map(|&p| p.to_owned()).collect(),
                 cert_der: cert.der().to_vec(),
                 cert_key: key.serialize_der(),
             },
@@ -399,71 +404,123 @@ mod tests {
         alpn: Option<&[u8]>,
         extra_exts: &[u8],
     ) -> Vec<u8> {
-        let mut exts = Vec::new();
-        // SNI (0x0000)
-        if !sni.is_empty() {
-            let mut list = vec![0u8];
-            list.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-            list.extend_from_slice(sni.as_bytes());
-            exts.extend_from_slice(&0u16.to_be_bytes());
-            exts.extend_from_slice(&((2 + list.len()) as u16).to_be_bytes());
-            exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
-            exts.extend_from_slice(&list);
+        HelloSpec {
+            sni,
+            shares: &[(GROUP_X25519, x25519_pub)],
+            quic_tp,
+            versions,
+            alpn,
+            extra_exts,
+            ..HelloSpec::default()
         }
-        // supported_groups (0x000a): X25519
-        exts.extend_from_slice(&[0, 10, 0, 4, 0, 2, 0x00, 0x1d]);
-        // signature_algorithms (0x000d): ecdsa_secp256r1_sha256
-        exts.extend_from_slice(&13u16.to_be_bytes());
-        exts.extend_from_slice(&4u16.to_be_bytes());
-        exts.extend_from_slice(&2u16.to_be_bytes());
-        exts.extend_from_slice(&SIG_ECDSA_P256_SHA256.to_be_bytes());
-        // ALPN (0x0010)
-        if let Some(proto) = alpn {
-            let list_len = 1 + proto.len();
-            exts.extend_from_slice(&16u16.to_be_bytes());
-            exts.extend_from_slice(&((2 + list_len) as u16).to_be_bytes());
-            exts.extend_from_slice(&(list_len as u16).to_be_bytes());
-            exts.push(proto.len() as u8);
-            exts.extend_from_slice(proto);
-        }
-        // supported_versions (0x002b)
-        if !versions.is_empty() {
-            let vers_len = versions.len() * 2;
-            exts.extend_from_slice(&43u16.to_be_bytes());
-            exts.extend_from_slice(&((1 + vers_len) as u16).to_be_bytes());
-            exts.push(vers_len as u8);
-            for &v in versions {
-                exts.extend_from_slice(&v.to_be_bytes());
+        .encode()
+    }
+
+    struct HelloSpec<'a> {
+        sni: &'a str,
+        suites: &'a [u16],
+        groups: &'a [u16],
+        sig_algs: &'a [u16],
+        shares: &'a [(u16, &'a [u8])],
+        quic_tp: Option<&'a [u8]>,
+        versions: &'a [u16],
+        alpn: Option<&'a [u8]>,
+        extra_exts: &'a [u8],
+    }
+
+    impl Default for HelloSpec<'_> {
+        fn default() -> Self {
+            Self {
+                sni: "sq.test",
+                suites: &[0x1301],
+                groups: &[GROUP_X25519],
+                sig_algs: &[SIG_ECDSA_P256_SHA256],
+                shares: &[],
+                quic_tp: Some(VALID_QUIC_TP),
+                versions: &[TLS13],
+                alpn: Some(b"h3"),
+                extra_exts: &[],
             }
         }
-        // key_share (0x0033)
-        let entry_len = 4 + x25519_pub.len();
-        exts.extend_from_slice(&51u16.to_be_bytes());
-        exts.extend_from_slice(&((2 + entry_len) as u16).to_be_bytes());
-        exts.extend_from_slice(&(entry_len as u16).to_be_bytes());
-        exts.extend_from_slice(&0x001du16.to_be_bytes());
-        exts.extend_from_slice(&(x25519_pub.len() as u16).to_be_bytes());
-        exts.extend_from_slice(x25519_pub);
-        // quic_transport_parameters (0x0039)
-        if let Some(tp) = quic_tp {
-            exts.extend_from_slice(&0x0039u16.to_be_bytes());
-            exts.extend_from_slice(&(tp.len() as u16).to_be_bytes());
-            exts.extend_from_slice(tp);
+    }
+
+    impl HelloSpec<'_> {
+        fn encode(&self) -> Vec<u8> {
+            fn u16_list(exts: &mut Vec<u8>, kind: u16, list: &[u16]) {
+                exts.extend_from_slice(&kind.to_be_bytes());
+                exts.extend_from_slice(&((2 + 2 * list.len()) as u16).to_be_bytes());
+                exts.extend_from_slice(&((2 * list.len()) as u16).to_be_bytes());
+                for v in list {
+                    exts.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            let mut exts = Vec::new();
+            if !self.sni.is_empty() {
+                let mut list = vec![0u8];
+                list.extend_from_slice(&(self.sni.len() as u16).to_be_bytes());
+                list.extend_from_slice(self.sni.as_bytes());
+                exts.extend_from_slice(&0u16.to_be_bytes());
+                exts.extend_from_slice(&((2 + list.len()) as u16).to_be_bytes());
+                exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
+                exts.extend_from_slice(&list);
+            }
+            if !self.groups.is_empty() {
+                u16_list(&mut exts, 10, self.groups);
+            }
+            if !self.sig_algs.is_empty() {
+                u16_list(&mut exts, 13, self.sig_algs);
+            }
+            if let Some(proto) = self.alpn {
+                let list_len = 1 + proto.len();
+                exts.extend_from_slice(&16u16.to_be_bytes());
+                exts.extend_from_slice(&((2 + list_len) as u16).to_be_bytes());
+                exts.extend_from_slice(&(list_len as u16).to_be_bytes());
+                exts.push(proto.len() as u8);
+                exts.extend_from_slice(proto);
+            }
+            if !self.versions.is_empty() {
+                let vers_len = self.versions.len() * 2;
+                exts.extend_from_slice(&43u16.to_be_bytes());
+                exts.extend_from_slice(&((1 + vers_len) as u16).to_be_bytes());
+                exts.push(vers_len as u8);
+                for &v in self.versions {
+                    exts.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            let mut entries = Vec::new();
+            for &(group, key) in self.shares {
+                entries.extend_from_slice(&group.to_be_bytes());
+                entries.extend_from_slice(&(key.len() as u16).to_be_bytes());
+                entries.extend_from_slice(key);
+            }
+            exts.extend_from_slice(&51u16.to_be_bytes());
+            exts.extend_from_slice(&((2 + entries.len()) as u16).to_be_bytes());
+            exts.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&entries);
+            if let Some(tp) = self.quic_tp {
+                exts.extend_from_slice(&0x0039u16.to_be_bytes());
+                exts.extend_from_slice(&(tp.len() as u16).to_be_bytes());
+                exts.extend_from_slice(tp);
+            }
+            exts.extend_from_slice(self.extra_exts);
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&0x0303u16.to_be_bytes());
+            body.extend_from_slice(&[0u8; 32]);
+            body.push(0); // empty legacy session id in QUIC
+            body.extend_from_slice(&((2 * self.suites.len()) as u16).to_be_bytes());
+            for suite in self.suites {
+                body.extend_from_slice(&suite.to_be_bytes());
+            }
+            body.extend_from_slice(&[1, 0]);
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&exts);
+
+            let mut msg = vec![HS_CLIENT_HELLO];
+            put_u24(&mut msg, body.len());
+            msg.extend_from_slice(&body);
+            msg
         }
-        exts.extend_from_slice(extra_exts);
-
-        let mut body = Vec::new();
-        body.extend_from_slice(&0x0303u16.to_be_bytes());
-        body.extend_from_slice(&[0u8; 32]);
-        body.push(0); // empty legacy session id in QUIC
-        body.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
-        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
-        body.extend_from_slice(&exts);
-
-        let mut msg = vec![HS_CLIENT_HELLO];
-        put_u24(&mut msg, body.len());
-        msg.extend_from_slice(&body);
-        msg
     }
 
     #[tokio::test]
@@ -592,21 +649,6 @@ mod tests {
         auth.seal(&mut ch_sni).unwrap();
         assert!(matches!(
             server.start_handshake(Vec::new()).read_handshake(&ch_sni),
-            Err(JlsQuicError::Unauthenticated)
-        ));
-
-        // Missing quic_transport_parameters
-        let mut ch_notp = build_quic_client_hello(
-            "sq.test",
-            pub_bytes.as_ref(),
-            None,
-            &[TLS13],
-            Some(b"h3"),
-            &[],
-        );
-        auth.seal(&mut ch_notp).unwrap();
-        assert!(matches!(
-            server.start_handshake(Vec::new()).read_handshake(&ch_notp),
             Err(JlsQuicError::Unauthenticated)
         ));
 
@@ -761,6 +803,45 @@ mod tests {
         );
     }
 
+    /// RFC 8446 §4.2.11 `PskBinderEntry<32..255>`; jls-tls `handshake_messages.go:664-693`
+    /// accepts shorter binders. A correctly sealed hello with a 31-byte binder still falls back.
+    #[tokio::test]
+    async fn quic_sealed_hello_with_short_psk_binder_stays_unauthenticated() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+
+        let binder_len = 31;
+        let mut psk_ext = vec![0x00, 0x29];
+        psk_ext.extend_from_slice(&(9 + 3 + binder_len as u16).to_be_bytes());
+        psk_ext.extend_from_slice(&[0, 7, 0, 1, 0x41, 0, 0, 0, 1]);
+        psk_ext.extend_from_slice(&(1 + binder_len as u16).to_be_bytes());
+        psk_ext.push(binder_len as u8);
+        psk_ext.extend_from_slice(&[0xab; 31]);
+        let mut ch = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            Some(b"h3"),
+            &psk_ext,
+        );
+        let binder_start = ch.len() - binder_len;
+        let mut auth_data = ch.clone();
+        auth_data[6..38].fill(0);
+        auth_data[binder_start..].fill(0);
+        let sealed = auth.seal_random(&auth_data).unwrap();
+        ch[6..38].copy_from_slice(&sealed);
+        assert!(matches!(
+            server.start_handshake(Vec::new()).read_handshake(&ch),
+            Err(JlsQuicError::Unauthenticated)
+        ));
+    }
+
     #[tokio::test]
     async fn quic_rejects_authenticated_missing_alpn_with_no_application_protocol_alert() {
         let auth = JlsAuth {
@@ -777,6 +858,36 @@ mod tests {
             Some(VALID_QUIC_TP),
             &[TLS13],
             None,
+            &[],
+        );
+        auth.seal(&mut ch).unwrap();
+        assert!(matches!(
+            server.start_handshake(Vec::new()).read_handshake(&ch),
+            Err(JlsQuicError::Rejected {
+                alert: ALERT_NO_APPLICATION_PROTOCOL,
+                ..
+            })
+        ));
+    }
+
+    /// RFC 9001 §8.1; jls-tls `handshake_server.go:342-352` would let this client through
+    /// without ALPN.
+    #[tokio::test]
+    async fn quic_rejects_authenticated_http11_client_of_h2_only_server() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = test_server_with_alpn(vec![auth.clone()], "sq.test", &["h2"]);
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+
+        let mut ch = build_quic_client_hello(
+            "sq.test",
+            pub_bytes.as_ref(),
+            Some(VALID_QUIC_TP),
+            &[TLS13],
+            Some(b"http/1.1"),
             &[],
         );
         auth.seal(&mut ch).unwrap();
@@ -838,5 +949,292 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    const RENEGOTIATION_INFO: &[u8] = &[0xff, 0x01, 0x00, 0x02, 0x01, 0x00];
+    const EARLY_DATA: &[u8] = &[0x00, 0x2a, 0x00, 0x00];
+    const X448: u16 = 0x001e;
+    const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+    const TLS12_ONLY_SUITE: u16 = 0xc02f;
+
+    fn alice() -> JlsAuth {
+        JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        }
+    }
+
+    fn sealed(auth: &JlsAuth, spec: &HelloSpec<'_>) -> Vec<u8> {
+        let mut ch = spec.encode();
+        auth.seal(&mut ch).unwrap();
+        ch
+    }
+
+    /// One violation each, in `jls-tls` `handshake_server_tls13.go` order after authentication
+    /// (`:148`). `None` is the HelloRetryRequest case, which revokes JLS authentication.
+    fn post_auth_cases<'a>(
+        share: &'a [(u16, &'a [u8])],
+        zero_share: &'a [(u16, &'a [u8])],
+    ) -> Vec<(&'static str, HelloSpec<'a>, Option<u8>)> {
+        let base = || HelloSpec {
+            shares: share,
+            ..HelloSpec::default()
+        };
+        vec![
+            (
+                ":159-161 non-empty renegotiation_info",
+                HelloSpec {
+                    extra_exts: RENEGOTIATION_INFO,
+                    ..base()
+                },
+                Some(ALERT_HANDSHAKE_FAILURE),
+            ),
+            (
+                ":193-196 no shared cipher suite",
+                HelloSpec {
+                    suites: &[TLS12_ONLY_SUITE],
+                    ..base()
+                },
+                Some(ALERT_HANDSHAKE_FAILURE),
+            ),
+            (
+                ":214-216 no shared group",
+                HelloSpec {
+                    groups: &[X448],
+                    ..base()
+                },
+                Some(ALERT_HANDSHAKE_FAILURE),
+            ),
+            (
+                ":241-246 selected group needs a HelloRetryRequest",
+                HelloSpec {
+                    groups: &[GROUP_X25519_MLKEM768, GROUP_X25519],
+                    ..base()
+                },
+                None,
+            ),
+            (
+                ":260-265 invalid client key share",
+                HelloSpec {
+                    shares: zero_share,
+                    ..base()
+                },
+                Some(ALERT_ILLEGAL_PARAMETER),
+            ),
+            (
+                ":282-286 missing quic_transport_parameters",
+                HelloSpec {
+                    quic_tp: None,
+                    ..base()
+                },
+                Some(ALERT_MISSING_EXTENSION),
+            ),
+            (
+                ":494-496 missing signature_algorithms",
+                HelloSpec {
+                    sig_algs: &[],
+                    ..base()
+                },
+                Some(ALERT_MISSING_EXTENSION),
+            ),
+            (
+                ":507-512 no signature algorithm for the P-256 certificate",
+                HelloSpec {
+                    sig_algs: &[SIG_RSA_PSS_RSAE_SHA256],
+                    ..base()
+                },
+                Some(ALERT_HANDSHAKE_FAILURE),
+            ),
+        ]
+    }
+
+    fn assert_outcome(
+        name: &str,
+        got: Result<Option<JlsQuicFlight>, JlsQuicError>,
+        want: Option<u8>,
+    ) {
+        match (want, got) {
+            (Some(want), Err(JlsQuicError::Rejected { alert, .. })) => {
+                assert_eq!(alert, want, "{name}")
+            }
+            (None, Err(JlsQuicError::Unauthenticated)) => {}
+            (_, other) => panic!("{name}: {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_post_auth_violations_get_jls_tls_alerts() {
+        let auth = alice();
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+        let share = [(GROUP_X25519, pub_bytes.as_ref())];
+        let zero_share = [(GROUP_X25519, &[0u8; 32][..])];
+        for (name, spec, want) in post_auth_cases(&share, &zero_share) {
+            let got = server
+                .start_handshake(Vec::new())
+                .read_handshake(&sealed(&auth, &spec));
+            assert_outcome(name, got, want);
+        }
+    }
+
+    /// With two violations, the earlier `jls-tls` step decides.
+    #[tokio::test]
+    async fn quic_post_auth_alert_precedence_across_stages() {
+        let auth = alice();
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+        let share = [(GROUP_X25519, pub_bytes.as_ref())];
+        let zero_share = [(GROUP_X25519, &[0u8; 32][..])];
+        let reneg_and_early = [RENEGOTIATION_INFO, EARLY_DATA].concat();
+        let cases = [
+            (
+                "ALPN :267-271 before TP :282-286",
+                HelloSpec {
+                    shares: &share,
+                    quic_tp: None,
+                    alpn: None,
+                    ..HelloSpec::default()
+                },
+                ALERT_NO_APPLICATION_PROTOCOL,
+            ),
+            (
+                "ALPN :267-271 before pickCertificate :507-512",
+                HelloSpec {
+                    shares: &share,
+                    sig_algs: &[SIG_RSA_PSS_RSAE_SHA256],
+                    alpn: None,
+                    ..HelloSpec::default()
+                },
+                ALERT_NO_APPLICATION_PROTOCOL,
+            ),
+            (
+                "renegotiation_info :159-161 before early_data :163-168",
+                HelloSpec {
+                    shares: &share,
+                    extra_exts: &reneg_and_early,
+                    ..HelloSpec::default()
+                },
+                ALERT_HANDSHAKE_FAILURE,
+            ),
+            (
+                "key share :260-265 before ALPN :267-271",
+                HelloSpec {
+                    shares: &zero_share,
+                    alpn: None,
+                    ..HelloSpec::default()
+                },
+                ALERT_ILLEGAL_PARAMETER,
+            ),
+            (
+                "cipher suite :193-196 before key share :260-265",
+                HelloSpec {
+                    shares: &zero_share,
+                    suites: &[TLS12_ONLY_SUITE],
+                    ..HelloSpec::default()
+                },
+                ALERT_HANDSHAKE_FAILURE,
+            ),
+        ];
+        for (name, spec, want) in cases {
+            let got = server
+                .start_handshake(Vec::new())
+                .read_handshake(&sealed(&auth, &spec));
+            assert_outcome(name, got, Some(want));
+        }
+    }
+
+    /// Unsigned hellos never reach the post-auth checks, alone or all at once.
+    #[tokio::test]
+    async fn quic_strangers_with_post_auth_violations_fall_back() {
+        let server = test_server(vec![alice()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+        let share = [(GROUP_X25519, pub_bytes.as_ref())];
+        let zero_share = [(GROUP_X25519, &[0u8; 32][..])];
+        let reneg_and_early = [RENEGOTIATION_INFO, EARLY_DATA].concat();
+        let mut cases = post_auth_cases(&share, &zero_share);
+        cases.push((
+            "every violation at once",
+            HelloSpec {
+                suites: &[TLS12_ONLY_SUITE],
+                groups: &[X448],
+                sig_algs: &[],
+                shares: &zero_share,
+                quic_tp: None,
+                versions: &[TLS13, 0x0303],
+                alpn: None,
+                extra_exts: &reneg_and_early,
+                ..HelloSpec::default()
+            },
+            None,
+        ));
+        for (name, spec, _) in cases {
+            let got = server
+                .start_handshake(Vec::new())
+                .read_handshake(&spec.encode());
+            assert_outcome(name, got, None);
+        }
+    }
+
+    /// The random is recorded at authentication, before any post-auth rejection.
+    #[tokio::test]
+    async fn quic_post_auth_rejection_still_records_the_random() {
+        let auth = alice();
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+        let ch = sealed(
+            &auth,
+            &HelloSpec {
+                shares: &[(GROUP_X25519, pub_bytes.as_ref())],
+                quic_tp: None,
+                ..HelloSpec::default()
+            },
+        );
+        let first = server.start_handshake(Vec::new()).read_handshake(&ch);
+        assert_outcome("first", first, Some(ALERT_MISSING_EXTENSION));
+        let replay = server.start_handshake(Vec::new()).read_handshake(&ch);
+        assert_outcome("replay", replay, None);
+    }
+
+    /// TCP keeps falling back for every post-auth violation (`jls.go:133-136`: no bytes sent).
+    #[tokio::test]
+    async fn tcp_admission_rejects_post_auth_violations() {
+        let auth = alice();
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+        let share = [(GROUP_X25519, pub_bytes.as_ref())];
+        let zero_share = [(GROUP_X25519, &[0u8; 32][..])];
+        let valid = HelloSpec {
+            shares: &share,
+            quic_tp: None,
+            ..HelloSpec::default()
+        };
+        assert!(
+            server
+                .core
+                .admit_and_prepare(&sealed(&auth, &valid), JlsTransport::Tcp)
+                .is_ok()
+        );
+        for (name, spec, _) in post_auth_cases(&share, &zero_share) {
+            if spec.quic_tp.is_none() {
+                continue;
+            }
+            let tcp = HelloSpec {
+                quic_tp: None,
+                ..spec
+            };
+            let ch = sealed(&auth, &tcp);
+            assert!(
+                server
+                    .core
+                    .admit_and_prepare(&ch, JlsTransport::Tcp)
+                    .is_err(),
+                "{name}"
+            );
+        }
     }
 }
