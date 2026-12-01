@@ -6,15 +6,20 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use concord_common::{Address, DialCx, Initiator, Outbound};
+use concord_common::{Address, DialCx, Initiator, Outbound, Tasks};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
+use super::AnyTls;
 use crate::ctx::BuildCtx;
 use crate::testing::{HeldLookup, test_env};
 
@@ -41,7 +46,11 @@ async fn silent_server() -> (u16, Arc<AtomicUsize>) {
     (port, accepted)
 }
 
-fn node(port: u16) -> Arc<dyn Outbound> {
+fn node(port: u16) -> Arc<AnyTls> {
+    node_with_tasks(port, Tasks::default())
+}
+
+fn node_with_tasks(port: u16, tasks: Tasks) -> Arc<AnyTls> {
     let proxy = json!({
         "name": "a", "type": "anytls", "server": "localhost", "port": port, "password": "pw",
         "sni": "localhost", "skip-cert-verify": true,
@@ -54,7 +63,9 @@ fn node(port: u16) -> Arc<dyn Outbound> {
     let ProxyKind::AnyTls(opts) = &def.kind else {
         unreachable!()
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+    let mut ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    ctx.tasks = tasks;
+    super::build_node(&def, opts, &ctx).unwrap()
 }
 
 #[tokio::test]
@@ -83,4 +94,295 @@ async fn a_session_made_across_a_reset_is_not_kept() {
         "the next stream went over the session made before the reset"
     );
     assert!(outcome.is_err());
+}
+
+#[tokio::test]
+async fn cancelled_dial_during_open_stream_releases_session_connection_and_tasks() {
+    #[derive(Debug)]
+    enum ServerReadEnd {
+        CleanEof,
+        UnexpectedEof,
+        PeerReset,
+        Other(std::io::ErrorKind),
+    }
+
+    let (config, _) = concord_test_support::localhost_tls(rustls::DEFAULT_VERSIONS);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (end_tx, mut end_rx) = mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        let Ok((io, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut tls) = acceptor.accept(io).await else {
+            return;
+        };
+        let mut sink = Vec::new();
+        let outcome = match tls.read_to_end(&mut sink).await {
+            Ok(_) => ServerReadEnd::CleanEof,
+            Err(err) => match err.kind() {
+                std::io::ErrorKind::UnexpectedEof => ServerReadEnd::UnexpectedEof,
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => ServerReadEnd::PeerReset,
+                other => ServerReadEnd::Other(other),
+            },
+        };
+        let _ = end_tx.send(outcome);
+    });
+
+    let tracker = TaskTracker::new();
+    let token = CancellationToken::new();
+    let outbound = node_with_tasks(port, Tasks::current(tracker.clone(), token));
+    let env = test_env();
+    let target = Address::new("example.test", 80);
+
+    // Pause the real `outbound.connect()` future AFTER TLS auth, `Session::start`, `pool.register`,
+    // and inserting sid=1 into `StreamTable`, while waiting inside `Session::open_stream`.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *crate::util::lock(&outbound.pool.pause_open_send) = Some((entered.clone(), release));
+
+    let dial = {
+        let outbound = outbound.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            let cx = DialCx::new(&env, Initiator::Direct, None);
+            let _ = outbound.connect(&cx, &target).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("real outbound.connect did not reach open_stream send wait");
+    assert_eq!(outbound.pool.session_count(), 1);
+    let session = outbound
+        .pool
+        .single_session()
+        .expect("expected single registered session");
+    assert_eq!(
+        session.table_len(),
+        1,
+        "sid 1 must be inserted in StreamTable before open_stream awaits"
+    );
+
+    // Drop the dial future WITHOUT calling `reset_sessions()`.
+    dial.abort();
+    let _ = dial.await;
+
+    // Rollback guard must close the session, remove sid=1 from StreamTable, clear `pool.all`,
+    // drop the TLS connection (clean EOF or abrupt TLS truncation/reset), and exit both tasks.
+    assert!(session.is_closed());
+    assert_eq!(
+        session.table_len(),
+        0,
+        "cancelled dial left sid entry in session StreamTable"
+    );
+    assert_eq!(
+        outbound.pool.session_count(),
+        0,
+        "cancelled dial left session registered in pool.all"
+    );
+    let read_end = tokio::time::timeout(Duration::from_secs(2), end_rx.recv())
+        .await
+        .expect("server did not observe TLS disconnect after dial cancel")
+        .unwrap();
+    match read_end {
+        ServerReadEnd::CleanEof | ServerReadEnd::UnexpectedEof | ServerReadEnd::PeerReset => {}
+        ServerReadEnd::Other(kind) => {
+            panic!(
+                "expected clean EOF, TLS unexpected EOF, or peer reset after abrupt rollback drop, got {kind:?}"
+            );
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tracker.len() > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("read_loop/write_loop tasks leaked after dial cancel");
+    drop(outbound);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tracker.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cleaner task did not exit after outbound drop");
+}
+
+#[tokio::test]
+async fn sid_exhaustion_retires_session_and_dials_fresh_connection() {
+    use super::frame::{
+        CMD_ALERT, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYN, CMD_SYNACK,
+        CMD_UPDATE_PADDING, CMD_WASTE, HEADER, frame,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let (config, _) = concord_test_support::localhost_tls(rustls::DEFAULT_VERSIONS);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (syn_tx, mut syn_rx) = mpsc::unbounded_channel::<(usize, u32)>();
+    let (conn_closed_tx, mut conn_closed_rx) = mpsc::unbounded_channel::<(usize, Vec<u32>)>();
+
+    let server = tokio::spawn(async move {
+        let mut conn_id = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            conn_id += 1;
+            let id = conn_id;
+            let acceptor = acceptor.clone();
+            let syn_tx = syn_tx.clone();
+            let conn_closed_tx = conn_closed_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(io).await else {
+                    return;
+                };
+                // AnyTLS auth header: 32B sha256(password) + 2B padding_len + padding bytes.
+                let mut auth_head = [0u8; 34];
+                if tls.read_exact(&mut auth_head).await.is_err() {
+                    return;
+                }
+                let pad_len = usize::from(u16::from_be_bytes([auth_head[32], auth_head[33]]));
+                let mut pad = vec![0u8; pad_len];
+                if tls.read_exact(&mut pad).await.is_err() {
+                    return;
+                }
+                let mut seen_syns = Vec::new();
+                let mut hdr = [0u8; HEADER];
+                while tls.read_exact(&mut hdr).await.is_ok() {
+                    let cmd = hdr[0];
+                    let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                    let len = usize::from(u16::from_be_bytes([hdr[5], hdr[6]]));
+                    let body_len = match cmd {
+                        CMD_PSH | CMD_SYNACK | CMD_WASTE | CMD_SETTINGS | CMD_ALERT
+                        | CMD_UPDATE_PADDING | CMD_SERVER_SETTINGS => len,
+                        _ => 0,
+                    };
+                    if body_len > 0 {
+                        let mut body = vec![0u8; body_len];
+                        if tls.read_exact(&mut body).await.is_err() {
+                            break;
+                        }
+                    }
+                    if cmd == CMD_SYN {
+                        seen_syns.push(sid);
+                        let _ = syn_tx.send((id, sid));
+                        let _ = tls.write_all(&frame(CMD_SYNACK, sid, &[])).await;
+                        let _ = tls.flush().await;
+                    }
+                }
+                let _ = conn_closed_tx.send((id, seen_syns));
+            });
+        }
+    });
+
+    let tracker = TaskTracker::new();
+    let token = CancellationToken::new();
+    let outbound = node_with_tasks(port, Tasks::current(tracker.clone(), token));
+    let env = test_env();
+    let target = Address::new("example.test", 80);
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+
+    // 1. Open stream 1 on connection 1 and return session 1 to idle.
+    let s1 = outbound.connect(&cx, &target).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), syn_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        (1, 1)
+    );
+    drop(s1);
+    let session1 = outbound.pool.single_session().expect("session 1");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while outbound.pool.idle_count() != 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Move allocator near u32::MAX: issue u32::MAX - 1, then u32::MAX (last legal sid).
+    session1.set_next_sid(u32::MAX - 1);
+    let s_prev = outbound.connect(&cx, &target).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), syn_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        (1, u32::MAX - 1)
+    );
+    drop(s_prev);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while outbound.pool.idle_count() != 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let s_last = outbound.connect(&cx, &target).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), syn_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        (1, u32::MAX)
+    );
+    // Attempting to open another stream on exhausted session1 must fail with BrokenPipe without
+    // wrapping, panicking, inserting into table, or sending any SYN.
+    let overflow_err = match session1.open_stream(b"overflow".to_vec()).await {
+        Ok(_) => panic!("exhausted session must reject open_stream"),
+        Err(err) => err,
+    };
+    assert_eq!(overflow_err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        session1.table_len(),
+        1,
+        "exhausted open_stream must not insert a wrapped sid entry"
+    );
+
+    // Closing the last legal stream retires exhausted session1 instead of returning it to idle.
+    drop(s_last);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !session1.is_closed() || outbound.pool.session_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("exhausted session 1 was not retired after its final stream closed");
+    let (closed_id, conn1_syns) =
+        tokio::time::timeout(Duration::from_secs(2), conn_closed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(closed_id, 1);
+    assert_eq!(
+        conn1_syns,
+        vec![1, u32::MAX - 1, u32::MAX],
+        "connection 1 must emit no wraparound SYN after u32::MAX"
+    );
+
+    // 3. Next pooled dial follows normal pool selection and opens connection 2 with sid = 1.
+    let s_new = outbound.connect(&cx, &target).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), syn_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        (2, 1)
+    );
+    drop(s_new);
+    drop(outbound);
+    server.abort();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tracker.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("session tasks did not exit");
 }

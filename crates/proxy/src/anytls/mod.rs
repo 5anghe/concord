@@ -1,4 +1,5 @@
 mod frame;
+mod owner;
 mod padding;
 mod pool;
 mod reader;
@@ -88,14 +89,7 @@ impl AnyTls {
             Some(session) => session,
             None => self.connect_session(cx).await?,
         };
-        let stream = match session.open_stream(head).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                session.close();
-                return Err(err);
-            }
-        };
-        Ok(Box::new(stream))
+        Ok(Box::new(session.open_stream(head).await?))
     }
 }
 
@@ -160,11 +154,11 @@ fn interval(seconds: u32) -> Duration {
     }
 }
 
-pub(crate) fn build(
+fn build_node(
     def: &ProxyDef,
     opts: &AnyTlsOpts,
     ctx: &BuildCtx,
-) -> Result<Arc<dyn Outbound>, BuildError> {
+) -> Result<Arc<AnyTls>, BuildError> {
     let mut tls = opts.tls.clone();
     tls.enabled = true;
     let link = simple_link(def, &opts.server, opts.port, &tls, ctx)?;
@@ -191,4 +185,12 @@ pub(crate) fn build(
         check_interval: interval(opts.idle_session_check_interval),
         idle_timeout: interval(opts.idle_session_timeout),
     }))
+}
+
+pub(crate) fn build(
+    def: &ProxyDef,
+    opts: &AnyTlsOpts,
+    ctx: &BuildCtx,
+) -> Result<Arc<dyn Outbound>, BuildError> {
+    Ok(build_node(def, opts, ctx)?)
 }

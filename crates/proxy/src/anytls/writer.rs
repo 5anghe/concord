@@ -1,14 +1,36 @@
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Mutex;
+use std::task::{Context, Poll, ready};
 
 use concord_common::BoxWrite;
 use concord_common::stream_buffer::StreamBuffer;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::frame::{CMD_PSH, CMD_SYN, Framer, HEADER, MAX_FRAME, data_frames, frame, header};
-use super::session::Out;
+use crate::util::lock;
+
+pub(super) enum OwnedWrite {
+    First,
+    Continued,
+}
+
+pub(super) enum Out {
+    Open {
+        sid: u32,
+        head: Vec<u8>,
+    },
+    Data(Vec<u8>),
+    Owned {
+        frame: StreamBuffer,
+        kind: OwnedWrite,
+    },
+    /// The last frame of the session, which ends once it is written.
+    Last(Vec<u8>),
+}
 
 pub(super) struct FrameWriter {
     pub(super) sink: BoxWrite,
@@ -50,9 +72,6 @@ impl FrameWriter {
         cx: &mut Context<'_>,
         frame: &mut StreamBuffer,
     ) -> io::Result<bool> {
-        if !self.framer.passes_through() {
-            return Ok(false);
-        }
         let Poll::Ready(written) = Pin::new(&mut self.sink).poll_write(cx, frame.as_slice()) else {
             return Ok(false);
         };
@@ -130,7 +149,6 @@ impl FrameWriter {
             }
             Out::Owned { frame, .. } => self.framer.push(frame.as_slice().to_vec()),
             Out::Data(bytes) | Out::Last(bytes) => self.framer.push(bytes),
-            Out::FrameSlot => return Ok(()),
         };
         for write in writes {
             self.sink.write_all(&write).await?;
@@ -140,4 +158,41 @@ impl FrameWriter {
         }
         Ok(())
     }
+}
+
+pub(super) enum WriteStop {
+    Aborted(Option<FrameWriter>),
+    Graceful(FrameWriter),
+}
+
+impl WriteStop {
+    pub(super) async fn finish(self, die: &CancellationToken) {
+        match self {
+            Self::Graceful(mut writer) => {
+                tokio::select! {
+                    biased;
+                    _ = die.cancelled() => {}
+                    _ = writer.sink.shutdown() => {}
+                }
+            }
+            Self::Aborted(writer) => drop(writer),
+        }
+    }
+}
+
+pub(super) async fn next_write(
+    queue: &mut mpsc::Receiver<Out>,
+    local: &mut Option<FrameWriter>,
+    shared: &Mutex<Option<FrameWriter>>,
+) -> Option<(Out, FrameWriter)> {
+    if local.is_some() {
+        let out = queue.recv().await?;
+        return local.take().map(|writer| (out, writer));
+    }
+    poll_fn(|cx| {
+        let mut slot = lock(shared);
+        let out = ready!(queue.poll_recv(cx));
+        Poll::Ready(out.and_then(|out| slot.take().map(|writer| (out, writer))))
+    })
+    .await
 }
