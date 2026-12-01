@@ -21,6 +21,28 @@ const GCM_EXPLICIT_NONCE_LEN: usize = 8;
 const AES_GCM_LIMIT: u64 = 1 << 24;
 const CHACHA_LIMIT: u64 = u64::MAX;
 
+/// Go's `crypto/tls` `hasAESGCMHardwareSupport` (`cipher_suites.go:367-374` in `jls-tls`
+/// `67adc0e2f796`) on x86 and arm64: AES and carry-less multiply instructions. Go also reports
+/// s390x and ppc64 hardware; Concord ships no build for those, so it answers false there.
+pub fn aes_gcm_hardware() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::is_x86_feature_detected!("aes")
+            && std::is_x86_feature_detected!("pclmulqdq")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }

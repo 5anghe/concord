@@ -13,9 +13,26 @@ use aes_gcm::{AesGcm, aes::Aes256};
 use aws_lc_rs::digest::{Context, SHA256};
 
 use crate::error::invalid_data;
-use crate::fingerprints::{Ext, FingerprintSpec, KeyShareKind};
+use crate::fingerprints::{
+    Ext, FingerprintSpec, GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768, KeyShareKind,
+};
+use crate::tls13::share::{
+    GROUP_SECP256R1_MLKEM768, GROUP_SECP384R1, GROUP_SECP384R1_MLKEM1024, GROUP_SECP521R1,
+};
 
 pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `jls-tls` `defaults.go:16-21`: the groups a jls-tls endpoint offers and accepts, in
+/// preference order.
+const DEFAULT_GROUPS: [u16; 7] = [
+    GROUP_X25519_MLKEM768,
+    GROUP_SECP256R1_MLKEM768,
+    GROUP_SECP384R1_MLKEM1024,
+    GROUP_X25519,
+    GROUP_P256,
+    GROUP_SECP384R1,
+    GROUP_SECP521R1,
+];
 
 pub(crate) static NATIVE: FingerprintSpec = FingerprintSpec {
     name: "native",
@@ -43,7 +60,7 @@ pub(crate) static NATIVE: FingerprintSpec = FingerprintSpec {
         Ext::SupportedVersions,
         Ext::KeyShare,
     ],
-    groups: &[0x11ec, 0x11eb, 0x11ed, 0x001d, 0x0017, 0x0018, 0x0019],
+    groups: &DEFAULT_GROUPS,
     key_shares: &[KeyShareKind::X25519MlKem768, KeyShareKind::X25519],
     signature_algorithms: &[
         0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503, 0x0603,

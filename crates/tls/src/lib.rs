@@ -26,6 +26,7 @@ mod tests;
 use std::io;
 use std::sync::Arc;
 
+pub use ciphers::aes_gcm_hardware;
 pub use client_auth::{has_certificate_pem, has_private_key_pem};
 pub use conn::TlsConn;
 pub use connector::{Backend, DecoyHandshake, TlsConnector};

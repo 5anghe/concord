@@ -368,6 +368,8 @@ mod tests {
     use super::*;
     use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
     use crate::tls13::schedule::{finished_verify_data, handshake_secrets};
+    use crate::tls13::share::GROUP_SECP256R1_MLKEM768;
+    use crate::tls13::share::testing::client;
     use crate::tls13::wire::put_u24;
 
     /// Valid RFC 9000 QUIC transport parameters encoding `initial_max_data = 1`.
@@ -1236,5 +1238,69 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// `jls-tls` `handshake_server_tls13.go:210-246` over `defaults.go:16-21`: shared groups in
+    /// server order, those with a share first, then the hybrids first; `None` needs a
+    /// HelloRetryRequest, which revokes JLS authentication.
+    #[tokio::test]
+    async fn group_selection_matches_jls_tls_defaults() {
+        const GO_CLIENT_GROUPS: &[u16] = &[0x11ec, 0x11eb, 0x11ed, 0x001d, 0x0017, 0x0018, 0x0019];
+        let auth = alice();
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let cases: [(&[u16], &[u16], Option<u16>); 5] = [
+            (GO_CLIENT_GROUPS, &[0x11ec, 0x001d], Some(0x11ec)),
+            (&[0x11ed], &[0x11ed], Some(0x11ed)),
+            (&[0x11ec, 0x11eb], &[0x11eb], Some(0x11eb)),
+            (&[0x001d, 0x11eb], &[0x001d, 0x11eb], Some(0x11eb)),
+            (&[0x11eb, 0x001d], &[0x001d], None),
+        ];
+        for (groups, with_share, want) in cases {
+            let keys: Vec<(u16, Vec<u8>)> = with_share.iter().map(|&g| (g, client(g).0)).collect();
+            let shares: Vec<(u16, &[u8])> = keys.iter().map(|(g, k)| (*g, &k[..])).collect();
+            let spec = HelloSpec {
+                groups,
+                shares: &shares,
+                ..HelloSpec::default()
+            };
+            let ch = sealed(&auth, &spec);
+            match (server.core.admit_and_prepare(&ch, JlsTransport::Quic), want) {
+                (Ok(prepared), Some(want)) => assert_eq!(prepared.group, want, "{groups:x?}"),
+                (Err(AdmitReject::Unauthenticated), None) => {}
+                _ => panic!("{groups:x?}: expected {want:x?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_handshake_completes_over_secp256r1_mlkem768() {
+        let auth = alice();
+        let server = test_server(vec![auth.clone()], "sq.test");
+        let (share, complete) = client(GROUP_SECP256R1_MLKEM768);
+        let spec = HelloSpec {
+            groups: &[GROUP_SECP256R1_MLKEM768],
+            shares: &[(GROUP_SECP256R1_MLKEM768, &share[..])],
+            ..HelloSpec::default()
+        };
+        let ch = sealed(&auth, &spec);
+        let mut hs = server.start_handshake(b"\x03\x04\x05".to_vec());
+        let flight = hs.read_handshake(&ch).unwrap().unwrap();
+
+        let sh = &flight.server_hello;
+        let (head, server_share) = sh.split_at(sh.len() - (65 + 1088));
+        let group = &head[head.len() - 4..head.len() - 2];
+        assert_eq!(group, GROUP_SECP256R1_MLKEM768.to_be_bytes());
+        let hash = flight.suite.to_tls().hash();
+        let mut transcript = [&ch[..], sh].concat();
+        let secrets = handshake_secrets(hash, &complete(server_share), &transcript);
+        assert_eq!(secrets.client, flight.client_handshake_secret);
+        assert_eq!(secrets.server, flight.server_handshake_secret);
+        transcript.extend_from_slice(&flight.handshake_flight);
+        let verify_data = finished_verify_data(hash, &secrets.client, &transcript);
+        let mut client_fin = vec![HS_FINISHED];
+        put_u24(&mut client_fin, verify_data.len());
+        client_fin.extend_from_slice(&verify_data);
+        assert!(hs.read_handshake(&client_fin).unwrap().is_none());
+        assert!(!hs.is_handshaking());
     }
 }

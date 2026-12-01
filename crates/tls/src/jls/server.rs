@@ -7,20 +7,19 @@ use concord_common::BoxStream;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use tokio::io::AsyncWriteExt;
 
-use super::JlsAuth;
 use super::cert::JlsCert;
 use super::hello::{ParsedClientHello, ReadHello, TLS13, read_client_hello};
 use super::rate_limit::relay_fallback;
 use super::replay::JlsReplays;
-use crate::ciphers::tls13_keys;
+use super::{DEFAULT_GROUPS, JlsAuth};
+use crate::ciphers::{aes_gcm_hardware, tls13_keys};
 use crate::error::invalid_data;
-use crate::fingerprints::{GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::record::RecordStream;
 use crate::record_io::RecordIo;
 use crate::tls13::finish::{Finished, FinishedDue, client_finished_direct};
 use crate::tls13::flight::ServerFlight;
 use crate::tls13::schedule::{CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
-use crate::tls13::share::{GROUP_SECP384R1, GROUP_SECP521R1, server_share};
+use crate::tls13::share::{hybrid, server_share};
 use crate::tls13::stream::Tls13Stream;
 use crate::tls13::wire::{HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, put_len16, put_u24};
 
@@ -55,14 +54,6 @@ const GO_KNOWN_SUITES: [u16; 25] = [
     0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc027, 0xc023, 0xc009,
     0xc013, 0xc00a, 0xc014, 0x009c, 0x009d, 0x003c, 0x002f, 0x0035, 0xc012, 0x000a, 0x0005, 0xc011,
     0x0007,
-];
-/// Go `jls-tls` `defaults.go:16-20` preference order for groups Concord supports.
-const PREFERRED_GROUPS: [u16; 5] = [
-    GROUP_X25519_MLKEM768,
-    GROUP_X25519,
-    GROUP_P256,
-    GROUP_SECP384R1,
-    GROUP_SECP521R1,
 ];
 
 /// Configuration for [`JlsServer`] (`mihomo/transport/jls/jls.go:121-174`).
@@ -220,7 +211,7 @@ impl JlsCore {
                 "JLS QUIC: early_data without pre_shared_key",
             ));
         }
-        let suite = pick_suite(&hello.cipher_suites).ok_or(post_auth(
+        let suite = pick_suite(&hello.cipher_suites, aes_gcm_hardware()).ok_or(post_auth(
             ALERT_HANDSHAKE_FAILURE,
             "JLS: no cipher suite supported by both sides",
         ))?;
@@ -416,8 +407,10 @@ fn is_aes_gcm_preferred(ciphers: &[u16]) -> bool {
     false
 }
 
-fn pick_suite(offered: &[u16]) -> Option<Suite> {
-    let order = if is_aes_gcm_preferred(offered) {
+/// `jls-tls` `handshake_server_tls13.go:183-196`: AES-GCM first only when this machine has
+/// AES-GCM hardware and the client's first known suite is AES-GCM.
+fn pick_suite(offered: &[u16], aes_gcm_hardware: bool) -> Option<Suite> {
+    let order = if aes_gcm_hardware && is_aes_gcm_preferred(offered) {
         &SUITES_AES_FIRST
     } else {
         &SUITES_CHACHA_FIRST
@@ -428,17 +421,18 @@ fn pick_suite(offered: &[u16]) -> Option<Suite> {
         .and_then(|id| Suite::from_id(*id))
 }
 
-/// Group selection matching `jls-tls/handshake_server_tls13.go:210-246` (PQ first, then
-/// groups with a client key share). `None` means no shared group; a selected group without a
-/// client share would need a HelloRetryRequest.
+/// Group selection matching `jls-tls/handshake_server_tls13.go:210-246`: the ML-KEM hybrids
+/// (`common.go:164-171` `isPQKeyExchange`) first, then groups with a client key share. `None`
+/// means no shared group; a selected group without a client share would need a
+/// HelloRetryRequest.
 fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, Option<&'a [u8]>)> {
-    let mut groups: Vec<u16> = PREFERRED_GROUPS
+    let mut groups: Vec<u16> = DEFAULT_GROUPS
         .iter()
         .copied()
         .filter(|group| hello.supported_groups.contains(group))
         .collect();
     groups.sort_by_key(|group| usize::from(hello.key_share(*group).is_none()));
-    groups.sort_by_key(|group| usize::from(*group != GROUP_X25519_MLKEM768));
+    groups.sort_by_key(|group| usize::from(hybrid(*group).is_none()));
     let selected = *groups.first()?;
     Some((selected, hello.key_share(selected)))
 }
@@ -617,6 +611,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+    use crate::fingerprints::GROUP_X25519;
+    use crate::tls13::schedule::{RecordKey, finished_verify_data, handshake_secrets};
+    use crate::tls13::share::GROUP_SECP384R1_MLKEM1024;
+    use crate::tls13::share::testing::client;
+    use crate::tls13::wire::HS_FINISHED;
     use crate::{ClientFingerprint, TlsConnector, TlsOptions, TrustStore};
 
     fn p256_cert() -> (Vec<u8>, Vec<u8>) {
@@ -737,7 +736,7 @@ mod tests {
 
     fn raw_client_hello(
         sni: &str,
-        x25519_pub: &[u8],
+        (group, share): (u16, &[u8]),
         sig_algs: &[u16],
         psk_dhe_ke: bool,
     ) -> Vec<u8> {
@@ -752,7 +751,7 @@ mod tests {
         exts.extend_from_slice(&10u16.to_be_bytes());
         exts.extend_from_slice(&4u16.to_be_bytes());
         exts.extend_from_slice(&2u16.to_be_bytes());
-        exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
+        exts.extend_from_slice(&group.to_be_bytes());
         if !sig_algs.is_empty() {
             let list_len = sig_algs.len() * 2;
             exts.extend_from_slice(&13u16.to_be_bytes());
@@ -771,13 +770,13 @@ mod tests {
             exts.extend_from_slice(&2u16.to_be_bytes());
             exts.extend_from_slice(&[1, 1]);
         }
-        let ks_entry = 4 + x25519_pub.len();
+        let ks_entry = 4 + share.len();
         exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
         exts.extend_from_slice(&u16::try_from(2 + ks_entry).unwrap().to_be_bytes());
         exts.extend_from_slice(&u16::try_from(ks_entry).unwrap().to_be_bytes());
-        exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        exts.extend_from_slice(&u16::try_from(x25519_pub.len()).unwrap().to_be_bytes());
-        exts.extend_from_slice(x25519_pub);
+        exts.extend_from_slice(&group.to_be_bytes());
+        exts.extend_from_slice(&u16::try_from(share.len()).unwrap().to_be_bytes());
+        exts.extend_from_slice(share);
 
         let mut body = Vec::new();
         body.extend_from_slice(&TLS_LEGACY_VERSION.to_be_bytes());
@@ -862,7 +861,7 @@ mod tests {
         .unwrap();
         let mut ch = raw_client_hello(
             "jls.test",
-            key.compute_public_key().unwrap().as_ref(),
+            (GROUP_X25519, key.compute_public_key().unwrap().as_ref()),
             &[SIG_ECDSA_P256_SHA256],
             true,
         );
@@ -975,7 +974,7 @@ mod tests {
             .unwrap();
             let mut ch = raw_client_hello(
                 "jls.test",
-                key.compute_public_key().unwrap().as_ref(),
+                (GROUP_X25519, key.compute_public_key().unwrap().as_ref()),
                 &[SIG_ECDSA_P256_SHA256],
                 false,
             );
@@ -1021,7 +1020,10 @@ mod tests {
             .unwrap();
             let mut ch = raw_client_hello(
                 "jls.test",
-                secret_key.compute_public_key().unwrap().as_ref(),
+                (
+                    GROUP_X25519,
+                    secret_key.compute_public_key().unwrap().as_ref(),
+                ),
                 &[SIG_ECDSA_P256_SHA256],
                 offer_psk_dhe,
             );
@@ -1135,6 +1137,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_handshake_over_secp384r1_mlkem1024_completes_and_falls_back_once_unsealed() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = server_with(vec![auth.clone()], "jls.test", 0);
+        let group = GROUP_SECP384R1_MLKEM1024;
+        let (share, complete) = client(group);
+        let mut ch = raw_client_hello("jls.test", (group, &share), &[SIG_ECDSA_P256_SHA256], false);
+        auth.seal(&mut ch).unwrap();
+        let wire = record(CT_HANDSHAKE, &ch).unwrap();
+
+        let mut unsealed = wire.clone();
+        unsealed[5 + 6] ^= 1;
+        assert_falls_back(&server, &unsealed).await;
+
+        let (mut c, s) = duplex(1 << 16);
+        let srv = tokio::spawn(async move {
+            server
+                .serve(Box::new(s), || async { panic!("must not dial dest") })
+                .await
+        });
+        c.write_all(&wire).await.unwrap();
+        let (kind, sh) = read_tls_record(&mut c).await;
+        assert_eq!(kind, CT_HANDSHAKE);
+        let (head, server_share) = sh.split_at(sh.len() - (97 + 1568));
+        assert_eq!(head[head.len() - 4..head.len() - 2], group.to_be_bytes());
+        let suite = Suite::Aes128Gcm;
+        let mut transcript = [&ch[..], &sh[..]].concat();
+        let secrets = handshake_secrets(suite.hash(), &complete(server_share), &transcript);
+        assert_eq!(read_tls_record(&mut c).await.0, CT_CHANGE_CIPHER_SPEC);
+        let mut server_key = RecordKey::new(suite, &secrets.server).unwrap();
+        for _ in 0..4 {
+            let (kind, mut body) = read_tls_record(&mut c).await;
+            let len = u16::try_from(body.len()).unwrap().to_be_bytes();
+            let header = [kind, 3, 3, len[0], len[1]];
+            let (inner, plain) = server_key.open_in_place(&header, &mut body).unwrap();
+            assert_eq!(inner, CT_HANDSHAKE);
+            transcript.extend_from_slice(&body[..plain]);
+        }
+        let verify_data = finished_verify_data(suite.hash(), &secrets.client, &transcript);
+        let mut client_fin = vec![HS_FINISHED];
+        put_u24(&mut client_fin, verify_data.len());
+        client_fin.extend_from_slice(&verify_data);
+        let mut client_key = RecordKey::new(suite, &secrets.client).unwrap();
+        c.write_all(&client_key.seal(CT_HANDSHAKE, &client_fin).unwrap())
+            .await
+            .unwrap();
+        let accepted = srv.await.unwrap().unwrap();
+        assert_eq!(accepted.stream.key_exchange_group(), group);
+    }
+
+    #[tokio::test]
     async fn missing_ecdsa_p256_sigalg_falls_back_to_dest() {
         let auth = JlsAuth {
             username: "alice".into(),
@@ -1149,7 +1204,7 @@ mod tests {
         // Only offer Ed25519 (0x0807), omitting ecdsa_secp256r1_sha256 (0x0403).
         let mut ch = raw_client_hello(
             "jls.test",
-            key.compute_public_key().unwrap().as_ref(),
+            (GROUP_X25519, key.compute_public_key().unwrap().as_ref()),
             &[0x0807],
             true,
         );
@@ -1179,8 +1234,33 @@ mod tests {
     fn suite_preference_recognizes_all_go_known_suites() {
         // 0xc027 (TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256) is a known non-AES-GCM Go suite:
         // when offered first, Go prefers ChaCha20-Poly1305 (0x1303) over AES-GCM.
-        assert_eq!(pick_suite(&[0xc027, 0x1301, 0x1303]).unwrap().id(), 0x1303);
-        assert_eq!(pick_suite(&[0x1301, 0xc027, 0x1303]).unwrap().id(), 0x1301);
+        assert_eq!(
+            pick_suite(&[0xc027, 0x1301, 0x1303], true).unwrap().id(),
+            0x1303
+        );
+        assert_eq!(
+            pick_suite(&[0x1301, 0xc027, 0x1303], true).unwrap().id(),
+            0x1301
+        );
+    }
+
+    /// `jls-tls` `handshake_server_test.go:1944-2010` `TestAESCipherReorderingTLS13`.
+    #[test]
+    fn suite_order_matches_go_aes_reordering() {
+        const AES: u16 = 0x1301;
+        const CHACHA: u16 = 0x1303;
+        const GREASE: u16 = 0x0a0a;
+        for (offered, hardware, want) in [
+            (&[CHACHA, AES][..], true, CHACHA),
+            (&[CHACHA, AES], false, CHACHA),
+            (&[AES, CHACHA], false, CHACHA),
+            (&[GREASE, AES, CHACHA], false, CHACHA),
+            (&[AES, CHACHA], true, AES),
+            (&[GREASE, AES, CHACHA], true, AES),
+        ] {
+            let got = pick_suite(offered, hardware).unwrap().id();
+            assert_eq!(got, want, "{offered:x?} hardware={hardware}");
+        }
     }
 
     /// `jls-tls` `handshake_server.go:342-352` lets an http/1.1 client reach an h2-only server

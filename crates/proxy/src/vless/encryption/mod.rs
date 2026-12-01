@@ -19,6 +19,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use concord_common::BoxStream;
+use concord_tls::aes_gcm_hardware;
 
 use crate::ctx::BuildError;
 use padding::Padding;
@@ -174,25 +175,6 @@ fn parse_mlkem_public(bytes: &[u8]) -> io::Result<EncapsulationKey> {
         return Err(invalid("non-canonical ML-KEM-768 public key"));
     }
     EncapsulationKey::new(&ML_KEM_768, bytes).map_err(invalid)
-}
-
-fn aes_gcm_hardware() -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        std::arch::is_aarch64_feature_detected!("aes")
-            && std::arch::is_aarch64_feature_detected!("pmull")
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        std::is_x86_feature_detected!("aes")
-            && std::is_x86_feature_detected!("pclmulqdq")
-            && std::is_x86_feature_detected!("sse4.1")
-            && std::is_x86_feature_detected!("ssse3")
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
-    {
-        false
-    }
 }
 
 #[cfg(test)]
