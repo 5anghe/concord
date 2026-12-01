@@ -48,6 +48,8 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | h2 | `SendStream::send_reset_padded` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | mio | High-resolution timed waits on Windows | None | PR to tokio-rs/mio, citing Go's default poller path |
 | mio | Overlapped `ConnectEx` over `mio`'s IOCP on Windows | None | PR to tokio-rs/mio, citing Go 1.27.3 `net/fd_windows.go:122-139,167-180` |
+| mio | Avoid double `Arc::forget` on immediate `NamedPipe` continuation writes | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
+| mio | Pass `&mut [MaybeUninit<u8>]` spare capacity to `NamedPipe` `read_overlapped` | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
 | mio | Nanosecond timed waits through `epoll_pwait2` on Linux | None | PR to tokio-rs/mio |
 | quinn | `MAX_TRANSMIT_DATAGRAMS` 80 (`MAX_TRANSMIT_SEGMENTS` stays at upstream's 10) | n0-computer/noq#636 (noq) | Propose raising the driver pass limit to quinn-rs/quinn with the bulk-upload yield and context-switch measurement |
 | quinn | Stamp each received batch with its own read time | None; quinn `main` `8fe66c3` passes one `now` | PR with `crates/proxy/tests/quinn_recv_time.rs` as the regression |
@@ -268,6 +270,18 @@ wire order byte-for-byte). `test-h2` skips only known intentional divergences an
   Observable behavior change: when supported and the ioctl succeeds, shortens `ConnectEx`'s default SYN retransmission
   wait on closed loopback ports; non-loopback targets keep the system default SYN retransmission schedule. Contracts:
   `mio::sys::windows::connect_ex::concord_tests` and `crates/platform/tests/windows_connect_ex.rs`.
+- `src/sys/windows/named_pipe.rs`: `Inner::schedule_write` no longer calls a second `mem::forget(me.clone())` when
+  `Inner::maybe_schedule_write` returns `Ok(Some(_))` (immediate completion of a continuation write after a partial
+  overlapped write). `maybe_schedule_write` already forgot the single `Arc<Inner>` reclaimed by `write_done` for that
+  IOCP completion packet; upstream `mio` 1.2.4 forgot a second `Arc<Inner>` in `schedule_write`, permanently leaking
+  `Inner` (its pipe handle, buffer pool, and IOCP association) on every immediate continuation write. Contract:
+  `mio::sys::windows::named_pipe::concord_tests::schedule_write_immediate_completion_does_not_leak_inner_arc`.
+- `src/sys/windows/named_pipe.rs`: `Inner::read_overlapped` accepts `&mut [MaybeUninit<u8>]` instead of `&mut [u8]`,
+  and `Inner::schedule_read` passes `buf.spare_capacity_mut()` (asserting `buf.is_empty()` in debug builds) instead of
+  fabricating an uninitialized `&mut [u8]` via `slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.capacity())` (undefined
+  behavior in upstream `mio` 1.2.4). `read_done` asserts `transferred <= buf.capacity()` before calling
+  `buf.set_len(transferred)` on completion (`Ok` and `ERROR_MORE_DATA`). Contract:
+  `mio::sys::windows::named_pipe::concord_tests::read_overlapped_fills_maybe_uninit_spare_capacity_and_sets_len_on_completion`.
 
 ## quinn 0.11.12
 
