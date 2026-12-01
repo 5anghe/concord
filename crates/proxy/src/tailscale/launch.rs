@@ -47,7 +47,7 @@ pub(super) struct NodeSlot<N: NodeOps> {
 }
 
 impl<N: NodeOps> NodeSlot<N> {
-    fn new(node: N) -> Arc<Self> {
+    pub(super) fn new(node: N) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Some(node)),
         })
@@ -175,7 +175,7 @@ impl<N: NodeOps> Launch<N> {
     pub(super) fn close(&self) {
         self.stop.cancel();
         if let Some(tunnel) = self.ready.borrow().as_ref() {
-            tunnel.stop_stack();
+            tunnel.request_stop();
         }
         self.node.close();
     }
@@ -289,11 +289,14 @@ impl<N: NodeOps> ActiveStack<N> {
     }
 
     async fn teardown(self, swap_grace: Duration) -> Option<Box<dyn DirectRx>> {
-        self.tunnel.stop_stack();
+        let deadline = tokio::time::Instant::now() + swap_grace;
+        let stop_done = self.tunnel.stop_stack_until(deadline);
         await_teardown(
             self.tunnel.bridge().name(),
             self.send,
+            stop_done,
             self.rx_return,
+            deadline,
             swap_grace,
         )
         .await
@@ -303,13 +306,14 @@ impl<N: NodeOps> ActiveStack<N> {
 async fn await_teardown(
     name: &str,
     mut send: tokio::task::JoinHandle<()>,
+    stop_done: impl std::future::Future<Output = bool>,
     rx_return: RxReturn,
+    deadline: tokio::time::Instant,
     swap_grace: Duration,
 ) -> Option<Box<dyn DirectRx>> {
-    let deadline = tokio::time::Instant::now() + swap_grace;
     let send_done = tokio::time::timeout_at(deadline, &mut send);
     let rx_done = tokio::time::timeout_at(deadline, rx_return);
-    let (send_res, rx_res) = tokio::join!(send_done, rx_done);
+    let (send_res, stopped, rx_res) = tokio::join!(send_done, stop_done, rx_done);
     if send_res.is_err() {
         tracing::warn!(
             "[Tailscale]({name}) stack send task did not stop within {}s; aborting",
@@ -317,12 +321,19 @@ async fn await_teardown(
         );
         send.abort();
     }
+    if !stopped {
+        tracing::warn!(
+            "[Tailscale]({name}) stack RX driver did not finish stop within {}s",
+            swap_grace.as_secs()
+        );
+        return None;
+    }
     match rx_res {
         Ok(Ok(rx)) => rx,
         Ok(Err(_)) => None,
         Err(_) => {
             tracing::warn!(
-                "[Tailscale]({name}) stack RX driver did not stop within {}s",
+                "[Tailscale]({name}) stack RX driver did not return ring within {}s",
                 swap_grace.as_secs()
             );
             None
@@ -469,7 +480,9 @@ pub(super) mod tests {
         pub(in super::super) opens: AtomicUsize,
         pub(in super::super) closes: AtomicUsize,
         pub(in super::super) in_visit: AtomicBool,
+        pub(in super::super) inline_calls: AtomicUsize,
         pause_once: AtomicBool,
+        pause_inline_once: AtomicBool,
         release_visit: (Mutex<bool>, std::sync::Condvar),
     }
 
@@ -477,6 +490,12 @@ pub(super) mod tests {
         pub(in super::super) fn arm_pause(&self) {
             *lock(&self.release_visit.0) = false;
             self.pause_once.store(true, Ordering::SeqCst);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub(in super::super) fn arm_inline_pause(&self) {
+            *lock(&self.release_visit.0) = false;
+            self.pause_inline_once.store(true, Ordering::SeqCst);
         }
 
         pub(in super::super) fn release(&self) {
@@ -534,6 +553,26 @@ pub(super) mod tests {
                 lock(&self.log.events).push("visit_exit");
                 self.log.in_visit.store(false, Ordering::SeqCst);
             }
+        }
+
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            self.log.inline_calls.fetch_add(1, Ordering::SeqCst);
+            if self.log.pause_inline_once.swap(false, Ordering::SeqCst) {
+                self.log.in_visit.store(true, Ordering::SeqCst);
+                lock(&self.log.events).push("inline_enter");
+                let mut released = lock(&self.log.release_visit.0);
+                while !*released {
+                    released = self
+                        .log
+                        .release_visit
+                        .1
+                        .wait(released)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                lock(&self.log.events).push("inline_exit");
+                self.log.in_visit.store(false, Ordering::SeqCst);
+            }
+            false
         }
 
         fn wake(&self) -> Arc<Notify> {
@@ -836,7 +875,15 @@ pub(super) mod tests {
 
         let (_rx_tx, rx_rx) = oneshot::channel();
         let started = tokio::time::Instant::now();
-        let returned = await_teardown("ts", stuck, rx_rx, SWAP_GRACE).await;
+        let returned = await_teardown(
+            "ts",
+            stuck,
+            std::future::ready(false),
+            rx_rx,
+            started + SWAP_GRACE,
+            SWAP_GRACE,
+        )
+        .await;
         assert!(returned.is_none());
         assert!(started.elapsed() >= SWAP_GRACE);
         assert!(
@@ -968,5 +1015,101 @@ pub(super) mod tests {
         wait_until(|| !launch.alive()).await;
         wait_until(|| state.dropped.load(Ordering::SeqCst)).await;
         state.handover.release();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn address_swap_waits_for_in_flight_inline_readable_and_reattaches_new_stack() {
+        let tracked = crate::testing::Tracked::new();
+        let (launch, state) = mock_launch(&tracked.tasks);
+        launch
+            .bridge
+            .event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+        let first = launch.tunnel(SWAP_WAIT).await.unwrap();
+        assert_eq!(first.addrs(), &[IpAddr::from([100, 64, 0, 2])]);
+
+        state.handover.arm_inline_pause();
+        let _release = ReleaseOnDrop(state.handover.clone());
+        let bridge_for_thread = launch.bridge.clone();
+        let handover_for_thread = state.handover.clone();
+        let caller = std::thread::spawn(move || {
+            loop {
+                let before = handover_for_thread.inline_calls.load(Ordering::SeqCst);
+                bridge_for_thread.readable();
+                if handover_for_thread.inline_calls.load(Ordering::SeqCst) > before {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+        wait_until(|| state.handover.in_visit.load(Ordering::SeqCst)).await;
+
+        launch
+            .bridge
+            .event(Event::Addrs(r#"{"ipv4":"100.64.0.3"}"#));
+        wait_until(|| !first.usable()).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            state.handover.closes.load(Ordering::SeqCst),
+            0,
+            "DirectRx::close() must wait until in-flight inline RX exits"
+        );
+        assert_eq!(
+            state.handover.opens.load(Ordering::SeqCst),
+            1,
+            "replacement stack must not open DirectRx while inline RX is active"
+        );
+
+        state.handover.release();
+        caller.join().unwrap();
+
+        let second = launch.tunnel(SWAP_WAIT).await.unwrap();
+        assert_eq!(second.addrs(), &[IpAddr::from([100, 64, 0, 3])]);
+        assert_eq!(
+            *lock(&state.handover.events),
+            ["open", "inline_enter", "inline_exit", "close", "open"]
+        );
+
+        let before = state.handover.inline_calls.load(Ordering::SeqCst);
+        let bridge_for_thread = launch.bridge.clone();
+        wait_until(|| {
+            let bridge = bridge_for_thread.clone();
+            std::thread::spawn(move || bridge.readable())
+                .join()
+                .unwrap();
+            state.handover.inline_calls.load(Ordering::SeqCst) > before
+        })
+        .await;
+
+        assert!(second.stop_stack(SWAP_WAIT).await);
+        let after_stop = state.handover.inline_calls.load(Ordering::SeqCst);
+        let bridge_for_thread = launch.bridge.clone();
+        std::thread::spawn(move || bridge_for_thread.readable())
+            .join()
+            .unwrap();
+        assert_eq!(
+            state.handover.inline_calls.load(Ordering::SeqCst),
+            after_stop,
+            "late readable() after stop_stack() must perform zero inline RX calls"
+        );
+
+        launch.close();
+        wait_until(|| state.dropped.load(Ordering::SeqCst)).await;
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_linux_wire_leaves_inline_rx_disabled() {
+        let tracked = crate::testing::Tracked::new();
+        let (launch, state) = mock_launch(&tracked.tasks);
+        launch
+            .bridge
+            .event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+        let _tunnel = launch.tunnel(SWAP_WAIT).await.unwrap();
+        let b = launch.bridge.clone();
+        std::thread::spawn(move || b.readable()).join().unwrap();
+        assert_eq!(state.handover.inline_calls.load(Ordering::SeqCst), 0);
+        launch.close();
+        wait_until(|| state.dropped.load(Ordering::SeqCst)).await;
     }
 }

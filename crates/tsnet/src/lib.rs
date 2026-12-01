@@ -21,6 +21,8 @@ mod rx_ring;
 mod stage;
 
 pub use host::{Conns, Event, Host, Io, LoadError};
+#[cfg(any(test, feature = "test-support"))]
+pub use rx_ring::testing as rx_ring_testing;
 pub use rx_ring::{RX_SLOTS, RX_STRIDE, RxRing};
 
 const ABI_VERSION: i32 = 6;

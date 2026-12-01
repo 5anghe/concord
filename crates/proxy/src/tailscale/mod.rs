@@ -1,4 +1,7 @@
 mod inbox;
+#[cfg(test)]
+#[path = "tests/alloc.rs"]
+mod inline_alloc;
 mod launch;
 pub(crate) mod tunnel;
 mod via;

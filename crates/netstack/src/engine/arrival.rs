@@ -37,8 +37,11 @@ impl<'a> TcpArrival<'_, 'a> {
             seg,
             local,
             remote,
-            index,
+            mut index,
         } = self;
+        if stack.flush_inline_with_gather(gather, egress) {
+            index = stack.by_addr.get(&(local, remote)).copied();
+        }
         let now = stack.batch_now.unwrap_or_else(|| stack.now());
         if let Some(index) = index {
             let id = stack.id_of(index);

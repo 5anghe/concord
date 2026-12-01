@@ -1,4 +1,5 @@
 mod arrival;
+mod inline;
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
@@ -23,6 +24,7 @@ use crate::wire::{DropReason, TcpSegment, parse_tcp};
 
 pub use arrival::TcpArrival;
 use arrival::send_rst_raw;
+use inline::InlineSlot;
 
 /// What the host decides for a new connection's SYN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +135,7 @@ pub struct TcpStack {
     receive_epoch: u64,
     batch_now: Option<u64>,
     flow_owner: Option<Arc<dyn FlowOwner>>,
+    inline: InlineSlot,
 }
 
 impl TcpStack {
@@ -159,6 +162,7 @@ impl TcpStack {
             receive_epoch: 0,
             batch_now: None,
             flow_owner: None,
+            inline: InlineSlot::default(),
         }
     }
 
@@ -438,6 +442,19 @@ impl TcpStack {
         }
     }
 
+    pub(super) fn lookup_tcp<'a>(
+        &self,
+        src: IpAddr,
+        dst: IpAddr,
+        l4: &'a [u8],
+    ) -> Result<(SocketAddr, SocketAddr, TcpSegment<'a>, Option<u32>), DropReason> {
+        let seg = parse_tcp(l4)?;
+        let remote = SocketAddr::new(src, seg.src_port);
+        let local = SocketAddr::new(dst, seg.dst_port);
+        let index = self.by_addr.get(&(local, remote)).copied();
+        Ok((local, remote, seg, index))
+    }
+
     /// Parses an arriving segment and looks up its local connection. The caller can route
     /// an unbound segment before it obtains any transmit resources for this stack.
     pub fn arrival<'s, 'a>(
@@ -446,10 +463,7 @@ impl TcpStack {
         dst: IpAddr,
         l4: &'a [u8],
     ) -> Result<TcpArrival<'s, 'a>, DropReason> {
-        let seg = parse_tcp(l4)?;
-        let remote = SocketAddr::new(src, seg.src_port);
-        let local = SocketAddr::new(dst, seg.dst_port);
-        let index = self.by_addr.get(&(local, remote)).copied();
+        let (local, remote, seg, index) = self.lookup_tcp(src, dst, l4)?;
         Ok(TcpArrival {
             stack: self,
             seg,
@@ -466,11 +480,34 @@ impl TcpStack {
         now: u64,
         gather: &mut Gather<'a>,
     ) {
+        self.segment_with(
+            conn,
+            seg,
+            crate::tcp::RecvPayload::raw(seg.payload),
+            now,
+            gather,
+        );
+    }
+
+    fn segment_with<'a>(
+        &mut self,
+        conn: &mut Conn,
+        seg: &TcpSegment<'a>,
+        payload: crate::tcp::RecvPayload<'a>,
+        now: u64,
+        gather: &mut Gather<'a>,
+    ) {
         let event = {
             let mut state = conn.shared.lock();
-            let event = conn
-                .tcb
-                .input(seg, now, &mut state, &self.pool, &mut self.wakes, gather);
+            let event = conn.tcb.input(
+                seg,
+                payload,
+                now,
+                &mut state,
+                &self.pool,
+                &mut self.wakes,
+                gather,
+            );
             if state.recv_eof || state.error.is_some() || conn.tcb.is_closed() {
                 self.stop_receiving(&mut conn.receiving);
                 gather.write(&mut state, &self.pool);
@@ -549,6 +586,7 @@ impl TcpStack {
     /// Runs application notifications and due timers and sends what is pending. Returns
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
+        self.flush_inline(egress);
         let now = self.now();
         self.run_dirty(now, egress);
         self.run_timers(now, egress);
@@ -710,6 +748,8 @@ impl TcpStack {
 
     /// Closes every connection; their streams fail with `ConnectionReset`.
     pub fn shutdown(&mut self) {
+        self.claim_pending_inline_for_shutdown();
+        self.inline.disable();
         for slot in &mut self.slots {
             if let Some(conn) = slot.conn.take() {
                 let mut state = conn.shared.lock();

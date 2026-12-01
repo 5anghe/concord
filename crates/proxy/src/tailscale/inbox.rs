@@ -30,6 +30,10 @@ impl DirectRx for RingRx {
         self.ring.drain_batches(visit);
     }
 
+    fn try_drain_single(&mut self, visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        self.ring.try_drain_single(visit)
+    }
+
     fn wake(&self) -> Arc<Notify> {
         self.wake.clone()
     }

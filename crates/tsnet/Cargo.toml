@@ -8,6 +8,9 @@ publish.workspace = true
 description = "Binding to the Tailscale node library Concord loads on demand"
 repository.workspace = true
 
+[features]
+test-support = []
+
 [lib]
 doctest = false
 

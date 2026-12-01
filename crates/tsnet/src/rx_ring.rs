@@ -306,6 +306,51 @@ impl RxRing {
         self.drain_batches_with(Self::signal_space, visit);
     }
 
+    /// # Safety
+    /// `seq` must lie within `[head, tail)` observed with `Acquire` on `tail_gen`, and the
+    /// returned slice must not outlive the next `head` publication.
+    unsafe fn slot_slice(&self, seq: u32) -> Option<&[u8]> {
+        let pos = (seq as usize) & (RX_PACKETS - 1);
+        let chunk_idx = pos / BATCH;
+        let off = pos % BATCH;
+        // SAFETY: `seq` is within `[head, tail)`; Go initialized `slots[chunk_idx]` before
+        // publishing `tail_gen` and will not touch `pos` again until `head` advances past it.
+        let chunk = unsafe { *self.slot_ptr(chunk_idx) };
+        if chunk.lens.is_null() {
+            return None;
+        }
+        // SAFETY: `chunk.lens` holds `BATCH` `u32` packet lengths published before `tail_gen`.
+        let len = unsafe { *chunk.lens.add(off) } as usize;
+        if len > RX_STRIDE {
+            if chunk.oversized.is_null() {
+                return None;
+            }
+            // SAFETY: `chunk.oversized` holds `BATCH` pointers; `ptr` was allocated and populated
+            // with `len` bytes before `tail_gen` and stays valid until `head` advances.
+            let ptr = unsafe { *chunk.oversized.add(off) };
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: as above.
+            Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+        } else {
+            if chunk.data.is_null() {
+                return None;
+            }
+            // SAFETY: `chunk.data` holds `BATCH * RX_STRIDE` bytes published before `tail_gen`,
+            // and `len <= RX_STRIDE` bounds slice `off`.
+            Some(unsafe { std::slice::from_raw_parts(chunk.data.add(off * RX_STRIDE), len) })
+        }
+    }
+
+    fn commit_head(&self, next_head: u32, mut on_space: impl FnMut(&Self)) {
+        self.head_atomic()
+            .store(u64::from(next_head), Ordering::SeqCst);
+        if self.go_parked_atomic().load(Ordering::SeqCst) != 0 {
+            on_space(self);
+        }
+    }
+
     fn drain_batches_with(
         &mut self,
         mut on_space: impl FnMut(&Self),
@@ -327,42 +372,10 @@ impl RxRing {
                     let mut refs = [&[][..]; BATCH];
                     let mut valid = 0;
                     for k in 0..count {
-                        let pos = (head.wrapping_add(k as u32) as usize) & (RX_PACKETS - 1);
-                        let chunk_idx = pos / BATCH;
-                        let off = pos % BATCH;
-                        // SAFETY: `head + k` is within `[head, tail)` observed with `Acquire` on
-                        // `tail_gen`; Go initialized `slots[chunk_idx]`'s pointers before
-                        // publishing any packet in that chunk and will not touch position `pos`
-                        // again until we publish `head + count` with `SeqCst` below.
-                        let chunk = unsafe { *self.slot_ptr(chunk_idx) };
-                        if chunk.lens.is_null() {
+                        // SAFETY: `head + k` is in `[head, tail)` and borrows end before `head` advances.
+                        let Some(pkt) = (unsafe { self.slot_slice(head.wrapping_add(k as u32)) })
+                        else {
                             continue;
-                        }
-                        // SAFETY: `chunk.lens` holds `BATCH` `u32` packet lengths published before
-                        // `tail_gen`.
-                        let len = unsafe { *chunk.lens.add(off) } as usize;
-                        let pkt = if len > RX_STRIDE {
-                            if chunk.oversized.is_null() {
-                                continue;
-                            }
-                            // SAFETY: `chunk.oversized` holds `BATCH` pointers; `ptr` was allocated
-                            // and populated with `len` bytes before `tail_gen` and stays valid
-                            // until we advance `head`.
-                            let ptr = unsafe { *chunk.oversized.add(off) };
-                            if ptr.is_null() {
-                                continue;
-                            }
-                            // SAFETY: as above.
-                            unsafe { std::slice::from_raw_parts(ptr, len) }
-                        } else {
-                            if chunk.data.is_null() {
-                                continue;
-                            }
-                            // SAFETY: `chunk.data` holds `BATCH * RX_STRIDE` bytes published before
-                            // `tail_gen`, and `len <= RX_STRIDE` bounds slice `off`.
-                            unsafe {
-                                std::slice::from_raw_parts(chunk.data.add(off * RX_STRIDE), len)
-                            }
                         };
                         if let Some(dst) = refs.get_mut(valid) {
                             *dst = pkt;
@@ -377,12 +390,39 @@ impl RxRing {
                 }
                 head = head.wrapping_add(count as u32);
                 drained += count;
-                self.head_atomic().store(u64::from(head), Ordering::SeqCst);
-                if self.go_parked_atomic().load(Ordering::SeqCst) != 0 {
-                    on_space(self);
-                }
+                self.commit_head(head, &mut on_space);
             }
         }
+    }
+
+    /// Offers the sole queued packet (`tail - head == 1`) to `visit` with zero heap allocation;
+    /// multi-packet batches or a parked producer return `false` in O(1) so bulk streams stay
+    /// pipelined and inline callbacks never signal back into Go.
+    pub fn try_drain_single(&mut self, visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        self.try_drain_single_with(Self::signal_space, visit)
+    }
+
+    fn try_drain_single_with(
+        &mut self,
+        on_space: impl FnMut(&Self),
+        visit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let head = self.head_atomic().load(Ordering::Relaxed) as u32;
+        let (_, tail) = unpack_tail_gen(self.tail_gen_atomic().load(Ordering::Acquire));
+        if tail.wrapping_sub(head) != 1 || self.go_parked_atomic().load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let consumed = {
+            // SAFETY: `head` is in `[head, tail)` and borrow ends before `head` advances.
+            match unsafe { self.slot_slice(head) } {
+                Some(pkt) => visit(pkt),
+                None => false,
+            }
+        };
+        if consumed {
+            self.commit_head(head.wrapping_add(1), on_space);
+        }
+        consumed
     }
 
     /// Marks the consumer parked with a `SeqCst` Dekker barrier and re-checks `tail_gen`.
@@ -585,29 +625,25 @@ mod store_buffer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, fence};
-    use std::time::Duration;
-
-    use concord_common::sync::lock;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
+    use std::sync::atomic::fence;
 
     use super::*;
 
-    struct TestProducer {
+    pub struct TestProducer {
         raw: *mut RawRxRing,
     }
 
-    // SAFETY: test harness coordinates access through `RawRxRing`'s SPSC atomics.
+    // SAFETY: `TestProducer` is the sole producer for its ring and takes `&mut self` for writes,
+    // coordinating with the single `RxRing` consumer solely through `RawRxRing`'s SPSC atomics.
+    // Intentionally `!Sync` so safe callers cannot publish concurrently from two threads.
     unsafe impl Send for TestProducer {}
-    // SAFETY: same as above.
-    unsafe impl Sync for TestProducer {}
 
     unsafe extern "C" fn test_space(_handle: i64) {}
 
     unsafe extern "C" fn test_release(raw: *mut RawRxRing) {
-        // SAFETY: allocated by `new_pair` with `Box::into_raw` and `Vec` slabs.
+        // SAFETY: allocated by `new_pair_at` with `Box::into_raw` and exact-length slices.
         let r = unsafe { &*raw };
         if r.refcount.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
@@ -618,41 +654,47 @@ mod tests {
         for cell in &mut boxed.slots {
             let slot = cell.get_mut();
             if !slot.oversized.is_null() && !slot.lens.is_null() {
-                // SAFETY: `oversized` and `lens` were allocated as `Vec`s of length `BATCH`.
+                // SAFETY: `oversized` and `lens` were allocated as `Box<[T]>` of length `BATCH`;
+                // non-null oversized entries were allocated as `Box<[u8]>` of exact length `*len`.
                 unsafe {
-                    let ptrs = Vec::from_raw_parts(slot.oversized, BATCH, BATCH);
+                    let ptrs =
+                        Box::from_raw(std::ptr::slice_from_raw_parts_mut(slot.oversized, BATCH));
                     let lens = std::slice::from_raw_parts(slot.lens, BATCH);
-                    for (ptr, &len) in ptrs.into_iter().zip(lens) {
+                    for (&ptr, &len) in ptrs.iter().zip(lens) {
                         if !ptr.is_null() {
-                            drop(Vec::from_raw_parts(ptr, len as usize, len as usize));
+                            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                                ptr,
+                                len as usize,
+                            )));
                         }
                     }
                 }
                 slot.oversized = std::ptr::null_mut();
             }
             if !slot.data.is_null() {
-                // SAFETY: allocated by `ensure_slot` as a `Vec<u8>` of length `BATCH * RX_STRIDE`.
+                // SAFETY: allocated by `ensure_slot` as a `Box<[u8]>` of length `BATCH * RX_STRIDE`.
                 unsafe {
-                    drop(Vec::from_raw_parts(
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                         slot.data,
                         BATCH * RX_STRIDE,
-                        BATCH * RX_STRIDE,
-                    ));
+                    )));
                 }
                 slot.data = std::ptr::null_mut();
             }
             if !slot.lens.is_null() {
-                // SAFETY: allocated by `ensure_slot` as a `Vec<u32>` of length `BATCH`.
+                // SAFETY: allocated by `ensure_slot` as a `Box<[u32]>` of length `BATCH`.
                 unsafe {
-                    drop(Vec::from_raw_parts(slot.lens, BATCH, BATCH));
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                        slot.lens, BATCH,
+                    )));
                 }
                 slot.lens = std::ptr::null_mut();
             }
         }
     }
 
-    fn new_pair_at(initial_cursor: u32) -> (RxRing, Arc<TestProducer>) {
-        let raw = Box::into_raw(Box::new(RawRxRing {
+    pub fn new_pair_at(initial_cursor: u32) -> (RxRing, TestProducer) {
+        let ptr = NonNull::from(Box::leak(Box::new(RawRxRing {
             head: CellU64::new(u64::from(initial_cursor)),
             _pad0: [0; 7],
             tail_gen: CellU64::new(pack_tail_gen(1, initial_cursor)),
@@ -668,81 +710,92 @@ mod tests {
                     oversized: std::ptr::null_mut(),
                 })
             }),
-        }));
-        // SAFETY: `raw` is non-null with refcount 2 (1 for `RxRing`, 1 for `TestProducer`).
-        let ring =
-            unsafe { RxRing::from_raw(NonNull::new(raw).unwrap(), 0, test_release, test_space) };
-        (ring, Arc::new(TestProducer { raw }))
+        })));
+        // SAFETY: `ptr` is non-null with refcount 2 (1 for `RxRing`, 1 for `TestProducer`).
+        let ring = unsafe { RxRing::from_raw(ptr, 0, test_release, test_space) };
+        (ring, TestProducer { raw: ptr.as_ptr() })
     }
 
-    fn new_pair() -> (RxRing, Arc<TestProducer>) {
+    pub fn new_pair() -> (RxRing, TestProducer) {
         new_pair_at(0)
     }
 
     impl TestProducer {
-        fn raw(&self) -> &RawRxRing {
+        pub(super) fn raw(&self) -> &RawRxRing {
             // SAFETY: `TestProducer` holds one refcount on `self.raw` until `Drop`.
             unsafe { &*self.raw }
         }
 
-        fn slot_mut(&self, idx: usize) -> *mut RawSlot {
-            // SAFETY: producer owns uninitialized chunks and unused packet positions.
+        pub fn head(&self) -> u32 {
+            self.raw().head.load(Ordering::Acquire) as u32
+        }
+
+        fn slot_mut(&mut self, idx: usize) -> *mut RawSlot {
+            // SAFETY: sole `&mut self` producer owns uninitialized chunks and unused positions.
             unsafe {
                 let base = (&raw const (*self.raw).slots).cast::<UnsafeCell<RawSlot>>();
                 UnsafeCell::raw_get(base.add(idx))
             }
         }
 
-        fn ensure_slot(&self, idx: usize) {
-            // SAFETY: producer-only initialization before publishing `tail_gen`.
+        fn ensure_slot(&mut self, idx: usize) {
+            // SAFETY: sole producer initialization before publishing `tail_gen`.
             let slot = unsafe { &mut *self.slot_mut(idx) };
             if slot.data.is_null() {
-                let mut data = vec![0u8; BATCH * RX_STRIDE];
-                slot.data = data.as_mut_ptr();
-                std::mem::forget(data);
-                let mut lens = vec![0u32; BATCH];
-                slot.lens = lens.as_mut_ptr();
-                std::mem::forget(lens);
-                let mut oversized = vec![std::ptr::null_mut::<u8>(); BATCH];
-                slot.oversized = oversized.as_mut_ptr();
-                std::mem::forget(oversized);
+                slot.data = Box::into_raw(vec![0u8; BATCH * RX_STRIDE].into_boxed_slice()).cast();
+                slot.lens = Box::into_raw(vec![0u32; BATCH].into_boxed_slice()).cast();
+                slot.oversized =
+                    Box::into_raw(vec![std::ptr::null_mut::<u8>(); BATCH].into_boxed_slice())
+                        .cast();
             }
         }
 
-        fn free_oversized_at(&self, chunk_idx: usize, off: usize) {
+        fn free_oversized_at(&mut self, chunk_idx: usize, off: usize) {
             // SAFETY: position `off` is outside `[head, tail)` so owned exclusively by producer.
             let slot = unsafe { &mut *self.slot_mut(chunk_idx) };
             if !slot.oversized.is_null() && !slot.lens.is_null() {
-                // SAFETY: `oversized` and `lens` have `BATCH` entries.
+                // SAFETY: `oversized` and `lens` have `BATCH` entries; non-null entries are exact
+                // `Box<[u8]>` slices of length `*slot.lens.add(off)`.
                 unsafe {
                     let ptr_slot = slot.oversized.add(off);
                     if !(*ptr_slot).is_null() {
                         let len = *slot.lens.add(off) as usize;
-                        drop(Vec::from_raw_parts(*ptr_slot, len, len));
+                        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                            *ptr_slot, len,
+                        )));
                         *ptr_slot = std::ptr::null_mut();
                     }
                 }
             }
         }
 
-        fn try_push_oversized(&self, pkt: &[u8], on_readable: impl FnOnce()) -> bool {
+        #[cfg(test)]
+        pub(super) fn try_push_oversized(
+            &mut self,
+            pkt: &[u8],
+            on_readable: impl FnOnce(),
+        ) -> bool {
             self.try_push(&[pkt], on_readable)
         }
 
-        /// Simulates Go's non-blocking producer push (returns `false` when full or closed).
-        fn try_push(&self, packets: &[&[u8]], on_readable: impl FnOnce()) -> bool {
-            let raw = self.raw();
-            let cur = raw.tail_gen.load(Ordering::Acquire);
+        /// Simulates Go's non-blocking producer push (returns `false` when full, closed, or
+        /// when any packet exceeds `u32::MAX` bytes).
+        pub fn try_push(&mut self, packets: &[&[u8]], on_readable: impl FnOnce()) -> bool {
+            if packets.iter().any(|pkt| u32::try_from(pkt.len()).is_err()) {
+                return false;
+            }
+            let cur = self.raw().tail_gen.load(Ordering::Acquire);
             let (epoch, tail) = unpack_tail_gen(cur);
             if epoch & 1 == 0 {
                 return false;
             }
-            let head = raw.head.load(Ordering::Acquire) as u32;
+            let head = self.raw().head.load(Ordering::Acquire) as u32;
             let used = tail.wrapping_sub(head) as usize;
             if used + packets.len() > RX_PACKETS {
                 return false;
             }
             for (k, pkt) in packets.iter().enumerate() {
+                let len_u32 = u32::try_from(pkt.len()).unwrap_or(0);
                 let pos = (tail.wrapping_add(k as u32) as usize) & (RX_PACKETS - 1);
                 let chunk_idx = pos / BATCH;
                 let off = pos % BATCH;
@@ -751,13 +804,11 @@ mod tests {
                 // SAFETY: position `pos` is outside `[head, tail)` until `tail_gen` `SeqCst` CAS.
                 let slot = unsafe { &mut *self.slot_mut(chunk_idx) };
                 if pkt.len() > RX_STRIDE {
-                    let mut copy = pkt.to_vec();
-                    let ptr = copy.as_mut_ptr();
-                    std::mem::forget(copy);
+                    let ptr = Box::into_raw(pkt.to_vec().into_boxed_slice()).cast::<u8>();
                     // SAFETY: `oversized` and `lens` have `BATCH` entries.
                     unsafe {
                         *slot.oversized.add(off) = ptr;
-                        *slot.lens.add(off) = pkt.len() as u32;
+                        *slot.lens.add(off) = len_u32;
                     }
                 } else {
                     // SAFETY: `data` holds `BATCH * RX_STRIDE` bytes and `pkt.len() <= RX_STRIDE`.
@@ -767,19 +818,20 @@ mod tests {
                             slot.data.add(off * RX_STRIDE),
                             pkt.len(),
                         );
-                        *slot.lens.add(off) = pkt.len() as u32;
+                        *slot.lens.add(off) = len_u32;
                     }
                 }
             }
             let next = pack_tail_gen(epoch, tail.wrapping_add(packets.len() as u32));
-            if raw
+            if self
+                .raw()
                 .tail_gen
                 .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
                 return false;
             }
-            if raw.rust_parked.load(Ordering::SeqCst) != 0 {
+            if self.raw().rust_parked.load(Ordering::SeqCst) != 0 {
                 on_readable();
             }
             true
@@ -792,10 +844,22 @@ mod tests {
             unsafe { test_release(self.raw) };
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use concord_common::sync::lock;
+
+    use super::testing::{new_pair, new_pair_at};
+    use super::*;
 
     #[test]
     fn empty_ring_drains_nothing_and_tracks_parked_flag() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         let mut seen = 0;
         let mut space_wakes = 0;
         ring.drain_batches_with(|_| space_wakes += 1, &mut |_| seen += 1);
@@ -815,7 +879,7 @@ mod tests {
 
     #[test]
     fn full_ring_rejects_extra_packet_and_gates_space_wake_on_go_parked() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         for i in 0..RX_PACKETS {
             let tag = [(i & 0xff) as u8; 16];
             assert!(prod.try_push(&[&tag], || panic!("consumer is not parked")));
@@ -836,7 +900,7 @@ mod tests {
 
     #[test]
     fn wraparound_preserves_order_and_payload_across_u32_max_boundary() {
-        let (mut ring, prod) = new_pair_at(u32::MAX - 3);
+        let (mut ring, mut prod) = new_pair_at(u32::MAX - 3);
         let total = RX_SLOTS * 5 + 3;
         let mut next_expected = 0u32;
         for batch_id in 0..total {
@@ -859,7 +923,7 @@ mod tests {
 
     #[test]
     fn oversized_and_mixed_batches_deliver_1536_1537_and_preserve_order() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         let p100: Vec<u8> = (0..100).map(|i| (i & 0xff) as u8).collect();
         let p1536: Vec<u8> = (0..RX_STRIDE).map(|i| ((i + 1) & 0xff) as u8).collect();
         let p1537: Vec<u8> = (0..=RX_STRIDE).map(|i| ((i + 2) & 0xff) as u8).collect();
@@ -880,7 +944,7 @@ mod tests {
 
     #[test]
     fn close_and_reopen_advance_generation_and_reject_stale_cas() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         assert!(prod.try_push(&[b"stale"], || {}));
         let raw = prod.raw();
         let old_tg = raw.tail_gen.load(Ordering::Acquire);
@@ -927,7 +991,7 @@ mod tests {
 
     #[test]
     fn dekker_store_buffer_model_catches_rust_empty_park_ordering_downgrade() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         assert!(prod.try_push(&[b"published"], || {}));
         let tail_gen_addr = std::ptr::from_ref(ring.tail_gen_atomic()).addr();
         // Simulate a concurrent store buffer: if `prepare_park` downgrades either
@@ -944,7 +1008,7 @@ mod tests {
 
     #[test]
     fn dekker_store_buffer_model_catches_go_full_park_ordering_downgrade() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         assert!(prod.try_push(&[b"slot0"], || {}));
         prod.raw().go_parked.store(1, Ordering::SeqCst);
         let go_parked_addr = std::ptr::from_ref(ring.go_parked_atomic()).addr();
@@ -974,7 +1038,7 @@ mod tests {
 
     #[test]
     fn parked_flag_dekker_barrier_prevents_lost_wakeups_under_stress() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         let consumer_wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let producer_wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
 
@@ -984,7 +1048,6 @@ mod tests {
         let prod_cw = consumer_wake.clone();
         let prod_pw = producer_wake.clone();
         let producer = std::thread::spawn(move || {
-            let raw = prod.raw();
             for seq in 0..TOTAL {
                 let bytes = seq.to_be_bytes();
                 loop {
@@ -996,6 +1059,7 @@ mod tests {
                     if prod.try_push(&[&bytes], woke_consumer) {
                         break;
                     }
+                    let raw = prod.raw();
                     raw.go_parked.store(1, Ordering::SeqCst);
                     let (_, tail) = unpack_tail_gen(raw.tail_gen.load(Ordering::Relaxed));
                     let head = raw.head.load(Ordering::SeqCst) as u32;
@@ -1061,7 +1125,7 @@ mod tests {
 
     #[test]
     fn lost_wakeup_window_between_drain_and_park_is_caught_by_prepare_park() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         let mut wakes = 0usize;
         assert!(prod.try_push(&[b"race"], || wakes += 1));
         assert_eq!(wakes, 0, "producer must not wake an unparked consumer");
@@ -1071,7 +1135,7 @@ mod tests {
         );
         assert_eq!(prod.raw().rust_parked.load(Ordering::Acquire), 0);
 
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         let consumer_wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let ack = Arc::new(AtomicUsize::new(0));
         const ROUNDS: usize = 2_000;
@@ -1124,7 +1188,7 @@ mod tests {
 
     #[test]
     fn drain_batches_rechecks_tail_gen_up_to_ring_capacity_without_starving() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         // 1. Packets published while `visit` runs are drained in the same `drain_batches` call
         //    so the stack coalesces concurrent bursts before running `poll_tcp`.
         assert!(prod.try_push(&[b"first"], || {}));
@@ -1159,7 +1223,7 @@ mod tests {
 
     #[test]
     fn prepare_park_fast_path_leaves_rust_parked_clear_when_work_ready() {
-        let (mut ring, prod) = new_pair();
+        let (mut ring, mut prod) = new_pair();
         assert!(prod.try_push(&[b"ready"], || {}));
         let rust_parked_addr = std::ptr::from_ref(ring.rust_parked_atomic()).addr();
         let (saw_work, writes) =
@@ -1170,5 +1234,62 @@ mod tests {
             "prepare_park fast path must not write rust_parked when packets are already queued"
         );
         assert_eq!(prod.raw().rust_parked.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn try_drain_single_consumes_only_when_one_packet_queued() {
+        let (mut ring, mut prod) = new_pair();
+
+        assert!(!ring.try_drain_single_with(|_| {}, &mut |_| true));
+
+        assert!(prod.try_push(&[b"p0", b"p1", b"p2"], || {}));
+        let mut space_wakes = 0usize;
+        let mut visited = 0usize;
+        assert!(!ring.try_drain_single_with(|_| space_wakes += 1, &mut |_| {
+            visited += 1;
+            true
+        }));
+        assert_eq!(visited, 0);
+        assert_eq!(space_wakes, 0);
+
+        let mut drained = Vec::new();
+        ring.drain_batches_with(|_| {}, &mut |batch| {
+            for pkt in batch {
+                drained.push(pkt.to_vec());
+            }
+        });
+        assert_eq!(
+            drained,
+            vec![b"p0".to_vec(), b"p1".to_vec(), b"p2".to_vec()]
+        );
+
+        assert!(prod.try_push(&[b"rr0"], || {}));
+        prod.raw().go_parked.store(1, Ordering::Release);
+        assert!(!ring.try_drain_single_with(|_| space_wakes += 1, &mut |_| {
+            visited += 1;
+            true
+        }));
+        assert_eq!(visited, 0);
+        assert_eq!(space_wakes, 0);
+
+        prod.raw().go_parked.store(0, Ordering::Release);
+        assert!(
+            !ring.try_drain_single_with(|_| space_wakes += 1, &mut |pkt| {
+                assert_eq!(pkt, b"rr0");
+                false
+            })
+        );
+        assert_eq!(space_wakes, 0);
+
+        let mut got = Vec::new();
+        assert!(
+            ring.try_drain_single_with(|_| space_wakes += 1, &mut |pkt| {
+                got.extend_from_slice(pkt);
+                true
+            })
+        );
+        assert_eq!(got, b"rr0");
+        assert_eq!(space_wakes, 0);
+        assert!(!ring.try_drain_single_with(|_| {}, &mut |_| true));
     }
 }

@@ -144,6 +144,15 @@ impl Shared {
         lock(&self.state)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, SharedState>> {
+        match self.state.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     pub(crate) fn notify(&self) {
         if !self.queued.swap(true, Ordering::AcqRel) {
             self.notifier.push(self.id);

@@ -6,19 +6,39 @@ use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{FLAG_FIN, TcpSegment};
 
-use super::{Event, State, TIME_WAIT, Tcb, Wakes};
+use super::{Event, RecvPayload, State, TIME_WAIT, Tcb, Wakes};
 
 const ACK_RAMP: u64 = 256 * 1024;
 const DELAYED_ACK: u64 = 25_000;
 
 impl Tcb {
+    /// Accounts one in-order received span of `accepted` bytes, of which `pre_delivered` bytes
+    /// were already written straight to the passthrough socket.
+    pub(crate) fn commit_received(
+        &mut self,
+        accepted: usize,
+        pre_delivered: usize,
+        state: &mut SharedState,
+    ) {
+        debug_assert!(pre_delivered <= accepted);
+        if accepted == 0 {
+            return;
+        }
+        self.rcv_nxt = self.rcv_nxt + accepted as u32;
+        self.delivered_total += accepted as u64;
+        if pre_delivered > 0 {
+            state.record_passed(pre_delivered);
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
-        reason = "input's arguments plus its event"
+        reason = "input's arguments plus receive payload fact and event"
     )]
     pub(super) fn process_data<'a>(
         &mut self,
         seg: &TcpSegment<'a>,
+        payload: RecvPayload<'a>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
@@ -31,39 +51,46 @@ impl Tcb {
             State::Established | State::FinWait1 | State::FinWait2
         );
         let mut seq = Seq(seg.seq);
-        let mut data = seg.payload;
+        let mut data = payload.tail;
         if seg.has(FLAG_FIN) && receiving {
-            let fin = Seq(seg.seq) + seg.payload.len() as u32;
+            let fin = Seq(seg.seq) + payload.total_len() as u32;
             if fin.ge(self.rcv_nxt) {
                 self.peer_fin = Some(fin);
             }
         }
-        if !data.is_empty() && receiving {
-            if state.dropped {
+        if !payload.is_empty() && receiving {
+            if state.dropped && !data.is_empty() {
+                self.commit_received(payload.pre_delivered, payload.pre_delivered, state);
                 self.abort(state, wakes, io::ErrorKind::ConnectionAborted);
                 event.closed = true;
                 return;
             }
-            if seq.lt(self.rcv_nxt) {
+            if payload.pre_delivered == 0 && seq.lt(self.rcv_nxt) {
                 let skip = self.rcv_nxt.since(seq) as usize;
                 self.dsack = Some((seq, self.rcv_nxt.min(seq + data.len() as u32)));
                 data = data.get(skip..).unwrap_or_default();
                 seq = self.rcv_nxt;
                 self.ack_now = true;
             }
-            let room = self.rcv_adv.max(self.rcv_nxt + self.mss).since(seq) as usize;
-            if data.len() > room {
-                data = data.get(..room).unwrap_or_default();
+            let room = self.receive_window_room(seq);
+            let tail_room = room.saturating_sub(payload.pre_delivered);
+            if data.len() > tail_room {
+                data = data.get(..tail_room).unwrap_or_default();
             }
-            if !data.is_empty() {
+            let accepted = payload.pre_delivered + data.len();
+            if accepted > 0 {
                 if seq == self.rcv_nxt {
-                    self.deliver(data, state, pool, wakes, gather);
+                    self.commit_received(accepted, payload.pre_delivered, state);
+                    if !data.is_empty() {
+                        self.queue_or_gather(data, state, pool, wakes, gather);
+                    }
                     if !self.ooo.is_empty() {
                         self.ack_now = true;
                         gather.write(state, pool);
                         while let Some(ready) = self.ooo.take_ready(self.rcv_nxt) {
+                            self.commit_received(ready.len(), 0, state);
                             let mut owned = Gather::default();
-                            self.deliver(&ready, state, pool, wakes, &mut owned);
+                            self.queue_or_gather(&ready, state, pool, wakes, &mut owned);
                             owned.write(state, pool);
                         }
                     }
@@ -112,8 +139,8 @@ impl Tcb {
     }
 
     /// Hands in-order `data` to the attached socket through `gather`, or queues it for the
-    /// application.
-    fn deliver<'a>(
+    /// application. Caller has already advanced `rcv_nxt` and `delivered_total`.
+    fn queue_or_gather<'a>(
         &mut self,
         data: &'a [u8],
         state: &mut SharedState,
@@ -142,8 +169,6 @@ impl Tcb {
                 None => state.recv.push(pool, data),
             }
         }
-        self.rcv_nxt = self.rcv_nxt + data.len() as u32;
-        self.delivered_total += data.len() as u64;
         wakes.add(state.wake_reader());
     }
 

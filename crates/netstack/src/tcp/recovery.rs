@@ -30,9 +30,14 @@ impl Tcb {
         changed
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "input's arguments plus receive payload fact and event"
+    )]
     pub(super) fn process_ack(
         &mut self,
         seg: &TcpSegment<'_>,
+        payload: super::RecvPayload<'_>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
@@ -90,7 +95,7 @@ impl Tcb {
             self.backoff = 0;
             self.retries = 0;
             self.dupacks = 0;
-        } else if seg.payload.is_empty()
+        } else if payload.is_empty()
             && !window_changed
             && self.snd_una != self.snd_nxt
             && !seg.has(FLAG_FIN)

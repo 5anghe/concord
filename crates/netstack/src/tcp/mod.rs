@@ -279,6 +279,33 @@ fn window_shift(max: usize) -> u8 {
     shift
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RecvPayload<'a> {
+    pub pre_delivered: usize,
+    pub tail: &'a [u8],
+}
+
+impl<'a> RecvPayload<'a> {
+    pub const fn raw(data: &'a [u8]) -> Self {
+        Self {
+            pre_delivered: 0,
+            tail: data,
+        }
+    }
+
+    pub const fn total_len(&self) -> usize {
+        self.pre_delivered + self.tail.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.pre_delivered == 0 && self.tail.is_empty()
+    }
+
+    pub fn seq_len(&self, seg: &TcpSegment<'_>) -> u32 {
+        seg.seq_len() + self.pre_delivered as u32
+    }
+}
+
 impl Tcb {
     fn blank(
         local: SocketAddr,
@@ -444,6 +471,20 @@ impl Tcb {
         self.state == State::SynReceived
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub fn can_inline_receive(&self) -> bool {
+        self.state == State::Established && self.ooo.is_empty() && self.peer_fin.is_none()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub fn rcv_nxt(&self) -> Seq {
+        self.rcv_nxt
+    }
+
+    pub fn receive_window_room(&self, seq: Seq) -> usize {
+        self.rcv_adv.max(self.rcv_nxt + self.mss).since(seq) as usize
+    }
+
     /// Whether `seg`, a SYN, starts a new incarnation of this connection: always once it is
     /// closed, and in TIME_WAIT only when it is newer than the old one (RFC 6191).
     pub fn accepts_new_syn(&self, seg: &TcpSegment<'_>) -> bool {
@@ -509,9 +550,14 @@ impl Tcb {
         Some((self.local, self.remote, self.snd_nxt, self.rcv_nxt))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "input's arguments plus receive payload fact"
+    )]
     pub fn input<'a>(
         &mut self,
         seg: &TcpSegment<'a>,
+        payload: RecvPayload<'a>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
@@ -533,10 +579,11 @@ impl Tcb {
             }
             _ => {}
         }
-        if !self.acceptable(seg) {
+        if !self.acceptable(seg, payload) {
             if !seg.has(FLAG_RST) {
-                let end = Seq(seg.seq) + seg.payload.len() as u32;
-                if !seg.payload.is_empty() && end.le(self.rcv_nxt) {
+                let total = payload.total_len();
+                let end = Seq(seg.seq) + total as u32;
+                if total > 0 && end.le(self.rcv_nxt) {
                     self.dsack = Some((Seq(seg.seq), end));
                 }
                 self.ack_now = true;
@@ -583,11 +630,11 @@ impl Tcb {
             self.on_established(now, state);
             event.established = true;
         }
-        self.process_ack(seg, now, state, pool, wakes, &mut event);
+        self.process_ack(seg, payload, now, state, pool, wakes, &mut event);
         if self.state == State::Closed {
             return event;
         }
-        self.process_data(seg, now, state, pool, wakes, &mut event, gather);
+        self.process_data(seg, payload, now, state, pool, wakes, &mut event, gather);
         event
     }
 
@@ -643,9 +690,9 @@ impl Tcb {
         event.established = true;
     }
 
-    fn acceptable(&self, seg: &TcpSegment<'_>) -> bool {
+    fn acceptable(&self, seg: &TcpSegment<'_>, payload: RecvPayload<'_>) -> bool {
         let seq = Seq(seg.seq);
-        let len = seg.seq_len();
+        let len = payload.seq_len(seg);
         if len == 0 {
             // The right edge too, as Linux, gVisor and sing-tun take it: a peer that filled the
             // window sends its ACKs there, at its SND.NXT.
