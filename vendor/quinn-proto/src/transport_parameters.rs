@@ -421,18 +421,24 @@ impl TransportParameters {
             }}
         }
         let mut got = apply_params!(param_state);
+        // Concord: track ignored/unknown parameter IDs to reject duplicates (RFC 9000 §7.4).
+        let mut ignored_ids = Vec::new();
 
         while r.has_remaining() {
-            let id = r.get_var()?;
+            let raw_id = r.get_var()?;
             let len = r.get_var()?;
             if (r.remaining() as u64) < len {
                 return Err(Error::Malformed);
             }
             let len = len as usize;
-            let Ok(id) = TransportParameterId::try_from(id) else {
-                // unknown transport parameters are ignored
-                r.advance(len);
-                continue;
+            // Concord: unify unknown and ReservedTransportParameter (0x1B) ignore+dedup path (RFC 9000 §7.4, §18.1).
+            let id = match TransportParameterId::try_from(raw_id) {
+                Ok(id) if id != TransportParameterId::ReservedTransportParameter => id,
+                _ => {
+                    ignored_ids.push(raw_id);
+                    r.advance(len);
+                    continue;
+                }
             };
 
             let remaining_before = r.remaining();
@@ -473,22 +479,32 @@ impl TransportParameters {
                     }
                     params.max_datagram_frame_size = Some(r.get()?);
                 }
-                TransportParameterId::GreaseQuicBit => match len {
-                    0 => params.grease_quic_bit = true,
-                    _ => return Err(Error::Malformed),
-                },
-                TransportParameterId::MinAckDelayDraft07 => params.min_ack_delay = Some(r.get()?),
+                // Concord: backport quinn-rs/quinn fbc8fa252a (RFC 9000 §7.4).
+                TransportParameterId::GreaseQuicBit => {
+                    if len != 0 || params.grease_quic_bit {
+                        return Err(Error::Malformed);
+                    }
+                    params.grease_quic_bit = true;
+                }
+                TransportParameterId::MinAckDelayDraft07 => {
+                    if params.min_ack_delay.is_some() {
+                        return Err(Error::Malformed);
+                    }
+                    params.min_ack_delay = Some(r.get()?);
+                }
                 _ => {
                     macro_rules! parse {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
                             match id {
                                 $(TransportParameterId::$id => {
                                     let value = r.get::<VarInt>()?;
-                                    if len != value.size() || got.$name { return Err(Error::Malformed); }
+                                    // Concord: backport quinn-rs/quinn 48854d4863 (RFC 9000 §16).
+                                    if got.$name { return Err(Error::Malformed); }
                                     params.$name = value.into();
                                     got.$name = true;
                                 })*
-                                _ => r.advance(len),
+                                // Concord: all non-reserved variants are handled above; ReservedTransportParameter is filtered before match.
+                                _ => unreachable!("all non-reserved TransportParameterId variants are handled above"),
                             }
                         }
                     }
@@ -497,6 +513,14 @@ impl TransportParameters {
             }
 
             if remaining_before - r.remaining() != len {
+                return Err(Error::Malformed);
+            }
+        }
+
+        // Concord: reject duplicate ignored/unknown transport parameter IDs (RFC 9000 §7.4).
+        if ignored_ids.len() > 1 {
+            ignored_ids.sort_unstable();
+            if ignored_ids.windows(2).any(|w| w[0] == w[1]) {
                 return Err(Error::Malformed);
             }
         }

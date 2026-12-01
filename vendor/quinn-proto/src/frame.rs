@@ -208,6 +208,36 @@ impl Frame {
         }
     }
 
+    // Concord: backport quinn-rs/quinn e7779a461b (RFC 9000 §12.4 Table 3, §12.5, §19.19).
+    pub(crate) fn allow_in_0rtt(&self) -> bool {
+        use Frame::*;
+        match self {
+            Padding
+            | Ping
+            | ResetStream(_)
+            | StopSending(_)
+            | Stream(_)
+            | MaxData(_)
+            | MaxStreamData { .. }
+            | MaxStreams { .. }
+            | DataBlocked { .. }
+            | StreamDataBlocked { .. }
+            | StreamsBlocked { .. }
+            | NewConnectionId(_)
+            | PathChallenge(_)
+            | Close(_)
+            | Datagram(_) => true,
+            Ack(_)
+            | Crypto(_)
+            | NewToken(_)
+            | RetireConnectionId { .. }
+            | PathResponse(_)
+            | AckFrequency(_)
+            | ImmediateAck
+            | HandshakeDone => false,
+        }
+    }
+
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(*self, Self::Ack(_) | Self::Padding | Self::Close(_))
     }
@@ -633,7 +663,8 @@ impl Iter {
             FrameType::ACK | FrameType::ACK_ECN => {
                 let largest = self.bytes.get_var()?;
                 let delay = self.bytes.get_var()?;
-                let extra_blocks = self.bytes.get_var()? as usize;
+                // Concord: keep ACK range count in u64 to avoid 32-bit truncation before bounds checks.
+                let extra_blocks = self.bytes.get_var()?;
                 let n = scan_ack_blocks(&self.bytes, largest, extra_blocks)?;
                 Frame::Ack(Ack {
                     delay,
@@ -761,8 +792,9 @@ impl From<InvalidFrame> for TransportError {
     }
 }
 
+// Concord: take ACK range count as u64 to prevent 32-bit truncation (RFC 9000 §16, §19.3).
 /// Validate exactly `n` ACK ranges in `buf` and return the number of bytes they cover
-fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: usize) -> Result<usize, IterErr> {
+fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: u64) -> Result<usize, IterErr> {
     let total_len = buf.remaining();
     let first_block = buf.get_var()?;
     let mut smallest = largest.checked_sub(first_block).ok_or(IterErr::Malformed)?;

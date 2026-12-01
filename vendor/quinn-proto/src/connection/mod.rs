@@ -283,11 +283,13 @@ impl Connection {
             crypto,
             handshake_cid: loc_cid,
             rem_handshake_cid: rem_cid,
+            // Concord: pass initial local CIDs into CidState for RFC 9000 §19.16 retirement checks.
             local_cid_state: CidState::new(
                 cid_gen.cid_len(),
                 cid_gen.cid_lifetime(),
                 now,
-                if pref_addr_cid.is_some() { 2 } else { 1 },
+                loc_cid,
+                pref_addr_cid,
             ),
             path: PathData::new(remote, allow_mtud, None, 0, now, &config),
             path_counter: 0,
@@ -1246,8 +1248,8 @@ impl Connection {
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
                     }
-                    self.path.challenge = None;
-                    self.path.challenge_pending = false;
+                    // Concord: clear challenge token and pending flag via PathData::cancel_challenge.
+                    self.path.cancel_challenge();
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::PushNewCid => {
@@ -2245,10 +2247,13 @@ impl Connection {
         space.crypto = None;
         space.time_of_last_ack_eliciting_packet = None;
         space.loss_time = None;
+        space.loss_probes = 0;
         let sent_packets = mem::take(&mut space.sent_packets);
         for packet in sent_packets.into_values() {
             self.remove_in_flight(&packet);
         }
+        // Concord: reset PTO backoff when discarding a key space (RFC 9002 §6.2.2, Appendix A.11).
+        self.pto_count = 0;
         self.set_loss_detection_timer(now)
     }
 
@@ -2805,15 +2810,11 @@ impl Connection {
             }
 
             let _guard = span.as_ref().map(|x| x.enter());
-            if packet.header.is_0rtt() {
-                match frame {
-                    Frame::Crypto(_) | Frame::Close(Close::Application(_)) => {
-                        return Err(TransportError::PROTOCOL_VIOLATION(
-                            "illegal frame type in 0-RTT",
-                        ));
-                    }
-                    _ => {}
-                }
+            // Concord: backport quinn-rs/quinn e7779a461b (RFC 9000 §12.4 Table 3, §12.5, §19.19).
+            if packet.header.is_0rtt() && !frame.allow_in_0rtt() {
+                let mut err = TransportError::PROTOCOL_VIOLATION("illegal frame type in 0-RTT");
+                err.frame = Some(frame.ty());
+                return Err(err);
             }
             ack_eliciting |= frame.is_ack_eliciting();
 
@@ -2855,14 +2856,14 @@ impl Connection {
                     }
                 }
                 Frame::PathResponse(token) => {
-                    if self.path.challenge == Some(token) && remote == self.path.remote {
+                    // Concord: a matching PATH_RESPONSE validates the challenged path regardless of arrival path (RFC 9000 §8.2.3).
+                    if self.path.challenge == Some(token) {
                         trace!("new path validated");
                         self.timers.stop(Timer::PathValidation);
-                        self.path.challenge = None;
+                        self.path.cancel_challenge();
                         self.path.validated = true;
                         if let Some((_, ref mut prev_path)) = self.prev_path {
-                            prev_path.challenge = None;
-                            prev_path.challenge_pending = false;
+                            prev_path.cancel_challenge();
                         }
                     } else {
                         debug!(token, "ignoring invalid PATH_RESPONSE");
@@ -2924,9 +2925,12 @@ impl Connection {
                     self.streams.received_stop_sending(id, error_code);
                 }
                 Frame::RetireConnectionId { sequence } => {
-                    let allow_more_cids = self
-                        .local_cid_state
-                        .on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?;
+                    // Concord: pass carrying packet dst_cid for RFC 9000 §19.16 validation.
+                    let allow_more_cids = self.local_cid_state.on_cid_retirement(
+                        sequence,
+                        packet.header.dst_cid(),
+                        self.peer_params.issue_cids_limit(),
+                    )?;
                     self.endpoint_events
                         .push_back(EndpointEventInner::RetireConnectionId(
                             now,

@@ -1427,6 +1427,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rand 0.10.3",
+ "rand_pcg",
  "rcgen",
  "rustls",
  "sha2 0.11.1",

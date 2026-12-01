@@ -152,6 +152,12 @@ impl PathData {
         }
     }
 
+    // Concord: clear path challenge token and pending flag together (RFC 9000 §8.2.3).
+    pub(super) fn cancel_challenge(&mut self) {
+        self.challenge = None;
+        self.challenge_pending = false;
+    }
+
     pub(super) fn from_previous(
         remote: SocketAddr,
         prev: &Self,

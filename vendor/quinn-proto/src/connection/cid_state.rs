@@ -1,10 +1,11 @@
 //! Maintain the state of local connection IDs
 use std::collections::VecDeque;
 
-use rustc_hash::FxHashSet;
+// Concord: store active local (sequence -> ConnectionId) for RFC 9000 §19.16 retirement checks.
+use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
-use crate::{Duration, Instant, TransportError, shared::IssuedCid};
+use crate::{ConnectionId, Duration, Instant, TransportError, shared::IssuedCid};
 
 /// Local connection ID management
 pub(super) struct CidState {
@@ -12,8 +13,9 @@ pub(super) struct CidState {
     retire_timestamp: VecDeque<CidTimestamp>,
     /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.
     issued: u64,
-    /// Sequence numbers of local connection IDs not yet retired by the peer
-    active_seq: FxHashSet<u64>,
+    // Concord: track active local (sequence -> ConnectionId) to reject retiring carrying dst_cid (RFC 9000 §19.16).
+    /// Sequence numbers and values of local connection IDs not yet retired by the peer
+    active_cids: FxHashMap<u64, ConnectionId>,
     /// Sequence number the peer has already retired all CIDs below at our request via `retire_prior_to`
     prev_retire_seq: u64,
     /// Sequence number to set in retire_prior_to field in NEW_CONNECTION_ID frame
@@ -25,21 +27,26 @@ pub(super) struct CidState {
 }
 
 impl CidState {
+    // Concord: seed active_cids with initial handshake CID (seq 0) and optional preferred-address CID (seq 1).
     pub(crate) fn new(
         cid_len: usize,
         cid_lifetime: Option<Duration>,
         now: Instant,
-        issued: u64,
+        loc_cid: ConnectionId,
+        pref_addr_cid: Option<ConnectionId>,
     ) -> Self {
-        let mut active_seq = FxHashSet::default();
-        // Add sequence number of CIDs used in handshaking into tracking set
-        for seq in 0..issued {
-            active_seq.insert(seq);
+        let mut active_cids = FxHashMap::default();
+        // Add CIDs used in handshaking into tracking map
+        active_cids.insert(0, loc_cid);
+        let mut issued = 1;
+        if let Some(cid) = pref_addr_cid {
+            active_cids.insert(1, cid);
+            issued = 2;
         }
         let mut this = Self {
             retire_timestamp: VecDeque::new(),
             issued,
-            active_seq,
+            active_cids,
             prev_retire_seq: 0,
             retire_seq: 0,
             cid_len,
@@ -94,9 +101,10 @@ impl CidState {
     ///
     /// Return whether a new CID needs to be pushed that notifies remote peer to respond `RETIRE_CONNECTION_ID`
     pub(crate) fn on_cid_timeout(&mut self) -> bool {
+        // Concord: query active_cids keys after migrating active_seq set to sequence->CID map.
         // Whether the peer hasn't retired all the CIDs we asked it to yet
         let unretired_ids_found =
-            (self.prev_retire_seq..self.retire_seq).any(|seq| self.active_seq.contains(&seq));
+            (self.prev_retire_seq..self.retire_seq).any(|seq| self.active_cids.contains_key(&seq));
 
         let current_retire_prior_to = self.retire_seq;
         let next_retire_sequence = self
@@ -128,7 +136,8 @@ impl CidState {
         //
         // If yes (return true), a new CID must be pushed with updated `retire_prior_to` field to remote peer.
         // If no (return false), it means CIDs that reach the end of lifetime have been retired already. Do not push a new CID in order to avoid violating above RFC.
-        (current_retire_prior_to..self.retire_seq).any(|seq| self.active_seq.contains(&seq))
+        // Concord: check active_cids keys for unretired expired CIDs.
+        (current_retire_prior_to..self.retire_seq).any(|seq| self.active_cids.contains_key(&seq))
     }
 
     /// Update cid state when `NewIdentifiers` event is received
@@ -141,8 +150,9 @@ impl CidState {
         self.issued += ids.len() as u64;
         // Record the timestamp of CID with the largest seq number
         let sequence = last_cid.sequence;
+        // Concord: record each issued CID value alongside its sequence number.
         ids.iter().for_each(|frame| {
-            self.active_seq.insert(frame.sequence);
+            self.active_cids.insert(frame.sequence, frame.id);
         });
         self.track_lifetime(sequence, now);
     }
@@ -150,9 +160,11 @@ impl CidState {
     /// Update CidState for receipt of a `RETIRE_CONNECTION_ID` frame
     ///
     /// Returns whether a new CID can be issued, or an error if the frame was illegal.
+    // Concord: accept carrying packet dst_cid for RFC 9000 §19.16 validation.
     pub(crate) fn on_cid_retirement(
         &mut self,
         sequence: u64,
+        dst_cid: ConnectionId,
         limit: u64,
     ) -> Result<bool, TransportError> {
         if self.cid_len == 0 {
@@ -160,7 +172,8 @@ impl CidState {
                 "RETIRE_CONNECTION_ID when CIDs aren't in use",
             ));
         }
-        if sequence > self.issued {
+        // Concord: reject unissued sequence >= issued and retiring carrying dst_cid (RFC 9000 §19.16).
+        if sequence >= self.issued {
             debug!(
                 sequence,
                 "got RETIRE_CONNECTION_ID for unissued sequence number"
@@ -169,13 +182,27 @@ impl CidState {
                 "RETIRE_CONNECTION_ID for unissued sequence number",
             ));
         }
-        self.active_seq.remove(&sequence);
+        // Concord: reject retiring the carrying packet's destination CID (RFC 9000 §19.16).
+        if self
+            .active_cids
+            .get(&sequence)
+            .is_some_and(|&cid| cid == dst_cid)
+        {
+            debug!(
+                sequence,
+                "got RETIRE_CONNECTION_ID for carrying packet destination CID"
+            );
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "RETIRE_CONNECTION_ID for destination CID of carrying packet",
+            ));
+        }
+        self.active_cids.remove(&sequence);
         // Consider a scenario where peer A has active remote cid 0,1,2.
         // Peer B first send a NEW_CONNECTION_ID with cid 3 and retire_prior_to set to 1.
         // Peer A processes this NEW_CONNECTION_ID frame; update remote cid to 1,2,3
         // and meanwhile send a RETIRE_CONNECTION_ID to retire cid 0 to peer B.
         // If peer B doesn't check the cid limit here and send a new cid again, peer A will then face CONNECTION_ID_LIMIT_ERROR
-        Ok(limit > self.active_seq.len() as u64)
+        Ok(limit > self.active_cids.len() as u64)
     }
 
     /// Length of local Connection IDs
@@ -188,11 +215,12 @@ impl CidState {
         self.retire_seq
     }
 
+    // Concord: adapt test helpers to active_cids map keys.
     #[cfg(test)]
     pub(crate) fn active_seq(&self) -> (u64, u64) {
         let mut min = u64::MAX;
         let mut max = u64::MIN;
-        for n in self.active_seq.iter() {
+        for n in self.active_cids.keys() {
             if n < &min {
                 min = *n;
             }
@@ -205,8 +233,9 @@ impl CidState {
 
     #[cfg(test)]
     pub(crate) fn assign_retire_seq(&mut self, v: u64) -> u64 {
+        // Concord: read max active sequence from active_cids keys.
         // Cannot retire more CIDs than what have been issued
-        debug_assert!(v <= *self.active_seq.iter().max().unwrap() + 1);
+        debug_assert!(v <= *self.active_cids.keys().max().unwrap() + 1);
         let n = v.checked_sub(self.retire_seq).unwrap();
         self.retire_seq = v;
         n

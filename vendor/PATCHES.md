@@ -63,6 +63,14 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | `SendStream::wait_acked` and `StreamEvent::Acked` | None | With the quinn change |
 | quinn-proto | A DATAGRAM-only packet does not bundle a pending ACK | None | PR citing quic-go's default path and the `quinn_pto.rs` ACK contracts |
 | quinn-proto | `ControllerFactory::build_migrated` and `PathData::migrated` | None | Propose to quinn-rs/quinn alongside the controller hooks so migration can carry state without changing `PathData::reset` |
+| quinn-proto | Reject a STREAM FIN below already-received offsets and unify final-size checks | quinn-rs/quinn `abd6dc645d` (on main, unreleased) | Backport `abd6dc645d`; drop once upgrading past a release that includes it |
+| quinn-proto | Accept wide-encoded numeric transport parameters; reject duplicate `grease_quic_bit`, `min_ack_delay`, and ignored/unknown IDs | quinn-rs/quinn `48854d4863`, `fbc8fa252a` (on main, unreleased); unknown IDs not yet upstream | Backport `48854d4863` and `fbc8fa252a`; propose duplicate unknown-ID rejection citing RFC 9000 §7.4 |
+| quinn-proto | Enforce the full RFC 9000 §12.4/§12.5 0-RTT frame permission table | quinn-rs/quinn `e7779a461b` (on main, unreleased) | Backport `e7779a461b`; drop once upgrading past a release that includes it |
+| quinn-proto | Accept matching `PATH_RESPONSE` on any network path (RFC 9000 §8.2.3) | None as of `7f612970` | Propose to quinn-rs/quinn with the cross-path validation contract in `crates/quic/tests/quinn_rfc.rs` |
+| quinn-proto | Reject `RETIRE_CONNECTION_ID` for unissued sequence `>= issued` or carrying packet `dst_cid` (RFC 9000 §19.16) | None as of `7f612970` | Propose to quinn-rs/quinn with the retirement contracts in `crates/quic/tests/quinn_rfc.rs` |
+| quinn-proto | Reset `pto_count` and `loss_probes` when discarding a packet number space (RFC 9002 §6.2.2, Appendix A.11) | None as of `7f612970` | Propose to quinn-rs/quinn with the key-discard PTO contract in `crates/quic/tests/quinn_rfc.rs` |
+| quinn-proto | Check 62-bit packet payload length, Initial token length, and ACK range count in `u64` before narrowing to `usize` | None as of `7f612970` | Propose to quinn-rs/quinn for 32-bit target safety |
+| quinn-proto | Initialize stock BBR `min_rtt` on the first positive ACK sample, expire it independently of `app_limited`, and detect quiescence exit from authoritative `in_flight == 0` | None as of `7f612970` | Propose to quinn-rs/quinn citing Google quiche `bbr_sender.cc`, mihomo `bbr_sender.go:425-426,841`, sing-quic `bandwidth_sampler.go:634-635`, and RFC 9002 §6.3 |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
 | shadowsocks | Send the first write over as many chunks as it needs | None | Bug-fix PR |
@@ -424,6 +432,48 @@ The package archive checksum is the original Cargo.lock checksum
   carry active Brutal/BBR state across migration (with Brutal's cached RTT reset to the initial 100 ms) without
   breaking `PathData::reset`'s fresh-start contract. Contracts in `crates/quic/src/congestion.rs` and
   `crates/proxy/src/server/hysteria2/tests.rs`.
+- `src/connection/streams/recv.rs`: backports quinn-rs/quinn `abd6dc645d` and unifies STREAM FIN and RESET_STREAM
+  final-size validation in `Recv::validate_final_offset` (RFC 9000 §4.5, §20.1), rejecting an initial FIN shorter than
+  already-received bytes with `FINAL_SIZE_ERROR` instead of wedging reads in `Blocked`. Contract in
+  `crates/quic/tests/quinn_rfc.rs`.
+- `src/transport_parameters.rs`: backports quinn-rs/quinn `48854d4863` (accepting non-minimal varint encodings of
+  numeric transport parameters while `remaining_before - r.remaining() != len` still checks exact consumption,
+  RFC 9000 §16) and `fbc8fa252a` (rejecting duplicate `grease_quic_bit` and `min_ack_delay`), and additionally tracks
+  ignored/unknown transport parameter IDs to reject duplicates (RFC 9000 §7.4). Contract in
+  `crates/quic/tests/quinn_rfc.rs`.
+- `src/frame.rs`, `src/connection/mod.rs`: backports quinn-rs/quinn `e7779a461b` (`Frame::allow_in_0rtt`) so 0-RTT
+  packets allow application `CONNECTION_CLOSE` (0x1d) and reject frames forbidden in 0-RTT: frames disallowed by
+  RFC 9000 §12.4 Table 3 (`ACK`/`ACK_ECN`, `CRYPTO`, `NEW_TOKEN`, `PATH_RESPONSE`, `HANDSHAKE_DONE`),
+  `RETIRE_CONNECTION_ID` disallowed by RFC 9000 §12.5, and `ACK_FREQUENCY`/`IMMEDIATE_ACK` (whose `min_ack_delay`
+  cannot be remembered across connections). Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/connection/mod.rs`, `src/connection/paths.rs`: `Frame::PathResponse` validates `self.path` whenever the token
+  matches `self.path.challenge`, without requiring `remote == self.path.remote`, and `PathData::cancel_challenge`
+  unifies clearing `challenge` and `challenge_pending` across timeout, current-path validation, and superseded
+  `prev_path` challenges (RFC 9000 §8.2.3). Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/connection/cid_state.rs`, `src/connection/mod.rs`: `CidState` stores active local `(sequence -> ConnectionId)`
+  entries; `on_cid_retirement` rejects unissued sequences `sequence >= self.issued` (fixing the off-by-one `>` check)
+  and rejects retiring the carrying packet's destination CID (RFC 9000 §19.16), while remaining idempotent on legal
+  duplicate retirements. Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/connection/mod.rs`: `discard_space` clears `space.loss_probes` and resets `self.pto_count = 0` before re-arming
+  the loss detection timer (RFC 9002 §6.2.2, Appendix A.11), so discarding Initial keys does not carry Initial PTO
+  backoff into Handshake. Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/packet.rs`, `src/frame.rs`: `PartialDecode::new` and `ProtectedHeader::decode` check 62-bit long-header payload
+  length and Initial token length in `u64` before narrowing to `usize` (RFC 9000 §16, §17.2.2–17.2.4), and
+  `scan_ack_blocks` takes `n: u64` instead of narrowing `extra_blocks` to `usize` (RFC 9000 §16, §19.3), avoiding
+  32-bit truncation of 62-bit wire values. Contracts in `crates/quic/tests/quinn_rfc.rs`.
+- `src/congestion/bbr/mod.rs`: stock BBR pairs `min_rtt` with its sampling timestamp (`Option<(Duration, Instant)>`),
+  collects only strictly positive per-ACK-batch RTT samples (`sing-quic` `bandwidth_sampler.go:634-635`), clears
+  uncommitted `batch_min_rtt` in `on_sent` (since Quinn processes an ACK frame synchronously without intervening
+  sends, this drops any Retry inferred ACK per RFC 9002 §6.3 when the retried Initial is sent), initializes `min_rtt`
+  on the first positive sample instead of treating `None` as expired on Startup's first ACK, expires `min_rtt` after
+  10 s independently of `app_limited` (`google/quiche` `bbr_sender.cc:532-549`), records authoritative `idle = in_flight == 0`
+  at `on_end_acks` so the next `on_sent` sets `exiting_quiescence` and clears `idle`, and clears `exiting_quiescence`
+  at the end of `maybe_enter_or_exit_probe_rtt` (`mihomo` `transport/tuic/congestion_v2/bbr_sender.go:425-426,841`;
+  checking `in_flight == 0` alone because Quinn's `Controller::on_sent` has no send-side `app_limited` signal, whereas
+  Google `bbr_sender.cc:178-180` also checks sampler `app_limited`), refreshing the timestamp on ProbeRTT exit.
+  Direct mode unit tests live in `src/congestion/bbr/mod.rs` (executed in the workspace test gate via
+  `crates/quic/tests/quinn_bbr.rs`), lockstep parity tests with Concord's profiled BBR live in `crates/quic/src/bbr.rs`,
+  and end-to-end window contracts live in `crates/quic/tests/bbr_startup.rs`.
 
 Upstream comparison: [quinn main `765abecf`](https://github.com/quinn-rs/quinn/blob/765abecf7b5e18e5eeb8aa46e30e2174c54547d7/quinn-proto/src/connection/spaces.rs)
 still queues only control retransmits in `maybe_queue_probe`, with no equivalent STREAM requeue or ACK-copy

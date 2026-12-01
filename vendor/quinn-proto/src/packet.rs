@@ -1,4 +1,5 @@
-use std::{cmp::Ordering, io, ops::Range, str};
+// Concord: drop unused Ordering import after unifying length check in PartialDecode::new.
+use std::{io, ops::Range, str};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
@@ -40,20 +41,24 @@ impl PartialDecode {
         let mut buf = io::Cursor::new(bytes);
         let plain_header =
             ProtectedHeader::decode(&mut buf, cid_parser, supported_versions, grease_quic_bit)?;
+        // Concord: compare long-header payload length in u64 before narrowing to usize (RFC 9000 §16, §17.2.2-17.2.4).
         let dgram_len = buf.get_ref().len();
-        let packet_len = plain_header
-            .payload_len()
-            .map(|len| (buf.position() + len) as usize)
-            .unwrap_or(dgram_len);
-        match dgram_len.cmp(&packet_len) {
-            Ordering::Equal => Ok((Self { plain_header, buf }, None)),
-            Ordering::Less => Err(PacketDecodeError::InvalidHeader(
-                "packet too short to contain payload length",
-            )),
-            Ordering::Greater => {
-                let rest = Some(buf.get_mut().split_off(packet_len));
-                Ok((Self { plain_header, buf }, rest))
-            }
+        let packet_len = match plain_header.payload_len() {
+            Some(len) => match buf.position().checked_add(len) {
+                Some(total) if total <= dgram_len as u64 => total as usize,
+                _ => {
+                    return Err(PacketDecodeError::InvalidHeader(
+                        "packet too short to contain payload length",
+                    ));
+                }
+            },
+            None => dgram_len,
+        };
+        if packet_len == dgram_len {
+            Ok((Self { plain_header, buf }, None))
+        } else {
+            let rest = Some(buf.get_mut().split_off(packet_len));
+            Ok((Self { plain_header, buf }, rest))
         }
     }
 
@@ -620,11 +625,13 @@ impl ProtectedHeader {
 
             match LongHeaderType::from_byte(first)? {
                 LongHeaderType::Initial => {
-                    let token_len = buf.get_var()? as usize;
-                    let token_start = buf.position() as usize;
-                    if token_len > buf.remaining() {
+                    // Concord: compare Initial token length in u64 before narrowing to usize (32-bit targets).
+                    let token_len = buf.get_var()?;
+                    if token_len > buf.remaining() as u64 {
                         return Err(PacketDecodeError::InvalidHeader("token out of bounds"));
                     }
+                    let token_len = token_len as usize;
+                    let token_start = buf.position() as usize;
                     buf.advance(token_len);
 
                     let len = buf.get_var()?;

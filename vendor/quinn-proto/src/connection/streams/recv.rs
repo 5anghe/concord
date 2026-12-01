@@ -57,8 +57,11 @@ impl Recv {
             ));
         }
 
-        if let Some(final_offset) = self.final_offset() {
-            if end > final_offset || (frame.fin && end != final_offset) {
+        // Concord: backport quinn-rs/quinn abd6dc645d and unify final-size checks (RFC 9000 §4.5, §20.1).
+        if frame.fin {
+            self.validate_final_offset(end)?;
+        } else if let Some(final_offset) = self.final_offset() {
+            if end > final_offset {
                 debug!(end, final_offset, "final size error");
                 return Err(TransportError::FINAL_SIZE_ERROR(""));
             }
@@ -165,6 +168,22 @@ impl Recv {
         }
     }
 
+    // Concord: shared final-size invariant for STREAM FIN and RESET_STREAM (RFC 9000 §4.5, §20.1).
+    fn validate_final_offset(&self, final_offset: u64) -> Result<(), TransportError> {
+        if let Some(known) = self.final_offset() {
+            if known != final_offset {
+                debug!(final_offset, known, "final size error");
+                return Err(TransportError::FINAL_SIZE_ERROR("inconsistent value"));
+            }
+        } else if final_offset < self.end {
+            debug!(final_offset, received = self.end, "final size error");
+            return Err(TransportError::FINAL_SIZE_ERROR(
+                "lower than high water mark",
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns `false` iff the reset was redundant
     pub(super) fn reset(
         &mut self,
@@ -173,16 +192,8 @@ impl Recv {
         received: u64,
         max_data: u64,
     ) -> Result<bool, TransportError> {
-        // Validate final_offset
-        if let Some(offset) = self.final_offset() {
-            if offset != final_offset.into_inner() {
-                return Err(TransportError::FINAL_SIZE_ERROR("inconsistent value"));
-            }
-        } else if self.end > u64::from(final_offset) {
-            return Err(TransportError::FINAL_SIZE_ERROR(
-                "lower than high water mark",
-            ));
-        }
+        // Concord: share final-size validation with Recv::ingest (RFC 9000 §4.5).
+        self.validate_final_offset(final_offset.into_inner())?;
         self.credit_consumed_by(final_offset.into(), received, max_data)?;
 
         if matches!(self.state, RecvState::ResetRecvd { .. }) {
