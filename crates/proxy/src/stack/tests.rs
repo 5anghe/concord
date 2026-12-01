@@ -2,6 +2,7 @@
 #![allow(clippy::disallowed_methods, reason = "loopback sockets in stack tests")]
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use concord_netstack::wire::{
     FLAG_ACK, FLAG_SYN, PROTO_ICMP, PROTO_ICMPV6, TcpHeader, TcpOptions, emit_ip, emit_tcp, finish,
@@ -628,4 +629,71 @@ async fn small_payload_gso_frames_are_charged_by_buffer_capacity() {
         "outbound channel held {gso_in_channel} small-payload GSO frames, expected 1..=19 (~1.19 MiB cap)"
     );
     wired.driver.stop();
+}
+
+struct CountingRx {
+    wake: Arc<Notify>,
+    parks: Arc<AtomicUsize>,
+    wakeups: Arc<AtomicUsize>,
+}
+
+impl DirectRx for CountingRx {
+    fn open(&mut self) {}
+
+    fn close(&mut self) {}
+
+    fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
+
+    fn wake(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
+    fn prepare_park(&mut self) -> bool {
+        self.parks.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+
+    fn unpark(&mut self) {
+        self.wakeups.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_stack_without_tcp_timers_stays_parked() {
+    let wake = Arc::new(Notify::new());
+    let parks = Arc::new(AtomicUsize::new(0));
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let wired = Stack::start_with_rx(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &Default::default(),
+        Some(Box::new(CountingRx {
+            wake: wake.clone(),
+            parks: parks.clone(),
+            wakeups: wakeups.clone(),
+        })),
+    );
+    yield_until(|| parks.load(Ordering::SeqCst) > 0).await;
+    let parked = wakeups.load(Ordering::SeqCst);
+
+    tokio::time::sleep(Duration::from_secs(4 * 60 * 60)).await;
+    assert_eq!(wakeups.load(Ordering::SeqCst), parked);
+
+    wake.notify_one();
+    yield_until(|| wakeups.load(Ordering::SeqCst) > parked).await;
+    drop(wired);
+}
+
+/// Lets the driver run without moving the paused clock.
+async fn yield_until(done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the driver never got there");
 }

@@ -12,13 +12,14 @@ use concord_tls::TrustStore;
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 use super::{Dialed, ProbeEnv, Prober};
 
 pub struct FakeEnv {
     pub known: Mutex<Vec<String>>,
     pub stamp: Mutex<RouteStamp>,
-    pub suspended: AtomicBool,
+    pub suspended: watch::Sender<bool>,
     pub trust: Mutex<Arc<TrustStore>>,
     pub dials: Mutex<Vec<(String, Option<String>)>>,
     pub hosts: Mutex<HashMap<String, SocketAddr>>,
@@ -30,7 +31,7 @@ impl FakeEnv {
         Arc::new(Self {
             known: Mutex::new(known.iter().map(ToString::to_string).collect()),
             stamp: Mutex::new(RouteStamp::default()),
-            suspended: AtomicBool::new(false),
+            suspended: watch::Sender::new(false),
             trust: Mutex::new(TrustStore::from_parts(Vec::new(), b"", Vec::new())),
             dials: Mutex::new(Vec::new()),
             hosts: Mutex::new(HashMap::new()),
@@ -112,8 +113,12 @@ impl ProbeEnv for FakeEnv {
         concord_common::Tasks::default()
     }
 
-    fn suspended(&self) -> bool {
-        self.suspended.load(Ordering::SeqCst)
+    async fn resumed(&self) {
+        let _ = self
+            .suspended
+            .subscribe()
+            .wait_for(|suspended| !suspended)
+            .await;
     }
 }
 

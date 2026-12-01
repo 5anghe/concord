@@ -15,7 +15,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Duration;
 pub use stream::IpStream;
 
 use concord_common::{Stream, Tasks};
@@ -580,7 +579,6 @@ async fn drive_loop(
             tokio::task::coop::consume_budget().await;
             continue;
         }
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         tokio::select! {
             packet = from_wg.recv(), if use_from_wg => {
                 let Some(packet) = packet else { break };
@@ -602,7 +600,12 @@ async fn drive_loop(
             () = stack.tx_space.notified(), if backlog && stack.gso => {}
             () = out.closed(), if backlog && stack.gso => break,
             () = stack.wake.notified() => {}
-            () = sleep_until(deadline) => {}
+            () = async {
+                match deadline {
+                    Some(deadline) => sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
         if let Some(source) = direct_rx.as_deref_mut() {
             source.unpark();

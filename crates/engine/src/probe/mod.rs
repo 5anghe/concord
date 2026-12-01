@@ -66,9 +66,7 @@ pub trait ProbeEnv: Send + Sync {
 
     /// An apply suspends the tunnel before the route epoch moves, and a refusal in that
     /// window would read as a failure of the current route, so a rule-routed probe waits.
-    fn suspended(&self) -> bool {
-        false
-    }
+    async fn resumed(&self);
 }
 
 struct LookupClaim {

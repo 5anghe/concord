@@ -304,7 +304,7 @@ impl<D: Device> Driver<D> {
             rx_receive_epoch: 0,
             rx_batch: device_batch.min(RX_BATCH_START),
             options: StackOptions { mtu, ..options },
-            sleep: Box::pin(tokio::time::sleep(Duration::from_secs(3600))),
+            sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
             next_sweep: SWEEP_INTERVAL,
             queue,
             tcp_reported: 0,

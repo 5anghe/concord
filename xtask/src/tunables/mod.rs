@@ -24,7 +24,7 @@ const TUNABLE_COLUMNS: &[&str] = &["Item", "Value", "Basis", "Citation or deriva
 const WIRE_COLUMNS: &[&str] = &["Item or module", "Spec"];
 /// Entries in `xtask/tunables.txt`. Only shrinks, except when retracting an unsupported basis
 /// (values unchanged, naming the retracted items in the same change).
-const RATCHET_CEILING: usize = 63;
+const RATCHET_CEILING: usize = 62;
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let items = scan(root)?;

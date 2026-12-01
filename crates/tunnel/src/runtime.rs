@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use concord_net::LoopbackGuard;
 use concord_platform::Platform;
 use concord_rules::RouteProgram;
 use concord_rules::geo::GeoStore;
+use tokio::sync::Notify;
 
 use crate::dns_upstream::DnsUpstreams;
 use crate::flow::{FlowState, MeshUse};
@@ -245,6 +247,7 @@ pub(crate) struct Inner {
     runtime: ArcSwapOption<Runtime>,
     live: ArcSwap<LiveOptions>,
     status: AtomicU8,
+    status_changed: Notify,
 }
 
 impl Inner {
@@ -292,6 +295,7 @@ impl Tunnel {
                 runtime: ArcSwapOption::empty(),
                 live: ArcSwap::from_pointee(LiveOptions::default()),
                 status: AtomicU8::new(TunnelStatus::Suspended as u8),
+                status_changed: Notify::new(),
             }),
         }
     }
@@ -335,10 +339,19 @@ impl Tunnel {
 
     pub fn set_status(&self, status: TunnelStatus) {
         self.inner.status.store(status as u8, Ordering::Release);
+        self.inner.status_changed.notify_waiters();
     }
 
-    pub fn is_suspended(&self) -> bool {
-        self.inner.status.load(Ordering::Acquire) == TunnelStatus::Suspended as u8
+    /// Returns once the status is anything but `Suspended`.
+    pub async fn resumed(&self) {
+        loop {
+            let mut changed = pin!(self.inner.status_changed.notified());
+            changed.as_mut().enable();
+            if self.inner.status.load(Ordering::Acquire) != TunnelStatus::Suspended as u8 {
+                return;
+            }
+            changed.await;
+        }
     }
 
     pub fn live(&self) -> LiveOptions {
@@ -543,5 +556,34 @@ mod owner_cache_tests {
         assert!(cache.get(&key(0), now).is_some());
         assert!(cache.get(&key(1), now).is_none());
         assert!(cache.get(&key(u16::MAX), now).is_some());
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use concord_common::NullSink;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_resumes_on_the_status_change_and_not_before() {
+        let table = ConnTable::new(Arc::new(NullSink), Default::default());
+        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+        let waiter = tokio::spawn({
+            let tunnel = tunnel.clone();
+            async move {
+                tunnel.resumed().await;
+                tokio::time::Instant::now()
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiter.is_finished());
+        let changed_at = tokio::time::Instant::now();
+        tunnel.set_status(TunnelStatus::Inner);
+        let resumed_at = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the waiter heard the change")
+            .unwrap();
+        assert_eq!(resumed_at, changed_at);
     }
 }

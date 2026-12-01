@@ -8,7 +8,6 @@ engine::fake_ip_store::FLUSH_INTERVAL 30 s  # Retracted unsupported C: coalescin
 engine::ops::PARSE_STACK_BYTES 33554432  # Analogue Go maxstacksize 1 GB / 250 MB (`runtime/proc.go:160-167`) risks a failed spawn under strict overcommit or on 32-bit. Needs the deepest document a parse must survive.
 engine::probe::DEFAULT_PROBE_TIMEOUT 10 s  # equals the FlClash host's probeTimeoutDuration (FlClash rs `lib/common/constant.dart:82`), which the host always sends; neither side derives 10 s.
 engine::probe::fetch::SCAN_OVERLAP 256  # The longest fixed marker gives 18, but the regex markers (Prime, TikTok) have no length bound. Needs a bounded marker list.
-engine::probe::fetch::TUNNEL_POLL 50 ms  # No event exists yet: the tunnel status is an atomic. Resolves when concord-tunnel exposes its status as a watch.
 engine::probe::outbound_ip::MAX_BODY 4096  # No requirement fixes 4096; removing it reads block pages whole until the deadline, raising phone memory. Needs a memory budget for probes.
 engine::probe::outbound_ip::STAGGER 800 ms  # The only candidate, 1 s, rests on a host comment rather than a limit. Needs a host requirement.
 engine::probe::services::CHECK_CONCURRENCY 4  # The requirement (a sweep must leave probe slots free) bounds it to 1..9 against PROBE_CONCURRENCY 10 and does not pick one.

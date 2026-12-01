@@ -13,14 +13,13 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 use url::{Position, Url};
 
 use super::ctx::{Ctx, ProbeError};
 use super::hits::{DialLog, HitRecorder, RouteHit};
 use super::{DEFAULT_PROBE_TIMEOUT, ProbeEnv, Prober};
 
-const TUNNEL_POLL: Duration = Duration::from_millis(50);
 const SCAN_OVERLAP: usize = 256;
 const MAX_REDIRECTS: usize = 10;
 const PRIVATE_ON_REDIRECT: [&str; 4] = ["authorization", "cookie", "cookie2", "www-authenticate"];
@@ -404,9 +403,7 @@ impl Prober {
         let index = log.track(&address.to_string());
         let pinned = (!proxy.is_empty()).then_some(proxy);
         if pinned.is_none() {
-            while self.env.suspended() {
-                sleep(TUNNEL_POLL).await;
-            }
+            self.env.resumed().await;
         }
         let dialed = self.env.dial(address, pinned).await?;
         log.settle(index, dialed.chains);

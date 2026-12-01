@@ -67,7 +67,7 @@ impl ProbeEnv for TunnelProbes {
         self.tasks.tasks()
     }
 
-    fn suspended(&self) -> bool {
-        self.tunnel.is_suspended()
+    async fn resumed(&self) {
+        self.tunnel.resumed().await;
     }
 }

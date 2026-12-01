@@ -347,11 +347,11 @@ async fn the_chains_of_a_group_come_back_exit_first() {
 async fn waits_out_a_suspended_tunnel() {
     let server = serve_fn(|_| Resp::ok("resumed")).await;
     let env = FakeEnv::new(&[]);
-    env.suspended.store(true, Ordering::SeqCst);
+    env.suspended.send_replace(true);
     let resume = env.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        resume.suspended.store(false, Ordering::SeqCst);
+        resume.suspended.send_replace(false);
     });
     let mut probe = request(&server.url(""), "");
     probe.max_body = 64;
@@ -366,13 +366,34 @@ async fn waits_out_a_suspended_tunnel() {
 async fn times_out_while_the_tunnel_stays_suspended() {
     let server = serve_fn(|_| Resp::ok("unreachable")).await;
     let env = FakeEnv::new(&[]);
-    env.suspended.store(true, Ordering::SeqCst);
+    env.suspended.send_replace(true);
     let mut probe = request(&server.url(""), "");
     probe.timeout = Duration::from_millis(200);
 
     let result = run(&env.prober(), probe).await.unwrap();
 
     assert_eq!(result.error, Some(ProbeError::Timeout));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dials_the_moment_the_tunnel_resumes() {
+    let env = FakeEnv::new(&[]);
+    env.refuse.store(true, Ordering::SeqCst);
+    env.suspended.send_replace(true);
+    let resume = env.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(125)).await;
+        resume.suspended.send_replace(false);
+    });
+    let started = tokio::time::Instant::now();
+    let mut probe = request("http://127.0.0.1:9", "");
+    probe.timeout = Duration::from_secs(10);
+
+    let result = run(&env.prober(), probe).await.unwrap();
+
+    assert_eq!(result.error, Some(ProbeError::Failed));
+    assert_eq!(lock(&env.dials).len(), 1);
+    assert_eq!(started.elapsed(), Duration::from_millis(125));
 }
 
 #[tokio::test]

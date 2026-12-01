@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use concord_api::ControlService;
 use concord_proto::MAX_MESSAGE;
@@ -30,13 +29,24 @@ pub struct Server<S: ControlService> {
     config: ServerConfig,
 }
 
-static DELIVERY_FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
+/// One connection's delivery failures, reported once until a send succeeds again. Must not
+/// reach the log stream: log entries are handed back to this writer, so reporting a send
+/// failure through them feeds the failure into itself.
+#[derive(Default)]
+struct DeliveryFailures {
+    reported: bool,
+}
 
-/// Must not reach the log stream: log entries are handed back to this writer, so
-/// reporting a send failure through them feeds the failure into itself.
-fn report_delivery(message: std::fmt::Arguments<'_>) {
-    if !DELIVERY_FAILURE_REPORTED.swap(true, Ordering::Relaxed) {
-        eprintln!("[ERROR] {message}");
+impl DeliveryFailures {
+    fn report(&mut self, message: std::fmt::Arguments<'_>) {
+        if !self.reported {
+            self.reported = true;
+            eprintln!("[ERROR] {message}");
+        }
+    }
+
+    fn delivered(&mut self) {
+        self.reported = false;
     }
 }
 
@@ -45,16 +55,17 @@ async fn write_loop<W: MessageWriter>(
     mut outbox: mpsc::Receiver<Vec<u8>>,
     broken: CancellationToken,
 ) {
+    let mut failures = DeliveryFailures::default();
     while let Some(message) = outbox.recv().await {
         match writer.send(message).await {
-            Ok(()) => DELIVERY_FAILURE_REPORTED.store(false, Ordering::Relaxed),
+            Ok(()) => failures.delivered(),
             Err(SendError::Dropped(err)) => {
-                report_delivery(format_args!(
+                failures.report(format_args!(
                     "server write error, dropped one message: {err}"
                 ));
             }
             Err(SendError::Broken(err)) => {
-                report_delivery(format_args!("server write error: {err}"));
+                failures.report(format_args!("server write error: {err}"));
                 broken.cancel();
                 return;
             }
@@ -122,5 +133,115 @@ impl<S: ControlService> Server<S> {
         session.close();
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::process::Command;
+
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::write_loop;
+    use crate::channel::{MessageWriter, SendError};
+
+    const SCENARIO: &str = "CONCORD_RPC_DELIVERY_FAILURE_SCENARIO";
+
+    /// Fails each message as its text says (`dropped <what>`, `broken <what>`, else delivered).
+    struct Scripted {
+        sent: mpsc::UnboundedSender<()>,
+    }
+
+    impl MessageWriter for Scripted {
+        async fn send(&mut self, message: Vec<u8>) -> Result<(), SendError> {
+            let text = String::from_utf8(message).unwrap();
+            let outcome = match text.split_once(' ') {
+                Some(("dropped", what)) => Err(SendError::Dropped(io::Error::other(what))),
+                Some(("broken", what)) => Err(SendError::Broken(io::Error::other(what))),
+                _ => Ok(()),
+            };
+            let _ = self.sent.send(());
+            outcome
+        }
+    }
+
+    struct Connection {
+        outbox: mpsc::Sender<Vec<u8>>,
+        sent: mpsc::UnboundedReceiver<()>,
+        broken: CancellationToken,
+    }
+
+    impl Connection {
+        fn open() -> Self {
+            let (outbox, outgoing) = mpsc::channel(1);
+            let (sent, sent_rx) = mpsc::unbounded_channel();
+            let broken = CancellationToken::new();
+            tokio::spawn(write_loop(Scripted { sent }, outgoing, broken.clone()));
+            Connection {
+                outbox,
+                sent: sent_rx,
+                broken,
+            }
+        }
+
+        async fn send(&mut self, text: &str) {
+            self.outbox.send(text.as_bytes().to_vec()).await.unwrap();
+            self.sent.recv().await.unwrap();
+        }
+    }
+
+    async fn two_connections() {
+        let mut a = Connection::open();
+        let mut b = Connection::open();
+        a.send("dropped a1").await;
+        a.send("dropped a2").await;
+        b.send("dropped b1").await;
+        b.send("delivered").await;
+        a.send("dropped a3").await;
+        a.send("delivered").await;
+        a.send("dropped a4").await;
+        b.send("broken b2").await;
+        b.broken.cancelled().await;
+        assert!(!a.broken.is_cancelled());
+    }
+
+    /// Each connection reports the first failure of a run of failures, whatever another
+    /// connection does; the scenario runs in a child so that its stderr can be read.
+    #[test]
+    fn each_connection_reports_the_first_of_its_own_failures() {
+        if std::env::var_os(SCENARIO).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(two_connections());
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::tests::each_connection_reports_the_first_of_its_own_failures",
+                "--nocapture",
+            ])
+            .env(SCENARIO, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let reports: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.starts_with("[ERROR]"))
+            .collect();
+        assert_eq!(
+            reports,
+            [
+                "[ERROR] server write error, dropped one message: a1",
+                "[ERROR] server write error, dropped one message: b1",
+                "[ERROR] server write error, dropped one message: a4",
+                "[ERROR] server write error: b2",
+            ],
+            "{stderr}"
+        );
     }
 }
