@@ -1,17 +1,20 @@
 use std::io;
 use std::sync::Arc;
 
-use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use aws_lc_rs::agreement::{self, UnparsedPublicKey, X25519};
+use aws_lc_rs::agreement;
 use aws_lc_rs::signature::{self, ED25519};
 use concord_common::{BoxStream, Tasks};
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 mod steps;
 mod verify;
-use steps::Handshake;
+use steps::{
+    ClientAuthOutcome, ClientHelloAuth, DecoyHelloAuth, DecoyHelloSpec, Handshake, Hello,
+    JlsFallback, JlsHelloSpec, RealityHelloSpec,
+};
 
+use super::auth::{AUTH_KEY_LEN, AuthCrypto, AuthInitError, AuthPayload, AwsLcAuth, SessionIdAuth};
 use super::cert::{hmac_matches, parse_ed25519_cert};
 use super::hello::SESSION_ID_LEN;
 use super::spider;
@@ -21,13 +24,13 @@ use crate::policy::CertPolicy;
 use crate::record::RecordStream;
 use crate::record_io::RecordIo;
 use crate::tls13::schedule::{
-    CT_ALERT, CT_HANDSHAKE, Hash, RecordKey, application_secrets, expand, extract,
-    finished_verify_data,
+    CT_ALERT, CT_HANDSHAKE, Hash, RecordKey, application_secrets, finished_verify_data,
 };
 use crate::tls13::stream::Tls13Stream;
 pub(crate) use crate::tls13::wire::{
-    Cursor, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
-    HS_SERVER_HELLO, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE, certificate_verify_message,
+    Cursor, Extensions, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS,
+    HS_FINISHED, HS_SERVER_HELLO, KeyShareEntry, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE,
+    ServerHelloView, Truncated, certificate_verify_message,
 };
 use crate::{RealityOptions, TlsError, TlsOptions, TrustStore};
 
@@ -43,23 +46,48 @@ pub(super) const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 pub type SessionIdSealer<'a> =
     &'a (dyn Fn(&[u8]) -> io::Result<[u8; SESSION_ID_LEN]> + Send + Sync);
 
-enum Established {
-    Reality(Box<Tls13Stream>),
-    Raw {
-        io: BoxStream,
-        alpn: Option<Vec<u8>>,
-    },
+/// Whether a decoy hello offers X25519MLKEM768 when its protocol survives the larger hello.
+#[derive(Clone, Copy)]
+pub(crate) enum HybridShare {
+    Disabled,
+    Enabled,
+}
+
+impl HybridShare {
+    pub(crate) fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+enum AuthCheck {
+    Authenticated,
+    NeedsPkiFallback,
+}
+
+struct HandshakeCore {
+    spec: &'static FingerprintSpec,
+    alpn: Vec<String>,
+    policy: Arc<CertPolicy>,
+}
+
+enum ClientAuth {
+    Reality(RealityOptions),
+    Jls(Arc<crate::JlsAuth>),
 }
 
 pub(crate) struct RealityClient {
-    options: Option<RealityOptions>,
-    jls: Option<crate::JlsAuth>,
-    /// A decoy hello offers X25519MLKEM768 only when its protocol survives the larger hello.
-    decoy_hybrid: bool,
-    spec: &'static FingerprintSpec,
+    auth: ClientAuth,
+    core: HandshakeCore,
     browser: spider::Browser,
-    alpn: Vec<String>,
-    policy: Arc<CertPolicy>,
+}
+
+pub(crate) struct DecoyClient {
+    hybrid: HybridShare,
+    core: HandshakeCore,
 }
 
 struct Record {
@@ -116,60 +144,40 @@ fn alert_error(body: &[u8]) -> io::Error {
     )
 }
 
-struct ServerHello {
+struct ServerHello<'a> {
     cipher: u16,
-    session_id: Vec<u8>,
+    session_id: &'a [u8],
     group: u16,
-    key_share: Vec<u8>,
+    key_share: &'a [u8],
 }
 
-fn parse_server_hello(message: &[u8]) -> io::Result<ServerHello> {
-    let mut outer = Cursor::new(message);
-    if outer.u8()? != HS_SERVER_HELLO {
-        return Err(invalid_data("REALITY: expected ServerHello"));
-    }
-    let body = outer.vec24()?;
-    if !outer.is_empty() {
-        return Err(invalid_data("REALITY: trailing bytes after ServerHello"));
-    }
-    let mut cursor = Cursor::new(body);
-    if cursor.u16()? != 0x0303 {
-        return Err(invalid_data("REALITY: unexpected ServerHello version"));
-    }
-    if cursor.take(32)? == HELLO_RETRY_RANDOM {
-        return Err(invalid_data("REALITY: HelloRetryRequest is not supported"));
-    }
-    let session_id = cursor.vec8()?.to_vec();
-    let cipher = cursor.u16()?;
-    if cursor.u8()? != 0 {
-        return Err(invalid_data("REALITY: invalid ServerHello compression"));
-    }
-    let mut extensions = Cursor::new(cursor.vec16()?);
+/// Outbound ServerHello parser preserving baseline wire-order diagnostics, tolerance of
+/// repeated extensions, trailing bytes after the extensions vector inside the handshake body,
+/// and trailing bytes inside `key_share`.
+fn parse_server_hello(message: &[u8]) -> io::Result<ServerHello<'_>> {
+    let view = ServerHelloView::parse_outbound_tls13(message, &HELLO_RETRY_RANDOM)?;
     let mut tls13 = false;
     let mut share = None;
-    while !extensions.is_empty() {
-        let kind = extensions.u16()?;
-        let data = extensions.vec16()?;
+    for ext in view.extensions() {
+        let (kind, data) = ext.map_err(Truncated::into_io_error)?;
         match kind {
             43 => tls13 = data == [0x03, 0x04],
             51 => {
-                let mut share_cursor = Cursor::new(data);
-                let group = share_cursor.u16()?;
-                share = Some((group, share_cursor.vec16()?.to_vec()));
+                let entry = KeyShareEntry::parse_prefix(data).map_err(Truncated::into_io_error)?;
+                share = Some(entry);
             }
             _ => {}
         }
     }
-    let (group, key_share) =
-        share.ok_or_else(|| invalid_data("REALITY: ServerHello has no key share"))?;
+    let entry = share.ok_or_else(|| invalid_data("REALITY: ServerHello has no key share"))?;
     if !tls13 {
         return Err(invalid_data("REALITY: server did not negotiate TLS 1.3"));
     }
     Ok(ServerHello {
-        cipher,
-        session_id,
-        group,
-        key_share,
+        cipher: view.cipher_suite,
+        session_id: view.session_id,
+        group: entry.group,
+        key_share: entry.key_exchange,
     })
 }
 
@@ -227,10 +235,8 @@ async fn fill_handshake(
 }
 
 fn parse_alpn(extensions: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let mut cursor = Cursor::new(extensions);
-    while !cursor.is_empty() {
-        let kind = cursor.u16()?;
-        let data = cursor.vec16()?;
+    for ext in Extensions::new(extensions) {
+        let (kind, data) = ext.map_err(Truncated::into_io_error)?;
         if kind == 16 {
             let mut list = Cursor::new(Cursor::new(data).vec16()?);
             return Ok(Some(list.vec8()?.to_vec()));
@@ -277,77 +283,26 @@ fn decompress_certificate(spec: &FingerprintSpec, body: &[u8]) -> io::Result<Vec
     Ok(out)
 }
 
-fn weak_secret(secret: &[u8]) -> bool {
-    secret.iter().all(|byte| *byte == 0)
+fn browser_for(spec: &'static FingerprintSpec, tasks: &Tasks) -> spider::Browser {
+    let user_agent = match spec.name {
+        "firefox" => "Firefox",
+        "safari" => "Safari",
+        "ios" => "iOS",
+        "edge" => "Edge",
+        "qq" => "QQBrowser",
+        _ => "Chrome",
+    };
+    spider::Browser {
+        user_agent,
+        tasks: tasks.clone(),
+    }
 }
 
-impl RealityClient {
-    pub(crate) fn new(
-        options: RealityOptions,
-        fingerprint: Option<ClientFingerprint>,
-        alpn: Vec<String>,
-        trust: Arc<TrustStore>,
-        tasks: &Tasks,
-    ) -> Result<Self, TlsError> {
-        let policy = Arc::new(CertPolicy::new(&TlsOptions::default(), trust)?);
-        Self::build(Some(options), fingerprint, alpn, policy, tasks)
-    }
-
-    pub(crate) fn jls(options: &TlsOptions, trust: Arc<TrustStore>) -> Result<Self, TlsError> {
-        let auth = options
-            .jls
-            .clone()
-            .ok_or_else(|| TlsError::Config("jls: missing credentials".into()))?;
-        if auth.username.is_empty() || auth.password.is_empty() {
-            return Err(TlsError::Config(
-                "jls: username and password are required".into(),
-            ));
-        }
-        let fingerprint = options
-            .client_fingerprint
-            .map(ClientFingerprint::resolve_random);
-        if fingerprint
-            .and_then(|fp| fp.spec())
-            .is_some_and(|spec| !spec.tls13)
-        {
-            return Err(TlsError::Config(
-                "jls: fingerprint does not support TLS 1.3".into(),
-            ));
-        }
-        let policy = Arc::new(CertPolicy::new(&TlsOptions::default(), trust)?);
-        let alpn = options.alpn.clone();
-        let mut client = Self::build(None, fingerprint, alpn, policy, &options.tasks)?;
-        if fingerprint.is_none_or(|fp| fp == ClientFingerprint::None) {
-            client.spec = &crate::jls::NATIVE;
-        }
-        client.jls = Some(auth);
-        client.decoy_hybrid = true;
-        Ok(client)
-    }
-
-    pub(crate) fn decoy(
-        options: &TlsOptions,
-        trust: Arc<TrustStore>,
-        hybrid: bool,
-    ) -> Result<Self, TlsError> {
-        let policy = Arc::new(CertPolicy::new(options, trust)?);
-        let mut client = Self::build(
-            None,
-            options.client_fingerprint,
-            options.alpn.clone(),
-            policy,
-            &options.tasks,
-        )?;
-        client.decoy_hybrid = hybrid;
-        Ok(client)
-    }
-
+impl HandshakeCore {
     fn build(
-        options: Option<RealityOptions>,
         fingerprint: Option<ClientFingerprint>,
         alpn: Vec<String>,
         policy: Arc<CertPolicy>,
-        tasks: &Tasks,
     ) -> Result<Self, TlsError> {
         let requested = fingerprint.unwrap_or(ClientFingerprint::Chrome);
         let resolved = match requested {
@@ -365,173 +320,96 @@ impl RealityClient {
                     .ok_or_else(|| TlsError::Config("chrome fingerprint missing".into()))?
             }
         };
-        let user_agent = match spec.name {
-            "firefox" => "Firefox",
-            "safari" => "Safari",
-            "ios" => "iOS",
-            "edge" => "Edge",
-            "qq" => "QQBrowser",
-            _ => "Chrome",
-        };
-        Ok(Self {
-            options,
-            jls: None,
-            decoy_hybrid: false,
-            spec,
-            browser: spider::Browser {
-                user_agent,
-                tasks: tasks.clone(),
-            },
-            alpn,
-            policy,
-        })
+        Ok(Self { spec, alpn, policy })
     }
 
-    pub(crate) async fn connect(
+    fn finish_auth<O>(
         &self,
-        io: BoxStream,
+        flight: &Flight,
         name: &ServerName<'static>,
-    ) -> io::Result<Tls13Stream> {
-        let run = self.run(io, name, None);
-        let established = if self.jls.is_some() {
-            tokio::time::timeout(crate::jls::HANDSHAKE_TIMEOUT, run)
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "JLS: handshake timed out"))?
-                .map_err(|err| {
-                    let text = err.to_string();
-                    match text.strip_prefix("REALITY:") {
-                        Some(message) => io::Error::new(err.kind(), format!("JLS:{message}")),
-                        None => err,
-                    }
-                })?
-        } else {
-            run.await?
-        };
-        match established {
-            Established::Reality(stream) => Ok(*stream),
-            Established::Raw { .. } => Err(invalid_data("REALITY: unexpected handshake outcome")),
-        }
-    }
-
-    pub(crate) async fn connect_decoy(
-        &self,
-        io: BoxStream,
-        name: &ServerName<'static>,
-        sealer: SessionIdSealer<'_>,
-    ) -> io::Result<(BoxStream, Option<Vec<u8>>)> {
-        match self.run(io, name, Some(sealer)).await? {
-            Established::Raw { io, alpn } => Ok((io, alpn)),
-            Established::Reality(_) => Err(invalid_data("TLS: unexpected handshake outcome")),
-        }
-    }
-
-    async fn run(
-        &self,
-        io: BoxStream,
-        name: &ServerName<'static>,
-        sealer: Option<SessionIdSealer<'_>>,
-    ) -> io::Result<Established> {
-        let mut io = RecordIo::new(io);
-        let hello = self.hello(name, sealer, self.policy.now().as_secs())?;
-        io.write_all(&hello.record()?).await?;
-        io.flush().await?;
-        let mut handshake = self.handshake(io, name, hello).await?;
-        let finished = handshake.client_finished();
-        handshake
-            .io
-            .write_all(&handshake.client_key.seal(CT_HANDSHAKE, &finished)?)
-            .await?;
-        handshake.io.flush().await?;
-
-        let Handshake {
-            io,
-            suite,
-            hash,
-            group,
-            secrets,
-            transcript,
-            alpn,
-            authenticated,
-            ..
-        } = handshake;
-        if sealer.is_some() {
-            return Ok(Established::Raw {
-                io: io.into_inner(),
-                alpn,
-            });
-        }
-        let (client_secret, server_secret) =
-            application_secrets(hash, &secrets.master, &transcript);
-        let keys = crate::ciphers::tls13_keys(suite, client_secret, server_secret, 0, 0)?;
-        let stream = Tls13Stream::new(
-            RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()),
-            group,
-        );
-        if authenticated {
-            return Ok(Established::Reality(Box::new(stream)));
-        }
-        let sni = match name {
-            ServerName::DnsName(dns) => dns.as_ref().to_owned(),
-            _ => String::new(),
-        };
-        if self.jls.is_some() {
-            if !std::ptr::eq(self.spec, &crate::jls::NATIVE) {
-                self.browser.jls_fallback(stream, name).await;
+        check: AuthCheck,
+        on_authenticated: O,
+        on_fallback: O,
+    ) -> io::Result<O> {
+        match check {
+            AuthCheck::Authenticated => Ok(on_authenticated),
+            AuthCheck::NeedsPkiFallback => {
+                self.verify_fallback_chain(flight, &flight.certificate_verify_hash, name)?;
+                Ok(on_fallback)
             }
-            Err(invalid_data("jls authentication failed"))
-        } else {
-            self.browser.spawn(stream, sni);
-            Err(invalid_data("REALITY authentication failed"))
         }
     }
 
-    fn authenticate(
+    fn authenticate_decoy(
+        &self,
+        flight: &Flight,
+        _server_hello_raw: &[u8],
+        _auth: DecoyHelloAuth,
+        name: &ServerName<'static>,
+    ) -> io::Result<()> {
+        self.finish_auth(flight, name, AuthCheck::NeedsPkiFallback, (), ())
+    }
+
+    fn authenticate_client(
         &self,
         flight: &Flight,
         server_hello_raw: &[u8],
-        auth_key: Option<&[u8]>,
+        auth: ClientHelloAuth,
         name: &ServerName<'static>,
-    ) -> io::Result<bool> {
-        if self.jls.is_some()
-            && flight
-                .alpn
-                .as_ref()
-                .is_some_and(|alpn| !self.alpn.iter().any(|offered| offered.as_bytes() == alpn))
-        {
-            return Err(invalid_data("jls: server selected an unoffered ALPN"));
-        }
-        let cv_hash = flight.certificate_verify_hash.clone();
-        if let Some(auth) = &self.jls {
-            let authenticated = auth.verify(server_hello_raw)?;
-            if authenticated {
-                self.verify_signature(flight, &cv_hash)?;
-            } else {
-                self.verify_fallback_chain(flight, &cv_hash, name)?;
-            }
-            Ok(authenticated)
-        } else {
-            match flight
-                .chain
-                .first()
-                .and_then(|leaf| parse_ed25519_cert(leaf))
-            {
-                Some(cert) if auth_key.is_some_and(|key| hmac_matches(key, &cert)) => {
-                    if flight.signature_scheme != SCHEME_ED25519 {
-                        return Err(invalid_data("REALITY: unexpected signature scheme"));
+    ) -> io::Result<ClientAuthOutcome> {
+        let (check, fallback) =
+            match auth {
+                ClientHelloAuth::Jls { auth: jls_auth } => {
+                    if flight.alpn.as_ref().is_some_and(|alpn| {
+                        !self.alpn.iter().any(|offered| offered.as_bytes() == alpn)
+                    }) {
+                        return Err(invalid_data("jls: server selected an unoffered ALPN"));
                     }
-                    signature::UnparsedPublicKey::new(&ED25519, &cert.public_key)
-                        .verify(&certificate_verify_message(&cv_hash), &flight.signature)
-                        .map_err(|_| {
-                            invalid_data("REALITY: CertificateVerify signature mismatch")
-                        })?;
-                    Ok(true)
+                    let check = if jls_auth.verify(server_hello_raw)? {
+                        self.verify_signature(flight, &flight.certificate_verify_hash)?;
+                        AuthCheck::Authenticated
+                    } else {
+                        AuthCheck::NeedsPkiFallback
+                    };
+                    let fallback = if std::ptr::eq(self.spec, &crate::jls::NATIVE) {
+                        ClientAuthOutcome::JlsFallback(JlsFallback::Native)
+                    } else {
+                        ClientAuthOutcome::JlsFallback(JlsFallback::Browser)
+                    };
+                    (check, fallback)
                 }
-                _ => {
-                    self.verify_fallback_chain(flight, &cv_hash, name)?;
-                    Ok(false)
+                ClientHelloAuth::Reality { auth_key } => {
+                    let check = match flight
+                        .chain
+                        .first()
+                        .and_then(|leaf| parse_ed25519_cert(leaf))
+                    {
+                        Some(cert) if hmac_matches(&auth_key, &cert) => {
+                            if flight.signature_scheme != SCHEME_ED25519 {
+                                return Err(invalid_data("REALITY: unexpected signature scheme"));
+                            }
+                            signature::UnparsedPublicKey::new(&ED25519, &cert.public_key)
+                                .verify(
+                                    &certificate_verify_message(&flight.certificate_verify_hash),
+                                    &flight.signature,
+                                )
+                                .map_err(|_| {
+                                    invalid_data("REALITY: CertificateVerify signature mismatch")
+                                })?;
+                            AuthCheck::Authenticated
+                        }
+                        _ => AuthCheck::NeedsPkiFallback,
+                    };
+                    (check, ClientAuthOutcome::RealityFallback)
                 }
-            }
-        }
+            };
+        self.finish_auth(
+            flight,
+            name,
+            check,
+            ClientAuthOutcome::Authenticated,
+            fallback,
+        )
     }
 
     async fn read_flight(
@@ -597,6 +475,171 @@ impl RealityClient {
     }
 }
 
+impl RealityClient {
+    pub(crate) fn new(
+        options: RealityOptions,
+        fingerprint: Option<ClientFingerprint>,
+        alpn: Vec<String>,
+        trust: Arc<TrustStore>,
+        tasks: &Tasks,
+    ) -> Result<Self, TlsError> {
+        let policy = Arc::new(CertPolicy::new(&TlsOptions::default(), trust)?);
+        let core = HandshakeCore::build(fingerprint, alpn, policy)?;
+        let browser = browser_for(core.spec, tasks);
+        Ok(Self {
+            auth: ClientAuth::Reality(options),
+            core,
+            browser,
+        })
+    }
+
+    pub(crate) fn jls(options: &TlsOptions, trust: Arc<TrustStore>) -> Result<Self, TlsError> {
+        let auth = options
+            .jls
+            .clone()
+            .ok_or_else(|| TlsError::Config("jls: missing credentials".into()))?;
+        if auth.username.is_empty() || auth.password.is_empty() {
+            return Err(TlsError::Config(
+                "jls: username and password are required".into(),
+            ));
+        }
+        let fingerprint = options
+            .client_fingerprint
+            .map(ClientFingerprint::resolve_random);
+        if fingerprint
+            .and_then(|fp| fp.spec())
+            .is_some_and(|spec| !spec.tls13)
+        {
+            return Err(TlsError::Config(
+                "jls: fingerprint does not support TLS 1.3".into(),
+            ));
+        }
+        let policy = Arc::new(CertPolicy::new(&TlsOptions::default(), trust)?);
+        let mut core = HandshakeCore::build(fingerprint, options.alpn.clone(), policy)?;
+        let browser = browser_for(core.spec, &options.tasks);
+        if fingerprint.is_none_or(|fp| fp == ClientFingerprint::None) {
+            core.spec = &crate::jls::NATIVE;
+        }
+        Ok(Self {
+            auth: ClientAuth::Jls(Arc::new(auth)),
+            core,
+            browser,
+        })
+    }
+
+    /// Builds a ClientHello bound to this client's context, authentication mode, and `name`.
+    pub(crate) fn hello<'a>(
+        &'a self,
+        name: &'a ServerName<'static>,
+        unix: u64,
+    ) -> io::Result<Hello<'a, ClientHelloAuth>> {
+        match &self.auth {
+            ClientAuth::Reality(options) => self
+                .core
+                .build_hello(name, RealityHelloSpec { options, unix })
+                .map(Hello::into_client),
+            ClientAuth::Jls(auth) => self
+                .core
+                .build_hello(name, JlsHelloSpec { auth })
+                .map(Hello::into_client),
+        }
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        io: BoxStream,
+        name: &ServerName<'static>,
+    ) -> io::Result<Tls13Stream> {
+        let run = self.connect_tls13(io, name);
+        match &self.auth {
+            ClientAuth::Jls(_) => tokio::time::timeout(crate::jls::HANDSHAKE_TIMEOUT, run)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "JLS: handshake timed out"))?
+                .map_err(|err| {
+                    let text = err.to_string();
+                    match text.strip_prefix("REALITY:") {
+                        Some(message) => io::Error::new(err.kind(), format!("JLS:{message}")),
+                        None => err,
+                    }
+                }),
+            ClientAuth::Reality(_) => run.await,
+        }
+    }
+
+    async fn connect_tls13(
+        &self,
+        io: BoxStream,
+        name: &ServerName<'static>,
+    ) -> io::Result<Tls13Stream> {
+        let hello = self.hello(name, self.core.policy.now().as_secs())?;
+        let Handshake {
+            io,
+            name,
+            suite,
+            hash,
+            group,
+            secrets,
+            transcript,
+            alpn,
+            outcome,
+            ..
+        } = hello.finish(io).await?;
+        let (client_secret, server_secret) =
+            application_secrets(hash, &secrets.master, &transcript);
+        let keys = crate::ciphers::tls13_keys(suite, client_secret, server_secret, 0, 0)?;
+        let stream = Tls13Stream::new(
+            RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()),
+            group,
+        );
+        match outcome {
+            ClientAuthOutcome::Authenticated => Ok(stream),
+            ClientAuthOutcome::JlsFallback(action) => {
+                if action == JlsFallback::Browser {
+                    self.browser.jls_fallback(stream, name).await;
+                }
+                Err(invalid_data("jls authentication failed"))
+            }
+            ClientAuthOutcome::RealityFallback => {
+                let sni = match name {
+                    ServerName::DnsName(dns) => dns.as_ref().to_owned(),
+                    _ => String::new(),
+                };
+                self.browser.spawn(stream, sni);
+                Err(invalid_data("REALITY authentication failed"))
+            }
+        }
+    }
+}
+
+impl DecoyClient {
+    pub(crate) fn new(
+        options: &TlsOptions,
+        trust: Arc<TrustStore>,
+        hybrid: HybridShare,
+    ) -> Result<Self, TlsError> {
+        let policy = Arc::new(CertPolicy::new(options, trust)?);
+        let core = HandshakeCore::build(options.client_fingerprint, options.alpn.clone(), policy)?;
+        Ok(Self { hybrid, core })
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        io: BoxStream,
+        name: &ServerName<'static>,
+        sealer: SessionIdSealer<'_>,
+    ) -> io::Result<(BoxStream, Option<Vec<u8>>)> {
+        let hello = self.core.build_hello(
+            name,
+            DecoyHelloSpec {
+                hybrid: self.hybrid,
+                sealer,
+            },
+        )?;
+        let handshake = hello.finish(io).await?;
+        Ok((handshake.io.into_inner(), handshake.alpn))
+    }
+}
+
 #[derive(Default)]
 struct Flight {
     alpn: Option<Vec<u8>>,
@@ -606,60 +649,607 @@ struct Flight {
     certificate_verify_hash: Vec<u8>,
 }
 
-fn x25519_agree(private: &agreement::PrivateKey, peer: &[u8]) -> io::Result<Vec<u8>> {
-    let secret = agreement::agree(
-        private,
-        UnparsedPublicKey::new(&X25519, peer),
-        (),
-        |secret| Ok(secret.to_vec()),
-    )
-    .map_err(|()| invalid_data("REALITY: x25519 agreement failed"))?;
-    if weak_secret(&secret) {
-        return Err(invalid_data("REALITY: x25519 agreement failed"));
-    }
-    Ok(secret)
-}
-
 pub(super) fn seal_reality(
     options: &RealityOptions,
     x25519: &agreement::PrivateKey,
     random: &[u8; 32],
     hello: &[u8],
     unix: u64,
-) -> io::Result<([u8; SESSION_ID_LEN], Vec<u8>)> {
-    let ecdh = agreement::agree(
-        x25519,
-        UnparsedPublicKey::new(&X25519, &options.public_key),
-        (),
-        |secret| Ok(secret.to_vec()),
-    )
-    .map_err(|()| invalid_data("REALITY: auth key agreement failed"))?;
-    if weak_secret(&ecdh) {
-        return Err(invalid_data("REALITY: auth key agreement failed"));
-    }
-    let (salt, nonce_bytes) = random.split_at(20);
-    let auth_key = expand(&extract(Hash::Sha256, salt, &ecdh), b"REALITY", 32);
+) -> io::Result<([u8; SESSION_ID_LEN], [u8; AUTH_KEY_LEN])> {
+    seal_reality_with::<AwsLcAuth>(options, x25519, random, hello, unix)
+}
 
-    let [_, _, _, _, t4, t5, t6, t7] = unix.to_be_bytes();
-    let [s0, s1, s2, s3, s4, s5, s6, s7] = options.short_id;
-    let mut sealed = [1, 8, 2, 0, t4, t5, t6, t7, s0, s1, s2, s3, s4, s5, s6, s7];
-    let aead = LessSafeKey::new(
-        UnboundKey::new(&AES_256_GCM, &auth_key)
-            .map_err(|_| invalid_data("REALITY: auth key rejected"))?,
-    );
-    let nonce_bytes: [u8; 12] = nonce_bytes
-        .try_into()
-        .map_err(|_| invalid_data("REALITY: nonce"))?;
-    let tag = aead
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(hello),
-            &mut sealed,
+fn seal_reality_with<C: AuthCrypto>(
+    options: &RealityOptions,
+    x25519: &agreement::PrivateKey,
+    random: &[u8; 32],
+    hello: &[u8],
+    unix: u64,
+) -> io::Result<([u8; SESSION_ID_LEN], [u8; AUTH_KEY_LEN])> {
+    let auth =
+        SessionIdAuth::<C>::derive_with(x25519, &options.public_key, random).map_err(|err| {
+            match err {
+                AuthInitError::KeyAgreement => invalid_data("REALITY: auth key agreement failed"),
+                AuthInitError::KeyRejected => invalid_data("REALITY: auth key rejected"),
+            }
+        })?;
+    let session_id = auth
+        .seal(AuthPayload::for_client(unix, options.short_id), hello)
+        .ok_or_else(|| invalid_data("REALITY: session id seal"))?;
+    Ok((session_id, auth.auth_key()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
+    use crate::tls13::wire::put_u24;
+
+    fn extension(kind: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_be_bytes().to_vec();
+        out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn build_server_hello(
+        version: u16,
+        random: [u8; 32],
+        session_id: &[u8],
+        cipher: u16,
+        compression: u8,
+        extensions: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut body = version.to_be_bytes().to_vec();
+        body.extend_from_slice(&random);
+        body.push(u8::try_from(session_id.len()).unwrap());
+        body.extend_from_slice(session_id);
+        body.extend_from_slice(&cipher.to_be_bytes());
+        body.push(compression);
+        if let Some(extensions) = extensions {
+            body.extend_from_slice(&u16::try_from(extensions.len()).unwrap().to_be_bytes());
+            body.extend_from_slice(extensions);
+        }
+        let mut message = vec![HS_SERVER_HELLO];
+        put_u24(&mut message, body.len());
+        message.extend_from_slice(&body);
+        message
+    }
+
+    fn key_share_ext(group: u16, share: &[u8]) -> Vec<u8> {
+        let mut data = group.to_be_bytes().to_vec();
+        data.extend_from_slice(&u16::try_from(share.len()).unwrap().to_be_bytes());
+        data.extend_from_slice(share);
+        extension(51, &data)
+    }
+
+    #[test]
+    fn parse_server_hello_accepts_tls13_and_rejects_invalid_boundaries() {
+        let sid = [0x42u8; 32];
+        for (group, share) in [
+            (GROUP_X25519, vec![0x11u8; 32]),
+            (
+                GROUP_X25519_MLKEM768,
+                vec![0x22u8; MLKEM768_CIPHERTEXT_LEN + 32],
+            ),
+        ] {
+            let exts = [extension(43, &[0x03, 0x04]), key_share_ext(group, &share)].concat();
+            let raw = build_server_hello(0x0303, [7u8; 32], &sid, 0x1301, 0, Some(&exts));
+            let parsed = parse_server_hello(&raw).unwrap();
+            assert_eq!(parsed.cipher, 0x1301);
+            assert_eq!(parsed.session_id, &sid);
+            assert_eq!(parsed.group, group);
+            assert_eq!(parsed.key_share, share.as_slice());
+        }
+
+        let valid_exts = [
+            extension(43, &[0x03, 0x04]),
+            key_share_ext(GROUP_X25519, &[0x33u8; 32]),
+        ]
+        .concat();
+        let valid = build_server_hello(0x0303, [7u8; 32], &sid, 0x1301, 0, Some(&valid_exts));
+
+        let mut wrong_type = valid.clone();
+        wrong_type[0] = 1;
+        let mut trailing_outer = valid.clone();
+        trailing_outer.push(0);
+        let wrong_version =
+            build_server_hello(0x0302, [7u8; 32], &sid, 0x1301, 0, Some(&valid_exts));
+        let hrr = build_server_hello(
+            0x0303,
+            HELLO_RETRY_RANDOM,
+            &sid,
+            0x1301,
+            0,
+            Some(&valid_exts),
+        );
+        let bad_compression =
+            build_server_hello(0x0303, [7u8; 32], &sid, 0x1301, 1, Some(&valid_exts));
+        let no_extensions = build_server_hello(0x0303, [7u8; 32], &sid, 0x1301, 0, None);
+        let no_key_share = build_server_hello(
+            0x0303,
+            [7u8; 32],
+            &sid,
+            0x1301,
+            0,
+            Some(&extension(43, &[0x03, 0x04])),
+        );
+        let tls12_version = build_server_hello(
+            0x0303,
+            [7u8; 32],
+            &sid,
+            0x1301,
+            0,
+            Some(
+                &[
+                    extension(43, &[0x03, 0x03]),
+                    key_share_ext(GROUP_X25519, &[0x33u8; 32]),
+                ]
+                .concat(),
+            ),
+        );
+        let truncated_ext =
+            build_server_hello(0x0303, [7u8; 32], &sid, 0x1301, 0, Some(&[0, 43, 0, 5, 3]));
+
+        // Baseline-rejected boundaries: assert both ErrorKind::InvalidData and exact diagnostic text.
+        for (label, message, expected_msg) in [
+            ("wrong_type", wrong_type, "REALITY: expected ServerHello"),
+            (
+                "trailing_outer",
+                trailing_outer,
+                "REALITY: trailing bytes after ServerHello",
+            ),
+            (
+                "wrong_version",
+                wrong_version,
+                "REALITY: unexpected ServerHello version",
+            ),
+            ("hrr", hrr, "REALITY: HelloRetryRequest is not supported"),
+            (
+                "bad_compression",
+                bad_compression,
+                "REALITY: invalid ServerHello compression",
+            ),
+            ("no_extensions", no_extensions, "truncated tls message"),
+            (
+                "no_key_share",
+                no_key_share,
+                "REALITY: ServerHello has no key share",
+            ),
+            (
+                "tls12_version",
+                tls12_version,
+                "REALITY: server did not negotiate TLS 1.3",
+            ),
+            ("truncated_ext", truncated_ext, "truncated tls message"),
+        ] {
+            let err = parse_server_hello(&message).err().unwrap_or_else(|| {
+                panic!("{label} must be rejected");
+            });
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
+            assert_eq!(err.to_string(), expected_msg, "{label}");
+        }
+
+        // Baseline-accepted outbound tolerances (intentionally distinct from Go ServerHelloMsg::unmarshal):
+        // 1. Repeated supported_versions: last value decides TLS 1.3 negotiation.
+        let dup_ver_accept = build_server_hello(
+            0x0303,
+            [7u8; 32],
+            &sid,
+            0x1301,
+            0,
+            Some(
+                &[
+                    extension(43, &[0x03, 0x03]),
+                    extension(43, &[0x03, 0x04]),
+                    key_share_ext(GROUP_X25519, &[0x33u8; 32]),
+                ]
+                .concat(),
+            ),
+        );
+        let parsed = parse_server_hello(&dup_ver_accept).unwrap();
+        assert_eq!(parsed.group, GROUP_X25519);
+        assert_eq!(parsed.key_share, &[0x33u8; 32]);
+
+        let dup_ver_reject = build_server_hello(
+            0x0303,
+            [7u8; 32],
+            &sid,
+            0x1301,
+            0,
+            Some(
+                &[
+                    extension(43, &[0x03, 0x04]),
+                    extension(43, &[0x03, 0x03]),
+                    key_share_ext(GROUP_X25519, &[0x33u8; 32]),
+                ]
+                .concat(),
+            ),
+        );
+        let err = parse_server_hello(&dup_ver_reject).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "REALITY: server did not negotiate TLS 1.3");
+
+        // 2. Repeated key_share: last key_share wins.
+        let dup_share = build_server_hello(
+            0x0303,
+            [7u8; 32],
+            &sid,
+            0x1302,
+            0,
+            Some(
+                &[
+                    extension(43, &[0x03, 0x04]),
+                    key_share_ext(GROUP_X25519, &[0x11u8; 32]),
+                    key_share_ext(GROUP_X25519, &[0x99u8; 32]),
+                ]
+                .concat(),
+            ),
+        );
+        let parsed = parse_server_hello(&dup_share).unwrap();
+        assert_eq!(parsed.cipher, 0x1302);
+        assert_eq!(parsed.key_share, &[0x99u8; 32]);
+
+        // 3. Repeated unknown extension: ignored by outbound.
+        let dup_unknown_ext = build_server_hello(
+            0x0303,
+            [7u8; 32],
+            &sid,
+            0x1301,
+            0,
+            Some(
+                &[
+                    extension(43, &[0x03, 0x04]),
+                    key_share_ext(GROUP_X25519, &[0x33u8; 32]),
+                    extension(0x1234, &[1]),
+                    extension(0x1234, &[2]),
+                ]
+                .concat(),
+            ),
+        );
+        let parsed = parse_server_hello(&dup_unknown_ext).unwrap();
+        assert_eq!(parsed.key_share, &[0x33u8; 32]);
+
+        // 4. Trailing bytes after extensions vector inside ServerHello body: accepted by outbound, rejected by Go view.
+        let mut trailing_after_exts = valid.clone();
+        trailing_after_exts.push(0xaa);
+        let new_len = trailing_after_exts.len() - 4;
+        trailing_after_exts[1..4]
+            .copy_from_slice(&u32::try_from(new_len).unwrap().to_be_bytes()[1..]);
+        let parsed = parse_server_hello(&trailing_after_exts).unwrap();
+        assert_eq!(parsed.key_share, &[0x33u8; 32]);
+        assert!(ServerHelloView::parse_go_unmarshal(&trailing_after_exts).is_none());
+
+        // 5. Trailing bytes after inner key_share vector: accepted by outbound, rejected by KeyShareEntry::parse_exact.
+        let mut key_share_trailing_data = GROUP_X25519.to_be_bytes().to_vec();
+        key_share_trailing_data.extend_from_slice(&32u16.to_be_bytes());
+        key_share_trailing_data.extend_from_slice(&[0x44u8; 32]);
+        key_share_trailing_data.push(0xff);
+        let trailing_key_share = build_server_hello(
+            0x0303,
+            [7u8; 32],
+            &sid,
+            0x1301,
+            0,
+            Some(
+                &[
+                    extension(43, &[0x03, 0x04]),
+                    extension(51, &key_share_trailing_data),
+                ]
+                .concat(),
+            ),
+        );
+        let parsed = parse_server_hello(&trailing_key_share).unwrap();
+        assert_eq!(parsed.group, GROUP_X25519);
+        assert_eq!(parsed.key_share, &[0x44u8; 32]);
+        assert!(KeyShareEntry::parse_exact(&key_share_trailing_data).is_none());
+    }
+
+    #[test]
+    fn parse_server_hello_preserves_wire_order_diagnostics_on_combined_malformed_inputs() {
+        // 1. Non-0x0303 legacy_version followed immediately by EOF must report version error.
+        let wrong_version_eof = vec![HS_SERVER_HELLO, 0, 0, 2, 0x03, 0x02];
+
+        // 2. Valid 0x0303 + HELLO_RETRY_RANDOM followed immediately by EOF must report HRR error.
+        let mut hrr_eof = vec![HS_SERVER_HELLO, 0, 0, 34, 0x03, 0x03];
+        hrr_eof.extend_from_slice(&HELLO_RETRY_RANDOM);
+
+        // 3. Valid fixed fields with compression != 0 followed by truncated/absent extensions
+        // must report compression error before trying to read extensions.
+        let sid = [0x42u8; 32];
+        let mut bad_compression_truncated_ext_body = vec![0x03, 0x03];
+        bad_compression_truncated_ext_body.extend_from_slice(&[7u8; 32]);
+        bad_compression_truncated_ext_body.push(32);
+        bad_compression_truncated_ext_body.extend_from_slice(&sid);
+        bad_compression_truncated_ext_body.extend_from_slice(&0x1301u16.to_be_bytes());
+        bad_compression_truncated_ext_body.push(1);
+        bad_compression_truncated_ext_body.push(0); // truncated 1-byte extensions length
+        let mut bad_compression_truncated_ext = vec![HS_SERVER_HELLO];
+        put_u24(
+            &mut bad_compression_truncated_ext,
+            bad_compression_truncated_ext_body.len(),
+        );
+        bad_compression_truncated_ext.extend_from_slice(&bad_compression_truncated_ext_body);
+
+        let bad_compression_no_ext = build_server_hello(0x0303, [7u8; 32], &sid, 0x1301, 1, None);
+
+        for (label, message, expected) in [
+            (
+                "wrong_version_eof",
+                wrong_version_eof,
+                "REALITY: unexpected ServerHello version",
+            ),
+            (
+                "hrr_eof",
+                hrr_eof,
+                "REALITY: HelloRetryRequest is not supported",
+            ),
+            (
+                "bad_compression_truncated_ext",
+                bad_compression_truncated_ext,
+                "REALITY: invalid ServerHello compression",
+            ),
+            (
+                "bad_compression_no_ext",
+                bad_compression_no_ext,
+                "REALITY: invalid ServerHello compression",
+            ),
+        ] {
+            let err = parse_server_hello(&message)
+                .err()
+                .unwrap_or_else(|| panic!("{label} must fail"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
+            assert_eq!(err.to_string(), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn cross_client_hello_handoff_is_unrepresentable() {
+        // Compile-time guard 1: inherent methods always shadow trait methods in Rust method
+        // resolution. Re-introducing an inherent `handshake(&self, ...)` or
+        // `finish_handshake(&self, ...)` on RealityClient, DecoyClient, or HandshakeCore
+        // breaks compilation of the zero-arg calls below with E0061.
+        trait NoCrossClientHandoff {
+            fn handshake(&self) -> usize {
+                1
+            }
+            fn finish_handshake(&self) -> usize {
+                2
+            }
+        }
+        impl NoCrossClientHandoff for RealityClient {}
+        impl NoCrossClientHandoff for DecoyClient {}
+        impl NoCrossClientHandoff for HandshakeCore {}
+
+        // Compile-time guard 2: Hello progression consumes `self` with only `io` — no second
+        // client or ServerName parameter exists on the handshake entrypoints.
+        fn assert_consuming_handshake<'a, M, O, F, Fut>(_: F)
+        where
+            F: FnOnce(Hello<'a, M>, RecordIo<BoxStream>) -> Fut,
+            Fut: std::future::Future<Output = io::Result<Handshake<'a, O>>>,
+        {
+        }
+        fn assert_consuming_finish<'a, M, O, F, Fut>(_: F)
+        where
+            F: FnOnce(Hello<'a, M>, BoxStream) -> Fut,
+            Fut: std::future::Future<Output = io::Result<Handshake<'a, O>>>,
+        {
+        }
+        assert_consuming_handshake::<ClientHelloAuth, ClientAuthOutcome, _, _>(
+            Hello::<ClientHelloAuth>::handshake,
+        );
+        assert_consuming_finish::<ClientHelloAuth, ClientAuthOutcome, _, _>(
+            Hello::<ClientHelloAuth>::finish,
+        );
+        assert_consuming_finish::<DecoyHelloAuth, (), _, _>(Hello::<DecoyHelloAuth>::finish);
+
+        let trust = TrustStore::from_parts(Vec::new(), b"", Vec::new());
+        let opts_a = TlsOptions {
+            alpn: vec!["h2".to_owned()],
+            jls: Some(crate::JlsAuth {
+                username: "alice".to_owned(),
+                password: "secret-a".to_owned(),
+            }),
+            ..TlsOptions::default()
+        };
+        let opts_b = TlsOptions {
+            alpn: vec!["http/1.1".to_owned()],
+            jls: Some(crate::JlsAuth {
+                username: "bob".to_owned(),
+                password: "secret-b".to_owned(),
+            }),
+            ..TlsOptions::default()
+        };
+        let client_a = RealityClient::jls(&opts_a, Arc::clone(&trust)).unwrap();
+        let client_b = RealityClient::jls(&opts_b, Arc::clone(&trust)).unwrap();
+        let decoy = DecoyClient::new(&TlsOptions::default(), trust, HybridShare::Disabled).unwrap();
+
+        assert_eq!(client_a.handshake(), 1);
+        assert_eq!(client_a.finish_handshake(), 2);
+        assert_eq!(client_b.handshake(), 1);
+        assert_eq!(decoy.handshake(), 1);
+        assert_eq!(decoy.finish_handshake(), 2);
+        assert_eq!(client_a.core.handshake(), 1);
+        assert_eq!(client_a.core.finish_handshake(), 2);
+
+        let name_a = ServerName::try_from("alpha.example".to_owned()).unwrap();
+        let name_b = ServerName::try_from("beta.example".to_owned()).unwrap();
+        let hello_a = client_a.hello(&name_a, 0).unwrap();
+        let (bound_core, bound_name) = hello_a.bound_context();
+        assert!(std::ptr::eq(bound_core, &client_a.core));
+        assert!(!std::ptr::eq(bound_core, &client_b.core));
+        assert_eq!(bound_name, &name_a);
+        assert_ne!(bound_name, &name_b);
+    }
+
+    #[test]
+    fn jls_unoffered_alpn_rejection_does_not_clone_certificate_verify_hash() {
+        let trust = TrustStore::from_parts(Vec::new(), b"", Vec::new());
+        let jls = crate::JlsAuth {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+        };
+        let opts = TlsOptions {
+            alpn: vec!["h2".to_owned()],
+            jls: Some(jls),
+            ..TlsOptions::default()
+        };
+        let client = RealityClient::jls(&opts, trust).unwrap();
+        let name = ServerName::try_from("example.com".to_owned()).unwrap();
+        let flight = Flight {
+            alpn: Some(b"http/1.1".to_vec()),
+            chain: Vec::new(),
+            signature_scheme: 0,
+            signature: Vec::new(),
+            certificate_verify_hash: vec![0xab; 512],
+        };
+
+        // Positive control: verify the counting allocator observes cloning the hash buffer.
+        let (_, clone_stats) = crate::tests::alloc::measure(|| {
+            std::hint::black_box(flight.certificate_verify_hash.clone())
+        });
+        assert!(
+            clone_stats.count >= 1
+                && clone_stats.max_single >= flight.certificate_verify_hash.len(),
+            "counting allocator must observe cloning certificate_verify_hash: {clone_stats:?}"
+        );
+
+        let auth = client.hello(&name, 0).unwrap().into_auth();
+        let (result, stats) = crate::tests::alloc::measure(|| {
+            client.core.authenticate_client(&flight, &[], auth, &name)
+        });
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "jls: server selected an unoffered ALPN");
+        assert!(
+            stats.max_single < flight.certificate_verify_hash.len()
+                && stats.bytes < flight.certificate_verify_hash.len(),
+            "rejecting unoffered JLS ALPN must not clone certificate_verify_hash ({} bytes): {stats:?}",
+            flight.certificate_verify_hash.len()
+        );
+    }
+
+    #[test]
+    fn seal_reality_preserves_three_stage_diagnostics_and_hkdf_fill_continuation() {
+        use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+        use aws_lc_rs::agreement::X25519;
+
+        struct FailingAeadInit;
+        impl AuthCrypto for FailingAeadInit {
+            type Aead = ();
+            fn new_aead(_key: &[u8; AUTH_KEY_LEN]) -> Option<Self::Aead> {
+                None
+            }
+            fn seal(
+                _aead: &Self::Aead,
+                _nonce: [u8; 12],
+                _aad: &[u8],
+                _plain: &mut [u8; 16],
+            ) -> Option<[u8; 16]> {
+                None
+            }
+            fn open(
+                _aead: &Self::Aead,
+                _nonce: [u8; 12],
+                _aad: &[u8],
+                _tag: &[u8],
+                _buf: &mut [u8; 16],
+            ) -> Option<()> {
+                None
+            }
+        }
+
+        struct FailingSeal;
+        impl AuthCrypto for FailingSeal {
+            type Aead = ();
+            fn new_aead(_key: &[u8; AUTH_KEY_LEN]) -> Option<Self::Aead> {
+                Some(())
+            }
+            fn seal(
+                _aead: &Self::Aead,
+                _nonce: [u8; 12],
+                _aad: &[u8],
+                _plain: &mut [u8; 16],
+            ) -> Option<[u8; 16]> {
+                None
+            }
+            fn open(
+                _aead: &Self::Aead,
+                _nonce: [u8; 12],
+                _aad: &[u8],
+                _tag: &[u8],
+                _buf: &mut [u8; 16],
+            ) -> Option<()> {
+                None
+            }
+        }
+
+        let client_priv = agreement::PrivateKey::generate(&X25519).unwrap();
+        let server_priv = agreement::PrivateKey::generate(&X25519).unwrap();
+        let server_pub: [u8; 32] = server_priv
+            .compute_public_key()
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let random = [0x3cu8; 32];
+        let hello = [0x11u8; 80];
+        let short_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let unix = 1_700_000_123;
+
+        // 1. Real low-order X25519 public key -> KeyAgreement diagnostic.
+        let low_order_opts = RealityOptions {
+            public_key: [0u8; 32],
+            short_id,
+            support_x25519mlkem768: false,
+        };
+        let err = seal_reality(&low_order_opts, &client_priv, &random, &hello, unix).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "REALITY: auth key agreement failed");
+
+        let valid_opts = RealityOptions {
+            public_key: server_pub,
+            short_id,
+            support_x25519mlkem768: false,
+        };
+
+        // 2. AEAD initialization failure -> KeyRejected diagnostic (distinct from seal).
+        let err =
+            seal_reality_with::<FailingAeadInit>(&valid_opts, &client_priv, &random, &hello, unix)
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "REALITY: auth key rejected");
+
+        // 3. AEAD seal failure -> session id seal diagnostic.
+        let err =
+            seal_reality_with::<FailingSeal>(&valid_opts, &client_priv, &random, &hello, unix)
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "REALITY: session id seal");
+
+        // 4. HKDF fill failure inside shared `tls13::schedule::expand_into`: exercises the real
+        // production `seal_reality` path through `prk.expand` -> `Ok(okm)` and injects
+        // `Err(Unspecified)` at `okm.fill(out)`. Must keep the zeroed key buffer and continue
+        // sealing (changing `let _ = filled` to `.expect(...)` or `?` fails this test).
+        let (session_id, auth_key) = crate::tls13::schedule::with_hkdf_fill_failure(|| {
+            seal_reality(&valid_opts, &client_priv, &random, &hello, unix)
+        })
+        .unwrap();
+        assert_eq!(auth_key, [0u8; 32]);
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &auth_key).unwrap());
+        let nonce: [u8; 12] = random[20..].try_into().unwrap();
+        let mut plain = [0u8; 16];
+        plain.copy_from_slice(&session_id[..16]);
+        key.open_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(&hello[..]),
+            &session_id[16..],
+            &mut plain,
         )
-        .map_err(|_| invalid_data("REALITY: session id seal"))?;
-    let mut session_id = [0u8; SESSION_ID_LEN];
-    let (sealed_part, tag_part) = session_id.split_at_mut(sealed.len());
-    sealed_part.copy_from_slice(&sealed);
-    tag_part.copy_from_slice(tag.as_ref());
-    Ok((session_id, auth_key))
+        .unwrap();
+        assert_eq!(
+            AuthPayload::decode(plain),
+            AuthPayload::for_client(unix, short_id)
+        );
+    }
 }

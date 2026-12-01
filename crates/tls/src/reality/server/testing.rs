@@ -1,5 +1,6 @@
 use aws_lc_rs::agreement::{self, X25519};
 
+use super::super::auth::AUTH_KEY_LEN;
 use super::super::handshake::seal_reality;
 use super::super::hello::{SESSION_ID_LEN, SESSION_ID_OFFSET};
 use super::cert::RealityCert;
@@ -76,7 +77,7 @@ pub(super) fn seal(
     server: [u8; 32],
     short_id: [u8; 8],
     unix: u64,
-) -> Vec<u8> {
+) -> [u8; AUTH_KEY_LEN] {
     let session_id = &mut message[SESSION_ID_OFFSET..][..SESSION_ID_LEN];
     session_id.fill(0);
     let options = RealityOptions {

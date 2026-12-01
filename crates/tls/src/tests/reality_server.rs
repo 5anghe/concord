@@ -131,7 +131,7 @@ impl MockReality {
             if cipher.decrypt(&nonce.into(), &hello[6..38]).is_err() {
                 return Err(bad("jls client random does not authenticate"));
             }
-            vec![0; 32]
+            [0; 32]
         } else {
             let auth = RealityAuth::new(
                 &self.private_key,

@@ -13,7 +13,7 @@ fn-lines crates/dns/src/build.rs::Resolver::assemble 147 raised from 144: this e
 fn-lines crates/proxy/src/link.rs::build_link 150
 fn-lines crates/rules/src/compile.rs::node_for_cond 169 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
 fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
-fn-lines crates/tls/src/reality/hello.rs::build_client_hello 217 raised from 212: native JLS encodes the Go certificate signature-algorithms extension; back down to 120 when extension encoding moves into its own functions
+fn-lines crates/tls/src/reality/hello.rs::build_client_hello 214 raised from 212: native JLS encodes the Go certificate signature-algorithms extension; back down to 120 when extension encoding moves into its own functions
 fn-lines crates/transport/src/gun/frame.rs::Read::poll_read 130
 fn-lines crates/transport/src/ws/frame.rs::poll_step 129
 fn-lines crates/tun/src/route/linux.rs::rules_for 177

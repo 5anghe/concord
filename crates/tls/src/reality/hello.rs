@@ -9,10 +9,37 @@ use crate::fingerprints::{
 pub(crate) const SESSION_ID_OFFSET: usize = 39;
 pub(crate) const SESSION_ID_LEN: usize = 32;
 
+/// Protocol-specific ALPN and ALPS encoding policy for `build_client_hello`.
+#[derive(Clone, Copy)]
+pub(crate) enum HelloAlpn<'a> {
+    /// REALITY / decoy: use explicit ALPN list when non-empty, otherwise fall back to `spec.alpn`;
+    /// emit ALPS whenever the fingerprint preset includes it.
+    Standard(&'a [String]),
+    /// JLS: emit explicit ALPN list verbatim (including empty to omit ALPN), and emit ALPS only
+    /// when `"h2"` is in the offered list.
+    Jls(&'a [String]),
+}
+
+impl HelloAlpn<'_> {
+    fn resolve(self, spec: &FingerprintSpec) -> Vec<String> {
+        match self {
+            Self::Standard(alpn) if !alpn.is_empty() => alpn.to_vec(),
+            Self::Standard(_) => spec.alpn.iter().map(|proto| (*proto).to_owned()).collect(),
+            Self::Jls(alpn) => alpn.to_vec(),
+        }
+    }
+
+    fn allows_alps(self, protocols: &[String]) -> bool {
+        match self {
+            Self::Standard(_) => true,
+            Self::Jls(_) => protocols.iter().any(|proto| proto == "h2"),
+        }
+    }
+}
+
 pub(crate) struct HelloParams<'a> {
     pub server_name: Option<&'a str>,
-    pub jls: bool,
-    pub alpn: Option<&'a [String]>,
+    pub alpn: HelloAlpn<'a>,
     pub random: &'a [u8; 32],
     pub x25519_public: &'a [u8; 32],
     pub mlkem_encapsulation_key: Option<&'a [u8]>,
@@ -151,10 +178,7 @@ pub(crate) fn build_client_hello(
     put_u16_list(&mut body, spec.cipher_suites, grease.cipher)?;
     body.extend_from_slice(&[1, 0]);
 
-    let protocols: Vec<String> = params.alpn.map_or_else(
-        || spec.alpn.iter().map(|proto| (*proto).to_owned()).collect(),
-        <[String]>::to_vec,
-    );
+    let protocols = params.alpn.resolve(spec);
 
     let mut exts = Vec::with_capacity(768);
     let mut greases_seen = 0;
@@ -272,7 +296,7 @@ pub(crate) fn build_client_hello(
                 (27, data)
             }
             Ext::Alps(codepoint) => {
-                if params.jls && !protocols.iter().any(|proto| proto == "h2") {
+                if !params.alpn.allows_alps(&protocols) {
                     continue;
                 }
                 let mut list = Vec::new();

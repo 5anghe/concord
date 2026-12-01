@@ -1,3 +1,4 @@
+pub(crate) mod alloc;
 mod backends;
 mod boring_handoff;
 mod decoy;

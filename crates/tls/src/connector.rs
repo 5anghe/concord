@@ -13,7 +13,7 @@ use crate::conn::TlsConn;
 use crate::ech::{ByList, retry_list};
 use crate::fingerprints::ClientFingerprint;
 use crate::policy::CertPolicy;
-use crate::reality::{RealityClient, SessionIdSealer};
+use crate::reality::{DecoyClient, HybridShare, RealityClient, SessionIdSealer};
 use crate::rustls_backend;
 use crate::{EchLookup, TlsError, TlsOptions, TrustStore};
 
@@ -426,7 +426,7 @@ fn is_retrying(err: &io::Error) -> bool {
 /// A verified TLS 1.3 handshake with a caller-chosen session id that returns the raw transport.
 pub struct DecoyHandshake {
     server_name: Option<String>,
-    client: RealityClient,
+    client: DecoyClient,
 }
 
 impl DecoyHandshake {
@@ -438,7 +438,7 @@ impl DecoyHandshake {
     ) -> Result<Self, TlsError> {
         Ok(Self {
             server_name: options.server_name.clone().filter(|name| !name.is_empty()),
-            client: RealityClient::decoy(options, trust, hybrid)?,
+            client: DecoyClient::new(options, trust, HybridShare::from_enabled(hybrid))?,
         })
     }
 
@@ -453,12 +453,11 @@ impl DecoyHandshake {
         let text = text.trim_matches(['[', ']']);
         let name = ServerName::try_from(text.to_owned())
             .map_err(|_| TlsError::Config(format!("invalid TLS server name {text:?}")))?;
-        self.client
-            .connect_decoy(io, &name, sealer)
-            .await
-            .map_err(|err| match err.to_string().strip_prefix("REALITY: ") {
+        self.client.connect(io, &name, sealer).await.map_err(|err| {
+            match err.to_string().strip_prefix("REALITY: ") {
                 Some(rest) => io::Error::new(err.kind(), format!("shadow-tls: {rest}")),
                 None => err,
-            })
+            }
+        })
     }
 }

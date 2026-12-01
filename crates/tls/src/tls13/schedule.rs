@@ -120,12 +120,48 @@ pub(crate) fn prk_from_secret(hash: Hash, secret: &[u8]) -> hkdf::Prk {
     hkdf::Prk::new_less_safe(hash.hkdf(), secret)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_HKDF_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_hkdf_fill_failure<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAIL_HKDF_FILL.with(|flag| flag.set(false));
+        }
+    }
+    FAIL_HKDF_FILL.with(|flag| flag.set(true));
+    let _guard = Reset;
+    f()
+}
+
+pub(crate) fn expand_into(prk: &hkdf::Prk, info: &[u8], out: &mut [u8]) {
+    let info = [info];
+    let declared_len = {
+        #[cfg(test)]
+        {
+            if FAIL_HKDF_FILL.with(std::cell::Cell::get) {
+                out.len().saturating_add(1)
+            } else {
+                out.len()
+            }
+        }
+        #[cfg(not(test))]
+        {
+            out.len()
+        }
+    };
+    if let Ok(okm) = prk.expand(&info, Len(declared_len)) {
+        let _ = okm.fill(out);
+    }
+}
+
 pub(crate) fn expand(prk: &hkdf::Prk, info: &[u8], len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
-    let info = [info];
-    if let Ok(okm) = prk.expand(&info, Len(len)) {
-        let _ = okm.fill(&mut out);
-    }
+    expand_into(prk, info, &mut out);
     out
 }
 
@@ -405,5 +441,29 @@ mod tests {
             27
         );
         assert!(sealer.seal_to(CT_HANDSHAKE, b"hello", 26).is_err());
+    }
+
+    #[test]
+    fn expand_into_matches_expand_and_leaves_buffer_untouched_when_hkdf_fails() {
+        let prk = extract(Hash::Sha256, b"salt", b"secret");
+        let mut stack_out = [0u8; 32];
+        expand_into(&prk, b"REALITY", &mut stack_out);
+        assert_eq!(
+            stack_out.as_slice(),
+            expand(&prk, b"REALITY", 32).as_slice()
+        );
+
+        // RFC 5869 §2.3 caps HKDF-SHA256 output at 255 * 32 = 8160 bytes;
+        // requesting 8161 bytes triggers an actual AWS-LC expand failure, and
+        // expand_into must keep the baseline behavior of leaving `out` intact.
+        let mut oversized = vec![0xa5u8; 255 * 32 + 1];
+        expand_into(&prk, b"REALITY", &mut oversized);
+        assert!(oversized.iter().all(|&b| b == 0xa5));
+
+        // When `prk.expand` succeeds but `okm.fill(out)` returns `Err(Unspecified)`,
+        // `expand_into` must leave the caller's existing buffer untouched instead of panicking.
+        let mut sentinel = [0x5au8; 32];
+        with_hkdf_fill_failure(|| expand_into(&prk, b"REALITY", &mut sentinel));
+        assert_eq!(sentinel, [0x5au8; 32]);
     }
 }

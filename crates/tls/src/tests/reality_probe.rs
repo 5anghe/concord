@@ -633,7 +633,7 @@ fn name(text: &str) -> ServerName<'static> {
 
 fn hello_record(public: [u8; 32], short_id: [u8; 8], sni: &str, unix: u64) -> Vec<u8> {
     client(public, short_id)
-        .hello(&name(sni), None, unix)
+        .hello(&name(sni), unix)
         .unwrap()
         .record()
         .unwrap()
@@ -657,13 +657,14 @@ struct Authenticated {
 
 async fn authenticated(addr: SocketAddr, public: [u8; 32]) -> Authenticated {
     let client = client(public, SHORT_ID);
-    let hello = client.hello(&name(NAME), None, unix()).unwrap();
+    let target = name(NAME);
+    let hello = client.hello(&target, unix()).unwrap();
     let record = hello.record().unwrap();
     let mut io = RecordIo::new(Box::new(TcpStream::connect(addr).await.unwrap()) as BoxStream);
     io.write_all(&record).await.unwrap();
     io.flush().await.unwrap();
-    let handshake = client.handshake(io, &name(NAME), hello).await.unwrap();
-    assert!(handshake.authenticated, "{addr} did not authenticate");
+    let handshake = hello.handshake(io).await.unwrap();
+    assert!(handshake.is_authenticated(), "{addr} did not authenticate");
     let finished = handshake.client_finished();
     let (_, server) = application_secrets(
         handshake.hash,

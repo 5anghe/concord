@@ -160,13 +160,9 @@ async fn jls_tcp_browses_a_verified_http1_fallback_without_proxy_payload() {
     )
     .await
     .unwrap();
-    assert!(
-        result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("jls authentication failed")
-    );
+    let err = result.err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "jls authentication failed");
     server.await.unwrap();
 }
 
@@ -264,12 +260,12 @@ fn jls_native_hello_matches_the_go_capture() {
     // Go 1.27.3 darwin/arm64, mihomo 3c0d10a5 / jls-tls 67adc0e2f796: the first record a
     // transport/jls NewClient (server name example.com, user name/secret, ALPN h2 and http/1.1)
     // writes into a net.Pipe, with the random, session ID and every key share zeroed.
+    let alpn = ["h2".to_owned(), "http/1.1".to_owned()];
     let got = crate::reality::build_client_hello(
         &crate::jls::NATIVE,
         &crate::reality::HelloParams {
             server_name: Some("example.com"),
-            jls: true,
-            alpn: None,
+            alpn: crate::reality::HelloAlpn::Jls(&alpn),
             random: &[0; 32],
             x25519_public: &[0; 32],
             mlkem_encapsulation_key: Some(&[0; 1184]),
@@ -308,16 +304,53 @@ async fn jls_native_fallback_does_not_send_http() {
         }
     });
     let connector = TlsConnector::new(options(), ca.trust()).unwrap();
-    assert!(
-        connector
-            .connect(Box::new(near), "")
-            .await
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("jls authentication failed")
-    );
+    let err = connector.connect(Box::new(near), "").await.err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "jls authentication failed");
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn jls_tcp_offers_hybrid_key_share_for_chrome_and_native() {
+    use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
+    use crate::reality::server::ClientHello;
+    use crate::tls13::share::{MLKEM768_KEY, X25519_KEY};
+
+    for (label, fingerprint) in [
+        ("chrome", Some(ClientFingerprint::Chrome)),
+        ("native", None),
+    ] {
+        let (near, mut far) = tokio::io::duplex(1 << 20);
+        let connector = TlsConnector::new(
+            TlsOptions {
+                client_fingerprint: fingerprint,
+                ..options()
+            },
+            Ca::new().trust(),
+        )
+        .unwrap();
+        let task = tokio::spawn(async move {
+            let _ = connector.connect(Box::new(near), "").await;
+        });
+        let mut head = [0u8; 5];
+        far.read_exact(&mut head).await.unwrap();
+        let mut hello = vec![0u8; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        far.read_exact(&mut hello).await.unwrap();
+        drop(far);
+        task.await.unwrap();
+
+        let parsed = ClientHello::parse(&hello).unwrap();
+        assert_eq!(
+            parsed.share(GROUP_X25519_MLKEM768).map(<[u8]>::len),
+            Some(MLKEM768_KEY + X25519_KEY),
+            "{label}: JLS ClientHello must offer X25519MLKEM768 key share"
+        );
+        assert_eq!(
+            parsed.share(GROUP_X25519).map(<[u8]>::len),
+            Some(X25519_KEY),
+            "{label}: JLS ClientHello must offer X25519 key share"
+        );
+    }
 }
 
 #[tokio::test]

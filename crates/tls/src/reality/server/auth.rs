@@ -6,6 +6,7 @@ use std::time::Duration;
 use aws_lc_rs::agreement::{self, X25519};
 use concord_common::sync::lock;
 
+use super::super::auth::AUTH_KEY_LEN;
 use super::hello::{ClientHello, open_session_id};
 use crate::error::invalid_data;
 
@@ -19,7 +20,7 @@ pub(crate) struct RealityAuth {
 }
 
 pub(crate) struct Authenticated {
-    pub(crate) auth_key: Vec<u8>,
+    pub(crate) auth_key: [u8; AUTH_KEY_LEN],
 }
 
 impl RealityAuth {
@@ -51,11 +52,10 @@ impl RealityAuth {
             return None;
         }
         let opened = open_session_id(&self.private, hello)?;
-        let [_, _, _, _, t0, t1, t2, t3, short_id @ ..] = opened.sealed;
-        if !self.short_ids.contains(&short_id) {
+        if !self.short_ids.contains(&opened.payload.short_id) {
             return None;
         }
-        let sent = Duration::from_secs(u64::from(u32::from_be_bytes([t0, t1, t2, t3])));
+        let sent = Duration::from_secs(u64::from(opened.payload.unix_secs));
         self.seen
             .first_in_time(hello.random(), sent, self.max_time_diff, unix_now)
             .then_some(Authenticated {
@@ -244,7 +244,7 @@ mod tests {
         let mut sealed = vec![1, 8, 2, 0];
         sealed.extend_from_slice(&u32::try_from(NOW).unwrap().to_be_bytes());
         sealed.extend_from_slice(&SHORT_ID);
-        assert_eq!(opened.sealed.as_slice(), sealed.as_slice());
+        assert_eq!(opened.payload.encode().as_slice(), sealed.as_slice());
     }
 
     #[test]

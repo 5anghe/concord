@@ -1,10 +1,10 @@
-use super::{Flight, RealityClient};
+use super::{Flight, HandshakeCore};
 use crate::error::invalid_data;
 use crate::tls13::wire::certificate_verify_message;
 use rustls_pki_types::{CertificateDer, ServerName};
 use std::io;
 
-impl RealityClient {
+impl HandshakeCore {
     pub(super) fn verify_fallback_chain(
         &self,
         flight: &Flight,

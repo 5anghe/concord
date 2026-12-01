@@ -5,7 +5,7 @@ use super::super::handshake::HS_SERVER_HELLO;
 use super::super::hello::put_len16;
 use super::hello::{KEY_SHARE, SERVER_NAME, SUPPORTED_VERSIONS};
 use crate::error::invalid_data;
-use crate::tls13::wire::{Cursor, put_u24};
+use crate::tls13::wire::{Cursor, Extensions, KeyShareEntry, ServerHelloView, put_u24};
 
 const STATUS_REQUEST: u16 = 5;
 const SUPPORTED_POINTS: u16 = 11;
@@ -48,33 +48,36 @@ pub(super) struct ServerHelloMsg<'a> {
 impl<'a> ServerHelloMsg<'a> {
     /// Like Go, skips the message's type and length without reading them.
     pub(super) fn unmarshal(data: &'a [u8]) -> Option<Self> {
-        let mut s = Cursor::new(data);
-        s.take(4).ok()?;
+        let view = ServerHelloView::parse_go_unmarshal(data)?;
         let mut hello = ServerHelloMsg {
-            vers: s.u16().ok()?,
-            random: s.take(32).ok()?,
-            session_id: s.vec8().ok()?,
-            cipher_suite: s.u16().ok()?,
-            compression_method: s.u8().ok()?,
+            vers: view.legacy_version,
+            random: view.random,
+            session_id: view.session_id,
+            cipher_suite: view.cipher_suite,
+            compression_method: view.compression_method,
             ..ServerHelloMsg::default()
         };
-        if s.is_empty() {
-            return Some(hello);
-        }
-        let mut extensions = Cursor::new(s.vec16().ok()?);
-        if !s.is_empty() {
-            return None;
-        }
-        let mut seen = HashSet::new();
-        while !extensions.is_empty() {
-            let kind = extensions.u16().ok()?;
-            let data = extensions.vec16().ok()?;
-            if !seen.insert(kind) {
+        // Initialize the deduplication set lazily on the first parsed extension so absent
+        // or empty extension blocks return without touching `HashSet::new()` (which would
+        // initialize thread-local `RandomState` and can read OS entropy on first use).
+        let mut seen = None;
+        hello.apply_extensions(view.extensions(), &mut seen)?;
+        Some(hello)
+    }
+
+    fn apply_extensions(
+        &mut self,
+        extensions: Extensions<'a>,
+        seen: &mut Option<HashSet<u16>>,
+    ) -> Option<()> {
+        for ext in extensions {
+            let (kind, data) = ext.ok()?;
+            if !seen.get_or_insert_with(HashSet::new).insert(kind) {
                 return None;
             }
-            hello.extension(kind, data)?;
+            self.extension(kind, data)?;
         }
-        Some(hello)
+        Some(())
     }
 
     fn extension(&mut self, kind: u16, data: &'a [u8]) -> Option<()> {
@@ -112,10 +115,15 @@ impl<'a> ServerHelloMsg<'a> {
                     return None;
                 }
             }
-            KEY_SHARE if data.len() == 2 => self.selected_group = ext.u16().ok()?,
             KEY_SHARE => {
-                self.share_group = ext.u16().ok()?;
-                self.share = ext.vec16().ok()?;
+                if let &[hi, lo] = data {
+                    self.selected_group = u16::from_be_bytes([hi, lo]);
+                } else {
+                    let entry = KeyShareEntry::parse_exact(data)?;
+                    self.share_group = entry.group;
+                    self.share = entry.key_exchange;
+                }
+                return Some(());
             }
             PRE_SHARED_KEY => self.selected_identity = Some(ext.u16().ok()?),
             SUPPORTED_POINTS => {
@@ -307,6 +315,8 @@ mod tests {
             with(&[extension(SUPPORTED_POINTS, &[0])]),
             with(&[extension(SERVER_NAME, &[0])]),
             with(&[extension(KEY_SHARE, &[0, 29, 0, 2, 8])]),
+            with(&[extension(KEY_SHARE, &[0, 29, 0, 2, 8, 9, 0xff])]),
+            with(&[extension(0x1234, &[1]), extension(0x1234, &[2])]),
             with(&[extension(STATUS_REQUEST, &[0])]),
             with(&[extension(SESSION_TICKET, &[0])]),
             with(&[extension(EXTENDED_MASTER_SECRET, &[0])]),
@@ -321,5 +331,40 @@ mod tests {
         }
         let unknown_with_trailing = with(&[extension(0x1234, &[0, 9, 9])]);
         assert!(ServerHelloMsg::unmarshal(&unknown_with_trailing).is_some());
+    }
+
+    #[test]
+    fn empty_extension_paths_skip_dedup_set_initialization() {
+        for message in [
+            server_hello_with(0x1301, None),
+            server_hello_with(0x1301, Some(&[])),
+        ] {
+            let view = ServerHelloView::parse_go_unmarshal(&message).unwrap();
+            let mut hello = ServerHelloMsg::default();
+            let mut seen = None;
+            assert_eq!(
+                hello.apply_extensions(view.extensions(), &mut seen),
+                Some(())
+            );
+            assert!(seen.is_none());
+            assert!(ServerHelloMsg::unmarshal(&message).is_some());
+        }
+
+        let truncated_first = server_hello_with(0x1301, Some(&[0]));
+        let view = ServerHelloView::parse_go_unmarshal(&truncated_first).unwrap();
+        let mut hello = ServerHelloMsg::default();
+        let mut seen = None;
+        assert_eq!(hello.apply_extensions(view.extensions(), &mut seen), None);
+        assert!(seen.is_none());
+
+        let with_ext = with(&[extension(KEY_SHARE, &[0, 29])]);
+        let view = ServerHelloView::parse_go_unmarshal(&with_ext).unwrap();
+        let mut hello = ServerHelloMsg::default();
+        let mut seen = None;
+        assert_eq!(
+            hello.apply_extensions(view.extensions(), &mut seen),
+            Some(())
+        );
+        assert_eq!(seen.as_ref().map(HashSet::len), Some(1));
     }
 }

@@ -103,3 +103,46 @@ async fn shadowtls_ws_chrome_hello_keeps_alps_with_http1_alpn() {
     drop(far);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn decoy_handshake_maps_hybrid_flag_to_client_hello_key_shares() {
+    use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
+    use crate::reality::server::ClientHello;
+    use crate::tls13::share::{MLKEM768_KEY, X25519_KEY};
+
+    for hybrid in [true, false] {
+        let (near, mut far) = tokio::io::duplex(1 << 20);
+        let handshake = DecoyHandshake::new(
+            &TlsOptions {
+                client_fingerprint: Some(crate::ClientFingerprint::Chrome),
+                ..options()
+            },
+            Ca::new().trust(),
+            hybrid,
+        )
+        .unwrap();
+        let task = tokio::spawn(async move {
+            let sealer = |_: &[u8]| -> io::Result<[u8; 32]> { Ok([1; 32]) };
+            let _ = handshake.run(Box::new(near), "", &sealer).await;
+        });
+        let mut head = [0u8; 5];
+        far.read_exact(&mut head).await.unwrap();
+        let mut hello = vec![0u8; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        far.read_exact(&mut hello).await.unwrap();
+        drop(far);
+        task.await.unwrap();
+
+        let parsed = ClientHello::parse(&hello).unwrap();
+        assert_eq!(
+            parsed.share(GROUP_X25519).map(<[u8]>::len),
+            Some(X25519_KEY),
+            "hybrid={hybrid}: decoy ClientHello must offer X25519"
+        );
+        let expected_hybrid = hybrid.then_some(MLKEM768_KEY + X25519_KEY);
+        assert_eq!(
+            parsed.share(GROUP_X25519_MLKEM768).map(<[u8]>::len),
+            expected_hybrid,
+            "hybrid={hybrid}: decoy ClientHello hybrid key share mismatch"
+        );
+    }
+}

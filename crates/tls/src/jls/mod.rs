@@ -57,6 +57,9 @@ pub(crate) static NATIVE: FingerprintSpec = FingerprintSpec {
     ech_grease: None,
 };
 
+/// Proof token returned exclusively by [`JlsAuth::seal`] after sealing the ClientHello random.
+pub(crate) struct JlsSealProof(());
+
 #[derive(Clone, Debug)]
 pub struct JlsAuth {
     pub username: String,
@@ -128,8 +131,9 @@ impl JlsAuth {
         forbidden(random)
     }
 
-    pub(crate) fn seal(&self, hello: &mut [u8]) -> std::io::Result<()> {
-        self.seal_kind(hello, 1)
+    pub(crate) fn seal(&self, hello: &mut [u8]) -> std::io::Result<JlsSealProof> {
+        self.seal_kind(hello, 1)?;
+        Ok(JlsSealProof(()))
     }
 
     pub(crate) fn seal_server_hello(&self, hello: &mut [u8]) -> std::io::Result<()> {
