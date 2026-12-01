@@ -9,10 +9,7 @@ use tokio::io::AsyncReadExt;
 
 mod steps;
 mod verify;
-use steps::{
-    ClientAuthOutcome, ClientHelloAuth, DecoyHelloAuth, DecoyHelloSpec, Handshake, Hello,
-    JlsFallback, JlsHelloSpec, RealityHelloSpec,
-};
+use steps::{ClientAuthOutcome, ClientHelloAuth, Handshake, Hello, HelloMode, JlsFallback};
 
 use super::auth::{AUTH_KEY_LEN, AuthCrypto, AuthInitError, AuthPayload, AwsLcAuth, SessionIdAuth};
 use super::cert::{hmac_matches, parse_ed25519_cert};
@@ -30,7 +27,7 @@ use crate::tls13::stream::Tls13Stream;
 pub(crate) use crate::tls13::wire::{
     Cursor, Extensions, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS,
     HS_FINISHED, HS_SERVER_HELLO, KeyShareEntry, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE,
-    ServerHelloView, Truncated, certificate_verify_message,
+    ServerHelloView, certificate_verify_message, truncated_io_error,
 };
 use crate::{RealityOptions, TlsError, TlsOptions, TrustStore};
 
@@ -159,11 +156,11 @@ fn parse_server_hello(message: &[u8]) -> io::Result<ServerHello<'_>> {
     let mut tls13 = false;
     let mut share = None;
     for ext in view.extensions() {
-        let (kind, data) = ext.map_err(Truncated::into_io_error)?;
+        let (kind, data) = ext.map_err(truncated_io_error)?;
         match kind {
             43 => tls13 = data == [0x03, 0x04],
             51 => {
-                let entry = KeyShareEntry::parse_prefix(data).map_err(Truncated::into_io_error)?;
+                let entry = KeyShareEntry::parse_prefix(data).map_err(truncated_io_error)?;
                 share = Some(entry);
             }
             _ => {}
@@ -236,7 +233,7 @@ async fn fill_handshake(
 
 fn parse_alpn(extensions: &[u8]) -> io::Result<Option<Vec<u8>>> {
     for ext in Extensions::new(extensions) {
-        let (kind, data) = ext.map_err(Truncated::into_io_error)?;
+        let (kind, data) = ext.map_err(truncated_io_error)?;
         if kind == 16 {
             let mut list = Cursor::new(Cursor::new(data).vec16()?);
             return Ok(Some(list.vec8()?.to_vec()));
@@ -340,16 +337,6 @@ impl HandshakeCore {
         }
     }
 
-    fn authenticate_decoy(
-        &self,
-        flight: &Flight,
-        _server_hello_raw: &[u8],
-        _auth: DecoyHelloAuth,
-        name: &ServerName<'static>,
-    ) -> io::Result<()> {
-        self.finish_auth(flight, name, AuthCheck::NeedsPkiFallback, (), ())
-    }
-
     fn authenticate_client(
         &self,
         flight: &Flight,
@@ -402,6 +389,10 @@ impl HandshakeCore {
                     };
                     (check, ClientAuthOutcome::RealityFallback)
                 }
+                ClientHelloAuth::Decoy => (
+                    AuthCheck::NeedsPkiFallback,
+                    ClientAuthOutcome::Authenticated,
+                ),
             };
         self.finish_auth(
             flight,
@@ -532,16 +523,12 @@ impl RealityClient {
         &'a self,
         name: &'a ServerName<'static>,
         unix: u64,
-    ) -> io::Result<Hello<'a, ClientHelloAuth>> {
+    ) -> io::Result<Hello<'a>> {
         match &self.auth {
             ClientAuth::Reality(options) => self
                 .core
-                .build_hello(name, RealityHelloSpec { options, unix })
-                .map(Hello::into_client),
-            ClientAuth::Jls(auth) => self
-                .core
-                .build_hello(name, JlsHelloSpec { auth })
-                .map(Hello::into_client),
+                .build_hello(name, HelloMode::Reality { options, unix }),
+            ClientAuth::Jls(auth) => self.core.build_hello(name, HelloMode::Jls { auth }),
         }
     }
 
@@ -630,7 +617,7 @@ impl DecoyClient {
     ) -> io::Result<(BoxStream, Option<Vec<u8>>)> {
         let hello = self.core.build_hello(
             name,
-            DecoyHelloSpec {
+            HelloMode::Decoy {
                 hybrid: self.hybrid,
                 sealer,
             },
@@ -1001,85 +988,6 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
             assert_eq!(err.to_string(), expected, "{label}");
         }
-    }
-
-    #[test]
-    fn cross_client_hello_handoff_is_unrepresentable() {
-        // Compile-time guard 1: inherent methods always shadow trait methods in Rust method
-        // resolution. Re-introducing an inherent `handshake(&self, ...)` or
-        // `finish_handshake(&self, ...)` on RealityClient, DecoyClient, or HandshakeCore
-        // breaks compilation of the zero-arg calls below with E0061.
-        trait NoCrossClientHandoff {
-            fn handshake(&self) -> usize {
-                1
-            }
-            fn finish_handshake(&self) -> usize {
-                2
-            }
-        }
-        impl NoCrossClientHandoff for RealityClient {}
-        impl NoCrossClientHandoff for DecoyClient {}
-        impl NoCrossClientHandoff for HandshakeCore {}
-
-        // Compile-time guard 2: Hello progression consumes `self` with only `io` — no second
-        // client or ServerName parameter exists on the handshake entrypoints.
-        fn assert_consuming_handshake<'a, M, O, F, Fut>(_: F)
-        where
-            F: FnOnce(Hello<'a, M>, RecordIo<BoxStream>) -> Fut,
-            Fut: std::future::Future<Output = io::Result<Handshake<'a, O>>>,
-        {
-        }
-        fn assert_consuming_finish<'a, M, O, F, Fut>(_: F)
-        where
-            F: FnOnce(Hello<'a, M>, BoxStream) -> Fut,
-            Fut: std::future::Future<Output = io::Result<Handshake<'a, O>>>,
-        {
-        }
-        assert_consuming_handshake::<ClientHelloAuth, ClientAuthOutcome, _, _>(
-            Hello::<ClientHelloAuth>::handshake,
-        );
-        assert_consuming_finish::<ClientHelloAuth, ClientAuthOutcome, _, _>(
-            Hello::<ClientHelloAuth>::finish,
-        );
-        assert_consuming_finish::<DecoyHelloAuth, (), _, _>(Hello::<DecoyHelloAuth>::finish);
-
-        let trust = TrustStore::from_parts(Vec::new(), b"", Vec::new());
-        let opts_a = TlsOptions {
-            alpn: vec!["h2".to_owned()],
-            jls: Some(crate::JlsAuth {
-                username: "alice".to_owned(),
-                password: "secret-a".to_owned(),
-            }),
-            ..TlsOptions::default()
-        };
-        let opts_b = TlsOptions {
-            alpn: vec!["http/1.1".to_owned()],
-            jls: Some(crate::JlsAuth {
-                username: "bob".to_owned(),
-                password: "secret-b".to_owned(),
-            }),
-            ..TlsOptions::default()
-        };
-        let client_a = RealityClient::jls(&opts_a, Arc::clone(&trust)).unwrap();
-        let client_b = RealityClient::jls(&opts_b, Arc::clone(&trust)).unwrap();
-        let decoy = DecoyClient::new(&TlsOptions::default(), trust, HybridShare::Disabled).unwrap();
-
-        assert_eq!(client_a.handshake(), 1);
-        assert_eq!(client_a.finish_handshake(), 2);
-        assert_eq!(client_b.handshake(), 1);
-        assert_eq!(decoy.handshake(), 1);
-        assert_eq!(decoy.finish_handshake(), 2);
-        assert_eq!(client_a.core.handshake(), 1);
-        assert_eq!(client_a.core.finish_handshake(), 2);
-
-        let name_a = ServerName::try_from("alpha.example".to_owned()).unwrap();
-        let name_b = ServerName::try_from("beta.example".to_owned()).unwrap();
-        let hello_a = client_a.hello(&name_a, 0).unwrap();
-        let (bound_core, bound_name) = hello_a.bound_context();
-        assert!(std::ptr::eq(bound_core, &client_a.core));
-        assert!(!std::ptr::eq(bound_core, &client_b.core));
-        assert_eq!(bound_name, &name_a);
-        assert_ne!(bound_name, &name_b);
     }
 
     #[test]

@@ -2,23 +2,25 @@ use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
 
+use concord_common::tls_wire::{
+    ClientHelloView, EXT_SERVER_NAME, HANDSHAKE_HEADER_LEN as MESSAGE_HEADER,
+    HANDSHAKE_TYPE_CLIENT_HELLO as CLIENT_HELLO, HandshakeHeader,
+    MAX_HANDSHAKE_MESSAGE as MAX_HANDSHAKE, MAX_SESSION_ID_LEN, MAX_TLS_PLAINTEXT as MAX_PLAINTEXT,
+    RECORD_HEADER_LEN as HEADER, RECORD_TYPE_ALERT as CT_ALERT,
+    RECORD_TYPE_HANDSHAKE as CT_HANDSHAKE, RecordHeader, SNI_HOST_NAME as HOST_NAME,
+    ServerNameEntries, parse_key_share_entries,
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::record_io::RECORD_HEADER_LEN as HEADER;
-use crate::tls13::schedule::{CT_ALERT, CT_HANDSHAKE, MAX_PLAINTEXT};
-use crate::tls13::wire::{CLOSE_NOTIFY, Cursor, MAX_HANDSHAKE};
+use crate::tls13::wire::{CLOSE_NOTIFY, Cursor};
 
 /// `jls-tls` `common.go:68` `maxUselessRecords = 16`.
 pub(super) const MAX_USELESS: usize = 16;
-const CLIENT_HELLO: u8 = 1;
-const MESSAGE_HEADER: usize = 4;
 const MAX_CIPHERTEXT: usize = 16_384 + 2048;
 const FIRST_IMPOSSIBLE_VERSION: u16 = 0x1000;
 const WARNING: u8 = 1;
 const READ_CHUNK: usize = 16_384;
 
-const EXT_SERVER_NAME: u16 = 0;
-const HOST_NAME: u8 = 0;
 const EXT_SUPPORTED_GROUPS: u16 = 10;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 const EXT_ALPN: u16 = 16;
@@ -71,21 +73,15 @@ pub(super) async fn read_client_hello<R: AsyncRead + Unpin + ?Sized>(
                 return Ok(ReadHello::NotHello { recorded });
             }
         }
-        let header: [u8; HEADER] = match recorded
-            .get(pos..pos + HEADER)
-            .and_then(|s| s.try_into().ok())
-        {
-            Some(header) => header,
-            None => return Ok(ReadHello::NotHello { recorded }),
+        let Ok((header, _)) = RecordHeader::parse(recorded.get(pos..).unwrap_or_default()) else {
+            return Ok(ReadHello::NotHello { recorded });
         };
-        let [kind, major, minor, hi, lo] = header;
-        let version = u16::from_be_bytes([major, minor]);
-        let len = usize::from(u16::from_be_bytes([hi, lo]));
-        if (first && version >= FIRST_IMPOSSIBLE_VERSION) || len > MAX_CIPHERTEXT {
+        if (first && header.version() >= FIRST_IMPOSSIBLE_VERSION) || header.length > MAX_CIPHERTEXT
+        {
             return Ok(ReadHello::NotHello { recorded });
         }
         first = false;
-        let record_end = pos + HEADER + len;
+        let record_end = pos + HEADER + header.length;
         while recorded.len() < record_end {
             if !read_more(client, &mut recorded).await? {
                 return Ok(ReadHello::NotHello { recorded });
@@ -96,7 +92,7 @@ pub(super) async fn read_client_hello<R: AsyncRead + Unpin + ?Sized>(
         if body.len() > MAX_PLAINTEXT {
             return Ok(ReadHello::NotHello { recorded });
         }
-        match kind {
+        match header.content_type {
             CT_HANDSHAKE if !body.is_empty() => {
                 message.extend_from_slice(body);
             }
@@ -112,12 +108,11 @@ pub(super) async fn read_client_hello<R: AsyncRead + Unpin + ?Sized>(
             }
             _ => return Ok(ReadHello::NotHello { recorded }),
         }
-        let Some(&[msg_kind, a, b, c]) = message.first_chunk::<MESSAGE_HEADER>() else {
+        let Ok((hs, _)) = HandshakeHeader::parse(&message) else {
             continue;
         };
-        let total =
-            MESSAGE_HEADER + ((usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c));
-        if msg_kind != CLIENT_HELLO || total > MESSAGE_HEADER + MAX_HANDSHAKE {
+        let total = hs.total_len();
+        if hs.handshake_type != CLIENT_HELLO || total > MESSAGE_HEADER + MAX_HANDSHAKE {
             return Ok(ReadHello::NotHello { recorded });
         }
         if message.len() < total {
@@ -168,40 +163,27 @@ pub(super) struct ParsedClientHello<'a> {
 
 impl<'a> ParsedClientHello<'a> {
     pub(super) fn parse(message: &'a [u8]) -> Option<Self> {
-        let mut c = Cursor::new(message);
-        if c.u8().ok()? != CLIENT_HELLO {
+        let view = ClientHelloView::parse_handshake_exact(message).ok()?;
+        if view.session_id.len() > MAX_SESSION_ID_LEN
+            || view.cipher_suites.is_empty()
+            || !view.cipher_suites.len().is_multiple_of(2)
+            || view.compression_methods.is_empty()
+        {
             return None;
         }
-        let body_len = c.u24().ok()?;
-        let body = c.take(body_len).ok()?;
-        if !c.is_empty() {
-            return None;
-        }
-        let mut s = Cursor::new(body);
-        let _legacy_version = s.u16().ok()?;
-        let random: [u8; 32] = s.take(32).ok()?.try_into().ok()?;
-        let session_id = s.vec8().ok()?;
-        if session_id.len() > 32 {
-            return None;
-        }
-        let suites_raw = s.vec16().ok()?;
-        if suites_raw.is_empty() || !suites_raw.len().is_multiple_of(2) {
-            return None;
-        }
-        let mut cipher_suites = Vec::with_capacity(suites_raw.len() / 2);
-        for &[hi, lo] in suites_raw.as_chunks::<2>().0 {
-            cipher_suites.push(u16::from_be_bytes([hi, lo]));
-        }
-        let compression_methods = s.vec8().ok()?;
-        if compression_methods.is_empty() {
-            return None;
-        }
+        let cipher_suites = view
+            .cipher_suites
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[hi, lo]| u16::from_be_bytes([hi, lo]))
+            .collect();
 
         let mut parsed = ParsedClientHello {
-            random,
-            session_id,
+            random: *view.random,
+            session_id: view.session_id,
             cipher_suites,
-            compression_methods,
+            compression_methods: view.compression_methods,
             server_name: None,
             supported_groups: Vec::new(),
             signature_algorithms: Vec::new(),
@@ -215,20 +197,12 @@ impl<'a> ParsedClientHello<'a> {
             psk_binder_ranges: Vec::new(),
         };
 
-        if s.is_empty() {
-            return Some(parsed);
-        }
-        let exts_raw = s.vec16().ok()?;
-        if !s.is_empty() {
-            return None;
-        }
         let base_ptr = message.as_ptr() as usize;
-        let mut exts = Cursor::new(exts_raw);
-        let mut seen = HashSet::new();
-        while !exts.is_empty() {
-            let kind = exts.u16().ok()?;
-            let data = exts.vec16().ok()?;
-            if !seen.insert(kind) {
+        let mut exts = view.extensions();
+        let mut seen = None;
+        while let Some(ext) = exts.next() {
+            let (kind, data) = ext.ok()?;
+            if !seen.get_or_insert_with(HashSet::new).insert(kind) {
                 return None;
             }
             parsed.parse_extension(kind, data, exts.is_empty(), base_ptr, message.len())?;
@@ -246,14 +220,12 @@ impl<'a> ParsedClientHello<'a> {
     ) -> Option<()> {
         match kind {
             EXT_SERVER_NAME => {
-                let mut ext = Cursor::new(data);
-                let mut list = Cursor::new(ext.vec16().ok()?);
-                if !ext.is_empty() || list.is_empty() {
+                let list = ServerNameEntries::parse_exact(data).ok()?;
+                if list.is_empty() {
                     return None;
                 }
-                while !list.is_empty() {
-                    let name_type = list.u8().ok()?;
-                    let name_bytes = list.vec16().ok()?;
+                for entry in list {
+                    let (name_type, name_bytes) = entry.ok()?;
                     if name_type == HOST_NAME {
                         if self.server_name.is_some() || name_bytes.is_empty() {
                             return None;
@@ -302,14 +274,8 @@ impl<'a> ParsedClientHello<'a> {
                 self.psk_dhe_ke = modes.contains(&PSK_MODE_DHE);
             }
             EXT_KEY_SHARE => {
-                let mut ext = Cursor::new(data);
-                let mut list = Cursor::new(ext.vec16().ok()?);
-                if !ext.is_empty() {
-                    return None;
-                }
-                while !list.is_empty() {
-                    let group = list.u16().ok()?;
-                    let key = list.vec16().ok()?;
+                for entry in parse_key_share_entries(data).ok()? {
+                    let (group, key) = entry.ok()?;
                     if key.is_empty() {
                         return None;
                     }
@@ -680,5 +646,106 @@ mod tests {
             }
             ReadHello::NotHello { .. } => panic!("expected ClientHello across tiny records"),
         }
+    }
+
+    #[test]
+    fn client_hello_parse_locks_framing_limits_and_extension_policies() {
+        let build_raw =
+            |sid: &[u8], suites: &[u8], comp: &[u8], exts: Option<&[u8]>, tail: &[u8]| {
+                let mut body = vec![3, 3];
+                body.extend_from_slice(&[0x22; 32]);
+                body.push(u8::try_from(sid.len()).unwrap());
+                body.extend_from_slice(sid);
+                body.extend_from_slice(&u16::try_from(suites.len()).unwrap().to_be_bytes());
+                body.extend_from_slice(suites);
+                body.push(u8::try_from(comp.len()).unwrap());
+                body.extend_from_slice(comp);
+                if let Some(exts) = exts {
+                    body.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
+                    body.extend_from_slice(exts);
+                }
+                body.extend_from_slice(tail);
+                let mut msg = vec![
+                    CLIENT_HELLO,
+                    (body.len() >> 16) as u8,
+                    (body.len() >> 8) as u8,
+                    body.len() as u8,
+                ];
+                msg.extend_from_slice(&body);
+                msg
+            };
+
+        // session_id > 32, empty/odd suites, empty compression, trailing after extensions rejected.
+        assert!(
+            ParsedClientHello::parse(&build_raw(&[1; 33], &[0x13, 0x01], &[0], None, &[]))
+                .is_none()
+        );
+        assert!(ParsedClientHello::parse(&build_raw(&[], &[], &[0], None, &[])).is_none());
+        assert!(ParsedClientHello::parse(&build_raw(&[], &[0x13], &[0], None, &[])).is_none());
+        assert!(ParsedClientHello::parse(&build_raw(&[], &[0x13, 0x01], &[], None, &[])).is_none());
+        assert!(
+            ParsedClientHello::parse(&build_raw(&[], &[0x13, 0x01], &[0], Some(&[]), &[0xff]))
+                .is_none()
+        );
+
+        // Both absent extensions and explicit empty extensions succeed.
+        assert!(
+            ParsedClientHello::parse(&build_raw(&[], &[0x13, 0x01], &[0], None, &[])).is_some()
+        );
+        assert!(
+            ParsedClientHello::parse(&build_raw(&[], &[0x13, 0x01], &[0], Some(&[]), &[]))
+                .is_some()
+        );
+
+        // Duplicate extension rejected; PSK not last rejected.
+        let dup = [ext(EXT_EARLY_DATA, &[]), ext(EXT_EARLY_DATA, &[])].concat();
+        assert!(ParsedClientHello::parse(&minimal_client_hello(&dup)).is_none());
+        let psk_not_last = [
+            ext(
+                EXT_PRE_SHARED_KEY,
+                &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 3, 2, 0xaa, 0xbb],
+            ),
+            ext(EXT_EARLY_DATA, &[]),
+        ]
+        .concat();
+        assert!(ParsedClientHello::parse(&minimal_client_hello(&psk_not_last)).is_none());
+
+        // SNI non-zero name_type with empty bytes is ignored (server_name stays None),
+        // while non-UTF8 or duplicate HOST_NAME is rejected.
+        let non_host_empty_sni = ext(EXT_SERVER_NAME, &[0, 3, 1, 0, 0]);
+        let non_host_msg = minimal_client_hello(&non_host_empty_sni);
+        let parsed = ParsedClientHello::parse(&non_host_msg).unwrap();
+        assert_eq!(parsed.server_name, None);
+        let bad_utf8_sni = ext(EXT_SERVER_NAME, &[0, 4, 0, 0, 1, 0xff]);
+        assert!(ParsedClientHello::parse(&minimal_client_hello(&bad_utf8_sni)).is_none());
+
+        // ALPN, supported_versions, PSK modes, early_data, QUIC params, renegotiation_info.
+        let full_exts = [
+            ext(EXT_ALPN, &[0, 5, 2, b'h', b'2', 1, b'a']),
+            ext(EXT_SUPPORTED_VERSIONS, &[2, 0x03, 0x04]),
+            ext(EXT_PSK_KEY_EXCHANGE_MODES, &[1, PSK_MODE_DHE]),
+            ext(EXT_EARLY_DATA, &[]),
+            ext(EXT_QUIC_TRANSPORT_PARAMETERS, &[9, 8]),
+            ext(EXT_RENEGOTIATION_INFO, &[1, 0x42]),
+        ]
+        .concat();
+        let full_msg = minimal_client_hello(&full_exts);
+        let full = ParsedClientHello::parse(&full_msg).unwrap();
+        assert_eq!(full.alpn, ["h2", "a"]);
+        assert!(full.offers_tls13());
+        assert!(full.psk_dhe_ke);
+        assert!(full.early_data);
+        assert_eq!(full.quic_transport_parameters, Some(&[9, 8][..]));
+        assert!(full.renegotiation_info_non_empty);
+
+        // ALPN empty list, empty protocol, or invalid UTF-8 rejected.
+        assert!(ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_ALPN, &[0, 0]))).is_none());
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_ALPN, &[0, 1, 0]))).is_none()
+        );
+        assert!(
+            ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_ALPN, &[0, 2, 1, 0xff])))
+                .is_none()
+        );
     }
 }

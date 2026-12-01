@@ -5,39 +5,20 @@
 use std::io;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
+use concord_common::tls_wire::{
+    ClientHelloError, ClientHelloView, EXT_SERVER_NAME as SERVER_NAME_EXTENSION,
+    HANDSHAKE_HEADER_LEN, HANDSHAKE_TYPE_CLIENT_HELLO as CLIENT_HELLO,
+    MAX_SESSION_ID_LEN as SESSION_ID_SIZE, RecordHeader, SNI_HOST_NAME as HOST_NAME,
+    ServerNameEntries,
+};
 
 use super::conn::{HMAC_SIZE, new_hmac};
 use super::frames::{HANDSHAKE, HEADER};
-use super::tap::{RANDOM_SIZE, SESSION_ID_LENGTH_INDEX};
+use super::tap::SESSION_ID_LENGTH_INDEX;
 use crate::http1::invalid;
 
-const CLIENT_HELLO: u8 = 1;
-const SESSION_ID_SIZE: usize = 32;
 const SIGNED_MIN: usize = SESSION_ID_LENGTH_INDEX + 1 + SESSION_ID_SIZE;
 const TAG_AT: usize = SIGNED_MIN - HMAC_SIZE;
-const SERVER_NAME_EXTENSION: u16 = 0;
-const HOST_NAME: u8 = 0;
-
-struct Cursor<'a>(&'a [u8]);
-
-impl<'a> Cursor<'a> {
-    fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
-        let (head, rest) = self.0.split_at_checked(len).ok_or_else(short)?;
-        self.0 = rest;
-        Ok(head)
-    }
-
-    fn u8(&mut self) -> io::Result<usize> {
-        Ok(usize::from(
-            self.take(1)?.first().copied().unwrap_or_default(),
-        ))
-    }
-
-    fn u16(&mut self) -> io::Result<usize> {
-        let bytes = self.take(2)?;
-        Ok(bytes.iter().fold(0, |n, b| n << 8 | usize::from(*b)))
-    }
-}
 
 fn short() -> io::Error {
     io::ErrorKind::UnexpectedEof.into()
@@ -46,35 +27,22 @@ fn short() -> io::Error {
 /// The SNI host name, in the steps Go reads it: a hello that ends right after its
 /// compression methods has none.
 pub(super) fn server_name(frame: &[u8]) -> io::Result<String> {
-    if frame.len() < HEADER + 4
-        || frame.first() != Some(&HANDSHAKE)
-        || frame.get(HEADER) != Some(&CLIENT_HELLO)
-    {
+    let Ok((record, payload)) = RecordHeader::parse(frame) else {
+        return Err(invalid("shadow-tls: invalid ClientHello"));
+    };
+    if record.content_type != HANDSHAKE || payload.len() < HANDSHAKE_HEADER_LEN {
         return Err(invalid("shadow-tls: invalid ClientHello"));
     }
-    let mut cursor = Cursor(frame.get(HEADER + 1..).unwrap_or_default());
-    let length = cursor
-        .take(3)?
-        .iter()
-        .fold(0, |n, b| n << 8 | usize::from(*b));
-    let mut hello = Cursor(cursor.take(length)?);
-    hello.take(2 + RANDOM_SIZE)?;
-    let session_id = hello.u8()?;
-    hello.take(session_id)?;
-    let suites = hello.u16()?;
-    hello.take(suites)?;
-    let methods = hello.u8()?;
-    hello.take(methods)?;
-    if hello.0.is_empty() {
-        return Err(invalid("shadow-tls: ClientHello has no SNI"));
-    }
-    let extensions = hello.u16()?;
-    let mut extensions = Cursor(hello.take(extensions)?);
-    while extensions.0.len() >= 4 {
-        let kind = extensions.u16()?;
-        let length = extensions.u16()?;
-        let body = extensions.take(length)?;
-        if kind == usize::from(SERVER_NAME_EXTENSION) {
+    let view = ClientHelloView::parse_handshake_prefix(payload).map_err(|err| match err {
+        ClientHelloError::Truncated => short(),
+        _ => invalid("shadow-tls: invalid ClientHello"),
+    })?;
+    let mut extensions = view.extensions();
+    while extensions.remaining_len() >= 4
+        && let Some(entry) = extensions.next()
+    {
+        let (kind, body) = entry.map_err(|_| short())?;
+        if kind == SERVER_NAME_EXTENSION {
             return host_name(body);
         }
     }
@@ -82,14 +50,12 @@ pub(super) fn server_name(frame: &[u8]) -> io::Result<String> {
 }
 
 fn host_name(extension: &[u8]) -> io::Result<String> {
-    let mut extension = Cursor(extension);
-    let length = extension.u16()?;
-    let mut list = Cursor(extension.take(length)?);
-    while list.0.len() >= 3 {
-        let kind = list.u8()?;
-        let length = list.u16()?;
-        let name = list.take(length)?;
-        if kind == usize::from(HOST_NAME) && !name.is_empty() {
+    let mut list = ServerNameEntries::parse_prefix(extension).map_err(|_| short())?;
+    while list.remaining_len() >= 3
+        && let Some(entry) = list.next()
+    {
+        let (kind, name) = entry.map_err(|_| short())?;
+        if kind == HOST_NAME && !name.is_empty() {
             return Ok(String::from_utf8_lossy(name).into_owned());
         }
     }
@@ -124,6 +90,7 @@ pub(super) fn signed_by(frame: &[u8], password: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tap::RANDOM_SIZE;
     use super::*;
 
     fn u16_bytes(n: usize) -> [u8; 2] {
@@ -225,5 +192,61 @@ mod tests {
         let mut short = hello(&[9; 16], Some(&server_names(&[(HOST_NAME, &[b'd'; 40])])));
         sign(&mut short, "one");
         assert!(!signed_by(&short, "one"));
+    }
+
+    #[test]
+    fn error_kinds_and_lenient_trailing_policies_match_go() {
+        // Short frame or wrong record/handshake type -> InvalidData (not UnexpectedEof).
+        for bad in [
+            &[HANDSHAKE, 3, 1, 0, 1, CLIENT_HELLO][..],
+            &[21, 3, 1, 0, 4, 1, 0, 0, 0][..],
+        ] {
+            assert_eq!(
+                server_name(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+
+        // Truncated handshake body -> UnexpectedEof.
+        let mut cut = named(b"decoy.test");
+        cut.truncate(HEADER + 10);
+        assert_eq!(
+            server_name(&cut).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        // 1..=3 trailing bytes inside extensions block (with no SNI) -> InvalidData ("no SNI").
+        let short_ext_tail = hello(&[9; SESSION_ID_SIZE], Some(&[0xaa, 0xbb, 0xcc]));
+        let err = server_name(&short_ext_tail).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("no SNI"), "{err}");
+
+        // Length-consistent records with trailing bytes (1) after the handshake message inside
+        // the record and (2) after the extensions block inside the ClientHello body are tolerated.
+        let mut after_handshake = named(b"decoy.test.");
+        after_handshake.extend_from_slice(b"extra");
+        let rec_len = after_handshake.len() - HEADER;
+        after_handshake[3..5].copy_from_slice(&u16_bytes(rec_len));
+        assert_eq!(server_name(&after_handshake).unwrap(), "decoy.test.");
+
+        let mut after_extensions = named(b"decoy.test.");
+        after_extensions.extend_from_slice(b"extra");
+        let rec_len = after_extensions.len() - HEADER;
+        let hs_body_len = rec_len - HANDSHAKE_HEADER_LEN;
+        after_extensions[3..5].copy_from_slice(&u16_bytes(rec_len));
+        after_extensions[HEADER + 1..HEADER + 4]
+            .copy_from_slice(&u32::try_from(hs_body_len).unwrap().to_be_bytes()[1..]);
+        assert_eq!(server_name(&after_extensions).unwrap(), "decoy.test.");
+
+        // Skips earlier empty HOST_NAME and takes first non-empty HOST_NAME with lossy UTF-8.
+        let frame = hello(
+            &[9; SESSION_ID_SIZE],
+            Some(&server_names(&[
+                (HOST_NAME, b""),
+                (HOST_NAME, b"first.\xff.test"),
+                (HOST_NAME, b"second.test"),
+            ])),
+        );
+        assert_eq!(server_name(&frame).unwrap(), "first.\u{fffd}.test");
     }
 }

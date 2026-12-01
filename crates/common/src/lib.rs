@@ -10,6 +10,7 @@ pub mod meta;
 pub mod options;
 pub mod sync;
 mod timing;
+pub mod tls_wire;
 
 #[cfg(feature = "io")]
 pub mod conn;

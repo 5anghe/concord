@@ -1,5 +1,9 @@
 use std::io;
 
+pub(crate) use concord_common::tls_wire::{
+    Extensions, MAX_HANDSHAKE_MESSAGE as MAX_HANDSHAKE, Truncated,
+};
+
 use crate::TlsError;
 use crate::error::invalid_data;
 
@@ -10,17 +14,10 @@ pub(crate) const HS_CERTIFICATE: u8 = 11;
 pub(crate) const HS_CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const HS_FINISHED: u8 = 20;
 pub(crate) const CLOSE_NOTIFY: u8 = 0;
-pub(crate) const MAX_HANDSHAKE: usize = 65_536;
 pub(crate) const MAX_CERTIFICATE_MESSAGE: usize = 262_144;
 
-/// Zero-allocation truncation marker for wire iterators and `Option`-based parsers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Truncated;
-
-impl Truncated {
-    pub(crate) fn into_io_error(self) -> io::Error {
-        invalid_data("truncated tls message")
-    }
+pub(crate) fn truncated_io_error(_: Truncated) -> io::Error {
+    invalid_data("truncated tls message")
 }
 
 pub(crate) fn put_len16(out: &mut Vec<u8>, len: usize) -> Result<(), TlsError> {
@@ -95,31 +92,34 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
-        self.try_take(len).ok_or_else(|| Truncated.into_io_error())
+        self.try_take(len)
+            .ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn u8(&mut self) -> io::Result<u8> {
-        self.try_u8().ok_or_else(|| Truncated.into_io_error())
+        self.try_u8().ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn u16(&mut self) -> io::Result<u16> {
-        self.try_u16().ok_or_else(|| Truncated.into_io_error())
+        self.try_u16().ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn u24(&mut self) -> io::Result<usize> {
-        self.try_u24().ok_or_else(|| Truncated.into_io_error())
+        self.try_u24().ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn vec8(&mut self) -> io::Result<&'a [u8]> {
-        self.try_vec8().ok_or_else(|| Truncated.into_io_error())
+        self.try_vec8().ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn vec16(&mut self) -> io::Result<&'a [u8]> {
-        self.try_vec16().ok_or_else(|| Truncated.into_io_error())
+        self.try_vec16()
+            .ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn vec24(&mut self) -> io::Result<&'a [u8]> {
-        self.try_vec24().ok_or_else(|| Truncated.into_io_error())
+        self.try_vec24()
+            .ok_or_else(|| truncated_io_error(Truncated))
     }
 }
 
@@ -129,42 +129,6 @@ pub(crate) fn put_u24(out: &mut Vec<u8>, value: usize) {
         u8::try_from((value >> 8) & 0xff).unwrap_or(0),
         u8::try_from(value & 0xff).unwrap_or(0),
     ]);
-}
-
-/// Zero-allocation iterator over a raw TLS extensions slice.
-/// Owns cursor termination: any truncated header or overflowing length yields one `Err(Truncated)`
-/// and empties the cursor.
-pub(crate) struct Extensions<'a> {
-    cursor: Cursor<'a>,
-}
-
-impl<'a> Extensions<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self {
-            cursor: Cursor::new(data),
-        }
-    }
-}
-
-impl<'a> Iterator for Extensions<'a> {
-    type Item = Result<(u16, &'a [u8]), Truncated>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor.is_empty() {
-            return None;
-        }
-        match self
-            .cursor
-            .try_u16()
-            .and_then(|kind| self.cursor.try_vec16().map(|data| (kind, data)))
-        {
-            Some(entry) => Some(Ok(entry)),
-            None => {
-                self.cursor = Cursor::new(&[]);
-                Some(Err(Truncated))
-            }
-        }
-    }
 }
 
 /// Parsed ordinary ServerHello `KeyShareEntry` (`group: u16` + `key_exchange: vec16`).
@@ -234,7 +198,7 @@ impl ServerHelloPolicy for OutboundTls13Policy<'_> {
     type Error = io::Error;
 
     fn truncated(&self) -> io::Error {
-        Truncated.into_io_error()
+        truncated_io_error(Truncated)
     }
 
     fn check_version(&self, version: u16) -> io::Result<()> {

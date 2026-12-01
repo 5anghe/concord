@@ -2,17 +2,21 @@ use std::collections::HashSet;
 use std::io;
 
 use aws_lc_rs::agreement;
+use concord_common::tls_wire::{
+    ClientHelloError, ClientHelloView, EXT_SERVER_NAME, HANDSHAKE_TYPE_CLIENT_HELLO, SNI_HOST_NAME,
+    ServerNameEntries, Truncated, parse_key_share_entries,
+};
 
 use super::super::auth::{AUTH_KEY_LEN, AuthCrypto, AuthPayload, AwsLcAuth, SessionIdAuth};
 use super::super::hello::{SESSION_ID_LEN, SESSION_ID_OFFSET};
 use crate::error::invalid_data;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::tls13::share::{MLKEM768_KEY, X25519_KEY};
-use crate::tls13::wire::Cursor;
+use crate::tls13::wire::{Cursor, truncated_io_error};
 
-pub(super) const CLIENT_HELLO: u8 = 1;
-pub(super) const SERVER_NAME: u16 = 0;
-const HOST_NAME: u8 = 0;
+pub(super) const CLIENT_HELLO: u8 = HANDSHAKE_TYPE_CLIENT_HELLO;
+pub(super) const SERVER_NAME: u16 = EXT_SERVER_NAME;
+const HOST_NAME: u8 = SNI_HOST_NAME;
 pub(super) const SUPPORTED_VERSIONS: u16 = 43;
 pub(super) const KEY_SHARE: u16 = 51;
 pub(super) const TLS13: u16 = 0x0304;
@@ -30,49 +34,38 @@ fn malformed() -> io::Error {
     invalid_data("REALITY: malformed ClientHello")
 }
 
+fn map_hello_err(err: ClientHelloError) -> io::Error {
+    match err {
+        ClientHelloError::NotClientHello => invalid_data("REALITY: not a ClientHello"),
+        ClientHelloError::Truncated => truncated_io_error(Truncated),
+        ClientHelloError::TrailingBytes => malformed(),
+    }
+}
+
 impl<'a> ClientHello<'a> {
     /// One handshake message, read as Go's `clientHelloMsg.unmarshal` reads it.
     pub(crate) fn parse(message: &'a [u8]) -> io::Result<Self> {
-        let mut outer = Cursor::new(message);
-        if outer.u8()? != CLIENT_HELLO {
-            return Err(invalid_data("REALITY: not a ClientHello"));
-        }
-        let mut body = Cursor::new(outer.vec24()?);
-        if !outer.is_empty() {
-            return Err(malformed());
-        }
-        body.u16()?;
-        let random = body.take(32)?.try_into().map_err(|_| malformed())?;
-        let session_id = body.vec8()?;
-        body.vec16()?;
-        body.vec8()?;
+        let view = ClientHelloView::parse_handshake_exact(message).map_err(map_hello_err)?;
         let mut hello = ClientHello {
             message,
-            random,
-            session_id,
+            random: *view.random,
+            session_id: view.session_id,
             server_name: None,
             tls13: false,
             shares: Vec::new(),
         };
-        if !body.is_empty() {
-            let mut extensions = Cursor::new(body.vec16()?);
-            if !body.is_empty() {
+        let mut seen = Vec::new();
+        for ext in view.extensions() {
+            let (kind, data) = ext.map_err(truncated_io_error)?;
+            if seen.contains(&kind) {
                 return Err(malformed());
             }
-            let mut seen = Vec::new();
-            while !extensions.is_empty() {
-                let kind = extensions.u16()?;
-                let data = extensions.vec16()?;
-                if seen.contains(&kind) {
-                    return Err(malformed());
-                }
-                seen.push(kind);
-                match kind {
-                    SERVER_NAME => hello.server_name = Some(host_name(data)?),
-                    SUPPORTED_VERSIONS => hello.tls13 = offers_tls13(data)?,
-                    KEY_SHARE => hello.shares = key_shares(data)?,
-                    _ => {}
-                }
+            seen.push(kind);
+            match kind {
+                SERVER_NAME => hello.server_name = Some(host_name(data)?),
+                SUPPORTED_VERSIONS => hello.tls13 = offers_tls13(data)?,
+                KEY_SHARE => hello.shares = key_shares(data)?,
+                _ => {}
             }
         }
         Ok(hello)
@@ -127,15 +120,13 @@ impl<'a> ClientHello<'a> {
 
 /// `handshake_messages.go:505-533`.
 fn host_name(extension: &[u8]) -> io::Result<&[u8]> {
-    let mut extension = Cursor::new(extension);
-    let mut list = Cursor::new(extension.vec16()?);
-    if !extension.is_empty() || list.is_empty() {
+    let list = ServerNameEntries::parse_exact(extension).map_err(map_hello_err)?;
+    if list.is_empty() {
         return Err(malformed());
     }
     let mut host = None;
-    while !list.is_empty() {
-        let kind = list.u8()?;
-        let name = list.vec16()?;
+    for entry in list {
+        let (kind, name) = entry.map_err(truncated_io_error)?;
         if name.is_empty() || (kind == HOST_NAME && host.is_some()) {
             return Err(malformed());
         }
@@ -164,15 +155,9 @@ fn offers_tls13(extension: &[u8]) -> io::Result<bool> {
 }
 
 fn key_shares(extension: &[u8]) -> io::Result<Vec<(u16, &[u8])>> {
-    let mut extension = Cursor::new(extension);
-    let mut list = Cursor::new(extension.vec16()?);
-    if !extension.is_empty() {
-        return Err(malformed());
-    }
     let mut shares = Vec::new();
-    while !list.is_empty() {
-        let group = list.u16()?;
-        let share = list.vec16()?;
+    for entry in parse_key_share_entries(extension).map_err(map_hello_err)? {
+        let (group, share) = entry.map_err(truncated_io_error)?;
         if share.is_empty() {
             return Err(malformed());
         }
@@ -828,5 +813,65 @@ mod tests {
             "AAD buffer ({} bytes) must not be copied when AEAD init fails: {fail_stats:?}",
             parsed.message.len()
         );
+    }
+
+    #[test]
+    fn client_hello_parse_preserves_error_diagnostics_and_empty_extension_semantics() {
+        for wrong_type in [&[2u8][..], &[2, 0][..], &[2, 0, 0][..], &[2, 0, 0, 0][..]] {
+            let err = ClientHello::parse(wrong_type).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), "REALITY: not a ClientHello");
+        }
+
+        for short_hdr in [
+            &[][..],
+            &[CLIENT_HELLO][..],
+            &[CLIENT_HELLO, 0][..],
+            &[CLIENT_HELLO, 0, 0][..],
+        ] {
+            let err = ClientHello::parse(short_hdr).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), "truncated tls message");
+        }
+
+        let truncated_body = ClientHello::parse(&[CLIENT_HELLO, 0, 0, 10, 3, 3])
+            .err()
+            .unwrap();
+        assert_eq!(truncated_body.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(truncated_body.to_string(), "truncated tls message");
+
+        // Complete slice > 64 KiB (e.g. 65,534-byte cipher suites) remains accepted by ClientHello::parse.
+        let mut large_body = vec![3, 3];
+        large_body.extend_from_slice(&[7; 32]);
+        large_body.push(0);
+        large_body.extend_from_slice(&65_534u16.to_be_bytes());
+        large_body.extend(std::iter::repeat_n(0x13u8, 65_534));
+        large_body.extend_from_slice(&[1, 0]);
+        let mut large_msg = vec![CLIENT_HELLO];
+        large_msg.extend_from_slice(&u32::try_from(large_body.len()).unwrap().to_be_bytes()[1..]);
+        large_msg.extend_from_slice(&large_body);
+        assert!(ClientHello::parse(&large_msg).is_ok());
+
+        // Trailing bytes after extensions block inside handshake body are malformed.
+        let mut trailing_after_exts = hello([7; 32], Some(&[]));
+        trailing_after_exts.push(0xaa);
+        let body_len = trailing_after_exts.len() - 4;
+        trailing_after_exts[1..4]
+            .copy_from_slice(&u32::try_from(body_len).unwrap().to_be_bytes()[1..]);
+        let trailing_err = ClientHello::parse(&trailing_after_exts).err().unwrap();
+        assert_eq!(trailing_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(trailing_err.to_string(), "REALITY: malformed ClientHello");
+
+        // Explicit empty extensions block behaves identically to absent extensions.
+        let empty_exts_msg = hello([7; 32], Some(&[]));
+        let empty_exts = ClientHello::parse(&empty_exts_msg).unwrap();
+        assert!(!empty_exts.names_a_server());
+        assert!(empty_exts.auth_share().is_none());
+
+        // SNI extension with only a non-zero name_type yields Some(b""), matching Go.
+        let non_host_sni = hello([7; 32], Some(&server_name(&[(1, b"other")])));
+        let parsed = ClientHello::parse(&non_host_sni).unwrap();
+        assert!(parsed.names_a_server());
+        assert_eq!(parsed.server_name, Some(&b""[..]));
     }
 }

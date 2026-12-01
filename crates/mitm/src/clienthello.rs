@@ -1,14 +1,15 @@
 use std::io;
 
 use concord_common::BoxStream;
+use concord_common::tls_wire::{
+    ClientHelloView, EXT_SERVER_NAME as EXTENSION_SERVER_NAME, HANDSHAKE_TYPE_CLIENT_HELLO,
+    HandshakeHeader, RECORD_HEADER_LEN, RECORD_TYPE_HANDSHAKE as TLS_RECORD_TYPE_HANDSHAKE,
+    RecordHeader, SNI_HOST_NAME, ServerNameEntries, split_vec16,
+};
 use tokio::io::AsyncReadExt;
 
-pub(crate) const RECORD_TYPE_HANDSHAKE: u8 = 22;
-const RECORD_HEADER_LEN: usize = 5;
-const HANDSHAKE_HEADER_LEN: usize = 4;
-const HANDSHAKE_TYPE_CLIENT_HELLO: u8 = 1;
+pub(crate) const RECORD_TYPE_HANDSHAKE: u8 = TLS_RECORD_TYPE_HANDSHAKE;
 const MAX_CLIENT_HELLO_LEN: usize = 64 * 1024;
-const EXTENSION_SERVER_NAME: u16 = 0;
 const EXTENSION_ALPN: u16 = 16;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -84,31 +85,26 @@ impl Peeker {
 }
 
 fn record_payload_len(header: &[u8]) -> Result<usize, HelloError> {
-    let (kind, major, length) = match header {
-        [kind, major, _, hi, lo] => (*kind, *major, usize::from(*hi) << 8 | usize::from(*lo)),
-        _ => return Err(HelloError::NotClientHello),
-    };
-    if kind != RECORD_TYPE_HANDSHAKE || major != 3 || length == 0 {
+    let (record, _) = RecordHeader::parse(header).map_err(|_| HelloError::NotClientHello)?;
+    if record.content_type != RECORD_TYPE_HANDSHAKE
+        || record.major_version != 3
+        || record.length == 0
+    {
         return Err(HelloError::NotClientHello);
     }
-    Ok(length)
+    Ok(record.length)
 }
 
 fn try_parse_message(message: &[u8]) -> Result<Option<ClientHello>, HelloError> {
-    let Some([kind, a, b, c]) = message.get(..HANDSHAKE_HEADER_LEN) else {
+    let Ok((header, rest)) = HandshakeHeader::parse(message) else {
         return Ok(None);
     };
-    if *kind != HANDSHAKE_TYPE_CLIENT_HELLO {
+    if header.handshake_type != HANDSHAKE_TYPE_CLIENT_HELLO {
         return Err(HelloError::NotClientHello);
     }
-    let size =
-        HANDSHAKE_HEADER_LEN + (usize::from(*a) << 16 | usize::from(*b) << 8 | usize::from(*c));
-    if message.len() < size {
+    let Some(body) = rest.get(..header.body_len) else {
         return Ok(None);
-    }
-    let body = message
-        .get(HANDSHAKE_HEADER_LEN..size)
-        .ok_or(HelloError::NotClientHello)?;
+    };
     parse_client_hello(body)
         .map(Some)
         .ok_or(HelloError::NotClientHello)
@@ -135,89 +131,34 @@ pub(crate) async fn peek_client_hello(peeker: &mut Peeker) -> Result<ClientHello
     }
 }
 
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (head, tail) = self.0.split_at_checked(n)?;
-        self.0 = tail;
-        Some(head)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        self.bytes(1)?.first().copied()
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        match self.bytes(2)? {
-            [hi, lo] => Some(u16::from(*hi) << 8 | u16::from(*lo)),
-            _ => None,
-        }
-    }
-
-    fn prefixed8(&mut self) -> Option<Reader<'a>> {
-        let n = usize::from(self.u8()?);
-        self.bytes(n).map(Reader)
-    }
-
-    fn prefixed16(&mut self) -> Option<Reader<'a>> {
-        let n = usize::from(self.u16()?);
-        self.bytes(n).map(Reader)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
 fn parse_client_hello(body: &[u8]) -> Option<ClientHello> {
-    let mut s = Reader(body);
-    s.u16()?;
-    s.bytes(32)?;
-    s.prefixed8()?;
-    s.prefixed16()?;
-    s.prefixed8()?;
+    let view = ClientHelloView::parse_body_exact(body).ok()?;
     let mut hello = ClientHello::default();
-    if s.is_empty() {
-        return Some(hello);
-    }
-    let mut extensions = s.prefixed16()?;
-    if !s.is_empty() {
-        return None;
-    }
-    while !extensions.is_empty() {
-        let kind = extensions.u16()?;
-        let mut data = extensions.prefixed16()?;
+    for ext in view.extensions() {
+        let (kind, data) = ext.ok()?;
         match kind {
-            EXTENSION_SERVER_NAME => read_server_name(&mut data, &mut hello)?,
-            EXTENSION_ALPN => read_protocols(&mut data, &mut hello)?,
+            EXTENSION_SERVER_NAME => {
+                for entry in ServerNameEntries::parse_prefix(data).ok()? {
+                    let (name_type, name) = entry.ok()?;
+                    if name_type == SNI_HOST_NAME {
+                        hello.server_name = String::from_utf8_lossy(name).into_owned();
+                    }
+                }
+            }
+            EXTENSION_ALPN => {
+                let mut rest = split_vec16(data).ok()?.0;
+                while let Some((&len, tail)) = rest.split_first() {
+                    let (proto, next) = tail.split_at_checked(usize::from(len))?;
+                    hello
+                        .protocols
+                        .push(String::from_utf8_lossy(proto).into_owned());
+                    rest = next;
+                }
+            }
             _ => {}
         }
     }
     Some(hello)
-}
-
-fn read_server_name(data: &mut Reader<'_>, hello: &mut ClientHello) -> Option<()> {
-    let mut names = data.prefixed16()?;
-    while !names.is_empty() {
-        let name_type = names.u8()?;
-        let name = names.prefixed16()?;
-        if name_type == 0 {
-            hello.server_name = String::from_utf8_lossy(name.0).into_owned();
-        }
-    }
-    Some(())
-}
-
-fn read_protocols(data: &mut Reader<'_>, hello: &mut ClientHello) -> Option<()> {
-    let mut protocols = data.prefixed16()?;
-    while !protocols.is_empty() {
-        let protocol = protocols.prefixed8()?;
-        hello
-            .protocols
-            .push(String::from_utf8_lossy(protocol.0).into_owned());
-    }
-    Some(())
 }
 
 #[cfg(test)]
@@ -337,5 +278,56 @@ mod tests {
         wire.extend([0xff; 70_000]);
         let (result, _) = peek(wire).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_client_hello_locks_extensions_trailing_and_last_sni_policy() {
+        // Explicit empty extensions block -> default ClientHello.
+        let empty_exts = hello_body("", &[]);
+        assert_eq!(
+            parse_client_hello(&empty_exts),
+            Some(ClientHello::default())
+        );
+
+        // Trailing bytes after extensions block are rejected.
+        let mut with_tail = empty_exts.clone();
+        with_tail.push(0x00);
+        assert_eq!(parse_client_hello(&with_tail), None);
+
+        // Multiple HOST_NAME entries take the last one (lossy UTF-8, trailing dot allowed),
+        // trailing bytes inside SNI/ALPN extensions are tolerated, and ALPN preserves order.
+        let sni_list = [
+            0, 0, 6, b'a', b'.', b't', b'e', b's', b't', 0, 0, 4, b'b', b'.', 0xff, b'.',
+        ];
+        let mut sni_data = (sni_list.len() as u16).to_be_bytes().to_vec();
+        sni_data.extend_from_slice(&sni_list);
+        sni_data.push(0x99); // trailing byte inside SNI extension body
+        let alpn_list = [
+            2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+        ];
+        let mut alpn_data = (alpn_list.len() as u16).to_be_bytes().to_vec();
+        alpn_data.extend_from_slice(&alpn_list);
+        alpn_data.push(0x77); // trailing byte inside ALPN extension body
+
+        let mut extensions = Vec::new();
+        for (kind, data) in [
+            (EXTENSION_SERVER_NAME, sni_data),
+            (EXTENSION_ALPN, alpn_data),
+        ] {
+            extensions.extend_from_slice(&kind.to_be_bytes());
+            extensions.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            extensions.extend_from_slice(&data);
+        }
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0, 2, 0x13, 0x01]);
+        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let parsed = parse_client_hello(&body).unwrap();
+        assert_eq!(parsed.server_name, "b.\u{fffd}.");
+        assert_eq!(parsed.protocols, ["h2", "http/1.1"]);
     }
 }
