@@ -3,7 +3,8 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::{Arc, Mutex};
+// Concord: `MutexGuard` and `Weak` support single-boundary `deliver` and `Association`.
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::{fmt, mem, slice};
 
 use windows_sys::Win32::Foundation::{
@@ -23,6 +24,8 @@ use windows_sys::Win32::System::IO::{
 
 use crate::event::Source;
 use crate::sys::windows::iocp::{CompletionPort, CompletionStatus};
+// Concord: `SelectorInner` weak reference for self-posted event lifetime handoff.
+use crate::sys::windows::selector::SelectorInner;
 use crate::sys::windows::{Event, Handle, Overlapped};
 use crate::Registry;
 use crate::{Interest, Token};
@@ -84,12 +87,23 @@ struct Inner {
     connect: Overlapped,
     read: Overlapped,
     write: Overlapped,
-    event: Overlapped,
     // END NOTE.
     handle: Handle,
     connecting: AtomicBool,
     io: Mutex<Io>,
     pool: Mutex<BufferPool>,
+}
+
+// Concord: per-packet heap allocation for `NamedPipe::schedule_event` so self-posted packets use
+// fixed `NAMED_PIPE_EVENT_KEY` (disjoint from `CONNECT_EX_KEY`) while preserving the full-width
+// user `Token` and `flags` captured at post time. `overlapped` MUST remain at offset 0 for
+// `selector.rs` callback dispatch.
+#[repr(C)]
+struct PostedEvent {
+    overlapped: Overlapped,
+    inner: Arc<Inner>,
+    token: Token,
+    flags: u32,
 }
 
 // SAFETY: `Handles`s are, in general, not thread-safe. However, we only used `Handle`s for
@@ -121,12 +135,6 @@ impl Inner {
     unsafe fn ptr_from_write_overlapped(ptr: *mut OVERLAPPED) -> *const Inner {
         // `write` is after `connect: Overlapped` and `read: Overlapped`.
         (ptr as *mut Overlapped).wrapping_sub(2) as *const Inner
-    }
-
-    /// Same as [`ptr_from_conn_overlapped`] but for `Inner.event`.
-    unsafe fn ptr_from_event_overlapped(ptr: *mut OVERLAPPED) -> *const Inner {
-        // `event` is after `connect: Overlapped`, `read: Overlapped`, and `write: Overlapped`.
-        (ptr as *mut Overlapped).wrapping_sub(3) as *const Inner
     }
 
     /// Issue a connection request with the specified overlapped operation.
@@ -339,9 +347,15 @@ fn ptr_from() {
     );
 }
 
+// Concord: successful IOCP + selector association published atomically only after `add_handle`.
+struct Association {
+    cp: Arc<CompletionPort>,
+    selector: Weak<SelectorInner>,
+}
+
 struct Io {
     // Uniquely identifies the selector associated with this named pipe
-    cp: Option<Arc<CompletionPort>>,
+    assoc: Option<Association>,
     // Token used to identify events
     token: Option<Token>,
     read: State,
@@ -357,8 +371,36 @@ enum State {
     Err(io::Error),
 }
 
-// Odd tokens are for named pipes
-static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
+// Odd tokens are for named pipes.
+// Concord: `TIMER_KEY` (1), `NAMED_PIPE_EVENT_KEY` (3), and `CONNECT_EX_KEY` (5) are reserved and
+// skipped across wrap-around.
+static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(5);
+
+pub(super) fn next_named_pipe_token_from(counter: &AtomicUsize) -> usize {
+    loop {
+        let token = counter.fetch_add(2, Relaxed).wrapping_add(2);
+        let reserved_connect_ex = {
+            #[cfg(feature = "net")]
+            {
+                token == super::CONNECT_EX_KEY
+            }
+            #[cfg(not(feature = "net"))]
+            {
+                false
+            }
+        };
+        if token != super::TIMER_KEY
+            && token != super::NAMED_PIPE_EVENT_KEY
+            && !reserved_connect_ex
+        {
+            return token;
+        }
+    }
+}
+
+pub(super) fn next_named_pipe_token() -> usize {
+    next_named_pipe_token_from(&NEXT_TOKEN)
+}
 
 fn would_block() -> io::Error {
     io::ErrorKind::WouldBlock.into()
@@ -497,9 +539,8 @@ impl FromRawHandle for NamedPipe {
                 connecting: AtomicBool::new(false),
                 read: Overlapped::new(read_done),
                 write: Overlapped::new(write_done),
-                event: Overlapped::new(event_done),
                 io: Mutex::new(Io {
-                    cp: None,
+                    assoc: None,
                     token: None,
                     read: State::None,
                     write: State::None,
@@ -559,7 +600,10 @@ impl<'a> Read for &'a NamedPipe {
                     state.read = State::Ok(data, next);
                 } else {
                     self.inner.put_buffer(data);
-                    Inner::schedule_read(&self.inner, &mut state, None);
+                    Inner::schedule_read(&self.inner, &mut state);
+                    if matches!(state.read, State::Err(_)) {
+                        deliver(state, &self.inner, None, PipeReady::Readable);
+                    }
                 }
                 Ok(n)
             }
@@ -567,7 +611,10 @@ impl<'a> Read for &'a NamedPipe {
             // Looks like an in-flight read hit an error, return that here while
             // we schedule a new one.
             State::Err(e) => {
-                Inner::schedule_read(&self.inner, &mut state, None);
+                Inner::schedule_read(&self.inner, &mut state);
+                if matches!(state.read, State::Err(_)) {
+                    deliver(state, &self.inner, None, PipeReady::Readable);
+                }
                 if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
                     Ok(0)
                 } else {
@@ -629,13 +676,16 @@ impl Source for NamedPipe {
             ));
         }
 
-        if io.cp.is_none() {
+        if io.assoc.is_none() {
             let selector = registry.selector();
-
-            io.cp = Some(selector.clone_port());
-
-            let inner_token = NEXT_TOKEN.fetch_add(2, Relaxed) + 2;
+            let inner_token = next_named_pipe_token();
             selector.inner.cp.add_handle(inner_token, self)?;
+            // Concord: publish the IOCP port and `Weak<SelectorInner>` together ONLY after
+            // `add_handle` succeeds so a failed association leaves `io.assoc` as `None`.
+            io.assoc = Some(Association {
+                cp: selector.clone_port(),
+                selector: Arc::downgrade(&selector.inner),
+            });
         }
 
         io.token = Some(token);
@@ -715,7 +765,7 @@ impl Inner {
     ///
     /// If the pipe is no longer connected (ERROR_PIPE_LISTENING) then `false` is
     /// returned and no read is scheduled.
-    fn schedule_read(me: &Arc<Inner>, io: &mut Io, events: Option<&mut Vec<Event>>) -> bool {
+    fn schedule_read(me: &Arc<Inner>, io: &mut Io) -> bool {
         // Check to see if a read is already scheduled/completed
         match io.read {
             State::None => {}
@@ -746,7 +796,6 @@ impl Inner {
             // out the error.
             Err(e) => {
                 io.read = State::Err(e);
-                io.notify_readable(me, events);
                 true
             }
         }
@@ -787,13 +836,7 @@ impl Inner {
         }
     }
 
-    fn schedule_write(
-        me: &Arc<Inner>,
-        buf: Vec<u8>,
-        pos: usize,
-        io: &mut Io,
-        events: Option<&mut Vec<Event>>,
-    ) {
+    fn schedule_write(me: &Arc<Inner>, buf: Vec<u8>, pos: usize, io: &mut Io) -> bool {
         match Inner::maybe_schedule_write(me, buf, pos, io) {
             Ok(Some(_)) => {
                 // immediate result will be handled in `write_done`,
@@ -805,21 +848,30 @@ impl Inner {
                     _ => unreachable!(),
                 };
                 mem::forget(me.clone());
+                false
             }
-            Ok(None) => (),
+            Ok(None) => false,
             Err(e) => {
                 io.write = State::Err(e);
-                io.notify_writable(me, events);
+                true
             }
         }
     }
 
-    fn post_register(me: &Arc<Inner>, mut events: Option<&mut Vec<Event>>) {
+    fn post_register(me: &Arc<Inner>, events: Option<&mut Vec<Event>>) {
         let mut io = me.io.lock().unwrap();
-        #[allow(clippy::needless_option_as_deref)]
-        if Inner::schedule_read(me, &mut io, events.as_deref_mut()) {
-            if let State::None = io.write {
-                io.notify_writable(me, events);
+        let was_none = matches!(io.read, State::None);
+        if Inner::schedule_read(me, &mut io) {
+            let read_ready = was_none && matches!(io.read, State::Err(_));
+            let write_ready = matches!(io.write, State::None);
+            let ready = match (read_ready, write_ready) {
+                (true, true) => Some(PipeReady::ReadableWritable),
+                (true, false) => Some(PipeReady::Readable),
+                (false, true) => Some(PipeReady::Writable),
+                (false, false) => None,
+            };
+            if let Some(ready) = ready {
+                deliver(io, me, events, ready);
             }
         }
     }
@@ -884,16 +936,14 @@ fn read_done(status: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
             io.read = State::Ok(buf, pos);
 
             // Flag readiness that we have undelivered data to be read.
-            io.notify_readable(&me, events);
-            return;
+            return deliver(io, &me, events, PipeReady::Readable);
         }
         State::Pending(buf, _) => buf,
         State::Err(e) => {
             io.read = State::Err(e);
 
             // Flag readiness that the error needs to be delivered.
-            io.notify_readable(&me, events);
-            return;
+            return deliver(io, &me, events, PipeReady::Readable);
         }
         State::None => unreachable!(),
     };
@@ -919,7 +969,7 @@ fn read_done(status: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
     }
 
     // Flag our readiness that we've got data.
-    io.notify_readable(&me, events);
+    deliver(io, &me, events, PipeReady::Readable);
 }
 
 fn write_done(status: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
@@ -937,72 +987,131 @@ fn write_done(status: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
         // `Ok` here means, that the operation was completed immediately
         // `bytes_transferred` is already reported to a client.
         // Hence, we don't reset the state to `Ok` but leave it in `None`.
-        State::Ok(..) => {
-            io.notify_writable(&me, events);
-            return;
-        }
+        State::Ok(..) => return deliver(io, &me, events, PipeReady::Writable),
         State::Pending(buf, pos) => (buf, pos),
         State::Err(e) => {
             io.write = State::Err(e);
 
             // Flag readiness that the error needs to be delivered.
-            io.notify_writable(&me, events);
-            return;
+            return deliver(io, &me, events, PipeReady::Writable);
         }
         State::None => unreachable!(),
     };
 
-    unsafe {
+    let notify = unsafe {
         match me.result(status.overlapped()) {
             Ok(n) => {
                 debug_assert_eq!(status.bytes_transferred() as usize, n);
                 let new_pos = pos + (status.bytes_transferred() as usize);
                 if new_pos == buf.len() {
                     me.put_buffer(buf);
-                    io.notify_writable(&me, events);
+                    true
                 } else {
-                    Inner::schedule_write(&me, buf, new_pos, &mut io, events);
+                    Inner::schedule_write(&me, buf, new_pos, &mut io)
                 }
             }
             Err(e) => {
                 debug_assert_eq!(status.bytes_transferred(), 0);
                 io.write = State::Err(e);
-                io.notify_writable(&me, events);
+                true
             }
         }
+    };
+    if notify {
+        deliver(io, &me, events, PipeReady::Writable);
     }
 }
 
 fn event_done(status: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
     let status = CompletionStatus::from_entry(status);
 
-    // Acquire the `Arc<Inner>`. Note that we should be guaranteed that
-    // the refcount is available to us due to the `mem::forget` in
-    // `schedule_write` above.
-    let me = unsafe { Arc::from_raw(Inner::ptr_from_event_overlapped(status.overlapped())) };
+    // Concord: reclaim the per-packet `Box<PostedEvent>` allocated by `deliver` (once per
+    // dequeued packet, during both live dispatch and `SelectorInner::drop` terminal drain).
+    // SAFETY: `deliver` posted `Box::into_raw(Box<PostedEvent>)` with `Overlapped` at offset 0
+    // under `NAMED_PIPE_EVENT_KEY`, and `classify_iocp_packet` dispatches each dequeued packet at
+    // most once.
+    let packet = unsafe { Box::from_raw(status.overlapped().cast::<PostedEvent>()) };
 
-    let io = me.io.lock().unwrap();
+    let io = packet.inner.io.lock().unwrap();
 
-    // Make sure the I/O handle is still registered with the selector
+    // Make sure the I/O handle is still registered with the selector.
     if io.token.is_some() {
-        // This method is also called during `Selector::drop` to perform
+        // This method is also called during `SelectorInner::drop` to perform
         // cleanup. In this case, `events` is `None` and we don't need to track
         // the event.
         if let Some(events) = events {
-            let mut ev = Event::from_completion_status(&status);
-            // Reverse the `.data` alteration done in `schedule_event`. This
-            // alteration was done so the selector recognized the event as one from
-            // a named pipe.
-            ev.data >>= 1;
-            events.push(ev);
+            // Concord: preserve exact full-width `Token` and `flags` captured at post time
+            // (matching upstream baseline semantics even across `reregister`).
+            events.push(Event {
+                flags: packet.flags,
+                data: usize::from(packet.token) as u64,
+            });
         }
+    }
+}
+
+// Concord: readiness bits for the single `NamedPipe::deliver` boundary.
+#[derive(Clone, Copy)]
+enum PipeReady {
+    Readable,
+    Writable,
+    ReadableWritable,
+}
+
+// Concord: single delivery boundary for `NamedPipe` readiness notifications. Consumes the `me.io`
+// guard so direct pushes stay in-place while self-posted `PostedEvent` packets upgrade
+// `Weak<SelectorInner>`, release `me.io`, call `selector.cp.post`, and drop `Arc<SelectorInner>`
+// strictly outside `me.io`.
+fn deliver(
+    io: MutexGuard<'_, Io>,
+    me: &Arc<Inner>,
+    events: Option<&mut Vec<Event>>,
+    ready: PipeReady,
+) {
+    let Some(token) = io.token else {
+        return;
+    };
+    let mut ev = Event::new(token);
+    match ready {
+        PipeReady::Readable => ev.set_readable(),
+        PipeReady::Writable => ev.set_writable(),
+        PipeReady::ReadableWritable => {
+            ev.set_readable();
+            ev.set_writable();
+        }
+    }
+    if let Some(events) = events {
+        events.push(ev);
+        return;
+    }
+    let Some(selector) = io.assoc.as_ref().and_then(|a| a.selector.upgrade()) else {
+        return;
+    };
+    // Release `me.io` strictly BEFORE `post` and BEFORE `selector` drops.
+    drop(io);
+
+    let packet = Box::into_raw(Box::new(PostedEvent {
+        overlapped: Overlapped::new(event_done),
+        inner: Arc::clone(me),
+        token,
+        flags: ev.flags,
+    }));
+    let completion_status = Event {
+        flags: 0,
+        data: super::NAMED_PIPE_EVENT_KEY as u64,
+    }
+    .to_completion_status_with_overlapped(packet.cast::<Overlapped>());
+
+    if selector.cp.post(completion_status).is_err() {
+        // SAFETY: `post` failed, so IOCP never took ownership of `packet`.
+        drop(unsafe { Box::from_raw(packet) });
     }
 }
 
 impl Io {
     fn check_association(&self, registry: &Registry, required: bool) -> io::Result<()> {
-        match self.cp {
-            Some(ref cp) if !registry.selector().same_port(cp) => Err(io::Error::new(
+        match self.assoc {
+            Some(ref assoc) if !registry.selector().same_port(&assoc.cp) => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "I/O source already registered with a different `Registry`",
             )),
@@ -1011,57 +1120,6 @@ impl Io {
                 "I/O source not registered with `Registry`",
             )),
             _ => Ok(()),
-        }
-    }
-
-    fn notify_readable(&self, me: &Arc<Inner>, events: Option<&mut Vec<Event>>) {
-        if let Some(token) = self.token {
-            let mut ev = Event::new(token);
-            ev.set_readable();
-
-            if let Some(events) = events {
-                events.push(ev);
-            } else {
-                self.schedule_event(me, ev);
-            }
-        }
-    }
-
-    fn notify_writable(&self, me: &Arc<Inner>, events: Option<&mut Vec<Event>>) {
-        if let Some(token) = self.token {
-            let mut ev = Event::new(token);
-            ev.set_writable();
-
-            if let Some(events) = events {
-                events.push(ev);
-            } else {
-                self.schedule_event(me, ev);
-            }
-        }
-    }
-
-    fn schedule_event(&self, me: &Arc<Inner>, mut event: Event) {
-        // Alter the token so that the selector will identify the IOCP event as
-        // one for a named pipe. This will be reversed in `event_done`
-        //
-        // `data` for named pipes is an auto-incrementing counter. Because
-        // `data` is `u64` we do not risk losing the most-significant bit
-        // (unless a user creates 2^62 named pipes during the lifetime of the
-        // process).
-        event.data <<= 1;
-        event.data += 1;
-
-        let completion_status =
-            event.to_completion_status_with_overlapped(me.event.as_ptr() as *mut _);
-
-        match self.cp.as_ref().unwrap().post(completion_status) {
-            Ok(_) => {
-                // Increase the ref count of `Inner` for the completion event.
-                mem::forget(me.clone());
-            }
-            Err(_) => {
-                // Nothing to do here
-            }
         }
     }
 }

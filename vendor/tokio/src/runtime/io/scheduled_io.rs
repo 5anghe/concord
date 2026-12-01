@@ -201,10 +201,37 @@ impl ScheduledIo {
 
     /// Invoked when the IO driver is shut down; forces this `ScheduledIo` into a
     /// permanently shutdown state.
+    #[cfg(not(all(windows, feature = "net")))]
     pub(super) fn shutdown(&self) {
         let mask = SHUTDOWN.pack(1, 0);
         self.readiness.fetch_or(mask, AcqRel);
         self.wake(Ready::ALL);
+    }
+
+    /// Concord: Windows `Driver::shutdown` phase 1 — acquire `waiters` lock first, then publish
+    /// `SHUTDOWN`, unlink every linked waiter, mark each `is_ready = true`, and extract all wakers
+    /// into `out` before releasing the lock so no linked waiter can observe `SHUTDOWN` while still
+    /// seeing `is_ready == false`.
+    #[cfg(all(windows, feature = "net"))]
+    pub(super) fn prepare_shutdown(&self, out: &mut Vec<Waker>) {
+        let mut waiters = self.waiters.lock();
+        let mask = SHUTDOWN.pack(1, 0);
+        self.readiness.fetch_or(mask, AcqRel);
+
+        if let Some(waker) = waiters.reader.take() {
+            out.push(waker);
+        }
+        if let Some(waker) = waiters.writer.take() {
+            out.push(waker);
+        }
+        for waiter in waiters.list.drain_filter(|_| true) {
+            // SAFETY: `waiters` lock guards exclusive access to every linked `Waiter` node.
+            let waiter = unsafe { &mut *waiter.as_ptr() };
+            waiter.is_ready = true;
+            if let Some(waker) = waiter.waker.take() {
+                out.push(waker);
+            }
+        }
     }
 
     /// Sets the readiness on this `ScheduledIo` by invoking the given closure on
@@ -612,6 +639,34 @@ mod tests {
 
         assert!(io.ready_event(Interest::READABLE).ready.is_readable());
     }
+
+    // Concord: verifies `prepare_shutdown` acquires `waiters` lock BEFORE publishing `SHUTDOWN`.
+    #[cfg(all(windows, feature = "net"))]
+    #[test]
+    fn prepare_shutdown_publishes_shutdown_only_under_waiters_lock() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let io = Arc::new(ScheduledIo::default());
+        let waiters_guard = io.waiters.lock();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let io2 = Arc::clone(&io);
+        let handle = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let mut wakers = Vec::new();
+            io2.prepare_shutdown(&mut wakers);
+            wakers
+        });
+        entered_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !io.ready_event(Interest::READABLE).is_shutdown,
+            "SHUTDOWN bit must not be published before waiters lock is acquired"
+        );
+        drop(waiters_guard);
+        let _wakers = handle.join().unwrap();
+        assert!(io.ready_event(Interest::READABLE).is_shutdown);
+    }
 }
 
 #[cfg(all(test, loom))]
@@ -621,12 +676,26 @@ mod loom_tests {
     use loom::sync::Arc;
     use loom::thread;
 
+    // Concord: exercise the active platform shutdown path on Windows+net as well as Unix.
+    fn drive_shutdown(io: &ScheduledIo) {
+        #[cfg(not(all(windows, feature = "net")))]
+        io.shutdown();
+        #[cfg(all(windows, feature = "net"))]
+        {
+            let mut wakers = Vec::new();
+            io.prepare_shutdown(&mut wakers);
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
+
     #[test]
     fn shutdown_wakes_readiness() {
         loom::model(|| {
             let io = Arc::new(ScheduledIo::default());
             let shutdown_io = io.clone();
-            let shutdown = thread::spawn(move || shutdown_io.shutdown());
+            let shutdown = thread::spawn(move || drive_shutdown(&shutdown_io));
 
             // Joining before polling would hide a lost wakeup during registration.
             let event = block_on(io.readiness(Interest::READABLE));
@@ -642,7 +711,7 @@ mod loom_tests {
             loom::model(move || {
                 let io = Arc::new(ScheduledIo::default());
                 let shutdown_io = io.clone();
-                let shutdown = thread::spawn(move || shutdown_io.shutdown());
+                let shutdown = thread::spawn(move || drive_shutdown(&shutdown_io));
 
                 let event = block_on(std::future::poll_fn(|cx| io.poll_readiness(cx, direction)));
                 assert!(event.is_shutdown);

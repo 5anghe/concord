@@ -35,7 +35,13 @@ pub(crate) struct Driver {
     events_busy: Option<mio::Events>,
 
     /// The system event queue.
+    #[cfg(not(all(windows, feature = "net")))]
     poll: mio::Poll,
+    // Concord: wrapped in `Option` on Windows so `Driver::shutdown` drops `mio::Poll`
+    // (closing `ConnectEx` admission and waking in-flight ops) even when a cloned `Handle`
+    // outlives `Driver::shutdown`; repeated `shutdown` is idempotent and `turn` never runs after.
+    #[cfg(all(windows, feature = "net"))]
+    poll: Option<mio::Poll>,
 }
 
 /// A reference to an I/O driver.
@@ -129,7 +135,10 @@ impl Driver {
             signal_ready: false,
             events: mio::Events::with_capacity(nevents),
             events_busy: nevents_busy.map(mio::Events::with_capacity),
+            #[cfg(not(all(windows, feature = "net")))]
             poll,
+            #[cfg(all(windows, feature = "net"))]
+            poll: Some(poll),
         };
 
         let (registrations, synced) = RegistrationSet::new();
@@ -176,9 +185,30 @@ impl Driver {
         let handle = rt_handle.io();
         let ios = handle.registrations.shutdown(&mut handle.synced.lock());
 
-        // `shutdown()` must be called without holding the lock.
-        for io in ios {
-            io.shutdown();
+        #[cfg(not(all(windows, feature = "net")))]
+        {
+            // `shutdown()` must be called without holding the lock.
+            for io in ios {
+                io.shutdown();
+            }
+        }
+
+        // Concord: on Windows, publish terminal shutdown state for all ordinary `ScheduledIo`
+        // registrations (including unlinking linked `Waiter`s and setting `is_ready = true`) and
+        // drop all `waiters` locks BEFORE dropping `mio::Poll` (which closes `ConnectExTable`,
+        // seals any non-empty table via `ManuallyDrop`, cancels/closes taken sockets, and wakes
+        // ConnectEx futures), then wake ordinary registration waiters. Any waker panic unwinds
+        // normally, matching upstream tokio/mio semantics.
+        #[cfg(all(windows, feature = "net"))]
+        {
+            let mut io_wakers = Vec::new();
+            for io in &ios {
+                io.prepare_shutdown(&mut io_wakers);
+            }
+            drop(self.poll.take());
+            for waker in io_wakers {
+                waker.wake();
+            }
         }
     }
 
@@ -196,7 +226,14 @@ impl Driver {
 
         // Block waiting for an event to happen, peeling out how many events
         // happened.
-        match self.poll.poll(events, max_wait) {
+        #[cfg(not(all(windows, feature = "net")))]
+        let poll = &mut self.poll;
+        #[cfg(all(windows, feature = "net"))]
+        let poll = self
+            .poll
+            .as_mut()
+            .expect("I/O driver polled after shutdown");
+        match poll.poll(events, max_wait) {
             Ok(()) => {}
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
             #[cfg(target_os = "wasi")]
@@ -339,6 +376,30 @@ impl Handle {
     fn release_pending_registrations(&self) {
         if self.registrations.needs_release() {
             self.registrations.release(&mut self.synced.lock());
+        }
+    }
+
+    /// Concord: initiates an overlapped `ConnectEx` on this I/O driver's mio completion port on
+    /// Windows, taking ownership of `socket`. Unified shutdown admission for both native
+    /// `ConnectEx` and compatibility `Fallback` is enforced by `mio`'s `ConnectExTable` (closed
+    /// when `Driver::shutdown` drops `mio::Poll`) and mapped to `RUNTIME_SHUTTING_DOWN_ERROR`.
+    #[cfg(all(windows, feature = "net"))]
+    pub(crate) fn connect_ex(
+        &self,
+        socket: std::os::windows::io::OwnedSocket,
+        addr: std::net::SocketAddr,
+    ) -> io::Result<mio::ConnectExStart> {
+        self.registry
+            .concord_connect_ex(socket, addr)
+            .map_err(Self::map_connect_ex_shutdown_error)
+    }
+
+    #[cfg(all(windows, feature = "net"))]
+    pub(crate) fn map_connect_ex_shutdown_error(err: io::Error) -> io::Error {
+        if err.raw_os_error().is_none() && err.kind() == io::ErrorKind::BrokenPipe {
+            io::Error::other(crate::util::error::RUNTIME_SHUTTING_DOWN_ERROR)
+        } else {
+            err
         }
     }
 }

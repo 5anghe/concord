@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::OVERLAPPED_ENTRY;
 
 use super::iocp::{CompletionPort, CompletionStatus};
-use super::{Event, Overlapped};
+use super::{Event, Overlapped, TIMER_KEY};
 
 windows_link::link!("ntdll.dll" "system" fn NtCreateWaitCompletionPacket(
     handle: *mut HANDLE,
@@ -39,10 +39,6 @@ windows_link::link!("ntdll.dll" "system" fn NtCancelWaitCompletionPacket(
     packet: HANDLE,
     remove_signaled: u8,
 ) -> NTSTATUS);
-
-/// Odd, so `feed_events` hands the packet to `Overlapped::callback` instead of reading it as a socket state;
-/// the callback adds no event, so the packet only ends the wait and its key never reaches the caller.
-const TIMER_KEY: usize = 1;
 
 /// tokio rounds its deadlines to whole milliseconds, so successive waits for the same timer ask for deadlines
 /// less than this apart; such a wait keeps the armed timer instead of paying three calls to re-arm it.

@@ -140,8 +140,21 @@ impl TcpStream {
 
         /// Establishes a connection to the specified `addr`.
         async fn connect_addr(addr: SocketAddr) -> io::Result<TcpStream> {
-            let sys = mio::net::TcpStream::connect(addr)?;
-            TcpStream::connect_mio(sys).await
+            // Concord: route Windows connects through `TcpSocket::connect` (`ConnectEx` on mio's
+            // IOCP); see `vendor/PATCHES.md`.
+            #[cfg(windows)]
+            {
+                let socket = match addr {
+                    SocketAddr::V4(_) => crate::net::TcpSocket::new_v4()?,
+                    SocketAddr::V6(_) => crate::net::TcpSocket::new_v6()?,
+                };
+                socket.connect(addr).await
+            }
+            #[cfg(not(windows))]
+            {
+                let sys = mio::net::TcpStream::connect(addr)?;
+                TcpStream::connect_mio(sys).await
+            }
         }
 
         pub(crate) async fn connect_mio(sys: mio::net::TcpStream) -> io::Result<TcpStream> {
@@ -177,6 +190,15 @@ impl TcpStream {
             .io
             .registration()
             .assume_ready(Ready::READABLE | Ready::WRITABLE);
+        Ok(stream)
+    }
+
+    /// Concord: a stream already connected via `ConnectEx` on Windows; assumed writable so its
+    /// first write tries the socket immediately, matching `connect_mio`'s post-condition.
+    #[cfg(windows)]
+    pub(crate) fn new_connected(connected: mio::net::TcpStream) -> io::Result<TcpStream> {
+        let stream = TcpStream::new(connected)?;
+        stream.io.registration().assume_ready(Ready::WRITABLE);
         Ok(stream)
     }
 

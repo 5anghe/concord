@@ -254,7 +254,7 @@ pub fn set_brutal(_socket: &std::net::TcpStream, _rate: u64) -> io::Result<()> {
     ))
 }
 
-/// macOS uses [`preconnect`]; Windows needs `ConnectEx`, which tokio cannot issue.
+/// macOS uses [`preconnect`]; Windows does not currently enable TCP Fast Open.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn enable_tfo(socket: &Socket) -> io::Result<()> {
     use std::os::fd::AsRawFd;

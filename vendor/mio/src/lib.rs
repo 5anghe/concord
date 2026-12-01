@@ -71,6 +71,9 @@ pub use poll::{Poll, Registry};
 pub use token::Token;
 #[cfg(not(any(target_os = "horizon", target_os = "wasi")))]
 pub use waker::Waker;
+// Concord: Windows `ConnectEx` operation handle and start outcome; see `vendor/PATCHES.md`.
+#[cfg(all(windows, feature = "os-poll", feature = "net"))]
+pub use sys::connect_ex::{ConnectExOp, ConnectExStart};
 
 #[cfg(all(unix, feature = "os-ext"))]
 #[cfg_attr(docsrs, doc(cfg(all(unix, feature = "os-ext"))))]

@@ -814,9 +814,23 @@ impl TcpSocket {
     ///
     /// [`TcpStream`]: TcpStream
     ///
-    /// This calls the `connect(2)` operating-system function. Behavior is
-    /// platform specific. Refer to the target platform's documentation for more
-    /// details.
+    /// This calls the `connect(2)` operating-system function on Unix. On
+    /// Windows (Concord), this initiates an overlapped `ConnectEx` on the
+    /// runtime's IOCP:
+    ///
+    /// - Accepting a socket into `ConnectEx` permanently associates its handle
+    ///   with the runtime's IOCP.
+    /// - On IFS Winsock handles, `SetFileCompletionNotificationModes` is
+    ///   requested with sticky `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` (which
+    ///   Windows does not allow removing once set). If setting that mode fails
+    ///   after IOCP association has already succeeded, `ConnectEx` continues
+    ///   under `AlwaysQueuesPacket` rather than returning a mutated handle to
+    ///   fallback (note that a failed mode-set call alone does not prove an
+    ///   imported handle had the flag previously unset).
+    /// - Imported sockets (`from_std_stream` / `from_raw_socket`) that are
+    ///   already associated with an external IOCP or lack `WSA_FLAG_OVERLAPPED`
+    ///   fall back to `connect()` untouched. Callers should not import handles
+    ///   with external IOCP or custom completion-notification assumptions.
     ///
     /// # Examples
     ///
@@ -839,33 +853,37 @@ impl TcpSocket {
     /// }
     /// ```
     pub async fn connect(self, addr: SocketAddr) -> io::Result<TcpStream> {
-        if let Err(err) = self.inner.connect(&addr.into()) {
-            #[cfg(not(windows))]
-            if err.raw_os_error() != Some(libc::EINPROGRESS) {
-                return Err(err);
-            }
-            #[cfg(windows)]
-            if err.kind() != io::ErrorKind::WouldBlock {
-                return Err(err);
-            }
-        }
-        #[cfg(not(windows))]
-        let mio = {
-            use std::os::fd::{FromRawFd, IntoRawFd};
-
-            let raw_fd = self.inner.into_raw_fd();
-            unsafe { mio::net::TcpStream::from_raw_fd(raw_fd) }
-        };
-
+        // Concord: on Windows, transfer the owned socket to `mio`'s IOCP `ConnectEx` path; only
+        // fall back to `connect()` if `ConnectExStart::Fallback(owned)` returns the untouched
+        // socket.
         #[cfg(windows)]
-        let mio = {
-            use std::os::windows::io::{FromRawSocket, IntoRawSocket};
+        {
+            let handle = crate::runtime::scheduler::Handle::current();
+            let owned = std::os::windows::io::OwnedSocket::from(self.inner);
+            return match handle.driver().io().connect_ex(owned, addr)? {
+                mio::ConnectExStart::Started(op) => ConnectExFuture { op }.await,
+                mio::ConnectExStart::Fallback(owned) => {
+                    connect_fallback_windows(socket2::Socket::from(owned), addr).await
+                }
+            };
+        }
 
-            let raw_socket = self.inner.into_raw_socket();
-            unsafe { mio::net::TcpStream::from_raw_socket(raw_socket) }
-        };
+        #[cfg(not(windows))]
+        {
+            if let Err(err) = self.inner.connect(&addr.into()) {
+                if err.raw_os_error() != Some(libc::EINPROGRESS) {
+                    return Err(err);
+                }
+            }
+            let mio = {
+                use std::os::fd::{FromRawFd, IntoRawFd};
 
-        TcpStream::connect_mio(mio).await
+                let raw_fd = self.inner.into_raw_fd();
+                unsafe { mio::net::TcpStream::from_raw_fd(raw_fd) }
+            };
+
+            TcpStream::connect_mio(mio).await
+        }
     }
 
     /// Converts the socket into a `TcpListener`.
@@ -1060,6 +1078,53 @@ cfg_windows! {
         unsafe fn from_raw_socket(socket: RawSocket) -> TcpSocket {
             let inner = unsafe { socket2::Socket::from_raw_socket(socket) };
             TcpSocket { inner }
+        }
+    }
+
+    // Concord: shared safe `OwnedSocket -> mio::net::TcpStream` conversion for both the `ConnectEx`
+    // success path and the compatibility `connect()` fallback.
+    fn owned_socket_to_mio(owned: std::os::windows::io::OwnedSocket) -> mio::net::TcpStream {
+        mio::net::TcpStream::from_std(std::net::TcpStream::from(owned))
+    }
+
+    async fn connect_fallback_windows(
+        socket: socket2::Socket,
+        addr: SocketAddr,
+    ) -> io::Result<TcpStream> {
+        if let Err(err) = socket.connect(&addr.into()) {
+            if err.kind() != io::ErrorKind::WouldBlock {
+                return Err(err);
+            }
+        }
+        let mio = owned_socket_to_mio(std::os::windows::io::OwnedSocket::from(socket));
+        TcpStream::connect_mio(mio).await
+    }
+
+    // Concord: drives `mio::ConnectExOp`, which owns the connecting `OwnedSocket` until
+    // completion and returns it on success.
+    struct ConnectExFuture {
+        op: mio::ConnectExOp,
+    }
+
+    impl std::future::Future for ConnectExFuture {
+        type Output = io::Result<TcpStream>;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let coop = std::task::ready!(crate::task::coop::poll_proceed(cx));
+            let owned = match std::task::ready!(self.op.poll_complete(cx)) {
+                Ok(owned) => owned,
+                Err(err) => {
+                    return std::task::Poll::Ready(Err(
+                        crate::runtime::io::Handle::map_connect_ex_shutdown_error(err),
+                    ));
+                }
+            };
+            let mio = owned_socket_to_mio(owned);
+            coop.made_progress();
+            std::task::Poll::Ready(TcpStream::new_connected(mio))
         }
     }
 }

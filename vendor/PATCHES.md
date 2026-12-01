@@ -47,6 +47,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | h2 | `client::Builder::index_pseudo_headers` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | h2 | `SendStream::send_reset_padded` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | mio | High-resolution timed waits on Windows | None | PR to tokio-rs/mio, citing Go's default poller path |
+| mio | Overlapped `ConnectEx` over `mio`'s IOCP on Windows | None | PR to tokio-rs/mio, citing Go 1.27.3 `net/fd_windows.go:122-139,167-180` |
 | mio | Nanosecond timed waits through `epoll_pwait2` on Linux | None | PR to tokio-rs/mio |
 | quinn | `MAX_TRANSMIT_DATAGRAMS` 80 (`MAX_TRANSMIT_SEGMENTS` stays at upstream's 10) | n0-computer/noq#636 (noq) | Propose raising the driver pass limit to quinn-rs/quinn with the bulk-upload yield and context-switch measurement |
 | quinn | Stamp each received batch with its own read time | None; quinn `main` `8fe66c3` passes one `now` | PR with `crates/proxy/tests/quinn_recv_time.rs` as the regression |
@@ -70,6 +71,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | tokio | Check pending queues in `transition_worker_from_searching` before waking a parked worker | None | Bug-fix PR |
 | tokio | Notify peer workers on `yield_now` only when `should_notify_others()` is true | None | Bug-fix PR |
 | tokio | Fire traditional wheel timers at their nanosecond deadline instead of rounding up to the next millisecond | None | Propose to tokio-rs/tokio |
+| tokio | Use `mio`'s overlapped `ConnectEx` for Windows TCP connects | None | Propose to tokio-rs/tokio alongside the `mio` `ConnectEx` hook, citing Go 1.27.3 `net/fd_windows.go:122-139,167-180` |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
 
 ## boring 5.4.0
@@ -221,6 +223,51 @@ wire order byte-for-byte). `test-h2` skips only known intentional divergences an
   (`clw_hrt_c2b` direct and ss-aes128, `clw_hrt_c1` hysteria2-brutal). Without the high-resolution flag (before Windows
   10 1803) the selector waits as the release does. `windows-link` declares the three ntdll calls, which
   `windows-sys` does not; `Overlapped::new` is built without `os-ext`.
+- `src/sys/windows/connect_ex.rs`, `selector.rs`, `named_pipe.rs`, `hires_timer.rs`, `mod.rs`, `src/poll.rs`, `src/lib.rs`:
+  on Windows (`#[cfg(windows)]` only; non-Windows targets are unchanged), `Registry::concord_connect_ex`
+  takes ownership of an `OwnedSocket`, queries `LPFN_CONNECTEX` per socket via `WSAIoctl(WSAID_CONNECTEX)`, verifies
+  provider IFS capability via `getsockopt(SO_PROTOCOL_INFOA)`, associates the socket with the selector's existing IOCP
+  under reserved odd key `CONNECT_EX_KEY = 5` (disjoint from even AFD keys, `TIMER_KEY = 1`, `NAMED_PIPE_EVENT_KEY = 3`,
+  and `named_pipe.rs`'s `next_named_pipe_token`, which skips `{1, 3, 5}` across wrap-around). `NamedPipe` records its
+  IOCP port and `Weak<SelectorInner>` together in `Io.assoc: Option<Association>` only after `add_handle` succeeds, and
+  routes all readiness notifications through a single `deliver` boundary that takes the `me.io` guard, upgrades
+  `Weak<SelectorInner>`, releases `me.io` before `cp.post` (skipping posts once `SelectorInner::drop` starts), drops
+  `Arc<SelectorInner>` outside `me.io`, and allocates a per-packet `#[repr(C)] PostedEvent` under fixed
+  `NAMED_PIPE_EVENT_KEY = 3` carrying the full-width `Token` and `flags` captured at post time (`event_done` reclaims
+  `Box<PostedEvent>` on both live dispatch and `SelectorInner::drop` terminal drain; `post` failure frees it immediately).
+  On IFS handles, after `CreateIoCompletionPort` succeeds, `SetFileCompletionNotificationModes(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)`
+  is attempted and `resolve_completion_mode` / `classify_connect_ex_submit` map `(is_ifs, set_mode_ok)` and
+  `(mode, ConnectEx return, WSAGetLastError)` to `CompletionMode` and `SubmitResult` (`AlwaysQueuesPacket` if IFS
+  mode-set fails after irreversible IOCP association, rather than falling back with a mutated handle). If `ConnectEx`
+  is unavailable, `SO_PROTOCOL_INFOA` fails, or `CreateIoCompletionPort` fails with `ERROR_INVALID_PARAMETER` (external
+  IOCP or non-overlapped handle), a single `fallback` exit runs the same `Open`/`Closed` admission check before
+  returning `ConnectExStart::Fallback(OwnedSocket)`.
+  Non-blocking `ws2_32!connect()` routes through `mswsock!WSPConnect` and `mswsock!SockAsyncThread`, which stalled
+  concurrent short-lived TCP connects when combined with `IOCTL_AFD_POLL` across >=2 CPUs in the Windows VM
+  micro-reproducer and proxy deciding benchmark. Upstream `mio` 1.2.4 has no `ConnectEx` path; this follows Go 1.27.3's
+  default Windows dialer (`net/fd_windows.go:122-139,167-180`), binding unbound sockets (`getsockname` returning
+  `WSAEINVAL`, preserving other errors and explicit local bindings/socket options) to `0.0.0.0:0` / `[::]:0`, issuing
+  `ConnectEx` outside locks, and calling shared `SO_UPDATE_CONNECT_CONTEXT` on completion (`Sync` skips
+  `WSAGetOverlappedResult`; `ReadyAsync` maps completion errors solely from `WSAGetOverlappedResult` +
+  `WSAGetLastError`, matching Go `internal/poll/fd_windows.go:303-338`). `ConnectExTable` holds `TableState::Open`
+  (`HashMap<usize, Arc<ConnectOp>>` keyed by `overlapped.get() as usize`) vs `Closed` without holding locks across any
+  syscall or nesting `table.inner` with `op.state`; `cancel_reservation` solely arbitrates no-packet returns against
+  `Poll::drop`, and foreign/post-close packets on `CONNECT_EX_KEY` return `IocpPacket::Ignored` without dereferencing.
+  `Poll::poll` is the sole active IOCP consumer; `Poll::drop` exclusively transitions `ConnectExTable` to `Closed` and,
+  when non-empty, immediately seals the old map with `ManuallyDrop` (intentional shutdown leak of those in-flight
+  `ConnectOp` allocations—a few hundred bytes each—trading a rare shutdown-with-in-flight-connect leak for removing any
+  reaper thread or late-packet protocol), cancels and closes taken sockets outside locks, and wakes waiting futures
+  outside locks. Any panic inside a user `Waker::wake`/`drop` unwinds normally without `catch_unwind` (matching
+  upstream tokio/mio; sibling waiters in the same batch may not be notified, while `OVERLAPPED` memory safety is
+  already guaranteed by sealing the map before waking). `SelectorInner::drop` runs only after `Poll` has exited and
+  acts as the sole terminal zero-timeout drain phase for AFD/`NamedPipe`/`HiResTimer` packets.
+  For loopback targets (`127.0.0.0/8` and native `::1`), `configure_loopback_rto` checks Windows version once via
+  `ntdll!RtlGetVersion` (Windows 10 build 16299+, matching Go 1.27.3 `net/fd_windows.go:141-165` and
+  `internal/syscall/windows/version_windows.go:109-115`) to select `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8`
+  (`0xFE`) or `1`, then issues a single `WSAIoctl(SIO_TCP_INITIAL_RTO)` with `Rtt = u16::MAX` and ignores failure.
+  Observable behavior change: when supported and the ioctl succeeds, shortens `ConnectEx`'s default SYN retransmission
+  wait on closed loopback ports; non-loopback targets keep the system default SYN retransmission schedule. Contracts:
+  `mio::sys::windows::connect_ex::concord_tests` and `crates/platform/tests/windows_connect_ex.rs`.
 
 ## quinn 0.11.12
 
@@ -465,6 +512,26 @@ The package archive checksum is `b52fd3255258d26fac7264ab5a76b53c13367136dc011d3
     directly (`TimerFlavor::Alternative` keeps millisecond ticks). A timer fires only when `deadline <= clock.now()`,
     verified by `runtime::time::tests::concord_tests`, the upstream tokio 1.54.1 `time_*` and `rt_time_start_paused`
     suites, and `crates/platform/tests/timer_deadline.rs`.
+- `src/runtime/io/driver.rs`, `src/runtime/io/scheduled_io.rs`, `src/net/tcp/socket.rs`, `src/net/tcp/stream.rs`: on
+  Windows (`#[cfg(windows)]` only; non-Windows targets are unchanged), `TcpSocket::connect` (whose public docs state
+  the permanent IOCP association and sticky `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` / fallback boundaries for imported
+  handles) and `TcpStream::connect` (`connect_addr` delegates to `TcpSocket::connect`) transfer `OwnedSocket` into
+  `runtime::io::Handle::connect_ex` -> `mio::Registry::concord_connect_ex` instead of calling non-blocking
+  `ws2_32!connect()`. `ConnectExStart::Started(op)` is driven by `ConnectExFuture { op }`, while
+  `ConnectExStart::Fallback(owned)` falls back to `connect()` + `connect_mio` via `connect_fallback_windows`; both
+  branches share safe `owned_socket_to_mio` and pass `mio`'s unified `Open`/`Closed` admission gate before issuing
+  `ConnectEx` or `socket.connect`. On Windows (`feature = "net"`), `Driver` wraps `mio::Poll` in `Option<mio::Poll>`
+  and compiles only `ScheduledIo::prepare_shutdown` (non-Windows keeps `ScheduledIo::shutdown`); `Driver::shutdown`
+  first acquires each `ScheduledIo`'s `waiters` lock, then publishes `SHUTDOWN`, unlinks/marks ready all linked
+  waiters, and extracts their wakers (releasing all `waiters` locks before any callback runs), then drops
+  `self.poll.take()` (triggering `mio::Poll::drop` to close `ConnectExTable`, seal any non-empty table, cancel/close
+  taken sockets, and wake ConnectEx futures even if a cloned `Handle` outlives `Driver::shutdown`), and finally wakes
+  ordinary `ScheduledIo` wakers (panicking wakers unwind normally without `catch_unwind`, matching upstream tokio).
+  `Handle::connect_ex` and `ConnectExFuture` map `mio`'s shutdown error to `RUNTIME_SHUTTING_DOWN_ERROR`. Once
+  `ConnectEx` succeeds, `TcpStream::new_connected` registers the socket and calls `assume_ready(Ready::WRITABLE)`,
+  matching `connect_mio`'s post-condition without an extra `AFD_POLL` round-trip. Upstream `tokio` 1.54.1 uses
+  non-blocking `connect()` on Windows; this matches Go 1.27.3 `net/fd_windows.go:122-139,167-180`. Contracts:
+  `crates/platform/tests/windows_connect_ex.rs`.
 - `Cargo.toml`, `tests/`: the `[[test]]` targets are removed with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 

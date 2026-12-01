@@ -736,6 +736,41 @@ impl Registry {
     pub(crate) fn selector(&self) -> &sys::Selector {
         &self.selector
     }
+
+    /// Concord: initiate an overlapped `ConnectEx` on this registry's completion port, taking
+    /// ownership of `socket`.
+    ///
+    /// On handles accepted by `CreateIoCompletionPort`, this permanently associates `socket` with
+    /// the selector's IOCP. On IFS Winsock handles, `SetFileCompletionNotificationModes` is then
+    /// requested with sticky `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` (permanent for the handle's
+    /// lifetime); if setting that mode fails after IOCP association has already succeeded,
+    /// `ConnectEx` continues in `AlwaysQueuesPacket` mode rather than falling back with a mutated
+    /// handle.
+    ///
+    /// Returns `ConnectExStart::Fallback(socket)` (before any irreversible IOCP association,
+    /// implicit `bind`, or `SIO_TCP_INITIAL_RTO`) when `ConnectEx` is unavailable on the Winsock
+    /// provider, when `SO_PROTOCOL_INFOA` fails, or when `socket` is already associated with
+    /// another completion port or lacks `WSA_FLAG_OVERLAPPED` — subject to the same `Closed`
+    /// shutdown admission check as native `ConnectEx`.
+    #[cfg(all(windows, feature = "os-poll", feature = "net"))]
+    pub fn concord_connect_ex(
+        &self,
+        socket: std::os::windows::io::OwnedSocket,
+        addr: std::net::SocketAddr,
+    ) -> io::Result<crate::ConnectExStart> {
+        self.selector.connect_ex(socket, addr)
+    }
+}
+
+// Concord: `Poll` is the sole active IOCP consumer; dropping `Poll` permanently closes
+// `ConnectEx` admission, cancels/closes already-taken in-flight sockets, intentionally seals any
+// non-empty in-flight table via `ManuallyDrop` so kernel writes to `OVERLAPPED` never UAF, and
+// wakes waiting futures outside locks.
+#[cfg(all(windows, feature = "os-poll", feature = "net"))]
+impl Drop for Poll {
+    fn drop(&mut self) {
+        self.registry.selector.close_connect_ex();
+    }
 }
 
 impl fmt::Debug for Registry {
