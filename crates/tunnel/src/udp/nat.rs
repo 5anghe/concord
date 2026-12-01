@@ -1,6 +1,11 @@
-use std::sync::Weak;
+use dashmap::mapref::entry::Entry;
 
 use super::*;
+
+pub(super) enum FlowSlot {
+    Created(Arc<Flow>),
+    Existing(Arc<Flow>),
+}
 
 #[derive(Default)]
 pub(crate) struct UdpNat {
@@ -18,10 +23,31 @@ impl UdpNat {
         self.clock.load(Ordering::Relaxed)
     }
 
+    pub(super) fn take_flow(
+        &self,
+        id: &FlowId,
+        ptr: *const Flow,
+    ) -> Option<(Arc<Flow>, Option<FlowBinding>)> {
+        let mut binding = None;
+        let (_, flow) = self.flows.remove_if(id, |_, cur| {
+            std::ptr::eq(Arc::as_ptr(cur), ptr) && binding.replace(cur.take_for_retire()).is_none()
+        })?;
+        Some((flow, binding?))
+    }
+
+    pub(super) fn retire_flow_instance(&self, id: &FlowId, flow: &Arc<Flow>) {
+        let binding = self
+            .take_flow(id, Arc::as_ptr(flow))
+            .map_or_else(|| flow.take_for_retire(), |(_, binding)| binding);
+        flow.finish_retire(binding);
+    }
+
     pub(super) fn drop_session(&self, session: &Session) {
-        let flows = std::mem::take(&mut *lock(&session.flows));
-        for id in flows {
-            self.flows.remove(&id);
+        let flows = lock(&session.flows).take().unwrap_or_default();
+        for (id, weak) in flows {
+            if let Some(flow) = weak.upgrade() {
+                self.retire_flow_instance(&id, &flow);
+            }
         }
         self.slots.remove_if(&session.key, |_, slot| {
             slot.get()
@@ -31,13 +57,32 @@ impl UdpNat {
         session.reply.load().session_ended();
     }
 
-    pub(super) fn insert(&self, id: FlowId, flow: Arc<Flow>) {
-        lock(&self.recency).push_back(Recent {
-            id: id.clone(),
-            flow: Arc::downgrade(&flow),
-            seen: flow.last_active.load(Ordering::Relaxed),
-        });
-        self.flows.insert(id, flow);
+    pub(super) fn get_or_create_flow(
+        &self,
+        id: FlowId,
+        make_flow: impl FnOnce() -> Arc<Flow>,
+    ) -> FlowSlot {
+        let (slot, recent) = match self.flows.entry(id.clone()) {
+            Entry::Occupied(entry) => (FlowSlot::Existing(entry.get().clone()), None),
+            Entry::Vacant(entry) => {
+                let flow = make_flow();
+                let recent = Recent {
+                    id,
+                    flow: Arc::downgrade(&flow),
+                    seen: flow.last_active.load(Ordering::Relaxed),
+                };
+                entry.insert(flow.clone());
+                (FlowSlot::Created(flow), Some(recent))
+            }
+        };
+        if let Some(recent) = recent {
+            lock(&self.recency).push_back(recent);
+            if self.flows.len() > MAX_FLOWS {
+                forget_round_flow();
+                self.evict_oldest();
+            }
+        }
+        slot
     }
 
     /// One eviction per insert into a full table, as sing-tun's freelru (sing
@@ -46,28 +91,22 @@ impl UdpNat {
     pub(super) fn evict_oldest(&self) {
         let mut recency = lock(&self.recency);
         while let Some(mut recent) = recency.pop_front() {
-            let Some(flow) = recent.flow.upgrade() else {
+            let Some(current) = self.flows.get(&recent.id) else {
                 continue;
             };
-            if !self
-                .flows
-                .get(&recent.id)
-                .is_some_and(|current| Arc::ptr_eq(&current, &flow))
-            {
+            if !std::ptr::eq(Arc::as_ptr(&*current), recent.flow.as_ptr()) {
                 continue;
             }
-            let active = flow.last_active.load(Ordering::Relaxed);
+            let active = current.last_active.load(Ordering::Relaxed);
+            drop(current);
             if active != recent.seen {
                 recent.seen = active;
                 recency.push_back(recent);
                 continue;
             }
             drop(recency);
-            if let Some((id, flow)) = self
-                .flows
-                .remove_if(&recent.id, |_, current| Arc::ptr_eq(current, &flow))
-            {
-                flow.detach(&id);
+            if let Some((flow, old_phase)) = self.take_flow(&recent.id, recent.flow.as_ptr()) {
+                flow.finish_retire(old_phase);
             }
             return;
         }
@@ -127,25 +166,31 @@ pub(super) fn deliver(
 ) {
     let now = inner.nat.now();
     flow.last_active.store(now, Ordering::Relaxed);
-    if let Some(ready) = flow.ready.get() {
-        ready.session.update_reply(reply);
-        send(inner, &ready.session, payload, &ready.target);
+    let Some(ready) = flow.snapshot() else {
+        return;
+    };
+    if let Some((session, target)) = ready {
+        session.update_reply(reply);
+        send(inner, &session, payload, &target);
         return;
     }
     let mut pending = lock(&flow.pending);
-    if let Some(ready) = flow.ready.get() {
+    let Some(ready) = flow.snapshot() else {
+        return;
+    };
+    if let Some((session, target)) = ready {
         drop(pending);
-        send(inner, &ready.session, payload, &ready.target);
+        session.update_reply(reply);
+        send(inner, &session, payload, &target);
         return;
     }
-    if let Some(sniffer) = &mut pending.sniffer {
-        sniffer.feed(payload.as_slice());
-        if sniffer.finished() {
-            flow.sniffed.notify_one();
-        }
-    }
+    let wake = pending.sniff.feed(payload.as_slice());
     if pending.queue.len() < PENDING_CAPACITY {
         pending.queue.push_back(Queued::unsent(payload.as_slice()));
+    }
+    drop(pending);
+    if wake {
+        flow.sniffed.notify_one();
     }
 }
 
@@ -177,33 +222,33 @@ pub(super) fn start_flow(
         return;
     }
 
-    let sniffer = if runtime.sniffer.enabled() {
-        let mut target = state.sniff_target();
-        match runtime.sniffer.sniff_udp(payload.as_slice(), &mut target) {
-            UdpSniff::Done => None,
-            UdpSniff::Quic(sniffer) => Some(sniffer),
-        }
-    } else {
-        None
-    };
-
-    if inner.nat.flows.len() >= MAX_FLOWS {
-        forget_round_flow();
-        inner.nat.evict_oldest();
-    }
-    let mut queue = VecDeque::new();
-    queue.push_back(Queued::unsent(payload.as_slice()));
-    let flow = Arc::new(Flow {
-        ready: OnceLock::new(),
-        pending: Mutex::new(Pending { queue, sniffer }),
-        sniffed: Notify::new(),
-        last_active: AtomicU32::new(inner.nat.now()),
+    let plan = runtime
+        .sniffer
+        .enabled()
+        .then(|| runtime.sniffer.plan_udp(&state.sniff_target()))
+        .flatten();
+    let epoch = CloseEpoch::capture(inner);
+    let now = inner.nat.now();
+    let slot = inner.nat.get_or_create_flow(id.clone(), move || {
+        let sniff = plan.map_or(SniffState::Idle, |plan| SniffState::Waiting {
+            sniffer: plan.into_sniffer(),
+            deadline: Instant::now() + QUIC_WAIT,
+        });
+        Flow::new(now, sniff)
     });
-    inner.nat.insert(id.clone(), flow.clone());
-    start_scanner(inner);
-
-    let task = establish(inner.clone(), runtime, flow, id, state, reply);
-    inner.tasks.spawn_to_end(task);
+    let (flow, created) = match slot {
+        FlowSlot::Existing(flow) => (flow, false),
+        FlowSlot::Created(flow) => (flow, true),
+    };
+    deliver(inner, &flow, payload, &reply);
+    if created {
+        start_scanner(inner);
+        let (inner_t, flow_t, id_t) = (inner.clone(), flow.clone(), id.clone());
+        let task = establish(inner_t, runtime, flow_t, id_t, state, reply, epoch);
+        if !inner.tasks.spawn_to_end(task) {
+            inner.nat.retire_flow_instance(&id, &flow);
+        }
+    }
 }
 
 pub(super) async fn establish(
@@ -213,44 +258,79 @@ pub(super) async fn establish(
     id: FlowId,
     mut state: FlowState,
     reply: Arc<dyn UdpReply>,
+    epoch: CloseEpoch,
 ) {
-    let closing = inner.table.closing();
+    let closes = epoch.closes;
     let set_up = async {
         finish_sniffing(&flow, &mut state).await;
+        if !matches!(*read(&flow.phase), FlowPhase::Setting) {
+            return Ok(());
+        }
         let _ = pre_handle(&mut state, &runtime.dns);
-        connect(&inner, &runtime, &flow, &id, &mut state, reply).await
+        connect(&inner, &runtime, &flow, &id, &mut state, reply, closes).await
     };
-    match closing.run_until_cancelled(set_up).await {
-        Some(Ok(())) => {}
-        Some(Err(err)) => {
+    let res = until_cancelled(&epoch.closing, set_up).await;
+    if !matches!(res, Some(Ok(()))) {
+        if let Some(Err(err)) = res {
             tracing::debug!(
                 "[UDP] {} --> {} failed: {err}",
                 state.source_detail(),
                 state.remote_text()
             );
-            inner.nat.flows.remove(&id);
         }
-        None => {
-            inner.nat.flows.remove(&id);
-        }
+        inner.nat.retire_flow_instance(&id, &flow);
     }
 }
 
 pub(super) async fn finish_sniffing(flow: &Flow, state: &mut FlowState) {
-    let waiting = lock(&flow.pending)
-        .sniffer
+    let notified = flow.sniffed.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let deadline = match &lock(&flow.pending).sniff {
+        SniffState::Waiting { sniffer, deadline } if !sniffer.finished() => Some(*deadline),
+        _ => None,
+    };
+    if let Some(deadline) = deadline
+        && Instant::now() < deadline
+    {
+        let _ = timeout_at(deadline, notified).await;
+    }
+    let outcome = lock(&flow.pending).sniff.finish();
+    if let Some(outcome) = outcome {
+        outcome.apply(&mut state.sniff_target());
+    }
+}
+
+pub(super) fn bind_flow_to_session(
+    flow: &Arc<Flow>,
+    id: &FlowId,
+    session: &Arc<Session>,
+    target: &Address,
+    reply: &Arc<dyn UdpReply>,
+) -> Option<CancellationToken> {
+    let _occupant;
+    let mut phase = write(&flow.phase);
+    if !matches!(*phase, FlowPhase::Setting) {
+        return None;
+    }
+    let mut guard = lock(&session.flows);
+    let flows = guard.as_mut()?;
+    _occupant = flows.get(id).and_then(Weak::upgrade);
+    if _occupant
         .as_ref()
-        .is_some_and(|sniffer| !sniffer.finished());
-    if waiting {
-        let _ = timeout(QUIC_WAIT, flow.sniffed.notified()).await;
+        .is_some_and(|c| !matches!(*read(&c.phase), FlowPhase::Retired))
+    {
+        return None;
     }
-    let sniffer = lock(&flow.pending).sniffer.take();
-    if let Some(mut sniffer) = sniffer {
-        if !sniffer.finished() {
-            sniffer.close();
-        }
-        sniffer.apply(&mut state.sniff_target());
+    flows.insert(id.clone(), Arc::downgrade(flow));
+    drop(guard);
+    if let (Some(origin), Some(ip)) = (id.dst.ip(), target.ip()) {
+        session.map_target(unmap(ip), unmap(origin));
     }
+    session.update_reply(reply);
+    let cancel = CancellationToken::new();
+    *phase = FlowPhase::Bound(FlowBinding(session.clone(), id.clone()), cancel.clone());
+    Some(cancel)
 }
 
 pub(super) async fn connect(
@@ -260,6 +340,7 @@ pub(super) async fn connect(
     id: &FlowId,
     state: &mut FlowState,
     reply: Arc<dyn UdpReply>,
+    closes: u64,
 ) -> io::Result<()> {
     let live = inner.live();
     let decision = route(state, runtime, &live, Touch::Yes)
@@ -272,14 +353,22 @@ pub(super) async fn connect(
         concord_common::query_trail::traced(resolve_target(runtime, state, &decision)).await;
     state.note_queries(queries);
     let target = target?;
-    let session = session_for(inner, runtime, state, id.conn, &decision, &reply, &target).await?;
+    let spec = session::SessionSpec {
+        state,
+        conn: id.conn,
+        decision: &decision,
+        reply: &reply,
+        target: &target,
+        closes,
+    };
+    let session = session_for(inner, runtime, &spec).await?;
 
-    if let (Some(origin), Some(ip)) = (id.dst.ip(), target.ip()) {
-        session.map_target(unmap(ip), unmap(origin));
+    let Some(flush_cancel) = bind_flow_to_session(flow, id, &session, &target, &reply) else {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    };
+    if !flush_pending(inner, flow, session, target, &flush_cancel).await {
+        return Err(io::ErrorKind::ConnectionAborted.into());
     }
-    lock(&session.flows).insert(id.clone());
-    session.update_reply(&reply);
-    flush_pending(inner, flow, session, target).await;
     Ok(())
 }
 
@@ -330,26 +419,34 @@ pub(super) async fn flush_pending(
     flow: &Flow,
     session: Arc<Session>,
     target: Address,
-) {
+    flush_cancel: &CancellationToken,
+) -> bool {
     loop {
         let batch = {
+            let _replaced;
             let mut pending = lock(&flow.pending);
             if pending.queue.is_empty() {
-                let _ = flow.ready.set(Ready {
-                    session: session.clone(),
-                    target: target.clone(),
-                });
-                return;
+                let mut phase = write(&flow.phase);
+                let FlowPhase::Bound(b, _) = &mut *phase else {
+                    return false;
+                };
+                let next = FlowPhase::Ready(target, FlowBinding(b.0.clone(), b.1.clone()));
+                _replaced = std::mem::replace(&mut *phase, next);
+                return true;
+            }
+            if !matches!(*read(&flow.phase), FlowPhase::Bound(..)) {
+                return false;
             }
             std::mem::take(&mut pending.queue)
         };
         for queued in batch {
             let mut packet = queued.into_packet();
             let bytes = packet.len() as u64;
-            if send_packet(&*session.inner, &mut packet, &target)
-                .await
-                .is_ok()
-            {
+            let send = send_packet(&*session.inner, &mut packet, &target);
+            let Some(res) = until_cancelled(flush_cancel, send).await else {
+                return false;
+            };
+            if res.is_ok() {
                 session.registration.tracked().uploaded(bytes);
             }
         }

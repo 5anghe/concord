@@ -74,6 +74,29 @@ pub struct QuicSniffer {
     override_dest: bool,
 }
 
+/// Lightweight result extracted when a [`QuicSniffer`] completes, allowing the 64 KiB
+/// reassembly buffer and initial keys to be dropped immediately.
+pub struct SniffOutcome {
+    host: String,
+    policy: Arc<Policy>,
+    override_dest: bool,
+}
+
+impl SniffOutcome {
+    #[cfg(test)]
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn apply(&self, target: &mut SniffTarget<'_>) {
+        if self.policy.domain_can_replace(&self.host) {
+            replace_domain(target, &self.host, self.override_dest);
+        } else {
+            tracing::debug!(host = self.host, "[Sniffer] skip sni");
+        }
+    }
+}
+
 impl QuicSniffer {
     pub(super) fn new(policy: Arc<Policy>, override_dest: bool) -> Self {
         QuicSniffer {
@@ -102,10 +125,6 @@ impl QuicSniffer {
         self.closed
     }
 
-    pub fn result(&self) -> Option<&str> {
-        self.result.as_deref()
-    }
-
     /// For the caller to end sniffing when `QUIC_WAIT` elapsed.
     pub fn close(&mut self) {
         self.closed = true;
@@ -114,13 +133,13 @@ impl QuicSniffer {
         self.contiguous_end = 0;
     }
 
-    pub fn apply(&self, target: &mut SniffTarget<'_>) {
-        let Some(host) = self.result() else { return };
-        if self.policy.domain_can_replace(host) {
-            replace_domain(target, host, self.override_dest);
-        } else {
-            tracing::debug!(host, "[Sniffer] skip sni");
-        }
+    pub fn into_outcome(mut self) -> Option<SniffOutcome> {
+        let host = self.result.take()?;
+        Some(SniffOutcome {
+            host,
+            policy: self.policy,
+            override_dest: self.override_dest,
+        })
     }
 
     fn read_datagram(&mut self, mut b: &[u8]) -> Result<(), SniffError> {

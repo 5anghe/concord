@@ -75,11 +75,6 @@ impl SniffTarget<'_> {
     }
 }
 
-pub enum UdpSniff {
-    Done,
-    Quic(Box<QuicSniffer>),
-}
-
 pub(super) trait DataSniffer: Send + Sync {
     /// A [`SniffError::NeedAtLeast`] asks for a longer prefix; any other error
     /// rejects the connection for this protocol.
@@ -229,6 +224,17 @@ struct Candidate<'a> {
     want: usize,
 }
 
+pub struct QuicPlan {
+    policy: Arc<Policy>,
+    override_dest: bool,
+}
+
+impl QuicPlan {
+    pub fn into_sniffer(self) -> Box<QuicSniffer> {
+        Box::new(QuicSniffer::new(self.policy, self.override_dest))
+    }
+}
+
 pub struct Dispatcher {
     enable: bool,
     sniffers: Vec<Configured>,
@@ -335,28 +341,20 @@ impl Dispatcher {
         true
     }
 
-    /// Call with the first datagram of a new UDP flow, which is fed to the
-    /// sniffer here and must not be fed again. See [`QuicSniffer`] for the
-    /// rest of the sequence.
-    pub fn sniff_udp(&self, first_packet: &[u8], target: &mut SniffTarget<'_>) -> UdpSniff {
+    /// Evaluates sniffing policy and port eligibility outside NAT locks; call
+    /// [`QuicPlan::into_sniffer`] only for the winning `Vacant` flow without re-invoking matchers.
+    pub fn plan_udp(&self, target: &SniffTarget<'_>) -> Option<QuicPlan> {
         if !self.policy.should_override(target) {
-            return UdpSniff::Done;
+            return None;
         }
-        let Some(quic) = self
+        let quic = self
             .sniffers
             .iter()
-            .find(|c| matches!(c.transport, Transport::Quic) && c.supports_port(target.dst_port))
-        else {
-            return UdpSniff::Done;
-        };
-
-        let mut sniffer = QuicSniffer::new(self.policy.clone(), quic.override_dest);
-        sniffer.feed(first_packet);
-        if sniffer.finished() {
-            sniffer.apply(target);
-            return UdpSniff::Done;
-        }
-        UdpSniff::Quic(Box::new(sniffer))
+            .find(|c| matches!(c.transport, Transport::Quic) && c.supports_port(target.dst_port))?;
+        Some(QuicPlan {
+            policy: self.policy.clone(),
+            override_dest: quic.override_dest,
+        })
     }
 
     fn skip_list(&self) -> std::sync::MutexGuard<'_, SkipList> {

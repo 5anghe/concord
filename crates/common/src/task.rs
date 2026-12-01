@@ -143,6 +143,21 @@ impl Tasks {
     }
 }
 
+/// Polls `cancel.cancelled()` strictly before `fut` on every poll (including resumes from
+/// `Pending`), unlike `CancellationToken::run_until_cancelled` which polls `fut` first.
+pub async fn until_cancelled<F: Future>(cancel: &CancellationToken, fut: F) -> Option<F::Output> {
+    let cancelled = cancel.cancelled();
+    tokio::pin!(cancelled);
+    tokio::pin!(fut);
+    std::future::poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        fut.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
 /// Whether this thread is in a runtime, for code that may not wait and must not start one.
 pub fn in_runtime() -> bool {
     Handle::try_current().is_ok()
@@ -214,5 +229,24 @@ mod tests {
         tasks.spawn_detached(async {});
         tasks.spawn_to_end(async {});
         assert!(tasks.tracker.is_empty());
+    }
+
+    #[tokio::test]
+    async fn until_cancelled_polls_cancel_before_ready_future() {
+        use std::sync::atomic::AtomicUsize;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        let out = until_cancelled(
+            &cancel,
+            std::future::poll_fn(move |_| {
+                p.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::Ready(42usize)
+            }),
+        )
+        .await;
+        assert_eq!(out, None);
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
     }
 }

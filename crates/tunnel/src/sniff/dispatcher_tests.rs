@@ -760,15 +760,25 @@ async fn replays_the_head_through_a_peeked_stream() {
     assert_eq!(all, [hello.as_slice(), b"more"].concat());
 }
 
+fn prepare_udp(dispatcher: &Dispatcher, target: &SniffTarget<'_>) -> Option<Box<QuicSniffer>> {
+    dispatcher.plan_udp(target).map(QuicPlan::into_sniffer)
+}
+
 #[test]
 fn udp_single_packet_is_applied_at_once() {
     let dispatcher = real(vec![entry(SnifferKind::Quic, true)]);
     let mut meta = Meta::new(443);
     let packet = hex::decode(QUIC_GOOGLE[0]).unwrap();
 
-    let outcome = dispatcher.sniff_udp(&packet, &mut meta.target());
+    let mut sniffer =
+        prepare_udp(&dispatcher, &meta.target()).expect("port 443 prepares QUIC sniffer");
+    sniffer.feed(&packet);
+    assert!(sniffer.finished());
+    sniffer
+        .into_outcome()
+        .expect("single packet yields outcome")
+        .apply(&mut meta.target());
 
-    assert!(matches!(outcome, UdpSniff::Done));
     assert_eq!(meta.host.as_deref(), Some("www.google.com"));
     assert_eq!(meta.sniff_host.as_deref(), Some("www.google.com"));
     assert_eq!(meta.dst_ip, None);
@@ -782,16 +792,22 @@ fn udp_fragmented_handshake_waits_for_more_packets() {
     let first = hex::decode(QUIC_NGINX[0]).unwrap();
     let second = hex::decode(QUIC_NGINX[1]).unwrap();
 
-    let UdpSniff::Quic(mut sniffer) = dispatcher.sniff_udp(&first, &mut meta.target()) else {
-        panic!("the first fragment alone cannot finish");
-    };
-    assert!(!sniffer.finished());
+    let mut sniffer =
+        prepare_udp(&dispatcher, &meta.target()).expect("port 443 prepares QUIC sniffer");
+    sniffer.feed(&first);
+    assert!(
+        !sniffer.finished(),
+        "the first fragment alone cannot finish"
+    );
     assert_eq!(meta.host, None);
 
     sniffer.feed(&second);
     assert!(sniffer.finished());
-    assert_eq!(sniffer.result(), Some("quic.nginx.org"));
-    sniffer.apply(&mut meta.target());
+    let outcome = sniffer
+        .into_outcome()
+        .expect("reassembled handshake yields outcome");
+    assert_eq!(outcome.host(), "quic.nginx.org");
+    outcome.apply(&mut meta.target());
     assert_eq!(meta.sniff_host.as_deref(), Some("quic.nginx.org"));
     assert_eq!(meta.host, None, "override_dest is off");
     assert!(meta.dst_ip.is_some());
@@ -802,36 +818,32 @@ fn udp_timeout_closes_without_a_result() {
     let dispatcher = real(vec![entry(SnifferKind::Quic, true)]);
     let mut meta = Meta::new(443);
     let first = hex::decode(QUIC_NGINX[0]).unwrap();
-    let UdpSniff::Quic(mut sniffer) = dispatcher.sniff_udp(&first, &mut meta.target()) else {
-        panic!("the first fragment alone cannot finish");
-    };
+    let mut sniffer =
+        prepare_udp(&dispatcher, &meta.target()).expect("port 443 prepares QUIC sniffer");
+    sniffer.feed(&first);
+    assert!(
+        !sniffer.finished(),
+        "the first fragment alone cannot finish"
+    );
 
     sniffer.close();
     sniffer.feed(&hex::decode(QUIC_NGINX[1]).unwrap());
-    sniffer.apply(&mut meta.target());
-
     assert!(sniffer.finished());
+    assert!(sniffer.into_outcome().is_none());
     assert_eq!(meta.sniff_host, None);
     assert_eq!(meta.host, None);
 }
 
 #[test]
 fn udp_is_left_alone_off_the_quic_port_or_without_a_quic_sniffer() {
-    let packet = hex::decode(QUIC_GOOGLE[0]).unwrap();
     let dispatcher = real(vec![entry(SnifferKind::Quic, true)]);
     let mut meta = Meta::new(8443);
-    assert!(matches!(
-        dispatcher.sniff_udp(&packet, &mut meta.target()),
-        UdpSniff::Done
-    ));
+    assert!(prepare_udp(&dispatcher, &meta.target()).is_none());
     assert_eq!(meta.host, None);
 
     let dispatcher = real(vec![entry(SnifferKind::Tls, true)]);
     let mut meta = Meta::new(443);
-    assert!(matches!(
-        dispatcher.sniff_udp(&packet, &mut meta.target()),
-        UdpSniff::Done
-    ));
+    assert!(prepare_udp(&dispatcher, &meta.target()).is_none());
     assert_eq!(meta.host, None);
 
     let dispatcher = Dispatcher::new(DispatcherConfig {
@@ -841,10 +853,7 @@ fn udp_is_left_alone_off_the_quic_port_or_without_a_quic_sniffer() {
     });
     let mut meta = Meta::new(443);
     meta.host = Some("known.example".into());
-    assert!(matches!(
-        dispatcher.sniff_udp(&packet, &mut meta.target()),
-        UdpSniff::Done
-    ));
+    assert!(prepare_udp(&dispatcher, &meta.target()).is_none());
     assert_eq!(meta.host.as_deref(), Some("known.example"));
 }
 
@@ -860,10 +869,11 @@ fn udp_skip_domain_blocks_the_result() {
     let mut meta = Meta::new(443);
     let packet = hex::decode(QUIC_GOOGLE[0]).unwrap();
 
-    assert!(matches!(
-        dispatcher.sniff_udp(&packet, &mut meta.target()),
-        UdpSniff::Done
-    ));
+    let mut sniffer = prepare_udp(&dispatcher, &meta.target()).unwrap();
+    sniffer.feed(&packet);
+    if let Some(outcome) = sniffer.into_outcome() {
+        outcome.apply(&mut meta.target());
+    }
     assert_eq!(meta.host, None);
     assert_eq!(meta.sniff_host, None);
 }
@@ -919,7 +929,12 @@ async fn random_bytes_never_panic_through_the_dispatcher() {
             .await;
         assert!(head.len() <= data.len().max(1) + 4096);
         let mut meta = Meta::new(80);
-        let _ = dispatcher.sniff_udp(&data, &mut meta.target());
+        if let Some(mut sniffer) = prepare_udp(&dispatcher, &meta.target()) {
+            sniffer.feed(&data);
+            if let Some(outcome) = sniffer.into_outcome() {
+                outcome.apply(&mut meta.target());
+            }
+        }
     }
 }
 

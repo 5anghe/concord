@@ -14,14 +14,14 @@ mod skip_list;
 mod tls;
 
 #[cfg(test)]
-mod testdata;
+pub(crate) mod testdata;
 #[cfg(test)]
 mod testkit;
 
 pub use dispatcher::{
-    Dispatcher, DispatcherConfig, SniffTarget, SnifferEntry, SnifferKind, UdpSniff,
+    Dispatcher, DispatcherConfig, QuicPlan, SniffTarget, SnifferEntry, SnifferKind,
 };
-pub use quic::{QUIC_WAIT, QuicSniffer};
+pub use quic::{QUIC_WAIT, QuicSniffer, SniffOutcome};
 
 pub trait DomainMatch: Send + Sync {
     fn matches(&self, domain: &str) -> bool;

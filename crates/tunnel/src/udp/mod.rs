@@ -1,12 +1,12 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use arc_swap::ArcSwap;
 use concord_common::addr::unmap;
 use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet, send_packet};
 use concord_common::sync::{lock, read, write};
+use concord_common::task::until_cancelled;
 use concord_common::{
     Address, ConnEnd, ConnStep, EndReason, FlowMeta, Initiator, Outbound, PacketBuf, UdpFlow,
     UdpPayload, UdpReply,
@@ -37,7 +38,7 @@ use self::sweep::start_scanner;
 use crate::flow::{FlowState, pre_handle};
 use crate::route::{Decision, not_again, route};
 use crate::runtime::{Inner, Runtime};
-use crate::sniff::{QUIC_WAIT, QuicSniffer, UdpSniff};
+use crate::sniff::{QUIC_WAIT, QuicSniffer, SniffOutcome};
 use crate::table::{Registration, Tracked};
 use crate::tcp::{failed_record, new_record, server_host};
 
@@ -82,11 +83,6 @@ struct SessionKey {
     dst: Option<Address>,
 }
 
-struct Ready {
-    session: Arc<Session>,
-    target: Address,
-}
-
 /// A read buffer is 64 KiB whatever the datagram, so a waiting packet keeps only its bytes.
 enum Queued {
     Bytes(Box<[u8]>),
@@ -107,23 +103,135 @@ impl Queued {
     }
 }
 
+pub(super) struct CloseEpoch {
+    pub(super) closes: u64,
+    pub(super) closing: CancellationToken,
+}
+
+impl CloseEpoch {
+    pub(super) fn capture(inner: &Inner) -> Self {
+        let closes = inner.table.closes();
+        let mut closing = inner.table.closing();
+        if inner.table.closes() != closes {
+            closing = CancellationToken::new();
+            closing.cancel();
+        }
+        CloseEpoch { closes, closing }
+    }
+}
+
+#[derive(Default)]
+enum SniffState {
+    #[default]
+    Idle,
+    Waiting {
+        sniffer: Box<QuicSniffer>,
+        deadline: Instant,
+    },
+    Done(SniffOutcome),
+}
+
+impl SniffState {
+    fn feed(&mut self, payload: &[u8]) -> bool {
+        let SniffState::Waiting { sniffer, deadline } = self else {
+            return false;
+        };
+        if Instant::now() >= *deadline {
+            *self = SniffState::Idle;
+            return true;
+        }
+        sniffer.feed(payload);
+        if !sniffer.finished() {
+            return false;
+        }
+        if let SniffState::Waiting { sniffer, deadline } = std::mem::replace(self, SniffState::Idle)
+            && Instant::now() < deadline
+            && let Some(outcome) = sniffer.into_outcome()
+        {
+            *self = SniffState::Done(outcome);
+        }
+        true
+    }
+
+    fn finish(&mut self) -> Option<SniffOutcome> {
+        match std::mem::replace(self, SniffState::Idle) {
+            SniffState::Done(outcome) => Some(outcome),
+            SniffState::Waiting { mut sniffer, .. } => {
+                sniffer.close();
+                None
+            }
+            SniffState::Idle => None,
+        }
+    }
+}
+
+struct FlowBinding(Arc<Session>, FlowId);
+
+enum FlowPhase {
+    Setting,
+    Bound(FlowBinding, CancellationToken),
+    Ready(Address, FlowBinding),
+    Retired,
+}
+
+#[derive(Default)]
 struct Pending {
     queue: VecDeque<Queued>,
-    sniffer: Option<Box<QuicSniffer>>,
+    sniff: SniffState,
 }
 
 struct Flow {
-    ready: OnceLock<Ready>,
+    phase: RwLock<FlowPhase>,
     pending: Mutex<Pending>,
     sniffed: Notify,
     last_active: AtomicU32,
 }
 
 impl Flow {
-    /// A session outlives its idle flows, and a busy one sees many destinations.
-    fn detach(&self, id: &FlowId) {
-        if let Some(ready) = self.ready.get() {
-            lock(&ready.session.flows).remove(id);
+    fn new(now: u32, sniff: SniffState) -> Arc<Self> {
+        Arc::new(Flow {
+            phase: RwLock::new(FlowPhase::Setting),
+            pending: Mutex::new(Pending {
+                sniff,
+                ..Pending::default()
+            }),
+            sniffed: Notify::new(),
+            last_active: AtomicU32::new(now),
+        })
+    }
+
+    fn snapshot(&self) -> Option<Option<(Arc<Session>, Address)>> {
+        match &*read(&self.phase) {
+            FlowPhase::Ready(target, binding) => Some(Some((binding.0.clone(), target.clone()))),
+            FlowPhase::Retired => None,
+            FlowPhase::Setting | FlowPhase::Bound(..) => Some(None),
+        }
+    }
+
+    fn take_for_retire(&self) -> Option<FlowBinding> {
+        match std::mem::replace(&mut *write(&self.phase), FlowPhase::Retired) {
+            FlowPhase::Bound(binding, cancel) => {
+                cancel.cancel();
+                Some(binding)
+            }
+            FlowPhase::Ready(_, binding) => Some(binding),
+            FlowPhase::Setting | FlowPhase::Retired => None,
+        }
+    }
+
+    fn finish_retire(&self, binding: Option<FlowBinding>) {
+        let mut pending = lock(&self.pending);
+        pending.queue.clear();
+        pending.sniff = SniffState::Idle;
+        drop(pending);
+        self.sniffed.notify_waiters();
+        if let Some(FlowBinding(session, id)) = binding
+            && let Some(flows) = lock(&session.flows).as_mut()
+            && flows
+                .get(&id)
+                .is_some_and(|cur| std::ptr::eq(cur.as_ptr(), self))
+        {
+            flows.remove(&id);
         }
     }
 }
@@ -136,7 +244,8 @@ struct Session {
     first_target: SocketAddr,
     restore: RwLock<HashMap<IpAddr, IpAddr>>,
     has_restore: AtomicBool,
-    flows: Mutex<HashSet<FlowId>>,
+    /// `None` once the session has retired in `drop_session`, rejecting late bindings.
+    flows: Mutex<Option<HashMap<FlowId, Weak<Flow>>>>,
     last_active: AtomicU32,
     overflow: Mutex<VecDeque<(Queued, Address)>>,
     overflow_len: AtomicUsize,
@@ -213,6 +322,7 @@ mod tests {
     use crate::table::ConnTable;
 
     mod alloc;
+    mod lifecycle;
 
     #[tokio::test]
     async fn a_flow_named_by_its_connection_follows_the_client_and_no_other_connection() {
@@ -522,7 +632,7 @@ mod tests {
             first_target: "1.1.1.1:53".parse().unwrap(),
             restore: RwLock::new(HashMap::new()),
             has_restore: AtomicBool::new(false),
-            flows: Mutex::new(HashSet::new()),
+            flows: Mutex::new(Some(HashMap::new())),
             last_active: AtomicU32::new(0),
             overflow: Mutex::new(VecDeque::new()),
             overflow_len: AtomicUsize::new(0),
@@ -539,21 +649,17 @@ mod tests {
             conn: 0,
             dst: target(),
         };
-        lock(&session.flows).insert(id.clone());
-        inner.nat.flows.insert(id, pending_flow());
+        let flow = pending_flow();
+        lock(&session.flows)
+            .as_mut()
+            .unwrap()
+            .insert(id.clone(), Arc::downgrade(&flow));
+        inner.nat.flows.insert(id, flow);
         session
     }
 
     fn pending_flow() -> Arc<Flow> {
-        Arc::new(Flow {
-            ready: OnceLock::new(),
-            pending: Mutex::new(Pending {
-                queue: VecDeque::new(),
-                sniffer: None,
-            }),
-            sniffed: Notify::new(),
-            last_active: AtomicU32::new(0),
-        })
+        Flow::new(0, SniffState::Idle)
     }
 
     #[test]
@@ -567,7 +673,7 @@ mod tests {
                     dst: target(),
                 };
                 let flow = pending_flow();
-                nat.insert(id.clone(), flow.clone());
+                let _ = nat.get_or_create_flow(id.clone(), || flow.clone());
                 (id, flow)
             })
             .collect();
@@ -581,16 +687,16 @@ mod tests {
     }
 
     fn ready_flow(session: &Arc<Session>) -> Arc<Flow> {
-        let ready = OnceLock::new();
-        let _ = ready.set(Ready {
-            session: session.clone(),
-            target: target(),
-        });
+        let id = FlowId {
+            src: source(),
+            conn: 0,
+            dst: target(),
+        };
         Arc::new(Flow {
-            ready,
+            phase: RwLock::new(FlowPhase::Ready(target(), FlowBinding(session.clone(), id))),
             pending: Mutex::new(Pending {
                 queue: VecDeque::new(),
-                sniffer: None,
+                sniff: SniffState::Idle,
             }),
             sniffed: Notify::new(),
             last_active: AtomicU32::new(0),

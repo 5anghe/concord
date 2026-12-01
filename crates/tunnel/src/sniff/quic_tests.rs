@@ -144,8 +144,12 @@ fn captured_handshakes() {
                 }
                 feed_all(&mut q, order);
                 let mode = format!("{} stale={stale} order={n}", vector.name);
-                assert_eq!(q.result(), Some(vector.domain), "{mode}");
                 assert!(q.finished(), "{mode}");
+                assert_eq!(
+                    q.into_outcome().as_ref().map(SniffOutcome::host),
+                    Some(vector.domain),
+                    "{mode}"
+                );
             }
         }
     }
@@ -156,7 +160,10 @@ fn coalesced_initial_packets() {
     let joined: Vec<u8> = QUIC_NGINX.iter().flat_map(|p| unhex(p)).collect();
     let mut q = sniffer();
     q.feed(&joined);
-    assert_eq!(q.result(), Some("quic.nginx.org"));
+    assert_eq!(
+        q.into_outcome().as_ref().map(SniffOutcome::host),
+        Some("quic.nginx.org")
+    );
 }
 
 #[test]
@@ -164,16 +171,19 @@ fn invalid_packet_finishes_without_a_result() {
     let mut q = sniffer();
     q.feed(&unhex("00000000000000000000"));
     assert!(q.finished());
-    assert_eq!(q.result(), None);
+    assert!(q.into_outcome().is_none());
 }
 
 #[test]
 fn a_finished_sniffer_ignores_further_packets() {
     let mut q = sniffer();
     q.feed(&unhex(QUIC_GOOGLE[0]));
-    assert_eq!(q.result(), Some("www.google.com"));
+    assert!(q.finished());
     q.feed(&unhex(QUIC_CLOUDFLARE[0]));
-    assert_eq!(q.result(), Some("www.google.com"));
+    assert_eq!(
+        q.into_outcome().as_ref().map(SniffOutcome::host),
+        Some("www.google.com")
+    );
 }
 
 #[test]
@@ -340,7 +350,10 @@ fn continues_after_a_delayed_packet_outside_the_reconstruction_window() {
     let hello = make_client_hello("example.com", 0);
     let (next, _) = protected_initial(&V1, dest_conn_id, &labels, 201, 1, &crypto_frame(0, &hello));
     q.feed(&next);
-    assert_eq!(q.result(), Some("example.com"));
+    assert_eq!(
+        q.into_outcome().as_ref().map(SniffOutcome::host),
+        Some("example.com")
+    );
 }
 
 #[test]
@@ -363,7 +376,12 @@ fn every_version_decodes_a_generated_initial() {
             );
             let mut q = sniffer();
             q.feed(&packet);
-            assert_eq!(q.result(), Some("generated.example"), "{:#x}", version.id);
+            assert_eq!(
+                q.into_outcome().as_ref().map(SniffOutcome::host),
+                Some("generated.example"),
+                "{:#x}",
+                version.id
+            );
         }
     }
 }
@@ -380,13 +398,16 @@ fn retry_and_short_header_packets_consume_the_rest_of_the_datagram() {
     datagram.extend_from_slice(&[0x40, 1, 2, 3, 4, 5]);
     let mut q = sniffer();
     q.feed(&datagram);
-    assert_eq!(q.result(), Some("retry.example"));
+    assert_eq!(
+        q.into_outcome().as_ref().map(SniffOutcome::host),
+        Some("retry.example")
+    );
 
     let retry = [vec![0xf0, 0, 0, 0, 1, 4, 1, 2, 3, 4, 0], vec![0xaa; 20]].concat();
     let mut q = sniffer();
     q.feed(&retry);
     assert!(!q.finished());
-    assert_eq!(q.result(), None);
+    assert!(q.into_outcome().is_none());
 
     let mut q = sniffer();
     q.feed(&[0x40, 1, 2, 3]);

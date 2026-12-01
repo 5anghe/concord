@@ -136,23 +136,17 @@ pub(super) fn arrived(
     let now = inner.nat.now();
     session.last_active.store(now, Ordering::Relaxed);
     tracked.downloaded(len as u64);
-    answer_from(inner, session, answered, now, from)
+    answer_from(session, answered, now, from)
 }
 
 /// The address to answer the client from, keeping the flow it answers alive.
-fn answer_from(
-    inner: &Inner,
-    session: &Session,
-    answered: &mut Answered,
-    now: u32,
-    from: &Address,
-) -> Address {
+fn answer_from(session: &Session, answered: &mut Answered, now: u32, from: &Address) -> Address {
     let from = session.restored(from);
     let stale = answered
         .as_ref()
         .is_none_or(|(known, since, _)| *known != from || now != *since);
     if stale {
-        let flow = answered_flow(&inner.nat, session, &from);
+        let flow = answered_flow(session, &from);
         *answered = Some((from.clone(), now, flow));
     }
     if let Some((_, _, Some(flow))) = answered {
@@ -187,23 +181,22 @@ pub(super) fn delivered(result: io::Result<()>) -> bool {
     }
 }
 
-/// The flow a reply from `from` is delivered for. A flow to a name is keyed by the
-/// name, so a session with one flow stands in for it.
-pub(super) fn answered_flow(nat: &UdpNat, session: &Session, from: &Address) -> Option<Arc<Flow>> {
+/// The flow a reply from `from` answers, read only from this session's own index.
+pub(super) fn answered_flow(session: &Session, from: &Address) -> Option<Arc<Flow>> {
     let id = FlowId {
         src: session.key.src,
         conn: session.key.conn,
         dst: from.clone(),
     };
-    if let Some(flow) = nat.flows.get(&id) {
-        return Some(flow.clone());
+    let guard = lock(&session.flows);
+    let flows = guard.as_ref()?;
+    if let Some(flow) = flows.get(&id) {
+        return flow.upgrade();
     }
-    let flows = lock(&session.flows);
-    let mut only = flows.iter();
-    match (only.next(), only.next()) {
-        (Some(id), None) => nat.flows.get(id).map(|flow| flow.clone()),
-        _ => None,
+    if flows.len() == 1 {
+        return flows.values().next().and_then(Weak::upgrade);
     }
+    None
 }
 
 /// Hands the session's receiving to its reply writer when the session receives in batches and
@@ -287,13 +280,7 @@ impl ReplySource for Adopted {
                 let mut answered = lock(&self.answered);
                 for (payload, from) in batch.iter() {
                     bytes += payload.len() as u64;
-                    let from = answer_from(
-                        &self.inner,
-                        session,
-                        &mut answered,
-                        now,
-                        &Address::from(from),
-                    );
+                    let from = answer_from(session, &mut answered, now, &Address::from(from));
                     if let Err(err) = out.put(payload, &from)
                         && !delivered(Err(err))
                     {

@@ -4,18 +4,24 @@ use concord_net::LoopbackGuard;
 
 use super::*;
 
+pub(super) struct SessionSpec<'a> {
+    pub(super) state: &'a FlowState,
+    pub(super) conn: u64,
+    pub(super) decision: &'a Decision,
+    pub(super) reply: &'a Arc<dyn UdpReply>,
+    pub(super) target: &'a Address,
+    pub(super) closes: u64,
+}
+
 pub(super) async fn session_for(
     inner: &Arc<Inner>,
     runtime: &Arc<Runtime>,
-    state: &FlowState,
-    conn: u64,
-    decision: &Decision,
-    reply: &Arc<dyn UdpReply>,
-    target: &Address,
+    spec: &SessionSpec<'_>,
 ) -> io::Result<Arc<Session>> {
+    let (state, conn, decision) = (spec.state, spec.conn, spec.decision);
     let multi = decision.leaf.multi_destination_udp();
     let v6 = if decision.leaf.info().kind.is_direct() {
-        target.ip().map(|ip| ip.is_ipv6())
+        spec.target.ip().map(|ip| ip.is_ipv6())
     } else {
         None
     };
@@ -37,11 +43,9 @@ pub(super) async fn session_for(
         key: &key,
         slot: &slot,
     };
-    slot.get_or_try_init(|| {
-        new_session(inner, runtime, state, decision, reply, key.clone(), target)
-    })
-    .await
-    .cloned()
+    slot.get_or_try_init(|| new_session(inner, runtime, spec, key.clone()))
+        .await
+        .cloned()
 }
 
 /// Takes the slot back out when its session failed or its setup was dropped, so a later flow
@@ -64,19 +68,17 @@ impl Drop for Unfilled<'_> {
 pub(super) async fn new_session(
     inner: &Arc<Inner>,
     runtime: &Arc<Runtime>,
-    state: &FlowState,
-    decision: &Decision,
-    reply: &Arc<dyn UdpReply>,
+    spec: &SessionSpec<'_>,
     key: SessionKey,
-    hint: &Address,
 ) -> io::Result<Arc<Session>> {
+    let (state, decision, reply, hint) = (spec.state, spec.decision, spec.reply, spec.target);
     let leaf = &decision.leaf;
-    let closes = inner.table.closes();
     let associated = associate(inner, runtime, state, decision, hint).await?;
     tracing::info!("{}", decision.match_text(state, &inner.live()));
 
     let record = new_record(state, decision, server_host(&leaf.info().addr));
-    let Some(registration) = inner.table.register_since(record, closes) else {
+    let Some(registration) = inner.table.register_since(record, spec.closes) else {
+        associated.close();
         return Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "every connection was closed while this one was set up",
@@ -97,7 +99,7 @@ pub(super) async fn new_session(
         first_target,
         restore: RwLock::new(HashMap::new()),
         has_restore: AtomicBool::new(false),
-        flows: Mutex::new(HashSet::new()),
+        flows: Mutex::new(Some(HashMap::new())),
         last_active: AtomicU32::new(now),
         overflow: Mutex::new(VecDeque::new()),
         overflow_len: AtomicUsize::new(0),
@@ -105,10 +107,14 @@ pub(super) async fn new_session(
         ended: AtomicBool::new(false),
         replies: Mutex::new(None),
     });
-    if !adopt(inner, &session, reply) {
-        inner
+    if !adopt(inner, &session, reply)
+        && !inner
             .tasks
-            .spawn_to_end(receive_loop(inner.clone(), session.clone()));
+            .spawn_to_end(receive_loop(inner.clone(), session.clone()))
+    {
+        session.close();
+        end_session(inner, &session);
+        return Err(io::ErrorKind::ConnectionAborted.into());
     }
     Ok(session)
 }
