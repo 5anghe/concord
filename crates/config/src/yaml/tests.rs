@@ -44,7 +44,7 @@ fn aliasing_is_held_to_go_yaml_ratio() {
 #[test]
 fn duplicate_keys_are_rejected() {
     let err = parse_document("a: 1\na: 2\n").unwrap_err();
-    assert!(err.message.contains("already defined"), "{err}");
+    assert!(err.message().contains("already defined"), "{err}");
     assert_eq!(err.line, Some(2));
 }
 

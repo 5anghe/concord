@@ -1,9 +1,11 @@
 use std::fs::File;
-use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use concord_common::budget::{
+    BudgetExceeded, DEFAULT_RESOURCE_LIMIT, read_chunks_bounded, read_to_vec_bounded,
+};
 use concord_config::mitm::LineError;
 use concord_config::mitm::text::quote;
 use concord_platform::HomeDir;
@@ -85,16 +87,46 @@ fn is_local(name: &str) -> bool {
     depth > 0
 }
 
+fn resource_read_error(param: &str, name: &str, err: std::io::Error) -> LineError {
+    if let Some(exceeded) = BudgetExceeded::from_io(&err) {
+        return LineError::resource(format!("{param} {}: {exceeded}", quote(name)));
+    }
+    LineError::resource(format!("{param} {} cannot be read", quote(name)))
+}
+
+fn open_resource_bounded(
+    dir: &ResourceDir,
+    param: &str,
+    name: &str,
+    limit: u64,
+) -> Result<File, LineError> {
+    let (_, file, len) = open_resource(dir, param, name)?;
+    if len > limit {
+        return Err(resource_read_error(
+            param,
+            name,
+            BudgetExceeded {
+                limit,
+                attempted: len,
+            }
+            .into_io(),
+        ));
+    }
+    Ok(file)
+}
+
 pub(crate) fn read_resource(
     dir: &ResourceDir,
     param: &str,
     name: &str,
 ) -> Result<Vec<u8>, LineError> {
-    let (_, mut file, len) = open_resource(dir, param, name)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-    file.read_to_end(&mut bytes)
-        .map_err(|_| LineError::resource(format!("{param} {} cannot be read", quote(name))))?;
-    Ok(bytes)
+    let file = open_resource_bounded(dir, param, name, DEFAULT_RESOURCE_LIMIT)?;
+    read_open_file(file, DEFAULT_RESOURCE_LIMIT)
+        .map_err(|err| resource_read_error(param, name, err))
+}
+
+fn read_open_file(file: File, limit: u64) -> std::io::Result<Vec<u8>> {
+    read_to_vec_bounded(file, limit)
 }
 
 pub(crate) fn read_resource_seen(
@@ -160,36 +192,41 @@ pub(crate) fn resource_digest(
     param: &str,
     name: &str,
 ) -> Result<ResourceSeen, LineError> {
-    let (_, file, _) = open_resource(dir, param, name)?;
-    digest_open_file(file)
+    let file = open_resource_bounded(dir, param, name, DEFAULT_RESOURCE_LIMIT)?;
+    digest_open_file(file, DEFAULT_RESOURCE_LIMIT)
         .map(ResourceSeen::Content)
-        .map_err(|_| LineError::resource(format!("{param} {} cannot be read", quote(name))))
+        .map_err(|err| resource_read_error(param, name, err))
+}
+
+enum LocalEntry {
+    Inline(File),
+    StreamAtAnswer(PathBuf),
+}
+
+fn open_local_entry(dir: &ResourceDir, name: &str) -> Result<LocalEntry, LineError> {
+    let (path, file, len) = open_resource(dir, "data", name)?;
+    if len <= LOCAL_PIECE as u64 {
+        Ok(LocalEntry::Inline(file))
+    } else {
+        Ok(LocalEntry::StreamAtAnswer(path))
+    }
 }
 
 /// As [resource_digest] for a raw `map-local` file, whose content counts only while
 /// [local_file] keeps it in memory.
 pub(crate) fn local_file_seen(dir: &ResourceDir, name: &str) -> Result<ResourceSeen, LineError> {
-    let (_, file, len) = open_resource(dir, "data", name)?;
-    if len <= LOCAL_PIECE as u64 {
-        digest_open_file(file)
+    match open_local_entry(dir, name)? {
+        LocalEntry::Inline(file) => digest_open_file(file, LOCAL_PIECE as u64)
             .map(ResourceSeen::Content)
-            .map_err(|_| LineError::resource(format!("data {} cannot be read", quote(name))))
-    } else {
-        Ok(ResourceSeen::ReadAtAnswer)
+            .map_err(|err| resource_read_error("data", name, err)),
+        LocalEntry::StreamAtAnswer(_) => Ok(ResourceSeen::ReadAtAnswer),
     }
 }
 
-fn digest_open_file(mut file: File) -> std::io::Result<[u8; 32]> {
+fn digest_open_file(file: File, limit: u64) -> std::io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    let mut piece = vec![0; LOCAL_PIECE];
-    loop {
-        match file.read(&mut piece) {
-            Ok(0) => return Ok(hasher.finalize().into()),
-            Ok(read) => hasher.update(piece.get(..read).unwrap_or_default()),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
+    read_chunks_bounded(file, limit, LOCAL_PIECE, |chunk| hasher.update(chunk))?;
+    Ok(hasher.finalize().into())
 }
 
 /// Opens a regular file inside the resources directory via [`HomeDir::open_read`].
@@ -234,23 +271,65 @@ pub(super) fn local_file(
     dir: &ResourceDir,
     name: &str,
 ) -> Result<(LocalBody, ResourceSeen), LineError> {
-    let (path, mut file, len) = open_resource(dir, "data", name)?;
-    if len <= LOCAL_PIECE as u64 {
-        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-        file.read_to_end(&mut bytes)
-            .map_err(|_| LineError::resource(format!("data {} cannot be read", quote(name))))?;
-        let digest = Sha256::digest(&bytes).into();
-        Ok((
-            LocalBody::Bytes(bytes.into()),
-            ResourceSeen::Content(digest),
-        ))
-    } else {
-        Ok((
+    match open_local_entry(dir, name)? {
+        LocalEntry::Inline(file) => {
+            let bytes = read_open_file(file, LOCAL_PIECE as u64)
+                .map_err(|err| resource_read_error("data", name, err))?;
+            let digest = Sha256::digest(&bytes).into();
+            Ok((
+                LocalBody::Bytes(bytes.into()),
+                ResourceSeen::Content(digest),
+            ))
+        }
+        LocalEntry::StreamAtAnswer(path) => Ok((
             LocalBody::File {
                 home: dir.home().clone(),
                 path,
             },
             ResourceSeen::ReadAtAnswer,
-        ))
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+
+    use super::*;
+
+    #[test]
+    fn read_resource_and_digest_reject_files_over_default_64_mib_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::sync::Arc::new(concord_platform::HomeDir::new(dir.path()));
+        let res_dir = ResourceDir::new(home, std::path::PathBuf::from("resources"));
+        std::fs::create_dir_all(dir.path().join("resources")).unwrap();
+        let big = dir.path().join("resources").join("huge.js");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(DEFAULT_RESOURCE_LIMIT + 1).unwrap();
+        drop(file);
+
+        let err = read_resource(&res_dir, "script-path", "huge.js").unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("length limit exceeded")
+                && text.contains(&DEFAULT_RESOURCE_LIMIT.to_string()),
+            "{text}"
+        );
+
+        let digest_err = resource_digest(&res_dir, "script-path", "huge.js").unwrap_err();
+        let digest_text = digest_err.to_string();
+        assert!(
+            digest_text.contains("length limit exceeded")
+                && digest_text.contains(&DEFAULT_RESOURCE_LIMIT.to_string()),
+            "{digest_text}"
+        );
+
+        // Descriptor-level enforcement bypassing metadata pre-check (catches removing BoundedReader).
+        let grown = dir.path().join("resources").join("grown.js");
+        std::fs::write(&grown, vec![b'x'; 4096]).unwrap();
+        let read_fd_err = read_open_file(File::open(&grown).unwrap(), 1024).unwrap_err();
+        assert_eq!(BudgetExceeded::from_io(&read_fd_err).unwrap().limit, 1024);
+        let digest_fd_err = digest_open_file(File::open(&grown).unwrap(), 1024).unwrap_err();
+        assert_eq!(BudgetExceeded::from_io(&digest_fd_err).unwrap().limit, 1024);
     }
 }

@@ -574,7 +574,7 @@ async fn a_rejected_config_falls_back_to_direct_and_says_so() {
         .apply("rules:\n  - NOT-A-RULE,x,DIRECT\n")
         .await
         .unwrap_err();
-    let Failure::ConfigRejected(message) = failure else {
+    let Failure::ConfigRejected { message, .. } = failure else {
         panic!("{failure:?}");
     };
     assert!(message.contains("NOT-A-RULE"), "{message}");
@@ -645,7 +645,7 @@ async fn a_geo_file_that_cannot_be_fetched_rejects_the_config() {
         "geox-url:\n  mmdb: http://{server}/Country.mmdb\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n"
     );
     let failure = rig.apply(&config).await.unwrap_err();
-    let Failure::ConfigRejected(message) = failure else {
+    let Failure::ConfigRejected { message, .. } = failure else {
         panic!("{failure:?}");
     };
     assert!(message.contains("can't download MMDB"), "{message}");

@@ -19,7 +19,7 @@ use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
 use concord_inbound::Listeners;
 use concord_net::{LoopbackGuard, Sockets};
-use concord_platform::{HomeDir, Platform, mmap};
+use concord_platform::{HomeDir, Platform};
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
 use concord_tun::{Prefix, TunRunner};
@@ -38,7 +38,7 @@ use crate::ops;
 use crate::probe::{OutboundIpResult, Prober, RouteHit, ServiceItem};
 use crate::probe_env::TunnelProbes;
 use crate::proxy_tasks::ProxyTasks;
-use crate::resources::{GeoUpdater, Identity, TunnelFetcher};
+use crate::resources::{BoundedGeoOpener, GeoUpdater, Identity, TunnelFetcher};
 use crate::route::RouteCounters;
 use crate::trust::TrustCache;
 use crate::views::*;
@@ -208,7 +208,7 @@ impl Engine {
                 trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
             }),
         });
-        let geo_store = Arc::new(GeoStore::new(".").with_opener(mmap::open_read_only));
+        let geo_store = Arc::new(GeoStore::new(".").with_opener(BoundedGeoOpener::direct()));
         let proxy_tasks = Arc::new(ProxyTasks::new(own.clone()));
         let prober = Prober::new(Arc::new(TunnelProbes {
             tunnel: tunnel.clone(),
@@ -503,7 +503,7 @@ impl Engine {
         self.own
             .spawn_blocking(concord_platform::release_free_memory);
         match rejected {
-            Some(message) => Err(Failure::ConfigRejected(message)),
+            Some(err) => Err(Failure::config_rejected(err)),
             None => Ok(()),
         }
     }
@@ -513,7 +513,7 @@ impl Engine {
         home: &Arc<HomeDir>,
         built: Result<apply::Built, apply::ApplyError>,
         selections: &Arc<SelectionStore>,
-    ) -> Result<(apply::Built, Option<String>), Failure> {
+    ) -> Result<(apply::Built, Option<apply::ApplyError>), Failure> {
         match built {
             Ok(built) => Ok((built, None)),
             Err(err) => {
@@ -528,8 +528,8 @@ impl Engine {
                 )
                 .await
                 {
-                    Ok(built) => Ok((built, Some(err.to_string()))),
-                    Err(_) => Err(Failure::core(err.to_string())),
+                    Ok(built) => Ok((built, Some(err))),
+                    Err(_) => Err(Failure::config_rejected(err)),
                 }
             }
         }

@@ -91,8 +91,7 @@ impl GeoProblem {
     fn of(err: &GeoError) -> Option<GeoProblem> {
         match err {
             GeoError::Missing { file, .. } => Some(GeoProblem::Missing(*file)),
-            GeoError::Invalid { file, .. } => Some(GeoProblem::Invalid(*file)),
-            GeoError::Load(_) => None,
+            other => other.invalid_file().map(GeoProblem::Invalid),
         }
     }
 

@@ -238,15 +238,14 @@ pub fn parse_proxy_provider(name: &str, map: &Map) -> Result<ProxyProviderDef> {
     };
     f.finish()?;
     CompiledFilter::compile(&filter_text)
-        .map_err(|err| ConfigError::new(format!("invalid filter regex: {}", err.message)))?;
+        .map_err(|err| ConfigError::new(format!("invalid filter regex: {err}")))?;
     if !exclude_filter.is_empty() {
-        CompiledFilter::compile(&exclude_filter).map_err(|err| {
-            ConfigError::new(format!("invalid excludeFilter regex: {}", err.message))
-        })?;
+        CompiledFilter::compile(&exclude_filter)
+            .map_err(|err| ConfigError::new(format!("invalid excludeFilter regex: {err}")))?;
     }
     if !age_secret_key.is_empty() {
         crypt::verify_secret_key(&age_secret_key)
-            .map_err(|err| ConfigError::new(format!("invalid age-secret-key: {}", err.message)))?;
+            .map_err(|err| ConfigError::new(format!("invalid age-secret-key: {err}")))?;
     }
     Ok(ProxyProviderDef {
         name: name.to_string(),
@@ -470,21 +469,24 @@ pub fn parse_rule_providers(
     Ok(providers)
 }
 
-pub fn parse_provider_content(bytes: &[u8], age_secret_key: Option<&str>) -> Result<Vec<Map>> {
+pub fn parse_provider_content_bounded(
+    bytes: &[u8],
+    age_secret_key: Option<&str>,
+    decrypt_limit: u64,
+) -> Result<Vec<Map>> {
     let keys: Vec<&str> = age_secret_key
         .filter(|k| !k.is_empty())
         .into_iter()
         .collect();
-    let plain = crypt::decrypt_config(bytes, &keys)?;
+    let plain = crypt::decrypt_config_bounded(bytes, &keys, decrypt_limit)?;
     let parsed = std::str::from_utf8(&plain)
         .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))
         .and_then(|text| yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text)));
     let proxies = match parsed {
         Ok(mut doc) => doc.root.remove("proxies"),
         Err(yaml_err) => {
-            return share_link::decode_subscription_bytes(&plain).map_err(|link_err| {
-                ConfigError::new(format!("{}, {}", yaml_err.message, link_err.message))
-            });
+            return share_link::decode_subscription_bytes(&plain)
+                .map_err(|link_err| ConfigError::new(format!("{yaml_err}, {link_err}")));
         }
     };
     match proxies {
@@ -563,7 +565,7 @@ mod tests {
             &map(json!({"type": "inline", "payload": {"name": "a", "type": "direct"}})),
         )
         .unwrap_err();
-        assert_eq!(err.message, "'payload' is not a slice");
+        assert_eq!(err.message(), "'payload' is not a slice");
     }
 
     #[test]
@@ -575,7 +577,7 @@ mod tests {
             )
         };
         let err = parsed(json!({"pattern": "a", "target": "b"})).unwrap_err();
-        assert_eq!(err.message, "'override.proxy-name' is not a slice");
+        assert_eq!(err.message(), "'override.proxy-name' is not a slice");
         assert!(parsed(Value::Null).unwrap().override_.proxy_name.is_empty());
         let listed = parsed(json!([{"pattern": "a", "target": "b"}])).unwrap();
         assert_eq!(listed.override_.proxy_name.len(), 1);
@@ -692,21 +694,27 @@ mod tests {
 
     #[test]
     fn provider_content_is_yaml_or_a_share_link_list() {
+        let limit = concord_common::budget::DEFAULT_RESOURCE_LIMIT;
         let yaml = b"proxies:\n  - {name: a, type: ss, server: x, port: 1, cipher: aes-128-gcm, password: p}\n";
-        assert_eq!(parse_provider_content(yaml, None).unwrap().len(), 1);
-        assert!(parse_provider_content(b"mode: rule\n", None).is_err());
+        assert_eq!(
+            parse_provider_content_bounded(yaml, None, limit)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(parse_provider_content_bounded(b"mode: rule\n", None, limit).is_err());
         let links = b"trojan://pw@a.example:443#one\nsocks5://b.example:1080#two\n";
-        let proxies = parse_provider_content(links, None).unwrap();
+        let proxies = parse_provider_content_bounded(links, None, limit).unwrap();
         assert_eq!(proxies.len(), 2);
         assert_eq!(proxies[0]["name"], "one");
         let encoded = base64_of(links);
         assert_eq!(
-            parse_provider_content(encoded.as_bytes(), None)
+            parse_provider_content_bounded(encoded.as_bytes(), None, limit)
                 .unwrap()
                 .len(),
             2
         );
-        assert!(parse_provider_content(b"garbage without links", None).is_err());
+        assert!(parse_provider_content_bounded(b"garbage without links", None, limit).is_err());
     }
 
     fn base64_of(data: &[u8]) -> String {

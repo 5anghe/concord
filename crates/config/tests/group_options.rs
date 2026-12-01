@@ -97,7 +97,7 @@ fn invalid_group_health_options_are_rejected_with_the_key_and_line() {
             let err = load_str(&text, &LoadOptions::default()).unwrap_err();
             assert_eq!(err.line, Some(2), "{key}: {value}: {err}");
             assert!(
-                err.message.contains(key) || err.message.contains("empty fallback"),
+                err.message().contains(key) || err.message().contains("empty fallback"),
                 "{err}"
             );
         }

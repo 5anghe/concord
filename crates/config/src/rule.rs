@@ -432,7 +432,7 @@ fn cidr_payload(payload: &str) -> Result<IpCidr> {
 
 fn ports(payload: &str) -> Result<Ports> {
     let ranges = parse_port_ranges(payload)
-        .map_err(|err| ConfigError::new(format!("payloadRule error, {}", err.message)))?;
+        .map_err(|err| ConfigError::new(format!("payloadRule error, {err}")))?;
     if ranges.is_empty() {
         return Err(payload_error());
     }
@@ -514,9 +514,8 @@ fn build_cond(parts: &Parts) -> Result<(Cond, bool, bool)> {
         "DST-PORT" => Cond::DstPort(ports(payload)?),
         "IN-PORT" => Cond::InPort(ports(payload)?),
         "DSCP" => {
-            let ranges = parse_unsigned_ranges(payload, u64::from(u8::MAX)).map_err(|err| {
-                ConfigError::new(format!("parse DSCP rule fail: {}", err.message))
-            })?;
+            let ranges = parse_unsigned_ranges(payload, u64::from(u8::MAX))
+                .map_err(|err| ConfigError::new(format!("parse DSCP rule fail: {err}")))?;
             if ranges.iter().any(|(_, end)| *end > 63) {
                 return Err(ConfigError::new("DSCP couldn't be negative or exceed 63"));
             }
@@ -554,7 +553,7 @@ fn build_cond(parts: &Parts) -> Result<(Cond, bool, bool)> {
         },
         "UID" => {
             let ranges = parse_unsigned_ranges(payload, u64::from(u32::MAX))
-                .map_err(|err| ConfigError::new(format!("payloadRule error, {}", err.message)))?;
+                .map_err(|err| ConfigError::new(format!("payloadRule error, {err}")))?;
             if ranges.is_empty() {
                 return Err(payload_error());
             }
@@ -696,7 +695,7 @@ mod tests {
     }
 
     fn err(line: &str) -> String {
-        parse_rule(line).expect_err(line).message
+        parse_rule(line).expect_err(line).to_string()
     }
 
     #[test]

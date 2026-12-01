@@ -24,16 +24,21 @@ impl Engine {
         let downloaded = !url.is_empty();
         let from = if downloaded {
             RuleSetSource::Downloaded(
-                resources::download(&*self.shared.fetcher, resources::rule_set_request(url))
-                    .await
-                    .map_err(|err| request_failure(err, None))?,
+                resources::download_spilled_ok(
+                    &*self.shared.fetcher,
+                    resources::rule_set_request(url),
+                    &home,
+                    home.root(),
+                )
+                .await
+                .map_err(|err| request_failure(err, None))?,
             )
         } else {
             RuleSetSource::Local(home.clone(), source.clone())
         };
-        let (bytes, compiled) = ops::compile_rule_set(from).await?;
-        if downloaded {
-            home.write_atomic(&source, &bytes)?;
+        let (spilled, compiled) = ops::compile_rule_set(from).await?;
+        if let Some(spilled) = spilled {
+            spilled.store(&home, &source)?;
         }
         if let Some(mrs) = &compiled.mrs {
             let mut target = source.clone().into_os_string();

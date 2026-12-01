@@ -12,7 +12,7 @@ use concord_platform::HomeDir;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ResourceError;
-use crate::resources::{download_spilled, rule_set_request};
+use crate::resources::{download_spilled_ok, rule_set_request};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -346,10 +346,10 @@ impl ModuleResources {
         self.home
             .create_dir_all(RESOURCES_DIR)
             .map_err(|err| FetchFailure::local(&err))?;
-        let spilled = download_spilled(&*self.fetcher, rule_set_request(url), &self.home, &dir)
+        let spilled = download_spilled_ok(&*self.fetcher, rule_set_request(url), &self.home, &dir)
             .await
             .map_err(|err| FetchFailure::of(&err))?;
-        let file = stored_name_of(url, &spilled.digest);
+        let file = stored_name_of(url, &spilled.sha256());
         let path = resource_path(&file);
         if !self.home.join(&path).is_file() {
             spilled

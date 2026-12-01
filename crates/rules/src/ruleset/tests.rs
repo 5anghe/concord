@@ -275,12 +275,14 @@ fn an_empty_source_stays_classical_when_allowed() {
 
 #[test]
 fn a_compiled_file_loads_back_into_a_set() {
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
     let compiled = compile_rule_set(b"10.0.0.0/8\n192.168.0.0/16\n1.1.1.1\n", false).unwrap();
-    let parsed = RuleSet::parse(
+    let parsed = RuleSet::parse_bounded(
         Behavior::IpCidr,
         Format::Mrs,
         &compiled.mrs.unwrap(),
         &env(),
+        limit,
     )
     .unwrap();
     assert_eq!(parsed.set.count(), 3);
@@ -289,14 +291,15 @@ fn a_compiled_file_loads_back_into_a_set() {
     assert!(parsed.set.match_ip("1.1.1.1".parse().unwrap(), &geo));
     assert!(!parsed.set.match_ip("8.8.8.8".parse().unwrap(), &geo));
     assert_eq!(
-        RuleSet::parse(
+        RuleSet::parse_bounded(
             Behavior::Domain,
             Format::Mrs,
             &compile_rule_set(b"10.0.0.0/8\n", false)
                 .unwrap()
                 .mrs
                 .unwrap(),
-            &env()
+            &env(),
+            limit,
         )
         .err()
         .map(|e| e.to_string()),
@@ -312,8 +315,10 @@ fn dumping_a_non_mrs_file_reports_both_attempts() {
 
 #[test]
 fn a_domain_set_covers_the_domain_a_leading_dot_names() {
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
     let surge = b"# Surge DOMAIN-SET\n.example.com\nexact.test\n+.plus.test\n";
-    let parsed = RuleSet::parse(Behavior::Domain, Format::DomainSet, surge, &env()).unwrap();
+    let parsed =
+        RuleSet::parse_bounded(Behavior::Domain, Format::DomainSet, surge, &env(), limit).unwrap();
     for (host, matched) in [
         ("example.com", true),
         ("a.b.example.com", true),
@@ -323,7 +328,8 @@ fn a_domain_set_covers_the_domain_a_leading_dot_names() {
     ] {
         assert_eq!(host_matches(&parsed.set, host), matched, "{host}");
     }
-    let text = RuleSet::parse(Behavior::Domain, Format::Text, surge, &env()).unwrap();
+    let text =
+        RuleSet::parse_bounded(Behavior::Domain, Format::Text, surge, &env(), limit).unwrap();
     assert!(
         !host_matches(&text.set, "example.com"),
         "mihomo's text leaves the domain out"
@@ -332,33 +338,36 @@ fn a_domain_set_covers_the_domain_a_leading_dot_names() {
 
 #[test]
 fn providers_parse_text_and_yaml_and_report_skips() {
-    let parsed = RuleSet::parse(
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
+    let parsed = RuleSet::parse_bounded(
         Behavior::Domain,
         Format::Yaml,
         b"payload:\n  - '+.example.com'\n  - 'bad/domain'\n  - 'a..b'\n  - plain.org\n",
         &env(),
+        limit,
     )
     .unwrap();
     assert_eq!(parsed.set.count(), 2);
     assert_eq!(parsed.warnings.len(), 2);
     assert!(host_matches(&parsed.set, "www.example.com") && host_matches(&parsed.set, "plain.org"));
 
-    let ip = RuleSet::parse(
+    let ip = RuleSet::parse_bounded(
         Behavior::IpCidr,
         Format::Text,
         b"10.0.0.0/8\nnot-a-cidr\n",
         &env(),
+        limit,
     )
     .unwrap();
     assert_eq!(ip.set.count(), 1);
     assert_eq!(ip.warnings, ["invalid Ipcidr:[not-a-cidr]"]);
 
     assert_eq!(
-        RuleSet::parse(Behavior::Domain, Format::Yaml, b"- a.com", &env()).err(),
+        RuleSet::parse_bounded(Behavior::Domain, Format::Yaml, b"- a.com", &env(), limit).err(),
         Some(RuleSetError::NoPayload)
     );
     assert_eq!(
-        RuleSet::parse(Behavior::Classical, Format::Mrs, b"x", &env()).err(),
+        RuleSet::parse_bounded(Behavior::Classical, Format::Mrs, b"x", &env(), limit).err(),
         Some(RuleSetError::InvalidFormat)
     );
 }
@@ -383,11 +392,13 @@ fn classical_entries_lost_to_a_missing_geo_file_are_reported() {
 
 #[test]
 fn classical_sets_skip_what_does_not_parse() {
-    let parsed = RuleSet::parse(
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
+    let parsed = RuleSet::parse_bounded(
         Behavior::Classical,
         Format::Text,
         b"DOMAIN-SUFFIX,example.com\nIP-CIDR,10.0.0.0/8,no-resolve\nMATCH,DIRECT\nFOO,bar\nDOMAIN,\nPROCESS-NAME,curl\nDOMAIN-REGEX,^a{1,3}\\.org$\n",
         &env(),
+        limit,
     )
     .unwrap();
     assert_eq!(parsed.set.count(), 4);

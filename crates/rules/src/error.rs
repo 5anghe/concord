@@ -1,21 +1,24 @@
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FormatError(String);
+use concord_common::budget::BudgetExceeded;
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FormatError {
+    #[error("{0}")]
+    Message(String),
+    #[error("{0}")]
+    Budget(
+        #[source]
+        #[from]
+        BudgetExceeded,
+    ),
+}
 
 impl FormatError {
     pub fn new(message: impl Into<String>) -> Self {
-        FormatError(message.into())
+        FormatError::Message(message.into())
     }
 }
-
-impl fmt::Display for FormatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for FormatError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidDomain {

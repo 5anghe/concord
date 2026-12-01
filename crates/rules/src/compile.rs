@@ -128,7 +128,7 @@ pub(crate) fn compile_lines(
             section: "rules".to_string(),
             index,
             line: line.to_string(),
-            message: err.message,
+            message: err.to_string(),
         })
     });
     compile_from(defs, sub_rules, env)
@@ -270,7 +270,7 @@ fn url_regex(pattern: &str, loc: &Loc<'_>) -> Result<CompiledUrl, CompileError> 
 }
 
 fn regex(pattern: &str, loc: &Loc<'_>) -> Result<Matcher, CompileError> {
-    compile_pattern(pattern, true).map_err(|err| loc.invalid(err.message))
+    compile_pattern(pattern, true).map_err(|err| loc.invalid(err.to_string()))
 }
 
 fn node_for_def(cx: &mut Cx<'_>, def: &RuleDef, loc: &Loc<'_>) -> Result<Node, CompileError> {

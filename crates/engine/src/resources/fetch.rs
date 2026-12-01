@@ -1,20 +1,22 @@
-use std::io::{Seek as _, Write as _};
+use std::io::{self, BufRead, Read};
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
+use concord_common::budget::{BudgetExceeded, ByteBudget, read_chunks_bounded};
+use concord_common::redirect::{HeaderScope, is_redirect_status};
+use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_common::{CoreError, CoreOptions};
 use concord_group::http::{HttpError, Streaming, Target, TlsSettings, connect};
-use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, FetchResponse, Fetcher};
+use concord_group::{
+    FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher, Spilled, download_spilled,
+};
 use concord_platform::HomeDir;
-use concord_platform::mmap::MappedFile;
 use concord_tls::TrustStore;
 use concord_tunnel::Tunnel;
-use flate2::write::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
@@ -47,28 +49,25 @@ pub(crate) struct FetchAs<'a> {
 }
 
 fn fetch_error(kind: FetchErrorKind, message: impl Into<String>) -> FetchError {
-    FetchError {
-        kind,
-        message: message.into(),
-    }
+    FetchError::new(kind, message)
 }
 
-fn dial_error(err: &std::io::Error) -> FetchError {
-    let kind = match (CoreError::of(err), err.kind()) {
+fn dial_error(err: io::Error) -> FetchError {
+    let kind = match (CoreError::of(&err), err.kind()) {
         (Some(CoreError::IpNotFound(_)), _) => FetchErrorKind::Dns,
-        (_, std::io::ErrorKind::TimedOut) => FetchErrorKind::Timeout,
+        (_, io::ErrorKind::TimedOut) => FetchErrorKind::Timeout,
         _ => FetchErrorKind::Connection,
     };
-    fetch_error(kind, err.to_string())
+    FetchError::with_source(kind, err)
 }
 
 fn http_error(err: HttpError) -> FetchError {
-    let kind = match &err {
-        HttpError::Tls(_) => FetchErrorKind::Tls,
-        HttpError::Protocol(_) => FetchErrorKind::Connection,
-        HttpError::Url(_) => FetchErrorKind::Other,
-    };
-    fetch_error(kind, err.to_string())
+    match err {
+        HttpError::Budget(exceeded) => FetchError::with_source(FetchErrorKind::Other, exceeded),
+        HttpError::Tls(msg) => FetchError::new(FetchErrorKind::Tls, msg),
+        HttpError::Protocol(msg) => FetchError::new(FetchErrorKind::Connection, msg),
+        HttpError::Url(msg) => FetchError::new(FetchErrorKind::Other, msg),
+    }
 }
 
 impl TunnelFetcher {
@@ -80,22 +79,44 @@ impl TunnelFetcher {
     }
 }
 
+struct FetchHop {
+    url: url::Url,
+    target: Target,
+}
+
+impl FetchHop {
+    fn from_url(url: url::Url) -> Result<Self, FetchError> {
+        let target = Target::from_url(&url).map_err(http_error)?;
+        Ok(FetchHop { url, target })
+    }
+
+    fn parse(raw: &str) -> Result<Self, FetchError> {
+        let url = url::Url::parse(raw)
+            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
+        Self::from_url(url)
+    }
+
+    fn follow(&self, location: &str) -> Result<Self, FetchError> {
+        let url = self
+            .url
+            .join(location)
+            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
+        Self::from_url(url)
+    }
+}
+
 impl FetchAs<'_> {
     /// Follows redirects to the response that is not one, under the request's deadline,
-    /// and reads its body through `take`. A final status outside 2xx is logged with the hops
-    /// before it and the start of its body, since the caller's error carries only the status.
-    async fn fetch<T>(
+    /// stripping sensitive and non-allowlisted custom headers once a hop crosses origin.
+    async fn fetch_into(
         &self,
         request: &FetchRequest,
-        take: impl AsyncFnOnce(&mut Body<'_>) -> Result<T, FetchError>,
-    ) -> Result<(FetchHead, T), FetchError> {
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<FetchHead, FetchError> {
         let deadline = Instant::now() + request.timeout;
-        let mut url = request.url.clone();
-        let (headers, gzip) = request_headers(&request.headers, &self.identity.user_agent);
-        let limit = request
-            .size_limit
-            .and_then(|limit| usize::try_from(limit).ok())
-            .unwrap_or(usize::MAX);
+        let mut hop = FetchHop::parse(&request.url)?;
+        let (headers, encoding) = request_headers(&request.headers, &self.identity.user_agent);
+        let mut scope = HeaderScope::new(hop.target.origin(), headers);
         let tls = TlsSettings {
             trust: self.identity.trust.clone(),
             skip_cert_verify: self.fetcher.options.load().skip_cert_verify,
@@ -103,38 +124,42 @@ impl FetchAs<'_> {
         let mut hops = Vec::new();
         let exchange = async {
             for _ in 0..MAX_REDIRECTS {
-                let target = Target::parse(&url).map_err(http_error)?;
                 let stream = self
                     .fetcher
                     .tunnel
-                    .dial_inner(&target.address(), request.via_proxy.as_deref())
+                    .dial_inner(&hop.target.address(), request.via_proxy.as_deref())
                     .await
-                    .map_err(|err| dial_error(&err))?;
-                let mut connection = connect(stream, &target, &tls, self.fetcher.tunnel.tasks())
-                    .await
-                    .map_err(http_error)?;
+                    .map_err(dial_error)?;
+                let mut connection =
+                    connect(stream, &hop.target, &tls, self.fetcher.tunnel.tasks())
+                        .await
+                        .map_err(http_error)?;
                 let mut response = connection
-                    .open(http::Method::GET, &headers, Bytes::new(), limit)
+                    .open(
+                        http::Method::GET,
+                        scope.headers(),
+                        Bytes::new(),
+                        request.budget.wire_bytes,
+                    )
                     .await
                     .map_err(http_error)?;
-                hops.push(format!("{} {}", response.status, target.host));
-                if response.status / 100 == 3
+                hops.push(format!("{} {}", response.status, hop.target.host));
+                if is_redirect_status(response.status)
                     && let Some(location) = response
                         .headers
                         .get(http::header::LOCATION)
                         .and_then(|value| value.to_str().ok())
                 {
-                    url = url::Url::parse(&url)
-                        .and_then(|base| base.join(location))
-                        .map_err(|err| fetch_error(FetchErrorKind::Other, err.to_string()))?
-                        .to_string();
+                    hop = hop.follow(location)?;
+                    scope.advance(&hop.target.origin());
                     continue;
                 }
-                let gunzip = gzip
-                    && response
-                        .headers
-                        .get(http::header::CONTENT_ENCODING)
-                        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+                let mut codec = BodyCodec::for_response(
+                    encoding,
+                    &response.headers,
+                    request.budget.decoded_bytes,
+                );
+                let gunzip = codec.is_gunzip();
                 let head = FetchHead {
                     status: response.status,
                     headers: response
@@ -150,14 +175,17 @@ impl FetchAs<'_> {
                         })
                         .collect(),
                 };
-                let failed = !(200..=299).contains(&head.status);
-                let mut body = Body::new(&mut response, gunzip, limit, failed);
-                let taken = take(&mut body).await?;
-                if let Some(start) = &body.start {
+                let mut note = if head.is_success() {
+                    FailureNote::Silent
+                } else {
+                    FailureNote::Keep(Vec::new())
+                };
+                codec.pump_into(&mut response, sink, &mut note).await?;
+                if let FailureNote::Keep(start) = &note {
                     tracing::warn!("{}", failure_note(&hops, start));
                 }
                 drop(connection);
-                return Ok((head, taken));
+                return Ok(head);
             }
             tracing::warn!("fetch redirected {}", hops.join(" -> "));
             Err(fetch_error(
@@ -171,11 +199,20 @@ impl FetchAs<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseEncoding {
+    AutoGunzip,
+    Passthrough,
+}
+
 /// The request's own headers, with what Go's `Transport` and curl send when it names none:
 /// the config's User-Agent, `Accept: */*`, and `Accept-Encoding: gzip`, which also says whether
 /// the body is the fetch's to decompress. As in Go, a request that asks for an encoding itself
 /// reads the body as sent.
-fn request_headers(own: &[(String, String)], user_agent: &str) -> (Vec<(String, String)>, bool) {
+fn request_headers(
+    own: &[(String, String)],
+    user_agent: &str,
+) -> (Vec<(String, String)>, ResponseEncoding) {
     let named = |name: &str| own.iter().any(|(key, _)| key.eq_ignore_ascii_case(name));
     let mut headers = own.to_vec();
     if !named("user-agent") {
@@ -184,72 +221,177 @@ fn request_headers(own: &[(String, String)], user_agent: &str) -> (Vec<(String, 
     if !named("accept") {
         headers.push(("Accept".to_string(), "*/*".to_string()));
     }
-    let gzip = !named("accept-encoding") && !named("range");
-    if gzip {
+    let encoding = if !named("accept-encoding") && !named("range") {
         headers.push(("Accept-Encoding".to_string(), "gzip".to_string()));
-    }
-    (headers, gzip)
+        ResponseEncoding::AutoGunzip
+    } else {
+        ResponseEncoding::Passthrough
+    };
+    (headers, encoding)
 }
 
-/// A body as the caller reads it: gunzipped when the fetch asked for gzip and got it, held to
-/// the request's size limit after decoding, with the start of a failed answer kept for the log.
-pub(crate) struct Body<'a> {
-    response: &'a mut Streaming,
-    gunzip: Option<MultiGzDecoder<Vec<u8>>>,
-    limit: usize,
-    read: usize,
-    start: Option<Vec<u8>>,
+#[derive(Default)]
+enum FeedState {
+    #[default]
+    Waiting,
+    Buffered {
+        chunk: Bytes,
+        pos: usize,
+    },
+    Eof,
 }
 
-impl<'a> Body<'a> {
-    fn new(response: &'a mut Streaming, gunzip: bool, limit: usize, failed: bool) -> Self {
-        Body {
-            response,
-            gunzip: gunzip.then(|| MultiGzDecoder::new(Vec::new())),
-            limit,
-            read: 0,
-            start: failed.then(Vec::new),
+/// Incremental `BufRead` adapter fed one HTTP wire frame at a time so `MultiGzDecoder` yields
+/// fixed-size output chunks without buffering an entire inflated frame in memory.
+#[derive(Default)]
+struct ChunkFeed {
+    state: FeedState,
+}
+
+impl ChunkFeed {
+    fn push(&mut self, chunk: Bytes) {
+        if !chunk.is_empty() {
+            self.state = FeedState::Buffered { chunk, pos: 0 };
         }
     }
 
-    /// The next piece of the body, `None` past its end.
-    pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
-        let corrupt = |err: std::io::Error| fetch_error(FetchErrorKind::Other, err.to_string());
+    fn finish(&mut self) {
+        self.state = FeedState::Eof;
+    }
+}
+
+impl BufRead for ChunkFeed {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        match &self.state {
+            FeedState::Buffered { chunk, pos } => Ok(chunk.get(*pos..).unwrap_or_default()),
+            FeedState::Eof => Ok(&[]),
+            FeedState::Waiting => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        if let FeedState::Buffered { chunk, pos } = &mut self.state {
+            *pos = pos.saturating_add(amt).min(chunk.len());
+            if *pos >= chunk.len() {
+                self.state = FeedState::Waiting;
+            }
+        }
+    }
+}
+
+impl Read for ChunkFeed {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let src = self.fill_buf()?;
+        let n = src.len().min(out.len());
+        out[..n].copy_from_slice(&src[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+trait FrameSource {
+    fn next_frame(&mut self) -> impl Future<Output = Result<Option<Bytes>, FetchError>> + Send;
+}
+
+impl FrameSource for Streaming {
+    async fn next_frame(&mut self) -> Result<Option<Bytes>, FetchError> {
+        self.chunk().await.map_err(http_error)
+    }
+}
+
+enum BodyCodec {
+    Plain(ByteBudget),
+    Gzip {
+        decoder: Box<MultiGzDecoder<ChunkFeed>>,
+        budget: ByteBudget,
+        buf: Box<[u8; COPY_BUFFER_SIZE]>,
+    },
+}
+
+impl BodyCodec {
+    fn for_response(encoding: ResponseEncoding, headers: &http::HeaderMap, limit: u64) -> Self {
+        let is_gzip = encoding == ResponseEncoding::AutoGunzip
+            && headers
+                .get(http::header::CONTENT_ENCODING)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        if is_gzip {
+            BodyCodec::Gzip {
+                decoder: Box::new(MultiGzDecoder::new(ChunkFeed::default())),
+                budget: ByteBudget::new(limit),
+                buf: Box::new([0u8; COPY_BUFFER_SIZE]),
+            }
+        } else {
+            BodyCodec::Plain(ByteBudget::new(limit))
+        }
+    }
+
+    fn is_gunzip(&self) -> bool {
+        matches!(self, BodyCodec::Gzip { .. })
+    }
+
+    async fn next_chunk(
+        &mut self,
+        source: &mut impl FrameSource,
+    ) -> Result<Option<Bytes>, FetchError> {
         loop {
-            let piece = match (
-                self.response.chunk().await.map_err(http_error)?,
-                &mut self.gunzip,
-            ) {
-                (Some(piece), None) => piece,
-                (Some(piece), Some(decoder)) => {
-                    decoder.write_all(&piece).map_err(corrupt)?;
-                    Bytes::from(std::mem::take(decoder.get_mut()))
-                }
-                (None, _) => match self.gunzip.take() {
-                    Some(decoder) => Bytes::from(decoder.finish().map_err(corrupt)?),
+            match self {
+                BodyCodec::Plain(budget) => match source.next_frame().await? {
+                    Some(piece) => {
+                        budget
+                            .charge_usize(piece.len())
+                            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
+                        return Ok(Some(piece));
+                    }
                     None => return Ok(None),
                 },
-            };
-            if piece.is_empty() {
-                continue;
+                BodyCodec::Gzip {
+                    decoder,
+                    budget,
+                    buf,
+                } => match decoder.read(&mut buf[..]) {
+                    Ok(0) => return Ok(None),
+                    Ok(n) => {
+                        budget
+                            .charge_usize(n)
+                            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
+                        return Ok(Some(Bytes::copy_from_slice(&buf[..n])));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        match source.next_frame().await? {
+                            Some(piece) => decoder.get_mut().push(piece),
+                            None => decoder.get_mut().finish(),
+                        }
+                    }
+                    Err(err) => return Err(FetchError::from_io(err)),
+                },
             }
-            self.read = self.read.saturating_add(piece.len());
-            if self.read > self.limit {
-                return Err(fetch_error(FetchErrorKind::Other, "length limit exceeded"));
-            }
-            if let Some(start) = &mut self.start {
-                let room = FAILED_BODY_NOTE
-                    .saturating_sub(start.len())
-                    .min(piece.len());
-                start.extend_from_slice(piece.get(..room).unwrap_or_default());
-            }
-            return Ok(Some(piece));
         }
+    }
+
+    async fn pump_into(
+        &mut self,
+        source: &mut impl FrameSource,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+        note: &mut FailureNote,
+    ) -> Result<(), FetchError> {
+        while let Some(chunk) = self.next_chunk(source).await? {
+            if let FailureNote::Keep(start) = note {
+                let room = FAILED_BODY_NOTE.saturating_sub(start.len());
+                start.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            sink.write_all(&chunk).await.map_err(FetchError::from_io)?;
+        }
+        sink.flush().await.map_err(FetchError::from_io)
     }
 }
 
-/// The hops of a download that ended outside 2xx and the start of its body, on one line:
-/// control characters and runs of white space become one space.
+enum FailureNote {
+    Silent,
+    Keep(Vec<u8>),
+}
+
+/// One log line naming every hop a non-2xx fetch crossed and the start of what the final server
+/// answered, collapsed so control bytes and line breaks cannot split the log.
 fn failure_note(hops: &[String], body: &[u8]) -> String {
     let body = String::from_utf8_lossy(body)
         .split(|c: char| c.is_whitespace() || c.is_control())
@@ -261,165 +403,107 @@ fn failure_note(hops: &[String], body: &[u8]) -> String {
 
 #[async_trait]
 impl Fetcher for TunnelFetcher {
-    async fn get(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
-        self.fetch_as(&self.identity.load_full()).get(request).await
-    }
-
     async fn get_into(
         &self,
         request: FetchRequest,
         sink: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<FetchHead, FetchError> {
-        self.fetch_as(&self.identity.load_full())
-            .get_into(request, sink)
-            .await
+        let identity = self.identity.load_full();
+        self.fetch_as(&identity).get_into(request, sink).await
     }
 }
 
 #[async_trait]
 impl Fetcher for FetchAs<'_> {
-    async fn get(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
-        let (head, body) = self
-            .fetch(&request, async |response: &mut Body<'_>| {
-                let mut body = Vec::new();
-                while let Some(chunk) = response.chunk().await? {
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(body)
-            })
-            .await?;
-        Ok(FetchResponse {
-            status: head.status,
-            headers: head.headers,
-            body,
-        })
-    }
-
     async fn get_into(
         &self,
         request: FetchRequest,
         sink: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<FetchHead, FetchError> {
-        let (head, ()) = self
-            .fetch(&request, async |response: &mut Body<'_>| {
-                let written =
-                    |err: std::io::Error| fetch_error(FetchErrorKind::Other, err.to_string());
-                while let Some(chunk) = response.chunk().await? {
-                    sink.write_all(&chunk).await.map_err(written)?;
-                }
-                sink.flush().await.map_err(written)
-            })
-            .await?;
-        Ok(head)
+        self.fetch_into(&request, sink).await
     }
 }
 
-/// A plain GET that treats anything but 2xx as a failure, as `HTTPVehicle.Read` does.
-pub(crate) async fn download(
-    fetcher: &dyn Fetcher,
-    request: FetchRequest,
-) -> Result<Vec<u8>, ResourceError> {
-    let response = fetcher.get(request).await.map_err(ResourceError::Fetch)?;
-    if !(200..=299).contains(&response.status) {
-        return Err(ResourceError::Status(response.status));
-    }
-    Ok(response.body)
-}
-
-/// A body written to an unnamed file as it arrived, with its SHA-256, so that a large one is
-/// never held whole.
-pub(crate) struct Spilled {
-    file: std::fs::File,
-    pub(crate) digest: [u8; 32],
-}
-
-impl Spilled {
-    /// The body, mapped where the platform allows rather than read onto the heap.
-    pub(crate) fn bytes(&self) -> std::io::Result<MappedFile> {
-        MappedFile::from_file(&self.file)
-    }
-
-    /// Copies the body to `path` as [HomeDir::write_atomic] writes a file.
-    pub(crate) fn store(mut self, home: &HomeDir, path: impl AsRef<Path>) -> std::io::Result<()> {
-        home.write_atomic_with(path, |out| std::io::copy(&mut self.file, out).map(drop))
-    }
-}
-
-struct Hashing {
-    file: tokio::fs::File,
-    hasher: Sha256,
-}
-
-impl AsyncWrite for Hashing {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-        let written = ready!(Pin::new(&mut this.file).poll_write(cx, buf))?;
-        this.hasher.update(buf.get(..written).unwrap_or_default());
-        Poll::Ready(Ok(written))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
-    }
-}
-
-/// As [download], into an unnamed file in `dir` rather than memory.
-/// The SHA-256 of the file at `path`, read in pieces; none when it cannot be read.
-pub(crate) fn file_digest(home: &HomeDir, path: &Path) -> Option<[u8; 32]> {
-    use std::io::Read as _;
-
-    let mut file = home.open_caller(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut piece = vec![0; concord_common::stream_buffer::COPY_BUFFER_SIZE];
-    loop {
-        match file.read(&mut piece) {
-            Ok(0) => return Some(hasher.finalize().into()),
-            Ok(read) => hasher.update(piece.get(..read)?),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+/// The SHA-256 of the file at `path` read up to `limit` bytes; `Ok(None)` when absent, `Err`
+/// when unreadable or larger than `limit`.
+pub(crate) fn file_digest(home: &HomeDir, path: &Path, limit: u64) -> io::Result<Option<[u8; 32]>> {
+    let file = match home.open_caller(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if meta.is_file() && meta.len() > limit {
+        return Err(BudgetExceeded {
+            limit,
+            attempted: meta.len(),
         }
+        .into_io());
     }
+    digest_open_stream(file, limit).map(Some)
 }
 
-pub(crate) async fn download_spilled(
+pub(crate) fn digest_open_stream(reader: impl Read, limit: u64) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    read_chunks_bounded(reader, limit, COPY_BUFFER_SIZE, |chunk| {
+        hasher.update(chunk);
+    })?;
+    Ok(hasher.finalize().into())
+}
+
+/// Streams a remote resource into an unnamed temporary file under `dir` and treats any status
+/// outside 2xx as [`ResourceError::Status`].
+pub(crate) async fn download_spilled_ok(
     fetcher: &dyn Fetcher,
     request: FetchRequest,
     home: &HomeDir,
     dir: &Path,
 ) -> Result<Spilled, ResourceError> {
-    let local = |err: std::io::Error| ResourceError::Other(err.to_string());
-    let file = home.create_temp_file(dir).map_err(local)?;
-    let mut sink = Hashing {
-        file: tokio::fs::File::from_std(file),
-        hasher: Sha256::new(),
-    };
-    let head = fetcher
-        .get_into(request, &mut sink)
+    let (head, spilled) = download_spilled(fetcher, request, home, dir)
         .await
         .map_err(ResourceError::Fetch)?;
-    if !(200..=299).contains(&head.status) {
+    if !head.is_success() {
         return Err(ResourceError::Status(head.status));
     }
-    sink.flush().await.map_err(local)?;
-    let mut file = sink.file.into_std().await;
-    file.rewind().map_err(local)?;
-    Ok(Spilled {
-        file,
-        digest: sink.hasher.finalize().into(),
-    })
+    Ok(spilled)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::io::Write as _;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
     use super::*;
+
+    struct RecordingSink {
+        writes: Vec<usize>,
+        total: usize,
+    }
+
+    impl AsyncWrite for RecordingSink {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.push(buf.len());
+            self.total += buf.len();
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[test]
     fn a_failure_note_names_each_hop_and_the_start_of_the_body_on_one_line() {
@@ -429,5 +513,60 @@ mod tests {
             note,
             "fetch answered 302 a.test -> 403 b.test; body: <html> <b>no </b> x</html>"
         );
+    }
+
+    #[tokio::test]
+    async fn gzip_pump_enforces_decoded_budget_within_a_single_wire_frame() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
+        let packed = Bytes::from(enc.finish().unwrap());
+        assert!(
+            packed.len() < COPY_BUFFER_SIZE,
+            "bomb fits in one wire frame"
+        );
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            http::HeaderValue::from_static("gzip"),
+        );
+        let limit = (COPY_BUFFER_SIZE * 2 + 1024) as u64;
+        let mut codec = BodyCodec::for_response(ResponseEncoding::AutoGunzip, &headers, limit);
+        struct VecFrames {
+            frames: VecDeque<Bytes>,
+            pulled: usize,
+        }
+        impl FrameSource for VecFrames {
+            async fn next_frame(&mut self) -> Result<Option<Bytes>, FetchError> {
+                self.pulled += 1;
+                Ok(self.frames.pop_front())
+            }
+        }
+
+        let mut source = VecFrames {
+            frames: VecDeque::from([packed]),
+            pulled: 0,
+        };
+        let mut sink = RecordingSink {
+            writes: Vec::new(),
+            total: 0,
+        };
+        let mut note = FailureNote::Silent;
+
+        let err = codec
+            .pump_into(&mut source, &mut sink, &mut note)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            source.pulled, 1,
+            "must abort before requesting a second frame"
+        );
+        assert_eq!(err.kind, FetchErrorKind::Other);
+        let exceeded = std::error::Error::source(&err)
+            .and_then(|src| src.downcast_ref::<BudgetExceeded>())
+            .expect("BudgetExceeded source");
+        assert_eq!(exceeded.limit, limit);
+        assert_eq!(sink.writes, vec![COPY_BUFFER_SIZE, COPY_BUFFER_SIZE]);
+        assert_eq!(sink.total, COPY_BUFFER_SIZE * 2);
     }
 }

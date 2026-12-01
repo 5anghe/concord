@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use concord_config::mitm::module::{InlineFile, ResourceDef, ResourceKind};
 use concord_config::mitm::modules::{AppliedModule, ModuleProblem, ModuleSpec, stored_name};
-use concord_group::{FetchError, FetchErrorKind, FetchRequest, FetchResponse, Fetcher};
+use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 
 use super::*;
 
@@ -24,7 +24,13 @@ impl Answers {
 
 #[async_trait]
 impl Fetcher for Answers {
-    async fn get(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+    async fn get_into(
+        &self,
+        request: FetchRequest,
+        sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+    ) -> Result<FetchHead, FetchError> {
+        use tokio::io::AsyncWriteExt as _;
+
         if self.1.load(std::sync::atomic::Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -32,10 +38,12 @@ impl Fetcher for Answers {
             .get(&request.url)
             .cloned()
             .ok_or_else(|| FetchError::new(FetchErrorKind::Connection, "refused"))?;
-        Ok(FetchResponse {
+        sink.write_all(&body)
+            .await
+            .map_err(|err| FetchError::new(FetchErrorKind::Other, err.to_string()))?;
+        Ok(FetchHead {
             status,
             headers: Vec::new(),
-            body,
         })
     }
 }
@@ -260,4 +268,68 @@ fn an_index_of_urls_alone_still_reads() {
     .unwrap();
     let (_, resources) = store(dir.path());
     assert_eq!(resources.stored(URL).as_deref(), Some("a.js"));
+}
+
+#[tokio::test]
+async fn unconfigured_module_resource_over_64_mib_keeps_old_file_and_cleans_temps() {
+    use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+    use tokio::io::AsyncWriteExt as _;
+
+    struct OversizedAfterFirst {
+        big: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Fetcher for OversizedAfterFirst {
+        async fn get_into(
+            &self,
+            _request: FetchRequest,
+            sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
+            if !self.big.load(std::sync::atomic::Ordering::SeqCst) {
+                sink.write_all(b"kept-script")
+                    .await
+                    .map_err(|err| FetchError::new(FetchErrorKind::Other, err.to_string()))?;
+            } else {
+                let chunk = vec![b'm'; 64 * 1024];
+                let mut left = DEFAULT_RESOURCE_LIMIT + 1;
+                while left > 0 {
+                    let take = usize::try_from(left.min(chunk.len() as u64)).unwrap();
+                    sink.write_all(&chunk[..take])
+                        .await
+                        .map_err(|err| FetchError::new(FetchErrorKind::Other, err.to_string()))?;
+                    left -= take as u64;
+                }
+            }
+            Ok(FetchHead {
+                status: 200,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let fetcher = Arc::new(OversizedAfterFirst {
+        big: std::sync::atomic::AtomicBool::new(false),
+    });
+    let resources = ModuleResources::open(Arc::new(HomeDir::new(dir.path())), fetcher.clone());
+    assert_eq!(resources.fetch(URL).await, Ok(true));
+    let kept_file = resources.stored(URL).unwrap();
+    assert_eq!(read(dir.path(), &kept_file), b"kept-script");
+
+    fetcher.big.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = resources.fetch(URL).await.unwrap_err();
+    assert!(
+        err.detail.contains("length limit exceeded")
+            && err.detail.contains(&DEFAULT_RESOURCE_LIMIT.to_string()),
+        "{err:?}"
+    );
+    assert_eq!(resources.stored(URL).as_deref(), Some(kept_file.as_str()));
+    assert_eq!(read(dir.path(), &kept_file), b"kept-script");
+    let temps: Vec<_> = std::fs::read_dir(dir.path().join(RESOURCES_DIR))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(temps.is_empty(), "leftover temps: {temps:?}");
 }

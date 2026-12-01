@@ -481,7 +481,7 @@ pub enum Blame {
 pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     let message = failure.to_string();
     match failure {
-        Failure::ConfigRejected(_) => ApiError::rejected(message, true),
+        Failure::ConfigRejected { .. } => ApiError::rejected(message, true),
         Failure::InvalidArguments(_) => ApiError::invalid_params(message),
         Failure::InvalidQuery(QueryError::Name) => ApiError::invalid_field("name", message),
         Failure::InvalidQuery(QueryError::Type) => ApiError::invalid_field("qtype", message),
@@ -638,7 +638,7 @@ mod tests {
             source: "x".into(),
         };
         assert_eq!(
-            kind(Failure::ConfigRejected(text("bad")), Blame::Core),
+            kind(Failure::config_rejected_message(text("bad")), Blame::Core),
             "rejected"
         );
         assert_eq!(

@@ -5,7 +5,7 @@ file-lines crates/config/src/share_link/decode.rs 917
 file-lines tools/bench/src/runner.rs 874 raised from 870: the sing-box client arm is handed the bench server certificate, which its naive outbound needs in place of skipping verification; the rig carries the Tailscale tools and the embedded core's log level, and starts the Tailscale peers
 fn-lines crates/config/src/profile.rs::load_raw 171 raised from 170: the profile carries the mesh section, read where it is built; back down when load_raw is split by section
 fn-lines crates/config/src/profile.rs::resolve_groups 144 raised from 142: a group in `use` and GLOBAL as a member are refused at load, as mihomo does
-fn-lines crates/config/src/rule.rs::build_cond 125
+fn-lines crates/config/src/rule.rs::build_cond 124
 fn-lines crates/config/src/share_link/decode.rs::decode_line 269
 fn-lines crates/config/src/share_link/decode.rs::decode_vmess 172
 fn-lines crates/config/src/share_link/decode.rs::v_share_link 148
@@ -22,10 +22,10 @@ fn-lines tools/bench/src/cases.rs::build 280
 fn-lines tools/bench/src/core.rs::Running::start 137
 fn-lines tools/bench/src/main.rs::run 280
 string-errors bins/desktop 3
-string-errors crates/group 5
+string-errors crates/group 4
 string-errors crates/mitm 8
 string-errors crates/proxy 15
-string-errors crates/rules 11
+string-errors crates/rules 4
 string-errors crates/tls 1
 string-errors crates/tunnel 2
 string-errors tools/bench 88

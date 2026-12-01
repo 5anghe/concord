@@ -963,7 +963,7 @@ mod tests {
     }
 
     fn error(value: Value) -> String {
-        parse(value).unwrap_err().message
+        parse(value).unwrap_err().to_string()
     }
 
     #[test]

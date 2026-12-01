@@ -683,7 +683,15 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
         "unprivileged mode must allow symlinked GeoSite.dat"
     );
     let unpriv_home = unpriv_engine.home().unwrap();
-    assert!(file_digest(&unpriv_home, &unpriv_dir.path().join("Country.mmdb")).is_some());
+    assert!(
+        file_digest(
+            &unpriv_home,
+            &unpriv_dir.path().join("Country.mmdb"),
+            concord_common::budget::DEFAULT_GEO_LIMIT,
+        )
+        .unwrap()
+        .is_some()
+    );
     unpriv_engine.shutdown().await;
 
     // 2. Elevated Engine::init_with_home rejects hard-linked & symlinked Country.mmdb / GeoSite.dat.
@@ -724,7 +732,12 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
         "elevated GeoStore must reject hard-linked GeoSite.dat"
     );
     assert!(
-        file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_none(),
+        file_digest(
+            &elev_home,
+            &elev_dir.path().join("Country.mmdb"),
+            concord_common::budget::DEFAULT_GEO_LIMIT,
+        )
+        .is_err(),
         "elevated file_digest must reject hard link"
     );
 
@@ -743,7 +756,14 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
     .unwrap();
     assert!(elev_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_err());
     assert!(elev_engine.shared.geo.store.site_slot("cn").is_err());
-    assert!(file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_none());
+    assert!(
+        file_digest(
+            &elev_home,
+            &elev_dir.path().join("Country.mmdb"),
+            concord_common::budget::DEFAULT_GEO_LIMIT,
+        )
+        .is_err()
+    );
 
     // Single-link regular files inside home succeed when elevated.
     std::fs::remove_file(elev_dir.path().join("Country.mmdb")).unwrap();
@@ -760,7 +780,15 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
             .unwrap()
             .matches("www.baidu.com")
     );
-    assert!(file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_some());
+    assert!(
+        file_digest(
+            &elev_home,
+            &elev_dir.path().join("Country.mmdb"),
+            concord_common::budget::DEFAULT_GEO_LIMIT,
+        )
+        .unwrap()
+        .is_some()
+    );
     elev_engine.shutdown().await;
 }
 

@@ -1,12 +1,12 @@
 //! `rule_set.compile` and `rule_set.dump`: text or YAML to `.mrs`, and `.mrs` back to text.
 
-use std::fmt;
-
+use concord_common::budget::BudgetExceeded;
 use concord_common::cidr::{IpCidrSet, parse_prefix};
 use serde_json::Value;
 
 use super::{Behavior, Format, lines};
 use crate::domain_set::{DomainSet, DomainSetBuilder};
+use crate::error::FormatError;
 use crate::mrs::{self, MrsBehavior, MrsPayload};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,11 +22,20 @@ pub struct CompiledRuleSet {
     pub mrs: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompileSetError {
+    #[error("rule set has no usable entries")]
     Empty,
+    #[error("rule set mixes domains and IP ranges")]
     Mixed,
+    #[error("rule set is not a readable mrs file")]
     Invalid,
+    #[error("rule set exceeds size limit: {0}")]
+    Budget(
+        #[source]
+        #[from]
+        BudgetExceeded,
+    ),
 }
 
 impl CompileSetError {
@@ -35,21 +44,10 @@ impl CompileSetError {
             CompileSetError::Empty => "rule_set_empty",
             CompileSetError::Mixed => "rule_set_mixed",
             CompileSetError::Invalid => "rule_set_invalid",
+            CompileSetError::Budget(_) => "rule_set_too_large",
         }
     }
 }
-
-impl fmt::Display for CompileSetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            CompileSetError::Empty => "rule set has no usable entries",
-            CompileSetError::Mixed => "rule set mixes domains and IP ranges",
-            CompileSetError::Invalid => "rule set is not a readable mrs file",
-        })
-    }
-}
-
-impl std::error::Error for CompileSetError {}
 
 fn yaml_string_list(value: &Value) -> Option<Option<Vec<String>>> {
     match value {
@@ -195,14 +193,20 @@ pub fn compile_rule_set(buf: &[u8], allow_empty: bool) -> Result<CompiledRuleSet
             (Behavior::Domain, MrsBehavior::Domain),
             (Behavior::IpCidr, MrsBehavior::IpCidr),
         ] {
-            if mrs_to_text(buf, mrs_behavior).is_ok() {
-                return Ok(CompiledRuleSet {
-                    info: SetInfo {
-                        behavior,
-                        format: Format::Mrs,
-                    },
-                    mrs: None,
-                });
+            match mrs_to_text(buf, mrs_behavior) {
+                Ok(_) => {
+                    return Ok(CompiledRuleSet {
+                        info: SetInfo {
+                            behavior,
+                            format: Format::Mrs,
+                        },
+                        mrs: None,
+                    });
+                }
+                Err(FormatError::Budget(exceeded)) => {
+                    return Err(CompileSetError::Budget(exceeded));
+                }
+                Err(FormatError::Message(_)) => {}
             }
         }
         return Err(CompileSetError::Invalid);
@@ -255,10 +259,10 @@ fn dump_domains(set: &DomainSet) -> Vec<String> {
     keys
 }
 
-fn mrs_to_text(buf: &[u8], behavior: MrsBehavior) -> Result<String, String> {
-    let file = mrs::decode(buf, behavior).map_err(|err| err.to_string())?;
+fn mrs_to_text(buf: &[u8], behavior: MrsBehavior) -> Result<String, FormatError> {
+    let file = mrs::decode(buf, behavior)?;
     if file.count == 0 {
-        return Err("empty rule".to_string());
+        return Err(FormatError::new("empty rule"));
     }
     let lines = match &file.payload {
         MrsPayload::Domain(set) => dump_domains(set),
@@ -277,7 +281,7 @@ pub fn dump_mrs(buf: &[u8]) -> Result<String, Vec<String>> {
     for behavior in [MrsBehavior::Domain, MrsBehavior::IpCidr] {
         match mrs_to_text(buf, behavior) {
             Ok(text) => return Ok(text),
-            Err(err) => errors.push(err),
+            Err(err) => errors.push(err.to_string()),
         }
     }
     Err(errors)

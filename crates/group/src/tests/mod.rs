@@ -31,7 +31,7 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, FetchError, FetchRequest, FetchResponse, Fetcher, GroupDeps,
+    BuildFailure, Built, Builtin, FetchError, FetchHead, FetchRequest, Fetcher, GroupDeps,
     NodeFactory, Outbounds, Resolved, RouteMoved, SelectionStore, TestDefaults, Touch,
 };
 
@@ -197,7 +197,7 @@ impl NodeFactory for FakeFactory {
     }
 
     fn build_map(&self, map: &Map<String, Value>) -> Result<Built, String> {
-        match parse_proxy(map, &Capabilities::full()).map_err(|err| err.message)? {
+        match parse_proxy(map, &Capabilities::full()).map_err(|err| err.to_string())? {
             ProxyParse::Quarantined { name, kind, reason } => {
                 Ok(Built::Quarantined { name, kind, reason })
             }
@@ -293,7 +293,13 @@ impl TestDefaults for Defaults {
     }
 }
 
-type Reply = Result<(u16, Vec<(String, String)>, Vec<u8>), FetchError>;
+#[derive(Clone)]
+pub enum FakeBody {
+    Bytes(Vec<u8>),
+    Repeat { byte: u8, len: u64 },
+}
+
+type Reply = Result<(u16, Vec<(String, String)>, FakeBody), FetchError>;
 
 #[derive(Default)]
 pub struct FakeFetcher {
@@ -309,21 +315,46 @@ impl FakeFetcher {
             .collect();
         lock(&self.replies).insert(
             url.to_string(),
-            Ok((status, headers, body.as_bytes().to_vec())),
+            Ok((status, headers, FakeBody::Bytes(body.as_bytes().to_vec()))),
+        );
+    }
+
+    pub fn serve_repeated(&self, url: &str, status: u16, byte: u8, len: u64) {
+        lock(&self.replies).insert(
+            url.to_string(),
+            Ok((status, Vec::new(), FakeBody::Repeat { byte, len })),
         );
     }
 }
 
 #[async_trait]
 impl Fetcher for FakeFetcher {
-    async fn get(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+    async fn get_into(
+        &self,
+        request: FetchRequest,
+        sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+    ) -> Result<FetchHead, FetchError> {
+        use tokio::io::AsyncWriteExt as _;
+
         lock(&self.requests).push((request.url.clone(), request.via_proxy.clone()));
-        match lock(&self.replies).get(&request.url).cloned() {
-            Some(Ok((status, headers, body))) => Ok(FetchResponse {
-                status,
-                headers,
-                body,
-            }),
+        let reply = lock(&self.replies).get(&request.url).cloned();
+        match reply {
+            Some(Ok((status, headers, FakeBody::Bytes(body)))) => {
+                sink.write_all(&body).await.map_err(FetchError::from_io)?;
+                Ok(FetchHead { status, headers })
+            }
+            Some(Ok((status, headers, FakeBody::Repeat { byte, len }))) => {
+                let chunk = vec![byte; 64 * 1024];
+                let mut left = len;
+                while left > 0 {
+                    let take = usize::try_from(left.min(chunk.len() as u64)).unwrap();
+                    sink.write_all(&chunk[..take])
+                        .await
+                        .map_err(FetchError::from_io)?;
+                    left -= take as u64;
+                }
+                Ok(FetchHead { status, headers })
+            }
             Some(Err(err)) => Err(err),
             None => Err(FetchError::new(
                 crate::FetchErrorKind::Connection,

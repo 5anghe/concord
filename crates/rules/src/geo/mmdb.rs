@@ -235,8 +235,31 @@ fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &str {
         .unwrap_or("")
 }
 
+#[derive(Debug)]
+struct MmdbMessage(String);
+
+impl fmt::Display for MmdbMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MmdbMessage {}
+
 pub(super) fn invalid(file: super::GeoFile, message: String) -> GeoError {
-    GeoError::Invalid { file, message }
+    GeoError::InvalidMmdb {
+        file,
+        source: std::sync::Arc::new(MmdbMessage(message)),
+    }
+}
+
+pub(super) fn invalid_io(file: super::GeoFile, err: std::io::Error) -> GeoError {
+    let source: std::sync::Arc<dyn std::error::Error + Send + Sync> =
+        match concord_common::budget::BudgetExceeded::from_io(&err) {
+            Some(exceeded) => std::sync::Arc::new(exceeded),
+            None => std::sync::Arc::new(err),
+        };
+    GeoError::InvalidMmdb { file, source }
 }
 
 #[cfg(test)]

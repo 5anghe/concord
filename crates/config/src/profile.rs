@@ -345,7 +345,7 @@ fn resolve_groups(
         if group.include_all_proxies {
             dropped = group
                 .take_all_proxies(&sorted_proxies, &names.quarantined)
-                .map_err(|err| fail(err.message))?;
+                .map_err(|err| fail(err.to_string()))?;
             if group.proxies.is_empty() && group.use_providers.is_empty() {
                 group.proxies = vec![fallback.clone()];
             }
@@ -654,7 +654,7 @@ rules:
     }
 
     fn error(text: &str) -> String {
-        load_text(text).unwrap_err().message
+        load_text(text).unwrap_err().to_string()
     }
 
     #[test]
@@ -811,7 +811,7 @@ rules:
 
             let named = dns(&format!("'{scheme}://192.0.2.1', 'udp://ns.example'")).unwrap_err();
             let expected = "dns.default-nameserver[1]: default nameserver should be pure IP";
-            assert!(named.message.contains(expected), "{}", named.message);
+            assert!(named.message().contains(expected), "{named}");
         }
     }
 

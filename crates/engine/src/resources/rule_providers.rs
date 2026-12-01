@@ -4,12 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use concord_common::backoff::{Attempt, retry_until_loaded};
+use concord_common::budget::{DEFAULT_MRS_INFLATE_LIMIT, DEFAULT_RESOURCE_LIMIT};
 use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
 use concord_config::provider::{RuleBehavior, RuleProviderDef, RuleSource};
-use concord_group::{FetchRequest, Fetcher};
+use concord_group::{CacheSync, FetchBudget, FetchRequest, Fetcher, PayloadRef, PayloadSource};
 use concord_platform::HomeDir;
 use concord_rules::{
     Behavior, CompileEnv, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetHandle, RuleSetStore,
@@ -19,7 +20,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::fetch::download;
+use super::fetch::download_spilled_ok;
 use super::geo::{GEO_REPARSES, GeoUpdater};
 use crate::error::{ResourceError, RuleLoadError};
 use crate::route::RouteCounters;
@@ -33,9 +34,25 @@ pub(crate) fn rule_set_request(url: &str) -> FetchRequest {
         url: url.to_string(),
         headers: Vec::new(),
         via_proxy: None,
-        size_limit: None,
+        budget: FetchBudget::for_provider(0),
         timeout: PROVIDER_TIMEOUT,
     }
+}
+
+fn parse_rule_source(
+    source: &PayloadRef,
+    behavior: Behavior,
+    format: Format,
+    env: &CompileEnv,
+    read_limit: u64,
+    mrs_limit: u64,
+) -> Result<ParsedRuleSet, RuleLoadError> {
+    source
+        .with_bytes(read_limit, |bytes| {
+            RuleSet::parse_bounded(behavior, format, bytes, env, mrs_limit)
+        })
+        .map_err(RuleLoadError::from_io)?
+        .map_err(RuleLoadError::from)
 }
 
 fn md5_of(bytes: &[u8]) -> Hash {
@@ -57,7 +74,7 @@ pub(crate) struct RuleProvider {
     updated_at: Mutex<Option<SystemTime>>,
     hash: Mutex<Option<Hash>>,
     updating: AtomicBool,
-    gate: tokio::sync::Mutex<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
@@ -103,14 +120,32 @@ impl RuleProvider {
         }
     }
 
-    fn holds(&self, hash: Hash) -> bool {
-        *lock(&self.hash) == Some(hash)
+    fn current_hash(&self) -> Option<Hash> {
+        *lock(&self.hash)
     }
 
     fn since_update(&self) -> Duration {
         self.updated_at()
             .and_then(|at| at.elapsed().ok())
             .unwrap_or(Duration::ZERO)
+    }
+
+    fn budget(&self) -> FetchBudget {
+        match &self.def.source {
+            RuleSource::Http(http) => FetchBudget::for_provider(http.size_limit),
+            RuleSource::File { .. } | RuleSource::Inline { .. } => {
+                FetchBudget::uniform(DEFAULT_RESOURCE_LIMIT)
+            }
+        }
+    }
+
+    fn mrs_inflate_limit(&self) -> u64 {
+        match &self.def.source {
+            RuleSource::Http(http) => {
+                FetchBudget::normalize_limit(http.size_limit).unwrap_or(DEFAULT_MRS_INFLATE_LIMIT)
+            }
+            _ => DEFAULT_MRS_INFLATE_LIMIT,
+        }
     }
 }
 
@@ -159,7 +194,7 @@ impl RuleProviders {
                 updated_at: Mutex::new(None),
                 hash: Mutex::new(None),
                 updating: AtomicBool::new(false),
-                gate: tokio::sync::Mutex::new(()),
+                gate: Arc::new(tokio::sync::Mutex::new(())),
             }));
         }
         Ok(RuleProviders {
@@ -214,65 +249,68 @@ impl RuleProviders {
         }
     }
 
-    /// Hands the bytes back so the caller can write what it just parsed.
+    /// Parses a rule payload without publishing it; the caller commits to disk first and
+    /// publishes only after commit succeeds.
     async fn parse(
         &self,
         provider: &RuleProvider,
-        bytes: Vec<u8>,
-    ) -> Result<Vec<u8>, RuleLoadError> {
+        source: PayloadRef,
+    ) -> Result<ParsedRuleSet, RuleLoadError> {
         let behavior = behavior_of(provider.def.behavior);
         let format = Format::from(provider.def.format);
-        let mut bytes = bytes;
+        let read_limit = provider.budget().decoded_bytes;
+        let mrs_limit = provider.mrs_inflate_limit();
         let mut rounds = 0;
-        let parsed = loop {
+        loop {
             let env = self.env.clone();
-            let (back, parsed) = tokio::task::spawn_blocking(move || {
-                let parsed = RuleSet::parse(behavior, format, &bytes, &env);
-                (bytes, parsed)
+            let src = source.clone();
+            let parsed = tokio::task::spawn_blocking(move || {
+                parse_rule_source(&src, behavior, format, &env, read_limit, mrs_limit)
             })
-            .await?;
-            bytes = back;
-            let parsed = parsed?;
+            .await??;
             if rounds < GEO_REPARSES && self.fetch_geo_faults(&parsed.geo_faults).await {
                 rounds += 1;
                 continue;
             }
-            break parsed;
-        };
-        for warning in &parsed.warnings {
-            tracing::warn!("[Provider] {}: {warning}", provider.def.name);
+            return Ok(parsed);
         }
-        provider.handle.store(parsed.set);
-        Ok(bytes)
     }
 
     /// mihomo's `Fetcher.loadBuf`.
-    async fn load_buf(
+    async fn load_source(
         &self,
         provider: &RuleProvider,
-        bytes: Vec<u8>,
-        update_file: bool,
+        source: PayloadSource,
     ) -> Result<Refresh, RuleLoadError> {
-        let _gate = provider.gate.lock().await;
-        let hash = md5_of(&bytes);
-        if provider.holds(hash) {
-            if let (true, Some(path)) = (update_file, provider.path.clone()) {
-                let home = self.home.clone();
-                let _ = tokio::task::spawn_blocking(move || home.touch(&path)).await;
+        let gate = provider.gate.clone().lock_owned().await;
+        let (_gate, outcome) = source
+            .sync_cache(
+                &provider.def.name,
+                gate,
+                provider.current_hash(),
+                &self.home,
+                async |source| self.parse(provider, source).await,
+                RuleLoadError::from_io,
+            )
+            .await?;
+        match outcome {
+            CacheSync::Unchanged => {
+                provider.remember(None, SystemTime::now());
+                Ok(Refresh::Unchanged)
             }
-            provider.remember(None, SystemTime::now());
-            return Ok(Refresh::Unchanged);
+            CacheSync::Updated {
+                hash,
+                value: parsed,
+            } => {
+                for warning in &parsed.warnings {
+                    tracing::warn!("[Provider] {}: {warning}", provider.def.name);
+                }
+                provider.handle.store(parsed.set);
+                provider.remember(Some(hash), SystemTime::now());
+                self.route.moved();
+                Ok(Refresh::Updated)
+            }
         }
-        let bytes = self.parse(provider, bytes).await?;
-        if let (true, Some(path)) = (update_file, provider.path.clone()) {
-            let home = self.home.clone();
-            tokio::task::spawn_blocking(move || home.write_atomic(&path, &bytes))
-                .await?
-                .map_err(RuleLoadError::Write)?;
-        }
-        provider.remember(Some(hash), SystemTime::now());
-        self.route.moved();
-        Ok(Refresh::Updated)
     }
 
     /// True means what is on disk is older than the update interval.
@@ -295,29 +333,43 @@ impl RuleProviders {
         }
         if let Some(path) = &provider.path {
             let home = self.home.clone();
-            let path = path.clone();
-            let local = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-                use std::io::Read as _;
-                let mut file = home.open_read(&path)?;
-                let modified = file.metadata().and_then(|meta| meta.modified()).ok();
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
-                Ok((bytes, modified))
+            let read_path = path.clone();
+            let limit = provider.budget().decoded_bytes;
+            let local = tokio::task::spawn_blocking(move || {
+                home.read_bounded_with_mtime(&read_path, limit)
             })
             .await;
-            if let Ok(Ok((bytes, modified))) = local {
-                let loaded = self.load_buf(provider, bytes, false).await;
-                if let Some(at) = modified {
-                    provider.remember(None, at);
+            match local {
+                Ok(Ok((bytes, modified))) => {
+                    let loaded = self
+                        .load_source(provider, PayloadSource::local(bytes))
+                        .await;
+                    if let Some(at) = modified {
+                        provider.remember(None, at);
+                    }
+                    match loaded {
+                        Ok(_) => {
+                            let interval = Duration::from_secs(u64::from(provider.def.interval));
+                            return Ok(provider.since_update() > interval);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "[Provider] {} read local file: {err}",
+                                provider.def.name
+                            );
+                        }
+                    }
                 }
-                match loaded {
-                    Ok(_) => {
-                        let interval = Duration::from_secs(u64::from(provider.def.interval));
-                        return Ok(provider.since_update() > interval);
-                    }
-                    Err(err) => {
-                        tracing::warn!("[Provider] {} read local file: {err}", provider.def.name);
-                    }
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        "[Provider] {} local cache unreadable ({}): {err}",
+                        provider.def.name,
+                        path.display()
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("[Provider] {} read local file: {err}", provider.def.name);
                 }
             }
         }
@@ -326,7 +378,7 @@ impl RuleProviders {
 
     /// mihomo's `Fetcher.Update`.
     pub async fn pull(&self, provider: &RuleProvider) -> Result<Refresh, ResourceError> {
-        let (bytes, update_file) = match &provider.def.source {
+        let source = match &provider.def.source {
             RuleSource::Inline { .. } => {
                 provider.remember(None, SystemTime::now());
                 return Ok(Refresh::Unchanged);
@@ -337,13 +389,18 @@ impl RuleProviders {
                     .clone()
                     .ok_or_else(|| ResourceError::Other("no path".to_string()))?;
                 let home = self.home.clone();
-                let bytes = tokio::task::spawn_blocking(move || home.read(&path))
+                let limit = provider.budget().decoded_bytes;
+                let bytes = tokio::task::spawn_blocking(move || home.read_bounded(&path, limit))
                     .await
-                    .map_err(|err| ResourceError::Other(err.to_string()))?
-                    .map_err(|err| ResourceError::Other(err.to_string()))?;
-                (bytes, false)
+                    .map_err(|err| ResourceError::Load(Box::new(RuleLoadError::from(err))))?
+                    .map_err(|err| ResourceError::Load(Box::new(RuleLoadError::from_io(err))))?;
+                PayloadSource::local(bytes)
             }
             RuleSource::Http(http) => {
+                let path = provider
+                    .path
+                    .clone()
+                    .ok_or_else(|| ResourceError::Other("no path".to_string()))?;
                 let headers = http
                     .header
                     .iter()
@@ -353,23 +410,23 @@ impl RuleProviders {
                             .map(move |value| (name.clone(), value.clone()))
                     })
                     .collect();
-                let bytes = download(
+                let spilled = download_spilled_ok(
                     &*self.fetcher,
                     FetchRequest {
                         url: http.url.clone(),
                         headers,
                         via_proxy: Some(http.proxy.clone()).filter(|proxy| !proxy.is_empty()),
-                        size_limit: u64::try_from(http.size_limit)
-                            .ok()
-                            .filter(|limit| *limit > 0),
+                        budget: provider.budget(),
                         timeout: PROVIDER_TIMEOUT,
                     },
+                    &self.home,
+                    self.home.root(),
                 )
                 .await?;
-                (bytes, true)
+                PayloadSource::downloaded(spilled, path)
             }
         };
-        self.load_buf(provider, bytes, update_file)
+        self.load_source(provider, source)
             .await
             .map_err(|err| ResourceError::Load(Box::new(err)))
     }
@@ -379,9 +436,20 @@ impl RuleProviders {
         provider: &RuleProvider,
         bytes: Vec<u8>,
     ) -> Result<(), RuleLoadError> {
-        self.reported(provider, self.load_buf(provider, bytes, true))
-            .await
-            .map(|_| ())
+        let Some(dest) = provider.path.clone() else {
+            return Err(RuleLoadError::Write(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not external provider",
+            )));
+        };
+        let limit = provider.budget().decoded_bytes;
+        self.reported(provider, async {
+            let source =
+                PayloadSource::side_load(bytes, limit, dest).map_err(RuleLoadError::Budget)?;
+            self.load_source(provider, source).await
+        })
+        .await
+        .map(|_| ())
     }
 
     fn report(&self, provider: &RuleProvider, phase: ResourcePhase) {
@@ -538,7 +606,7 @@ mod tests {
     use concord_common::sync::lock;
     use concord_common::{CoreEvent, EventSink, ResourcePhase};
     use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
-    use concord_group::{FetchError, FetchErrorKind, FetchRequest, FetchResponse, Fetcher};
+    use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
     use concord_platform::HomeDir;
     use concord_rules::RuleSetStore;
     use concord_rules::geo::GeoStore;
@@ -553,7 +621,11 @@ mod tests {
 
     #[async_trait]
     impl Fetcher for NoFetch {
-        async fn get(&self, _: FetchRequest) -> Result<FetchResponse, FetchError> {
+        async fn get_into(
+            &self,
+            _: FetchRequest,
+            _: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
             Err(FetchError::new(FetchErrorKind::Connection, "unused"))
         }
     }
@@ -646,5 +718,166 @@ mod tests {
         stop.cancel();
         tasks.close();
         tasks.wait().await;
+    }
+
+    #[tokio::test]
+    async fn write_failure_keeps_live_rules_hash_and_disk_untouched() {
+        use concord_common::NullSink;
+        use concord_config::provider::HttpSource;
+        use tokio::io::AsyncWriteExt as _;
+
+        struct SwitchFetch(Mutex<&'static [u8]>);
+        #[async_trait]
+        impl Fetcher for SwitchFetch {
+            async fn get_into(
+                &self,
+                _: FetchRequest,
+                sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+            ) -> Result<FetchHead, FetchError> {
+                let body = *lock(&self.0);
+                sink.write_all(body).await.map_err(FetchError::from_io)?;
+                Ok(FetchHead {
+                    status: 200,
+                    headers: Vec::new(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let geo_store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+        let store = Arc::new(RuleSetStore::default());
+        let fetcher = Arc::new(SwitchFetch(Mutex::new(b"kept.example\n")));
+        let defs = vec![RuleProviderDef {
+            name: "rp".to_string(),
+            behavior: RuleBehavior::Domain,
+            format: RuleFormat::Text,
+            interval: 0,
+            source: RuleSource::Http(HttpSource {
+                url: "http://rules.test/rp.txt".to_string(),
+                path: "rules/rp.txt".to_string(),
+                proxy: String::new(),
+                header: Default::default(),
+                size_limit: 0,
+            }),
+            fallback: Vec::new(),
+            path_in_bundle: String::new(),
+            raw: Default::default(),
+        }];
+        let providers =
+            RuleProviders::new(&defs, &store, &geo, home, fetcher.clone(), sink, route).unwrap();
+        let rp = providers.get("rp").unwrap();
+        providers.pull(rp).await.unwrap();
+        let initial_hash = rp.current_hash();
+        let target = dir.path().join("rules/rp.txt");
+        assert_eq!(std::fs::read(&target).unwrap(), b"kept.example\n");
+        assert!(rp.handle.match_domain("kept.example", &geo_store));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            use tracing::instrument::WithSubscriber as _;
+
+            #[derive(Clone, Default)]
+            struct WarnCapture(Arc<Mutex<Vec<String>>>);
+
+            impl WarnCapture {
+                fn messages(&self) -> Vec<String> {
+                    lock(&self.0).clone()
+                }
+            }
+
+            impl tracing::Subscriber for WarnCapture {
+                fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                    meta.level() <= &tracing::Level::WARN
+                }
+                fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                    tracing::span::Id::from_u64(1)
+                }
+                fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+                fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+                fn event(&self, event: &tracing::Event<'_>) {
+                    struct Msg(String);
+                    impl tracing::field::Visit for Msg {
+                        fn record_debug(
+                            &mut self,
+                            field: &tracing::field::Field,
+                            value: &dyn std::fmt::Debug,
+                        ) {
+                            if field.name() == "message" {
+                                self.0 = format!("{value:?}");
+                            }
+                        }
+                    }
+                    let mut msg = Msg(String::new());
+                    event.record(&mut msg);
+                    if !msg.0.is_empty() {
+                        lock(&self.0).push(msg.0);
+                    }
+                }
+                fn enter(&self, _: &tracing::span::Id) {}
+                fn exit(&self, _: &tracing::span::Id) {}
+            }
+
+            let parent = target.parent().unwrap();
+            // 1. Pre-rename failure while the old file stays at the target path: make parent
+            //    read-only (0o555) so temp file creation fails with ReplaceError::Kept.
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let probe = std::fs::File::create(parent.join(".perm-probe"));
+            if probe.is_err() {
+                *lock(&fetcher.0) = b"new.example\n";
+                let err = providers.pull(rp).await.unwrap_err();
+                assert!(
+                    matches!(
+                        &err,
+                        super::ResourceError::Load(inner)
+                            if matches!(inner.as_ref(), super::RuleLoadError::Write(_))
+                    ),
+                    "Kept failure must happen during commit, not download: {err:?}"
+                );
+
+                // Live rule matcher, cached hash, and original target file must stay untouched.
+                assert!(rp.handle.match_domain("kept.example", &geo_store));
+                assert!(!rp.handle.match_domain("new.example", &geo_store));
+                assert_eq!(rp.current_hash(), initial_hash);
+                assert_eq!(std::fs::read(&target).unwrap(), b"kept.example\n");
+
+                // 2. Post-rename parent-dir sync failure: mode 0o300 allows temp create + rename
+                //    over target while File::open(parent) in sync_parent_dir fails (Unsynced).
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+                let warns = WarnCapture::default();
+                let outcome = providers
+                    .pull(rp)
+                    .with_subscriber(warns.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(outcome, concord_common::Refresh::Updated);
+                assert!(!rp.handle.match_domain("kept.example", &geo_store));
+                assert!(rp.handle.match_domain("new.example", &geo_store));
+                assert_eq!(rp.current_hash(), Some(super::md5_of(b"new.example\n")));
+                assert_eq!(std::fs::read(&target).unwrap(), b"new.example\n");
+                let persist_warns: Vec<_> = warns
+                    .messages()
+                    .into_iter()
+                    .filter(|m| m.contains("[Provider] rp ") && m.contains("directory sync failed"))
+                    .collect();
+                assert_eq!(
+                    persist_warns.len(),
+                    1,
+                    "expected exactly 1 directory sync persistence warning, got {:?}",
+                    warns.messages()
+                );
+
+                // Retrying the identical body sees the recorded digest and does not republish.
+                let retry = providers.pull(rp).await.unwrap();
+                assert_eq!(retry, concord_common::Refresh::Unchanged);
+            } else {
+                let _ = std::fs::remove_file(parent.join(".perm-probe"));
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }

@@ -17,7 +17,7 @@ concord-config = { workspace = true }
 concord-platform = { workspace = true }
 concord-proxy = { workspace = true }
 concord-tls = { workspace = true }
-tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["fs", "net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
 async-trait = { workspace = true }
@@ -29,6 +29,7 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 indexmap = { workspace = true }
 md-5 = { workspace = true }
+sha2 = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

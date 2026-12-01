@@ -4,19 +4,20 @@ use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
 use concord_common::backoff::{GEO_RETRY_CAP, provider_backoff};
+use concord_common::budget::DEFAULT_GEO_LIMIT;
 use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
 use concord_config::geox::GeoConfig;
-use concord_group::{FetchRequest, Fetcher};
+use concord_group::{FetchBudget, FetchRequest, Fetcher};
 use concord_platform::HomeDir;
-use concord_rules::geo::{GeoFile, GeoStore};
+use concord_rules::geo::{GeoFile, GeoOpener, GeoStore};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::fetch::{download_spilled, file_digest};
+use super::fetch::{download_spilled_ok, file_digest};
 use crate::error::{GeoUpdateError, WriteError};
 use crate::route::RouteCounters;
 
@@ -109,7 +110,7 @@ fn geo_request(url: &str) -> FetchRequest {
         url: url.to_string(),
         headers: Vec::new(),
         via_proxy: None,
-        size_limit: None,
+        budget: FetchBudget::for_geo(),
         timeout: GEO_TIMEOUT,
     }
 }
@@ -141,6 +142,47 @@ impl Drop for Claim {
     }
 }
 
+/// Opens Geo database files with a uniform read/mmap byte cap, optionally confined to `HomeDir`.
+pub(crate) struct BoundedGeoOpener {
+    home: Option<Arc<HomeDir>>,
+    limit: u64,
+}
+
+impl BoundedGeoOpener {
+    pub(crate) const fn direct() -> Self {
+        BoundedGeoOpener {
+            home: None,
+            limit: DEFAULT_GEO_LIMIT,
+        }
+    }
+
+    fn in_home(home: Arc<HomeDir>) -> Self {
+        BoundedGeoOpener {
+            home: Some(home),
+            limit: DEFAULT_GEO_LIMIT,
+        }
+    }
+}
+
+impl GeoOpener for BoundedGeoOpener {
+    fn open_file(&self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        match &self.home {
+            Some(home) => home.open_caller(path),
+            None => std::fs::File::open(path),
+        }
+    }
+
+    fn open_bytes(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
+        let file = self.open_file(path)?;
+        Ok(Box::new(
+            concord_platform::mmap::MappedFile::from_file_bounded(&file, self.limit)?,
+        ))
+    }
+}
+
 impl GeoUpdater {
     pub fn new(
         store: Arc<GeoStore>,
@@ -160,16 +202,8 @@ impl GeoUpdater {
     }
 
     pub fn set_home(&self, home: Arc<HomeDir>) {
-        let map_home = home.clone();
-        self.store.set_opener(move |path| {
-            let file = map_home.open_caller(path)?;
-            Ok(Box::new(concord_platform::mmap::MappedFile::from_file(
-                &file,
-            )?))
-        });
-        let file_home = home.clone();
         self.store
-            .set_file_opener(move |path| file_home.open_caller(path));
+            .set_opener(BoundedGeoOpener::in_home(home.clone()));
         {
             let mut slot = lock(&self.home);
             *slot = Some(home);
@@ -218,24 +252,42 @@ impl GeoUpdater {
             .await
     }
 
+    async fn download_geo(
+        &self,
+        file: GeoFile,
+        urls: &GeoUrls,
+        what: String,
+        fetcher: &dyn Fetcher,
+    ) -> Result<(Arc<HomeDir>, concord_group::Spilled), GeoUpdateError> {
+        let home = self.home()?;
+        let spilled = download_spilled_ok(fetcher, geo_request(urls.url(file)), &home, home.root())
+            .await
+            .map_err(|source| GeoUpdateError::Download { what, source })?;
+        Ok((home, spilled))
+    }
+
+    async fn download_and_store(
+        &self,
+        file: GeoFile,
+        urls: &GeoUrls,
+        fetcher: &dyn Fetcher,
+    ) -> Result<(), GeoUpdateError> {
+        let name = geo_file_name(file).to_string();
+        let (home, spilled) = self.download_geo(file, urls, name, fetcher).await?;
+        spilled
+            .store(&home, self.store.path(file))
+            .map_err(WriteError::from)?;
+        Ok(())
+    }
+
     async fn download_missing(
         &self,
         file: GeoFile,
         urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
-        let name = geo_file_name(file);
-        tracing::info!("Can't find {name}, start download");
-        let home = self.home()?;
-        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), &home, home.root())
-            .await
-            .map_err(|source| GeoUpdateError::Download {
-                what: name.to_string(),
-                source,
-            })?;
-        spilled
-            .store(&home, self.store.path(file))
-            .map_err(WriteError::from)?;
+        tracing::info!("Can't find {}, start download", geo_file_name(file));
+        self.download_and_store(file, urls, fetcher).await?;
         Ok(self.store.ensure(file)?)
     }
 
@@ -297,18 +349,8 @@ impl GeoUpdater {
         urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
-        let name = geo_file_name(file);
-        tracing::warn!("{name} invalid, remove and download");
-        let home = self.home()?;
-        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), &home, home.root())
-            .await
-            .map_err(|source| GeoUpdateError::Download {
-                what: name.to_string(),
-                source,
-            })?;
-        spilled
-            .store(&home, self.store.path(file))
-            .map_err(WriteError::from)?;
+        tracing::warn!("{} invalid, remove and download", geo_file_name(file));
+        self.download_and_store(file, urls, fetcher).await?;
         Ok(self.store.reload(file)?)
     }
 
@@ -357,32 +399,60 @@ impl GeoUpdater {
         let label = geo_label(file);
         let path = self.store.path(file);
         let urls = self.urls.load_full();
-        let home = self.home()?;
-        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), &home, home.root())
-            .await
-            .map_err(|source| GeoUpdateError::Download {
-                what: format!("{label} database file"),
-                source,
-            })?;
+        let (home, spilled) = self
+            .download_geo(file, &urls, format!("{label} database file"), fetcher)
+            .await?;
         let old = path.clone();
         let digest_home = home.clone();
-        let same = tokio::task::spawn_blocking(move || file_digest(&digest_home, &old))
-            .await?
-            .is_some_and(|digest| digest == spilled.digest);
+        let existing =
+            tokio::task::spawn_blocking(move || file_digest(&digest_home, &old, DEFAULT_GEO_LIMIT))
+                .await?;
+        let same = match existing {
+            Ok(Some(digest)) => digest == spilled.sha256(),
+            Ok(None) => false,
+            Err(err) => {
+                tracing::warn!("[GEO] existing {label} unreadable or over limit: {err}");
+                false
+            }
+        };
         if same {
             let _ = tokio::task::spawn_blocking(move || home.touch(&path)).await;
             return Ok(Refresh::Unchanged);
         }
         let spilled = tokio::task::spawn_blocking(move || {
-            let bytes = spilled.bytes().map_err(|err| GeoUpdateError::Invalid {
-                label,
-                message: err.to_string(),
-            })?;
-            if bytes.as_ref().is_empty() {
+            if spilled.is_empty() {
                 return Err(GeoUpdateError::NoData { label });
             }
-            GeoStore::validate(file, bytes.as_ref())
-                .map_err(|message| GeoUpdateError::Invalid { label, message })?;
+            match file {
+                GeoFile::GeoSite => {
+                    let reader = spilled.reader().map_err(|err| GeoUpdateError::Invalid {
+                        label,
+                        source: Box::new(err),
+                    })?;
+                    GeoStore::validate_site_reader(reader, DEFAULT_GEO_LIMIT).map_err(|err| {
+                        GeoUpdateError::Invalid {
+                            label,
+                            source: Box::new(err),
+                        }
+                    })?;
+                }
+                GeoFile::Mmdb | GeoFile::Asn => {
+                    let bytes = spilled.bytes_bounded(DEFAULT_GEO_LIMIT).map_err(|err| {
+                        let source: crate::error::BoxError =
+                            match concord_common::budget::BudgetExceeded::from_io(&err) {
+                                Some(exceeded) => Box::new(exceeded),
+                                None => Box::new(err),
+                            };
+                        GeoUpdateError::Invalid { label, source }
+                    })?;
+                    GeoStore::validate_mmdb(file, bytes.as_ref()).map_err(|err| {
+                        GeoUpdateError::Invalid {
+                            label,
+                            source: Box::new(err),
+                        }
+                    })?;
+                }
+            }
             Ok(spilled)
         })
         .await??;
@@ -483,7 +553,7 @@ impl GeoUpdater {
 #[cfg(test)]
 mod tests {
     use concord_common::NullSink;
-    use concord_group::{FetchError, FetchResponse};
+    use concord_group::{FetchError, FetchHead};
 
     use super::*;
 
@@ -491,7 +561,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Fetcher for Unanswered {
-        async fn get(&self, _request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        async fn get_into(
+            &self,
+            _request: FetchRequest,
+            _sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
             std::future::pending().await
         }
     }
@@ -555,5 +629,149 @@ mod tests {
         assert!(geo.claim(GeoFile::Mmdb).is_none());
         drop(held);
         assert!(geo.claim(GeoFile::Mmdb).is_some());
+    }
+
+    #[tokio::test]
+    async fn unconfigured_geo_update_over_128_mib_preserves_old_file_emits_failed_and_cleans_temps()
+    {
+        use concord_common::budget::BudgetExceeded;
+        use tokio::io::AsyncWriteExt as _;
+
+        struct StreamRepeat(u64);
+
+        #[async_trait::async_trait]
+        impl Fetcher for StreamRepeat {
+            async fn get_into(
+                &self,
+                _request: FetchRequest,
+                sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+            ) -> Result<FetchHead, FetchError> {
+                let chunk = vec![b'g'; 64 * 1024];
+                let mut left = self.0;
+                while left > 0 {
+                    let take = usize::try_from(left.min(chunk.len() as u64)).unwrap();
+                    sink.write_all(&chunk[..take])
+                        .await
+                        .map_err(FetchError::from_io)?;
+                    left -= take as u64;
+                }
+                Ok(FetchHead {
+                    status: 200,
+                    headers: Vec::new(),
+                })
+            }
+        }
+
+        struct RecordingEvents(Mutex<Vec<ResourcePhase>>);
+        impl EventSink for RecordingEvents {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn publish(&self, event: CoreEvent) {
+                if let CoreEvent::Resource(update) = event {
+                    lock(&self.0).push(update.phase);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(RecordingEvents(Mutex::new(Vec::new())));
+        let sink: Arc<dyn EventSink> = events.clone();
+        let geo = GeoUpdater::new(
+            Arc::new(GeoStore::new(dir.path())),
+            sink.clone(),
+            Arc::new(RouteCounters::new(sink)),
+        );
+        let home = Arc::new(HomeDir::new(dir.path()));
+        geo.set_home(home.clone());
+        let existing_path = geo.store.path(GeoFile::GeoSite);
+        std::fs::write(&existing_path, b"kept-geosite").unwrap();
+
+        let claim = geo.claim(GeoFile::GeoSite).unwrap();
+        let fetcher = StreamRepeat(DEFAULT_GEO_LIMIT + 1);
+        geo.update(claim, &fetcher).await;
+
+        assert_eq!(std::fs::read(&existing_path).unwrap(), b"kept-geosite");
+        let seen = lock(&events.0).clone();
+        assert!(
+            seen.iter().any(|p| matches!(p, ResourcePhase::Failed(msg) if msg.contains(&DEFAULT_GEO_LIMIT.to_string()))),
+            "expected Failed event with 128 MiB limit, got {seen:?}"
+        );
+        let temps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "leftover temps: {temps:?}");
+
+        // file_digest also enforces DEFAULT_GEO_LIMIT on existing files.
+        let huge = dir.path().join("huge.dat");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(DEFAULT_GEO_LIMIT + 1).unwrap();
+        drop(f);
+        let digest_err = file_digest(&home, &huge, DEFAULT_GEO_LIMIT).unwrap_err();
+        assert_eq!(
+            BudgetExceeded::from_io(&digest_err).unwrap().limit,
+            DEFAULT_GEO_LIMIT
+        );
+
+        // Descriptor-level digest enforcement bypassing metadata pre-check.
+        let grown = dir.path().join("grown.dat");
+        std::fs::write(&grown, vec![b'g'; 4096]).unwrap();
+        let fd_err =
+            crate::resources::fetch::digest_open_stream(std::fs::File::open(&grown).unwrap(), 1024)
+                .unwrap_err();
+        assert_eq!(BudgetExceeded::from_io(&fd_err).unwrap().limit, 1024);
+
+        // Error::source() preserves BudgetExceeded on download and DatError on GeoSite validation.
+        let dl_err = geo
+            .update_inner(GeoFile::GeoSite, &fetcher)
+            .await
+            .unwrap_err();
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&dl_err);
+        let mut found_budget = None;
+        while let Some(e) = cur {
+            if let Some(b) = e.downcast_ref::<BudgetExceeded>() {
+                found_budget = Some(*b);
+                break;
+            }
+            cur = e.source();
+        }
+        assert_eq!(found_budget.map(|b| b.limit), Some(DEFAULT_GEO_LIMIT));
+
+        struct BadSite;
+        #[async_trait::async_trait]
+        impl Fetcher for BadSite {
+            async fn get_into(
+                &self,
+                _request: FetchRequest,
+                sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+            ) -> Result<FetchHead, FetchError> {
+                sink.write_all(b"not-geosite")
+                    .await
+                    .map_err(FetchError::from_io)?;
+                Ok(FetchHead {
+                    status: 200,
+                    headers: Vec::new(),
+                })
+            }
+        }
+        let inv_err = geo
+            .update_inner(GeoFile::GeoSite, &BadSite)
+            .await
+            .unwrap_err();
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&inv_err);
+        let mut saw_dat = false;
+        while let Some(e) = cur {
+            if e.downcast_ref::<concord_rules::geo::DatError>().is_some() {
+                saw_dat = true;
+                break;
+            }
+            cur = e.source();
+        }
+        assert!(
+            saw_dat,
+            "GeoUpdateError::Invalid lost DatError source: {inv_err}"
+        );
     }
 }

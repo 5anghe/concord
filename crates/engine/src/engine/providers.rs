@@ -104,7 +104,7 @@ impl Providers<'_> {
             return Ok(());
         }
         self.proxy_provider(name)?
-            .side_load(data.as_bytes())
+            .side_load(data.into_bytes())
             .await
             .map_err(|err| match err {
                 ProviderError::Updating => updating_failure(name),
@@ -211,7 +211,11 @@ fn proxy_update_failure(name: &str, err: ProviderError) -> Failure {
         ProviderError::Updating => return updating_failure(name),
         ProviderError::Status(_) => false,
         ProviderError::Fetch(fetch) => fetch.kind == FetchErrorKind::Timeout,
-        ProviderError::Content(_) | ProviderError::Io(_) => return update_failure(name, err),
+        ProviderError::Content(_)
+        | ProviderError::Config(_)
+        | ProviderError::Budget(_)
+        | ProviderError::Read(_)
+        | ProviderError::Io(_) => return update_failure(name, err),
     };
     Failure::Request {
         provider: Some(name.to_string()),

@@ -413,3 +413,169 @@ impl LocalClock for DeviceClock {
 fn ca_failure(err: CaError) -> Failure {
     Failure::core(err.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+    use concord_common::intercept::{
+        ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, Upstream, UpstreamDialer,
+        UpstreamRequest,
+    };
+    use concord_common::sync::lock;
+    use concord_config::mitm::module::{ResourceDef, ResourceKind as ModResKind};
+    use concord_config::mitm::modules::{AppliedModule, ModuleSpec};
+    use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+
+    use super::*;
+
+    struct NoDial;
+
+    #[async_trait]
+    impl UpstreamDialer for NoDial {
+        async fn route(&self, _: &UpstreamRequest) -> Result<Route, DialFailure> {
+            Err(std::io::Error::other("unused").into())
+        }
+
+        async fn dial_routed(&self, _: UpstreamRequest, _: Route) -> Result<Upstream, DialFailure> {
+            Err(std::io::Error::other("unused").into())
+        }
+
+        fn record_closed(
+            &self,
+            _: &InterceptFlow,
+            _: &[Arc<str>],
+            _: Option<&RuleLabel>,
+        ) -> Option<Arc<ConnTag>> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cleans_temps() {
+        const URL: &str = "https://example.test/mod.js";
+
+        struct OversizedAfterFirst(AtomicBool);
+
+        #[async_trait]
+        impl Fetcher for OversizedAfterFirst {
+            async fn get_into(
+                &self,
+                _request: FetchRequest,
+                sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+            ) -> Result<FetchHead, FetchError> {
+                if !self.0.load(Ordering::SeqCst) {
+                    sink.write_all(b"kept-module-script")
+                        .await
+                        .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
+                } else {
+                    let chunk = vec![b'm'; 64 * 1024];
+                    let mut left = DEFAULT_RESOURCE_LIMIT + 1;
+                    while left > 0 {
+                        let take = usize::try_from(left.min(chunk.len() as u64)).unwrap();
+                        sink.write_all(&chunk[..take])
+                            .await
+                            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
+                        left -= take as u64;
+                    }
+                }
+                Ok(FetchHead {
+                    status: 200,
+                    headers: Vec::new(),
+                })
+            }
+        }
+
+        struct RecordingEvents(Mutex<Vec<(ResourceKind, String, ResourcePhase)>>);
+        impl EventSink for RecordingEvents {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn publish(&self, event: CoreEvent) {
+                if let CoreEvent::Resource(update) = event {
+                    lock(&self.0).push((update.kind, update.name.to_string(), update.phase));
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let fetcher = Arc::new(OversizedAfterFirst(AtomicBool::new(false)));
+        let events = Arc::new(RecordingEvents(Mutex::new(Vec::new())));
+        let tasks = Tasks::new(
+            TaskTracker::new(),
+            CancellationToken::new(),
+            tokio::runtime::Handle::current(),
+        );
+        let table = ConnTable::new(events.clone(), tasks.clone());
+        let modules = Modules {
+            resources: ModuleResources::open(home.clone(), fetcher.clone()),
+            applied: ArcSwapOption::empty(),
+            events: events.clone(),
+            table,
+        };
+        let mitm = Mitm::new(MitmEnv {
+            home: home.clone(),
+            trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
+            dialer: Arc::new(NoDial),
+            clock: Arc::new(DeviceClock),
+            runtime: None,
+            events: events.clone(),
+            tasks: tasks.clone(),
+        });
+        let mut module = AppliedModule {
+            spec: ModuleSpec {
+                name: "m1".to_string(),
+                path: Some("m1.sgmodule".to_string()),
+                enabled: true,
+                ..ModuleSpec::default()
+            },
+            ..AppliedModule::default()
+        };
+        module.def.resources = vec![ResourceDef {
+            url: URL.to_string(),
+            kind: ModResKind::Script,
+            lines: vec![1],
+        }];
+        let applied = Arc::new(Applied {
+            section: MitmDef::default(),
+            modules: vec![module],
+            tasks,
+        });
+        modules.applied.store(Some(applied.clone()));
+
+        modules.fetch(&mitm, &applied, &Refetch::All).await;
+        let stored_name = modules.resources.stored(URL).expect("stored after first");
+        let stored_path = dir.path().join("mitm/resources").join(&stored_name);
+        assert_eq!(std::fs::read(&stored_path).unwrap(), b"kept-module-script");
+
+        fetcher.0.store(true, Ordering::SeqCst);
+        modules.fetch(&mitm, &applied, &Refetch::All).await;
+        assert_eq!(
+            modules.resources.stored(URL).as_deref(),
+            Some(stored_name.as_str())
+        );
+        assert_eq!(std::fs::read(&stored_path).unwrap(), b"kept-module-script");
+        let seen = lock(&events.0).clone();
+        assert!(
+            seen.iter().any(|(kind, name, phase)| {
+                *kind == ResourceKind::MitmModule
+                    && name == "m1"
+                    && matches!(phase, ResourcePhase::Failed(msg) if msg.contains(&DEFAULT_RESOURCE_LIMIT.to_string()))
+            }),
+            "expected MitmModule Failed event with 64 MiB limit, got {seen:?}"
+        );
+        let temps: Vec<_> = std::fs::read_dir(dir.path().join("mitm/resources"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "leftover temps: {temps:?}");
+    }
+}

@@ -4,6 +4,8 @@ use std::path::Path;
 #[cfg(unix)]
 use std::ptr::NonNull;
 
+use concord_common::budget::{BudgetExceeded, check_slice_len, read_to_vec_bounded};
+
 /// A file's contents as bytes, mapped read-only where the platform allows it.
 ///
 /// On unix the pages are the page cache's own, so they cost no heap and are shared with
@@ -34,20 +36,25 @@ impl MappedFile {
 
     /// [`MappedFile::open`] for a file already open, which is left at its start.
     pub fn from_file(file: &std::fs::File) -> io::Result<MappedFile> {
-        use std::io::{Read as _, Seek as _};
+        Self::from_file_bounded(file, u64::MAX)
+    }
+
+    /// As [`from_file`](Self::from_file), refusing files larger than `limit` bytes.
+    pub fn from_file_bounded(file: &std::fs::File, limit: u64) -> io::Result<MappedFile> {
+        use std::io::Seek as _;
 
         let len = file.metadata()?.len();
-        if len == 0 {
+        let slice_len = check_slice_len(len, limit).map_err(BudgetExceeded::into_io)?;
+        if slice_len == 0 {
             return Ok(MappedFile(Inner::Empty));
         }
         #[cfg(unix)]
-        if let Some(inner) = map(file, len) {
+        if let Some(inner) = map(file, slice_len) {
             return Ok(MappedFile(inner));
         }
         let mut reader = file;
         reader.rewind()?;
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
+        let bytes = read_to_vec_bounded(&mut reader, limit)?;
         reader.rewind()?;
         Ok(MappedFile(Inner::Heap(bytes)))
     }
@@ -68,12 +75,11 @@ pub fn open_read_only(path: &Path) -> io::Result<Box<dyn AsRef<[u8]> + Send + Sy
 }
 
 #[cfg(unix)]
-fn map(file: &std::fs::File, len: u64) -> Option<Inner> {
+fn map(file: &std::fs::File, len: usize) -> Option<Inner> {
     use std::os::fd::AsRawFd;
 
-    let len = usize::try_from(len).ok()?;
     // SAFETY: a fresh read-only private mapping of an open descriptor aliases no Rust
-    // object, and the mapping outlives the descriptor.
+    // object, `len` was verified `<= isize::MAX`, and the mapping outlives the descriptor.
     let addr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -157,6 +163,19 @@ mod tests {
     fn a_missing_file_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(MappedFile::open(&dir.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn from_file_bounded_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "db", b"0123456789");
+        let opened = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            &*MappedFile::from_file_bounded(&opened, 10).unwrap(),
+            b"0123456789"
+        );
+        let err = MappedFile::from_file_bounded(&opened, 9).err().unwrap();
+        assert_eq!(BudgetExceeded::from_io(&err).unwrap().limit, 9);
     }
 
     #[cfg(unix)]

@@ -191,8 +191,7 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
     if name.is_empty() || type_name.is_empty() {
         return Err(format_error());
     }
-    let decode =
-        |err: ConfigError| ConfigError::new(format!("format error: {name}: {}", err.message));
+    let decode = |err: ConfigError| ConfigError::new(format!("format error: {name}: {err}"));
     let include_all = f.boolean("include-all").map_err(decode)?;
     let mut use_position = IndexMap::new();
     if let Some(positions) = f.object("use-position").map_err(decode)? {
@@ -285,11 +284,11 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
     ] {
         if !text.is_empty() {
             filter::validate(text)
-                .map_err(|err| ConfigError::new(format!("{name}: {key}: {}", err.message)))?;
+                .map_err(|err| ConfigError::new(format!("{name}: {key}: {err}")))?;
         }
     }
     parse_unsigned_ranges(&def.expected_status, u64::from(u16::MAX))
-        .map_err(|err| ConfigError::new(format!("{name}: {}", err.message)))?;
+        .map_err(|err| ConfigError::new(format!("{name}: {err}")))?;
     def.expected_status = match def.expected_status.trim() {
         "" => "*".to_string(),
         text => text.to_string(),
@@ -434,17 +433,17 @@ mod tests {
     #[test]
     fn relay_and_unknown_types_are_rejected() {
         let err = group(json!({"name": "r", "type": "relay", "proxies": ["a"]})).unwrap_err();
-        assert!(err.message.contains("relay type was removed"), "{err}");
+        assert!(err.message().contains("relay type was removed"), "{err}");
         assert!(group(json!({"name": "r", "type": "magic"})).is_err());
         assert_eq!(
-            group(json!({"type": "select"})).unwrap_err().message,
+            group(json!({"type": "select"})).unwrap_err().message(),
             "format error"
         );
     }
 
     #[test]
     fn a_field_that_does_not_decode_names_the_group_and_the_key() {
-        let message = |value| group(value).unwrap_err().message;
+        let message = |value| group(value).unwrap_err().to_string();
         assert_eq!(
             message(json!({"name": "g", "type": "select", "interval": "abc"})),
             "format error: g: 'interval' expected type 'uint32', got unconvertible type 'string'"

@@ -1,3 +1,4 @@
+mod bounded;
 pub mod framed;
 mod string_map;
 pub use string_map::StringMapFile;
@@ -185,6 +186,10 @@ pub struct HomeDir {
     counter: AtomicU64,
 }
 
+/// Parent-directory sync errors indicating the filesystem does not support syncing a directory
+/// descriptor. Treated as succeeded by [`sync_parent_dir`] and the secure Unix backend so
+/// filesystems without directory `fsync` do not emit spurious persistence warnings on every
+/// atomic update.
 #[cfg(unix)]
 pub(super) fn is_unsupported_dir_sync(err: &io::Error) -> bool {
     matches!(
@@ -195,6 +200,9 @@ pub(super) fn is_unsupported_dir_sync(err: &io::Error) -> bool {
         || err.raw_os_error() == Some(libc::EOPNOTSUPP)
 }
 
+/// Syncs the parent directory after an atomic rename on Unix. Filesystems that report
+/// directory `fsync` as unsupported ([`is_unsupported_dir_sync`]) return `Ok(())`; only
+/// genuine directory open/sync failures surface as [`ReplaceError::Unsynced`].
 #[cfg(unix)]
 fn sync_parent_dir(parent: &Path) -> io::Result<()> {
     match File::open(parent)?.sync_all() {
@@ -203,6 +211,9 @@ fn sync_parent_dir(parent: &Path) -> io::Result<()> {
     }
 }
 
+/// Non-Unix platforms (including Windows) have no separate parent-directory sync stage:
+/// `Ok(())` guarantees the atomic replacement succeeded and [`ReplaceError::Unsynced`] is
+/// not returned on these platforms.
 #[cfg(not(unix))]
 fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
     Ok(())
@@ -214,6 +225,10 @@ pub enum ReplaceError {
     #[error("the file was not replaced")]
     Kept(#[source] io::Error),
     /// A power loss may undo the replacement.
+    ///
+    /// Returned only when a platform performs parent-directory sync and fails with a real I/O
+    /// error; Unix filesystems that do not support directory `fsync` and platforms without a
+    /// directory sync stage (such as Windows) treat unsupported sync as `Ok(())`.
     #[error("the file was replaced, but its directory was not synced")]
     Unsynced(#[source] io::Error),
 }
@@ -599,10 +614,6 @@ impl HomeDir {
         }
     }
 
-    pub fn write_atomic(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-        self.write_atomic_with(path, |file| file.write_all(bytes))
-    }
-
     /// [`write_atomic`](Self::write_atomic) for a file only its owner may read, where the
     /// platform has file modes.
     pub fn write_private(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
@@ -625,17 +636,7 @@ impl HomeDir {
         })
     }
 
-    /// Streams into a temporary file beside the target, then renames it over the
-    /// target, so a reader sees the old file or the whole new one.
-    pub fn write_atomic_with(
-        &self,
-        path: impl AsRef<Path>,
-        fill: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<()> {
-        Ok(self.replace_with(path.as_ref(), fill)?)
-    }
-
-    fn replace_with(
+    pub(super) fn replace_with(
         &self,
         path: &Path,
         fill: impl FnOnce(&mut File) -> io::Result<()>,

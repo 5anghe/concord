@@ -474,3 +474,388 @@ async fn a_file_written_as_initial_load_reports_failure_is_still_noticed() {
     );
     stop.cancel();
 }
+
+fn find_budget_exceeded(
+    err: &(dyn std::error::Error + 'static),
+) -> Option<concord_common::budget::BudgetExceeded> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(exceeded) = e.downcast_ref::<concord_common::budget::BudgetExceeded>() {
+            return Some(*exceeded);
+        }
+        cur = e.source();
+    }
+    None
+}
+
+#[tokio::test]
+async fn oversized_proxy_provider_update_and_side_load_fail_with_limit_and_keep_old_nodes() {
+    let text = HTTP_PROVIDER.replace(
+        "    interval: 3600\n",
+        "    interval: 3600\n    size-limit: 128\n",
+    );
+    let rig = Rig::new(&text);
+    let provider = rig.out.provider("p").unwrap();
+    let initial = list(&["kept"]);
+    assert!(initial.len() <= 128);
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &initial);
+    provider.update().await.unwrap();
+    assert_eq!(names(&rig, "g"), ["kept"]);
+
+    let oversized = list(&["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"]);
+    assert!(oversized.len() > 128);
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &oversized);
+    let err = provider.update().await.unwrap_err();
+    assert!(
+        err.to_string().contains("length limit exceeded") && err.to_string().contains("128"),
+        "{err}"
+    );
+    assert_eq!(find_budget_exceeded(&err).map(|b| b.limit), Some(128));
+    assert_eq!(names(&rig, "g"), ["kept"]);
+
+    let side_err = provider.side_load(oversized.as_bytes()).await.unwrap_err();
+    assert!(
+        side_err.to_string().contains("length limit exceeded")
+            && side_err.to_string().contains("128"),
+        "{side_err}"
+    );
+    assert_eq!(find_budget_exceeded(&side_err).map(|b| b.limit), Some(128));
+    assert_eq!(names(&rig, "g"), ["kept"]);
+    assert!(
+        phases(&rig)
+            .iter()
+            .filter(|p| matches!(p, ResourcePhase::Failed(msg) if msg.contains("128")))
+            .count()
+            >= 2,
+        "expected Failed events for both update and side_load, got {:?}",
+        phases(&rig)
+    );
+}
+
+#[tokio::test]
+async fn unconfigured_proxy_provider_enforces_default_64_mib_keeps_disk_emits_failed_and_cleans_temps()
+ {
+    use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+
+    let rig = Rig::new(HTTP_PROVIDER);
+    let provider = rig.out.provider("p").unwrap();
+    let initial = list(&["kept"]);
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &initial);
+    provider.update().await.unwrap();
+    assert_eq!(names(&rig, "g"), ["kept"]);
+    let disk_path = provider.path();
+    let disk_before = std::fs::read(&disk_path).unwrap();
+
+    rig.fetcher.serve_repeated(
+        "http://sub.test/list",
+        200,
+        b'a',
+        DEFAULT_RESOURCE_LIMIT + 1,
+    );
+    let err = provider.update().await.unwrap_err();
+    assert!(
+        err.to_string().contains("length limit exceeded")
+            && err
+                .to_string()
+                .contains(&DEFAULT_RESOURCE_LIMIT.to_string()),
+        "{err}"
+    );
+    assert_eq!(names(&rig, "g"), ["kept"]);
+    assert_eq!(std::fs::read(&disk_path).unwrap(), disk_before);
+    assert!(
+        phases(&rig)
+            .iter()
+            .any(|p| matches!(p, ResourcePhase::Failed(msg) if msg.contains(&DEFAULT_RESOURCE_LIMIT.to_string()))),
+        "expected Failed event with limit, got {:?}",
+        phases(&rig)
+    );
+    let temp_leftovers: Vec<_> = std::fs::read_dir(rig._dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(
+        temp_leftovers.is_empty(),
+        "leftover temps: {temp_leftovers:?}"
+    );
+}
+
+#[derive(Clone, Default)]
+struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl WarnCapture {
+    fn messages(&self) -> Vec<String> {
+        lock(&self.0).clone()
+    }
+}
+
+impl tracing::Subscriber for WarnCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Msg(String);
+        impl tracing::field::Visit for Msg {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut msg = Msg(String::new());
+        event.record(&mut msg);
+        if !msg.0.is_empty() {
+            lock(&self.0).push(msg.0);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn oversized_subscription_userinfo_is_neither_published_nor_written_to_sidecar() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let rig = Rig::new(HTTP_PROVIDER);
+    let provider = rig.out.provider("p").unwrap();
+    let initial_info = "upload=10; download=20; total=100; expire=200";
+    rig.fetcher.serve_with(
+        "http://sub.test/list",
+        200,
+        &[("subscription-userinfo", initial_info)],
+        &list(&["n1"]),
+    );
+    provider.update().await.unwrap();
+    let sidecar = format!("{}.subscription-info", provider.path());
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), initial_info);
+    assert_eq!(provider.view().subscription.as_ref().unwrap().total, 100);
+
+    let huge_userinfo = format!(
+        "upload=1; download=2; total=3; expire=4; {}",
+        "x".repeat(5000)
+    );
+    rig.fetcher.serve_with(
+        "http://sub.test/list",
+        200,
+        &[("subscription-userinfo", &huge_userinfo)],
+        &list(&["n2"]),
+    );
+    let warns = WarnCapture::default();
+    provider
+        .update()
+        .with_subscriber(warns.clone())
+        .await
+        .unwrap();
+    assert_eq!(names(&rig, "g"), ["n2"]);
+    assert_eq!(provider.view().subscription.as_ref().unwrap().total, 100);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), initial_info);
+    assert!(
+        !phases(&rig)
+            .iter()
+            .any(|p| matches!(p, ResourcePhase::Failed(_))),
+        "oversized subscription-userinfo must not fail update: {:?}",
+        phases(&rig)
+    );
+    assert!(
+        warns
+            .messages()
+            .iter()
+            .any(|m| m.contains("subscription-userinfo") && m.contains("4096")),
+        "expected warning log for oversized subscription-userinfo, got {:?}",
+        warns.messages()
+    );
+}
+
+#[tokio::test]
+async fn http_provider_initial_warns_on_oversized_cache_and_falls_back_to_network() {
+    use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+    use tracing::instrument::WithSubscriber as _;
+
+    let rig = Rig::new(HTTP_PROVIDER);
+    let provider = rig.out.provider("p").unwrap();
+    let path = provider.path();
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(DEFAULT_RESOURCE_LIMIT + 1).unwrap();
+    drop(file);
+
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &list(&["from-http"]));
+    let warns = WarnCapture::default();
+    provider
+        .initial()
+        .with_subscriber(warns.clone())
+        .await
+        .unwrap();
+    assert_eq!(names(&rig, "g"), ["from-http"]);
+    assert!(
+        warns.messages().iter().any(|m| {
+            m.contains("local cache unreadable") && m.contains(&DEFAULT_RESOURCE_LIMIT.to_string())
+        }),
+        "expected oversized cache warning, got {:?}",
+        warns.messages()
+    );
+}
+
+#[tokio::test]
+async fn oversized_file_provider_cache_is_rejected_with_default_64_mib_limit() {
+    use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+
+    let rig = Rig::new(FILE_PROVIDER);
+    let provider = rig.out.provider("p").unwrap();
+    let path = provider.path();
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(DEFAULT_RESOURCE_LIMIT + 1).unwrap();
+    drop(file);
+    let err = provider.update().await.unwrap_err();
+    assert!(
+        err.to_string().contains("length limit exceeded")
+            && err
+                .to_string()
+                .contains(&DEFAULT_RESOURCE_LIMIT.to_string()),
+        "{err}"
+    );
+    assert_eq!(
+        find_budget_exceeded(&err).map(|b| b.limit),
+        Some(DEFAULT_RESOURCE_LIMIT)
+    );
+}
+
+#[tokio::test]
+async fn proxy_provider_side_load_admits_length_before_copying_body() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct GuardedPayload<'a>(&'a [u8], &'a AtomicBool);
+
+    impl AsRef<[u8]> for GuardedPayload<'_> {
+        fn as_ref(&self) -> &[u8] {
+            self.0
+        }
+    }
+
+    impl From<GuardedPayload<'_>> for Vec<u8> {
+        fn from(value: GuardedPayload<'_>) -> Self {
+            value.1.store(true, Ordering::SeqCst);
+            value.0.to_vec()
+        }
+    }
+
+    let yaml = "proxy-providers:\n  p:\n    type: http\n    url: http://sub.test/list\n    size-limit: 128\nproxy-groups:\n  - {name: g, type: select, use: [p]}\n";
+    let rig = Rig::new(yaml);
+    let provider = rig.out.provider("p").unwrap();
+    let oversized = list(&["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"]);
+    assert!(oversized.len() > 128);
+
+    let copied = AtomicBool::new(false);
+    let err = provider
+        .side_load(GuardedPayload(oversized.as_bytes(), &copied))
+        .await
+        .unwrap_err();
+    assert_eq!(find_budget_exceeded(&err).map(|b| b.limit), Some(128));
+    assert!(
+        !copied.load(Ordering::SeqCst),
+        "oversized side_load must reject before copying or materializing body"
+    );
+
+    provider
+        .side_load(list(&["ok"]).into_bytes())
+        .await
+        .unwrap();
+    assert_eq!(names(&rig, "g"), ["ok"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_provider_commit_kept_and_unsynced_preserve_consistency_and_report_warning() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tracing::instrument::WithSubscriber as _;
+
+    // Keep the cache file in a subdirectory so `home.root()` stays writable for download spills
+    // while the target's parent directory is switched to 0o555 / 0o300 to test commit failures.
+    let yaml = "proxy-providers:
+  p:
+    type: http
+    url: http://sub.test/list
+    path: proxies/sub.yaml
+    interval: 3600
+proxy-groups:
+  - {name: g, type: select, use: [p]}
+";
+    let rig = Rig::new(yaml);
+    let provider = rig.out.provider("p").unwrap();
+    let initial_body = list(&["kept"]);
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &initial_body);
+    provider.update().await.unwrap();
+    let target = std::path::PathBuf::from(provider.path());
+    let parent = target.parent().unwrap();
+    assert_ne!(
+        parent,
+        rig._dir.path(),
+        "target parent must be distinct from the spill root"
+    );
+    let initial_version = provider.version();
+    assert_eq!(names(&rig, "g"), ["kept"]);
+    assert_eq!(std::fs::read(&target).unwrap(), initial_body.as_bytes());
+
+    // 1. Pre-rename failure while the old file stays on disk: make target parent read-only (0o555)
+    //    so download and parse succeed and failure happens at commit (`ReplaceError::Kept`).
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let blocked_probe = std::fs::File::create(parent.join(".perm-probe"));
+    if blocked_probe.is_err() {
+        let next_body = list(&["replaced"]);
+        rig.fetcher
+            .serve_with("http://sub.test/list", 200, &[], &next_body);
+        let err = provider.update().await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Read(_)),
+            "Kept failure must reach commit rather than failing during download: {err:?}"
+        );
+        assert_eq!(names(&rig, "g"), ["kept"]);
+        assert_eq!(provider.version(), initial_version);
+        assert_eq!(std::fs::read(&target).unwrap(), initial_body.as_bytes());
+
+        // 2. Post-rename parent-dir sync failure: mode 0o300 allows temp create + rename
+        //    over target while File::open(parent) in sync_parent_dir fails with EACCES.
+        //    Re-send the identical rejected body to prove Kept did not poison the cached digest.
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let warns = WarnCapture::default();
+        provider
+            .update()
+            .with_subscriber(warns.clone())
+            .await
+            .unwrap();
+        assert_eq!(names(&rig, "g"), ["replaced"]);
+        assert_eq!(provider.version(), initial_version + 1);
+        assert_eq!(std::fs::read(&target).unwrap(), next_body.as_bytes());
+        let persist_warns: Vec<_> = warns
+            .messages()
+            .into_iter()
+            .filter(|m| m.contains("[Provider] p ") && m.contains("directory sync failed"))
+            .collect();
+        assert_eq!(
+            persist_warns.len(),
+            1,
+            "expected exactly 1 directory sync persistence warning, got {:?}",
+            warns.messages()
+        );
+
+        // 3. Re-sending the identical body again must see the recorded digest and not republish.
+        provider.update().await.unwrap();
+        assert_eq!(provider.version(), initial_version + 1);
+    } else {
+        let _ = std::fs::remove_file(parent.join(".perm-probe"));
+    }
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+}

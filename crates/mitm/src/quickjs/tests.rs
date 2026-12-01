@@ -978,3 +978,209 @@ async fn batch_compile_matches_single_compile_and_isolates_scripts() {
     let result = compiled_b.unwrap().run(request_invocation()).await.unwrap();
     assert_eq!(result.body.as_deref(), Some(&b"undefined"[..]));
 }
+
+#[tokio::test]
+async fn http_client_cross_origin_redirect_strips_credentials_and_custom_headers_including_scheme_only()
+ {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    // 1. Cross-host (same scheme + same port) + sticky bounce A -> B -> A via real $httpClient.get.
+    let cross_server = start_server(
+        false,
+        &[],
+        Arc::new(|seen| match seen.path.as_str() {
+            "/start" => Reply {
+                status: 302,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+            .with("Location", "http://other.test/mid"),
+            "/mid" => Reply {
+                status: 302,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+            .with("Location", "http://origin.test/back"),
+            _ => Reply::ok("ok-host"),
+        }),
+    )
+    .await;
+    let rig = rig();
+    let mut inv = ScriptInvocation::base(Arc::new(Loopback(Some(cross_server.addr))));
+    inv.max_body_size = 1 << 20;
+    let res = run(
+        &rig,
+        r#"
+        $httpClient.get({
+          url: 'http://origin.test/start',
+          headers: {
+            'User-Agent': 'script-ua',
+            'Accept': 'application/json',
+            'Authorization': 'Bearer secret',
+            'Cookie': 'sid=1',
+            'Cookie2': 'sid=2',
+            'Proxy-Authorization': 'Basic x',
+            'X-API-Key': 'custom-secret'
+          }
+        }, (error, response, body) => {
+          $done({error, status: response && response.status, body});
+        });
+        "#,
+        inv,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(res.value).unwrap(),
+        r#"{"error":null,"status":200,"body":"ok-host"}"#
+    );
+    let seen = cross_server.requests();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer secret")
+    );
+    for hop in [&seen[1], &seen[2]] {
+        for forbidden in [
+            "authorization",
+            "cookie",
+            "cookie2",
+            "proxy-authorization",
+            "x-api-key",
+        ] {
+            assert!(
+                !hop.headers.contains_key(forbidden),
+                "leaked {forbidden} on {}: {:?}",
+                hop.path,
+                hop.headers
+            );
+        }
+        assert_eq!(
+            hop.headers.get("user-agent").and_then(|v| v.to_str().ok()),
+            Some("script-ua")
+        );
+        assert_eq!(
+            hop.headers.get("accept").and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+    }
+
+    // 2. Scheme-only change (https://127.0.0.1:PORT -> http://127.0.0.1:PORT, SAME host & port)
+    //    followed by sticky bounce back to https://127.0.0.1:PORT.
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let tls_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cap_clone = captured.clone();
+    tokio::spawn(async move {
+        let mut step = 0usize;
+        while let Ok((socket, _)) = listener.accept().await {
+            step += 1;
+            let acceptor = acceptor.clone();
+            let cap = cap_clone.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                if step == 1 || step == 3 {
+                    let mut tls = acceptor.accept(socket).await.unwrap();
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = tls.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                    }
+                    let req_txt = String::from_utf8_lossy(&head).into_owned();
+                    concord_common::sync::lock(&cap).push(req_txt);
+                    let resp = if step == 1 {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nok-scheme"
+                            .to_string()
+                    };
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                } else {
+                    let mut sock = socket;
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                    }
+                    let req_txt = String::from_utf8_lossy(&head).into_owned();
+                    concord_common::sync::lock(&cap).push(req_txt);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{port}/back\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let mut inv2 = ScriptInvocation::base(Arc::new(Loopback(Some(
+        format!("127.0.0.1:{port}").parse().unwrap(),
+    ))));
+    inv2.max_body_size = 1 << 20;
+    let script = format!(
+        r#"
+        $httpClient.get({{
+          url: 'https://127.0.0.1:{port}/start',
+          insecure: true,
+          headers: {{
+            'User-Agent': 'scheme-ua',
+            'Authorization': 'Bearer secret',
+            'Cookie2': 'c2=1',
+            'Proxy-Authorization': 'Basic y',
+            'X-API-Key': 'k'
+          }}
+        }}, (error, response, body) => {{
+          $done({{error, status: response && response.status, body}});
+        }});
+        "#
+    );
+    let res2 = run(&rig, &script, inv2).await.unwrap();
+    assert_eq!(
+        String::from_utf8(res2.value).unwrap(),
+        r#"{"error":null,"status":200,"body":"ok-scheme"}"#
+    );
+    let heads = concord_common::sync::lock(&captured).clone();
+    assert_eq!(heads.len(), 3);
+    for hop in [&heads[1], &heads[2]] {
+        let lower = hop.to_ascii_lowercase();
+        for forbidden in [
+            "authorization:",
+            "cookie2:",
+            "proxy-authorization:",
+            "x-api-key:",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "scheme-only redirect leaked {forbidden}: {hop}"
+            );
+        }
+        assert!(lower.contains("user-agent: scheme-ua"), "{hop}");
+    }
+}

@@ -1,5 +1,7 @@
 use std::io;
+use std::sync::Arc;
 
+use concord_common::budget::BudgetExceeded;
 use concord_config::ConfigError;
 use concord_config::provider::RuleProviderDef;
 use concord_dns::QueryError;
@@ -10,48 +12,126 @@ use concord_rules::{CompileSetError, RuleSetError};
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Why an engine call failed. A caller branches on the variant; the text is for people.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum Failure {
     /// The profile did not apply and the built-in default runs in its place.
-    #[error("{0}")]
-    ConfigRejected(String),
-    #[error("{0}")]
+    ConfigRejected {
+        message: String,
+        source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    },
     InvalidArguments(String),
-    #[error(transparent)]
     InvalidQuery(QueryError),
-    #[error("external provider does not exist")]
-    ProviderNotFound { provider: String },
-    #[error("external provider is updating")]
-    ProviderUpdating { provider: String },
-    #[error("{source}")]
-    ProviderUpdate { provider: String, source: BoxError },
-    #[error(transparent)]
-    RuleSet(#[from] CompileSetError),
+    ProviderNotFound {
+        provider: String,
+    },
+    ProviderUpdating {
+        provider: String,
+    },
+    ProviderUpdate {
+        provider: String,
+        source: BoxError,
+    },
+    RuleSet(CompileSetError),
     /// A download got no answer, or one that was not a success. `provider` is the provider it
     /// was for, if any.
-    #[error("{source}")]
     Request {
         provider: Option<String>,
         timed_out: bool,
         source: BoxError,
     },
-    #[error("open {path}: {}", io_message(source))]
-    Open { path: String, source: io::Error },
-    #[error("unknown geo resource: {0}")]
+    Open {
+        path: String,
+        source: io::Error,
+    },
     UnknownGeo(String),
-    #[error("geo update already in progress: {0}")]
     GeoUpdating(String),
-    #[error(transparent)]
-    Config(#[from] ConfigError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error("{0}")]
+    Config(ConfigError),
+    Io(io::Error),
     Core(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::ConfigRejected { message, .. }
+            | Failure::InvalidArguments(message)
+            | Failure::Core(message) => f.write_str(message),
+            Failure::InvalidQuery(err) => write!(f, "{err}"),
+            Failure::ProviderNotFound { .. } => f.write_str("external provider does not exist"),
+            Failure::ProviderUpdating { .. } => f.write_str("external provider is updating"),
+            Failure::ProviderUpdate { source, .. } | Failure::Request { source, .. } => {
+                write!(f, "{source}")
+            }
+            Failure::RuleSet(err) => write!(f, "{err}"),
+            Failure::Open { path, source } => write!(f, "open {path}: {}", io_message(source)),
+            Failure::UnknownGeo(name) => write!(f, "unknown geo resource: {name}"),
+            Failure::GeoUpdating(name) => write!(f, "geo update already in progress: {name}"),
+            Failure::Config(err) => write!(f, "{err}"),
+            Failure::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Failure::ConfigRejected { source, .. } => source
+                .as_deref()
+                .map(|err| err as &(dyn std::error::Error + 'static)),
+            Failure::InvalidQuery(err) => err.source(),
+            Failure::ProviderUpdate { source, .. } | Failure::Request { source, .. } => {
+                Some(source.as_ref())
+            }
+            Failure::RuleSet(err) => Some(err),
+            Failure::Open { source, .. } => Some(source),
+            Failure::Config(err) => err.source(),
+            Failure::Io(err) => err.source(),
+            Failure::InvalidArguments(_)
+            | Failure::ProviderNotFound { .. }
+            | Failure::ProviderUpdating { .. }
+            | Failure::UnknownGeo(_)
+            | Failure::GeoUpdating(_)
+            | Failure::Core(_) => None,
+        }
+    }
+}
+
+impl From<CompileSetError> for Failure {
+    fn from(err: CompileSetError) -> Self {
+        Failure::RuleSet(err)
+    }
+}
+
+impl From<ConfigError> for Failure {
+    fn from(err: ConfigError) -> Self {
+        Failure::Config(err)
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(err: io::Error) -> Self {
+        Failure::Io(err)
+    }
 }
 
 impl Failure {
     pub fn core(message: impl Into<String>) -> Self {
         Failure::Core(message.into())
+    }
+
+    pub fn config_rejected(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        let message = source.to_string();
+        Failure::ConfigRejected {
+            message,
+            source: Some(Arc::new(source)),
+        }
+    }
+
+    pub fn config_rejected_message(message: impl Into<String>) -> Self {
+        Failure::ConfigRejected {
+            message: message.into(),
+            source: None,
+        }
     }
 }
 
@@ -89,7 +169,15 @@ impl std::fmt::Display for ResourceError {
     }
 }
 
-impl std::error::Error for ResourceError {}
+impl std::error::Error for ResourceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ResourceError::Fetch(err) => Some(err),
+            ResourceError::Load(err) => Some(err.as_ref()),
+            ResourceError::Status(_) | ResourceError::Other(_) => None,
+        }
+    }
+}
 
 /// Why a rule provider could not be set up or loaded.
 #[derive(Debug, thiserror::Error)]
@@ -100,17 +188,38 @@ pub(crate) enum RuleLoadError {
         path: String,
         source: std::io::Error,
     },
-    #[error(transparent)]
-    Parse(#[from] RuleSetError),
-    #[error(transparent)]
-    Write(std::io::Error),
-    #[error(transparent)]
-    Pull(#[from] ResourceError),
+    #[error("{0}")]
+    Parse(
+        #[source]
+        #[from]
+        RuleSetError,
+    ),
+    #[error("{0}")]
+    Budget(
+        #[source]
+        #[from]
+        BudgetExceeded,
+    ),
+    #[error("{0}")]
+    Write(#[source] std::io::Error),
+    #[error("{0}")]
+    Pull(
+        #[source]
+        #[from]
+        ResourceError,
+    ),
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
 }
 
 impl RuleLoadError {
+    pub(crate) fn from_io(err: std::io::Error) -> Self {
+        match BudgetExceeded::from_io(&err) {
+            Some(exceeded) => RuleLoadError::Budget(exceeded),
+            None => RuleLoadError::Write(err),
+        }
+    }
+
     pub(crate) fn path(def: &RuleProviderDef, path: &str) -> impl FnOnce(std::io::Error) -> Self {
         let (provider, path) = (def.name.clone(), path.to_string());
         move |source| RuleLoadError::Path {
@@ -129,10 +238,11 @@ pub(crate) enum GeoUpdateError {
     Download { what: String, source: ResourceError },
     #[error("can't download {label} database file: no data")]
     NoData { label: &'static str },
-    #[error("invalid {label} database file: {message}")]
+    #[error("invalid {label} database file: {source}")]
     Invalid {
         label: &'static str,
-        message: String,
+        #[source]
+        source: BoxError,
     },
     #[error("can't save {label} database file: {source}")]
     Save {

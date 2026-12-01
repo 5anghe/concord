@@ -330,7 +330,7 @@ rules:
     #[test]
     fn rules_that_are_not_lists_are_rejected() {
         let err = merged(b"rules: x\n", r#"{"rules": ["MATCH,DIRECT"]}"#).unwrap_err();
-        assert!(err.message.contains("rules must be a list"));
+        assert!(err.message().contains("rules must be a list"));
     }
 
     #[test]

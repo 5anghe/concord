@@ -65,7 +65,7 @@ fn gost_plugin_ignores_ech_without_tls_and_prefixes_decode_errors() {
     value["plugin-opts"]["tls"] = json!(true);
     let error = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap_err();
     assert!(
-        error.message.contains("initialize gost-plugin error"),
+        error.message().contains("initialize gost-plugin error"),
         "{error}"
     );
 }

@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use concord_common::budget::DEFAULT_GEO_LIMIT;
 use concord_common::sync::lock;
-use prost::Message;
 
-pub use dat::SiteMatcher;
+pub use dat::{DatError, SiteMatcher};
 pub use mmdb::AsnRecord;
 
+use dat::MatchPolarity;
 use mmdb::{AsnDb, IpDb, Source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,26 +55,102 @@ impl fmt::Display for GeoFile {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum GeoError {
-    Missing { file: GeoFile, path: PathBuf },
-    Invalid { file: GeoFile, message: String },
+    Missing {
+        file: GeoFile,
+        path: PathBuf,
+    },
+    InvalidMmdb {
+        file: GeoFile,
+        source: Arc<dyn std::error::Error + Send + Sync>,
+    },
+    InvalidSite {
+        source: Arc<DatError>,
+    },
     Load(String),
+    DecodeSite {
+        file: String,
+        source: Arc<DatError>,
+    },
+}
+
+impl GeoError {
+    /// Returns the corrupted geo file to replace when an error signals an invalid database.
+    pub fn invalid_file(&self) -> Option<GeoFile> {
+        match self {
+            GeoError::InvalidMmdb { file, .. } => Some(*file),
+            GeoError::InvalidSite { .. } => Some(GeoFile::GeoSite),
+            GeoError::Missing { .. } | GeoError::Load(_) | GeoError::DecodeSite { .. } => None,
+        }
+    }
 }
 
 impl fmt::Display for GeoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GeoError::Missing { file, path } => {
-                write!(f, "can't find {file}: {}", path.display())
-            }
-            GeoError::Invalid { file, message } => write!(f, "{file} invalid: {message}"),
+            GeoError::Missing { file, path } => write!(f, "can't find {file}: {}", path.display()),
+            GeoError::InvalidMmdb { file, source } => write!(f, "{file} invalid: {source}"),
+            GeoError::InvalidSite { source } => write!(f, "GeoSite.dat invalid: {source}"),
             GeoError::Load(message) => f.write_str(message),
+            GeoError::DecodeSite { file, source } => {
+                write!(
+                    f,
+                    "failed to decode geodata file: {file}, base error: {source}"
+                )
+            }
         }
     }
 }
 
-impl std::error::Error for GeoError {}
+impl std::error::Error for GeoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            GeoError::InvalidMmdb { source, .. } => Some(source.as_ref()),
+            GeoError::InvalidSite { source } | GeoError::DecodeSite { source, .. } => {
+                Some(source.as_ref())
+            }
+            GeoError::Missing { .. } | GeoError::Load(_) => None,
+        }
+    }
+}
+
+impl PartialEq for GeoError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (GeoError::Missing { file: a, path: pa }, GeoError::Missing { file: b, path: pb }) => {
+                a == b && pa == pb
+            }
+            (
+                GeoError::InvalidMmdb {
+                    file: a,
+                    source: sa,
+                },
+                GeoError::InvalidMmdb {
+                    file: b,
+                    source: sb,
+                },
+            ) => a == b && sa.to_string() == sb.to_string(),
+            (GeoError::InvalidSite { source: sa }, GeoError::InvalidSite { source: sb }) => {
+                sa.to_string() == sb.to_string()
+            }
+            (GeoError::Load(a), GeoError::Load(b)) => a == b,
+            (
+                GeoError::DecodeSite {
+                    file: a,
+                    source: sa,
+                },
+                GeoError::DecodeSite {
+                    file: b,
+                    source: sb,
+                },
+            ) => a == b && sa.to_string() == sb.to_string(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for GeoError {}
 
 pub struct SiteSlot {
     matcher: ArcSwap<SiteMatcher>,
@@ -89,16 +166,26 @@ impl SiteSlot {
     }
 }
 
-/// Opens a database file's bytes.
-pub type Opener =
-    Arc<dyn Fn(&Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> + Send + Sync>;
+/// Single file-opening strategy for [`GeoStore`], covering both streaming file handles
+/// (`GeoSite.dat`) and bounded byte/mapping opens (`MMDB`/`ASN`).
+pub trait GeoOpener: Send + Sync {
+    fn open_file(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(path)
+    }
 
-/// Opens a database file handle for streaming reads (such as `GeoSite.dat`).
-pub type FileOpener = Arc<dyn Fn(&Path) -> std::io::Result<std::fs::File> + Send + Sync>;
+    fn open_bytes(&self, path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
+        let mut file = self.open_file(path)?;
+        concord_common::budget::read_to_vec_bounded(&mut file, DEFAULT_GEO_LIMIT)
+            .map(|bytes| Box::new(bytes) as Box<dyn AsRef<[u8]> + Send + Sync>)
+    }
+}
+
+struct DefaultGeoOpener;
+
+impl GeoOpener for DefaultGeoOpener {}
 
 pub struct GeoStore {
-    open: ArcSwap<Opener>,
-    open_file: ArcSwap<FileOpener>,
+    opener: ArcSwap<Arc<dyn GeoOpener>>,
     dir: ArcSwap<PathBuf>,
     mmdb: ArcSwapOption<IpDb>,
     asn: ArcSwapOption<AsnDb>,
@@ -107,11 +194,9 @@ pub struct GeoStore {
 
 impl GeoStore {
     pub fn new(dir: impl Into<PathBuf>) -> GeoStore {
-        let default_open: Opener = Arc::new(read_to_heap);
-        let default_file: FileOpener = Arc::new(|path: &Path| std::fs::File::open(path));
+        let default: Arc<dyn GeoOpener> = Arc::new(DefaultGeoOpener);
         GeoStore {
-            open: ArcSwap::from_pointee(default_open),
-            open_file: ArcSwap::from_pointee(default_file),
+            opener: ArcSwap::from_pointee(default),
             dir: ArcSwap::from_pointee(dir.into()),
             mmdb: ArcSwapOption::empty(),
             asn: ArcSwapOption::empty(),
@@ -119,29 +204,15 @@ impl GeoStore {
         }
     }
 
-    /// How a database file is opened; the default reads it onto the heap.
-    pub fn with_opener<F>(self, open: F) -> GeoStore
-    where
-        F: Fn(&Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> + Send + Sync + 'static,
-    {
-        self.set_opener(open);
+    /// How database files are opened; the default opens via `std::fs::File` and reads boundedly.
+    pub fn with_opener(self, opener: impl GeoOpener + 'static) -> GeoStore {
+        self.set_opener(opener);
         self
     }
 
-    pub fn set_opener<F>(&self, open: F)
-    where
-        F: Fn(&Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> + Send + Sync + 'static,
-    {
-        let opener: Opener = Arc::new(open);
-        self.open.store(Arc::new(opener));
-    }
-
-    pub fn set_file_opener<F>(&self, open: F)
-    where
-        F: Fn(&Path) -> std::io::Result<std::fs::File> + Send + Sync + 'static,
-    {
-        let opener: FileOpener = Arc::new(open);
-        self.open_file.store(Arc::new(opener));
+    pub fn set_opener(&self, opener: impl GeoOpener + 'static) {
+        let opener: Arc<dyn GeoOpener> = Arc::new(opener);
+        self.opener.store(Arc::new(opener));
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -184,12 +255,20 @@ impl GeoStore {
         self.path(file).is_file()
     }
 
-    /// What an update checks before it replaces a file that is in use.
-    pub fn validate(file: GeoFile, bytes: &[u8]) -> Result<(), String> {
-        match file {
-            GeoFile::Mmdb | GeoFile::Asn => IpDb::validate(bytes),
-            GeoFile::GeoSite => dat::find_entry_in(std::io::Cursor::new(bytes), "cn").map(|_| ()),
-        }
+    /// Validates a downloaded MMDB or ASN database before it replaces a file in use.
+    pub fn validate_mmdb(file: GeoFile, bytes: &[u8]) -> Result<(), GeoError> {
+        IpDb::validate(bytes).map_err(|message| mmdb::invalid(file, message))
+    }
+
+    /// Streams `GeoSite` validation straight from a read-only seekable reader without mapping or
+    /// loading the whole file onto the heap.
+    pub fn validate_site_reader<R: std::io::Read + std::io::Seek>(
+        reader: R,
+        limit: u64,
+    ) -> Result<(), GeoError> {
+        dat::validate_site_reader(reader, "cn", limit).map_err(|err| GeoError::InvalidSite {
+            source: Arc::new(err),
+        })
     }
 
     /// Whether anything has asked for this resource, so it is worth keeping fresh.
@@ -222,9 +301,10 @@ impl GeoStore {
     }
 
     fn open_source(&self, path: &Path, file: GeoFile) -> Result<Source, GeoError> {
-        (**self.open.load())(path)
+        (**self.opener.load())
+            .open_bytes(path)
             .map(Source::new)
-            .map_err(|err| mmdb::invalid(file, err.to_string()))
+            .map_err(|err| mmdb::invalid_io(file, err))
     }
 
     pub fn ensure(&self, file: GeoFile) -> Result<(), GeoError> {
@@ -309,9 +389,9 @@ impl GeoStore {
     }
 
     fn load_site(&self, spec: &str) -> Result<SiteMatcher, GeoError> {
-        let (negate, spec) = match spec.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, spec),
+        let (polarity, spec) = match spec.strip_prefix('!') {
+            Some(rest) => (MatchPolarity::Negated, rest),
+            None => (MatchPolarity::Positive, spec),
         };
         if spec.is_empty() {
             return Err(GeoError::Load(
@@ -328,13 +408,19 @@ impl GeoStore {
             return Err(GeoError::Load(format!("empty listname in rule: {spec}")));
         }
         let path = self.existing(GeoFile::GeoSite)?;
-        let file = (**self.open_file.load())(&path)
+        let file = (**self.opener.load())
+            .open_file(&path)
             .map_err(|err| decode_error(&path, &format!("failed to open file: {err}")))?;
-        let bytes = dat::find_entry_file(file, list).map_err(|err| decode_error(&path, &err))?;
-        let entry = dat::GeoSiteEntry::decode(bytes.as_slice())
-            .map_err(|err| decode_error(&path, &err.to_string()))?;
-        drop(bytes);
-        dat::SiteMatcher::from_entry(entry, &attrs, negate).map_err(GeoError::Load)
+        dat::load_site_file(file, list, &attrs, polarity, DEFAULT_GEO_LIMIT).map_err(|source| {
+            GeoError::DecodeSite {
+                file: path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                source: Arc::new(source),
+            }
+        })
     }
 }
 
@@ -345,10 +431,6 @@ fn decode_error(path: &Path, base: &str) -> GeoError {
             .and_then(|n| n.to_str())
             .unwrap_or_default()
     ))
-}
-
-fn read_to_heap(path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
-    std::fs::read(path).map(|bytes| Box::new(bytes) as Box<dyn AsRef<[u8]> + Send + Sync>)
 }
 
 fn unmap(ip: IpAddr) -> IpAddr {

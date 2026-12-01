@@ -459,9 +459,9 @@ impl Action<'_> {
         };
         let body = match (file, base64) {
             (true, base64) => MapLocalBody::File { base64 },
-            (false, true) => {
-                MapLocalBody::Base64(decode_base64(&data).map_err(|err| unreadable(err.message))?)
-            }
+            (false, true) => MapLocalBody::Base64(
+                decode_base64(&data).map_err(|err| unreadable(err.to_string()))?,
+            ),
             (false, false) => MapLocalBody::Text,
         };
         let data = if matches!(body, MapLocalBody::Base64(_)) {

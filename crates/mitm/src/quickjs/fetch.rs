@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use concord_common::Tasks;
+use concord_common::redirect::{HeaderScope, RedirectOrigin, is_redirect_status};
 use concord_config::mitm::text::canonical_header;
 use concord_tls::TrustStore;
 use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HOST};
@@ -44,6 +45,69 @@ pub(crate) struct Client {
     pub tasks: Tasks,
 }
 
+enum TargetError {
+    Scheme,
+    Host,
+}
+
+impl TargetError {
+    fn message(self, url: &Url) -> String {
+        match self {
+            Self::Scheme => format!("{:?} is not an http or https URL", url.as_str()),
+            Self::Host => format!("{:?} has no host", url.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Scheme::Http => "http",
+            Scheme::Https => "https",
+        }
+    }
+}
+
+struct RequestTarget {
+    url: Url,
+    scheme: Scheme,
+    host: String,
+    port: u16,
+}
+
+impl RequestTarget {
+    fn from_url(url: Url) -> Result<Self, TargetError> {
+        let (scheme, default_port) = match url.scheme() {
+            "http" => (Scheme::Http, 80),
+            "https" => (Scheme::Https, 443),
+            _ => return Err(TargetError::Scheme),
+        };
+        let host = url
+            .host_str()
+            .ok_or(TargetError::Host)?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = url.port().unwrap_or(default_port);
+        Ok(RequestTarget {
+            url,
+            scheme,
+            host,
+            port,
+        })
+    }
+
+    fn origin(&self) -> RedirectOrigin {
+        RedirectOrigin::new(self.scheme.as_str(), &self.host, self.port)
+    }
+}
+
 impl Client {
     pub async fn fetch(&self, request: Fetch) -> Result<Fetched, String> {
         let timeout = request.timeout;
@@ -56,15 +120,21 @@ impl Client {
     async fn follow(&self, request: Fetch) -> Result<Fetched, String> {
         let mut method =
             Method::from_bytes(request.method.as_bytes()).map_err(|err| err.to_string())?;
-        let mut url =
-            Url::parse(&request.url).map_err(|err| format!("{:?}: {err}", request.url))?;
+        let url = Url::parse(&request.url).map_err(|err| format!("{:?}: {err}", request.url))?;
+        let mut target = RequestTarget::from_url(url.clone()).map_err(|err| err.message(&url))?;
         let mut body = request.body.clone();
-        let mut headers = request.headers.clone();
+        let mut scope = HeaderScope::new(target.origin(), request.headers.clone());
         for hop in 0..=MAX_REDIRECTS {
             let fetched = self
-                .once(&method, &url, &headers, body.as_deref(), request.insecure)
+                .once(
+                    &method,
+                    &target,
+                    scope.headers(),
+                    body.as_deref(),
+                    request.insecure,
+                )
                 .await?;
-            let moved = matches!(fetched.status, 301 | 302 | 303 | 307 | 308);
+            let moved = is_redirect_status(fetched.status);
             let location = fetched
                 .headers
                 .iter()
@@ -76,22 +146,19 @@ impl Client {
             if hop == MAX_REDIRECTS {
                 return Err(format!("stopped after {MAX_REDIRECTS} redirects"));
             }
-            let next = url
+            let next = target
+                .url
                 .join(&location)
                 .map_err(|err| format!("{location:?}: {err}"))?;
             if matches!(fetched.status, 301..=303) && method != Method::HEAD {
                 method = Method::GET;
                 body = None;
-                headers.retain(|(name, _)| !name.starts_with("Content-"));
+                scope.retain_headers(|name| !name.starts_with("Content-"));
             }
-            if next.host_str() != url.host_str()
-                || next.port_or_known_default() != url.port_or_known_default()
-            {
-                headers.retain(|(name, _)| {
-                    !matches!(name.as_str(), "Authorization" | "Cookie" | "Host")
-                });
-            }
-            url = next;
+            let next_target =
+                RequestTarget::from_url(next.clone()).map_err(|err| err.message(&next))?;
+            scope.advance(&next_target.origin());
+            target = next_target;
         }
         Err(format!("stopped after {MAX_REDIRECTS} redirects"))
     }
@@ -99,43 +166,33 @@ impl Client {
     async fn once(
         &self,
         method: &Method,
-        url: &Url,
+        target: &RequestTarget,
         headers: &[(String, Vec<String>)],
         body: Option<&[u8]>,
         insecure: bool,
     ) -> Result<Fetched, String> {
-        let https = match url.scheme() {
-            "http" => false,
-            "https" => true,
-            _ => return Err(format!("{:?} is not an http or https URL", url.as_str())),
-        };
-        let host = url
-            .host_str()
-            .ok_or_else(|| format!("{:?} has no host", url.as_str()))?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let port = url
-            .port_or_known_default()
-            .unwrap_or(if https { 443 } else { 80 });
         let stream = self
             .dial
-            .dial(host, port)
+            .dial(&target.host, target.port)
             .await
             .map_err(|err| err.to_string())?;
-        if https {
-            let config =
-                concord_tls::http_client_config(self.trust.clone(), insecure, &["http/1.1"])
-                    .map_err(|err| err.to_string())?;
-            let name = ServerName::try_from(host.to_string()).map_err(|err| err.to_string())?;
-            let tls = tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                TlsConnector::from(config).connect(name, stream),
-            )
-            .await
-            .map_err(|_| "the TLS handshake timed out".to_string())?
-            .map_err(|err| err.to_string())?;
-            self.talk(tls, method, url, headers, body).await
-        } else {
-            self.talk(stream, method, url, headers, body).await
+        match target.scheme {
+            Scheme::Https => {
+                let config =
+                    concord_tls::http_client_config(self.trust.clone(), insecure, &["http/1.1"])
+                        .map_err(|err| err.to_string())?;
+                let name =
+                    ServerName::try_from(target.host.clone()).map_err(|err| err.to_string())?;
+                let tls = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    TlsConnector::from(config).connect(name, stream),
+                )
+                .await
+                .map_err(|_| "the TLS handshake timed out".to_string())?
+                .map_err(|err| err.to_string())?;
+                self.talk(tls, method, target, headers, body).await
+            }
+            Scheme::Http => self.talk(stream, method, target, headers, body).await,
         }
     }
 
@@ -143,7 +200,7 @@ impl Client {
         &self,
         io: S,
         method: &Method,
-        url: &Url,
+        target: &RequestTarget,
         headers: &[(String, Vec<String>)],
         body: Option<&[u8]>,
     ) -> Result<Fetched, String>
@@ -156,7 +213,9 @@ impl Client {
         let driver = self.tasks.spawn(async move {
             let _ = conn.await;
         });
-        let outcome = self.exchange(&mut sender, method, url, headers, body).await;
+        let outcome = self
+            .exchange(&mut sender, method, target, headers, body)
+            .await;
         driver.abort();
         outcome
     }
@@ -165,10 +224,11 @@ impl Client {
         &self,
         sender: &mut http1::SendRequest<Full<Bytes>>,
         method: &Method,
-        url: &Url,
+        target: &RequestTarget,
         headers: &[(String, Vec<String>)],
         body: Option<&[u8]>,
     ) -> Result<Fetched, String> {
+        let url = &target.url;
         let mut path = url.path().to_string();
         if let Some(query) = url.query() {
             path.push('?');

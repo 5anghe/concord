@@ -1,4 +1,8 @@
 use std::fmt;
+use std::io;
+use std::sync::Arc;
+
+use concord_common::budget::BudgetExceeded;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GroupError {
@@ -32,27 +36,62 @@ pub enum FetchErrorKind {
 }
 
 #[derive(Clone, Debug)]
+enum FetchErrorBody {
+    Message(String),
+    Source(Arc<dyn std::error::Error + Send + Sync>),
+}
+
+#[derive(Clone, Debug)]
 pub struct FetchError {
     pub kind: FetchErrorKind,
-    pub message: String,
+    body: FetchErrorBody,
 }
 
 impl FetchError {
     pub fn new(kind: FetchErrorKind, message: impl Into<String>) -> Self {
         FetchError {
             kind,
-            message: message.into(),
+            body: FetchErrorBody::Message(message.into()),
+        }
+    }
+
+    pub fn with_source(
+        kind: FetchErrorKind,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        FetchError {
+            kind,
+            body: FetchErrorBody::Source(Arc::new(source)),
+        }
+    }
+
+    /// Converts an I/O failure into a `FetchError`, unwrapping a nested [`BudgetExceeded`] so
+    /// callers inspecting `Error::source()` receive it directly.
+    pub fn from_io(err: io::Error) -> Self {
+        match BudgetExceeded::from_io(&err) {
+            Some(exceeded) => FetchError::with_source(FetchErrorKind::Other, exceeded),
+            None => FetchError::with_source(FetchErrorKind::Other, err),
         }
     }
 }
 
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        match &self.body {
+            FetchErrorBody::Message(message) => f.write_str(message),
+            FetchErrorBody::Source(source) => fmt::Display::fmt(source, f),
+        }
     }
 }
 
-impl std::error::Error for FetchError {}
+impl std::error::Error for FetchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.body {
+            FetchErrorBody::Message(_) => None,
+            FetchErrorBody::Source(source) => Some(source.as_ref()),
+        }
+    }
+}
 
 /// `Status` carries the text mihomo builds with `errors.New(resp.Status)`,
 /// whose leading three digits the host parses.
@@ -61,9 +100,23 @@ pub enum ProviderError {
     #[error("{0}")]
     Status(String),
     #[error("{0}")]
-    Fetch(FetchError),
+    Fetch(#[source] FetchError),
     #[error("{0}")]
     Content(String),
+    #[error("{0}")]
+    Config(
+        #[source]
+        #[from]
+        concord_config::ConfigError,
+    ),
+    #[error("{0}")]
+    Budget(
+        #[source]
+        #[from]
+        BudgetExceeded,
+    ),
+    #[error("{0}")]
+    Read(#[source] io::Error),
     #[error("{0}")]
     Io(String),
     #[error("external provider does not exist")]
@@ -73,6 +126,12 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    pub fn from_io(err: io::Error) -> Self {
+        match BudgetExceeded::from_io(&err) {
+            Some(exceeded) => ProviderError::Budget(exceeded),
+            None => ProviderError::Read(err),
+        }
+    }
     pub fn status(code: u16) -> Self {
         let reason = http::StatusCode::from_u16(code)
             .ok()

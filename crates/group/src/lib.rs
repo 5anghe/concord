@@ -32,7 +32,10 @@ pub use deps::{
     NoDefaults, NodeFactory, RouteMoved, TestDefaults,
 };
 pub use error::{FetchError, FetchErrorKind, GroupError, ProviderError};
-pub use fetch::{FetchHead, FetchRequest, FetchResponse, Fetcher};
+pub use fetch::{
+    CacheSync, FetchBudget, FetchHead, FetchRequest, Fetcher, PayloadRef, PayloadSource, Spilled,
+    SpilledReader, download_spilled,
+};
 pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
 pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
 pub use node::{Ghost, Item, Leaf, Node};

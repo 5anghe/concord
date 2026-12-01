@@ -25,7 +25,7 @@ const COMMA_IN_PAYLOAD: &[&str] = &[
 
 fn classical_rule(entry: &str) -> Result<RuleDef, String> {
     if let Some(line) = concord_config::rule::with_quoted_target(entry, "DIRECT") {
-        return parse_rule(&line).map_err(|err| err.message);
+        return parse_rule(&line).map_err(|err| err.to_string());
     }
     let items: Vec<&str> = entry
         .split(',')
@@ -52,7 +52,7 @@ fn classical_rule(entry: &str) -> Result<RuleDef, String> {
         parts.extend(items.iter().skip(2));
         parts.join(",")
     };
-    parse_rule(&with_target).map_err(|err| err.message)
+    parse_rule(&with_target).map_err(|err| err.to_string())
 }
 
 pub(crate) fn compile_classical(entries: &[String], env: &CompileEnv) -> Classical {

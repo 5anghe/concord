@@ -144,7 +144,7 @@ fn a_broken_mmdb_is_invalid() {
     std::fs::write(dir.path().join("geoip.metadb"), b"not a database").unwrap();
     assert!(matches!(
         store.ensure(GeoFile::Mmdb),
-        Err(GeoError::Invalid { .. })
+        Err(GeoError::InvalidMmdb { .. })
     ));
 }
 
@@ -165,9 +165,10 @@ fn site_slots_load_one_category_and_pick_up_reloads() {
     assert!(ads.matches("x.ads.example") && !ads.matches("plain.example"));
     let not_cn = store.site_slot("!cn").unwrap();
     assert!(not_cn.matches("google.com") && !not_cn.matches("baidu.com"));
-    assert!(
-        matches!(store.site_slot("missing"), Err(GeoError::Load(m)) if m.contains("code not found"))
-    );
+    assert!(matches!(
+        store.site_slot("missing"),
+        Err(GeoError::DecodeSite { source, .. }) if matches!(&*source, super::DatError::CodeNotFound)
+    ));
 
     std::fs::write(&path, site("cn", &[(2, "qq.com", &[])])).unwrap();
     store.reload(GeoFile::GeoSite).unwrap_err();
@@ -212,12 +213,25 @@ fn lan_covers_the_go_helper_set() {
 static MAPPED_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(unix)]
-fn open_counting_mappings(path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
-    let file = concord_platform::mmap::MappedFile::open(path)?;
-    if file.is_mapped() {
-        MAPPED_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+struct CountingMmapOpener;
+
+#[cfg(unix)]
+impl GeoOpener for CountingMmapOpener {
+    fn open_bytes(&self, path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
+        let file = concord_platform::mmap::MappedFile::open(path)?;
+        if file.is_mapped() {
+            MAPPED_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(Box::new(file))
     }
-    Ok(Box::new(file))
+}
+
+struct ReadOnlyMmapOpener;
+
+impl GeoOpener for ReadOnlyMmapOpener {
+    fn open_bytes(&self, path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
+        concord_platform::mmap::open_read_only(path)
+    }
 }
 
 fn country_db(code: &str) -> Vec<u8> {
@@ -238,7 +252,7 @@ fn replace_atomically(dir: &Path, name: &str, bytes: &[u8]) {
 #[test]
 fn a_database_is_read_through_a_file_mapping() {
     let dir = tempfile::tempdir().unwrap();
-    let store = GeoStore::new(dir.path()).with_opener(open_counting_mappings);
+    let store = GeoStore::new(dir.path()).with_opener(CountingMmapOpener);
     std::fs::write(dir.path().join("geoip.metadb"), country_db("CN")).unwrap();
     store.reload(GeoFile::Mmdb).unwrap();
     assert!(store.has_country(addr("1.2.3.4"), "cn"));
@@ -253,9 +267,8 @@ fn a_database_is_read_through_a_file_mapping() {
 fn a_reload_answers_from_the_replaced_file_and_stores_stay_independent() {
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
-    let open = concord_platform::mmap::open_read_only;
-    let store = GeoStore::new(dir.path()).with_opener(open);
-    let sibling = GeoStore::new(other.path()).with_opener(open);
+    let store = GeoStore::new(dir.path()).with_opener(ReadOnlyMmapOpener);
+    let sibling = GeoStore::new(other.path()).with_opener(ReadOnlyMmapOpener);
     std::fs::write(dir.path().join("geoip.metadb"), country_db("CN")).unwrap();
     std::fs::write(other.path().join("geoip.metadb"), country_db("JP")).unwrap();
     store.reload(GeoFile::Mmdb).unwrap();
@@ -363,7 +376,27 @@ fn a_mapped_database_answers_like_the_heap_copy() {
     let dir = tempfile::tempdir().unwrap();
     write_probe_databases(dir.path());
     let heap = probe_answers(&GeoStore::new(dir.path()));
-    let mapped = GeoStore::new(dir.path()).with_opener(concord_platform::mmap::open_read_only);
+    let mapped = GeoStore::new(dir.path()).with_opener(ReadOnlyMmapOpener);
     assert_eq!(probe_answers(&mapped), heap);
     assert_eq!(probe_answers(&mapped), heap, "after a second reload");
+}
+
+#[test]
+fn oversized_mmdb_and_asn_local_reads_preserve_budget_exceeded_source() {
+    use concord_common::budget::BudgetExceeded;
+
+    let (dir, store) = store();
+    for (file, name) in [(GeoFile::Mmdb, "geoip.metadb"), (GeoFile::Asn, "ASN.mmdb")] {
+        let path = dir.path().join(name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(DEFAULT_GEO_LIMIT + 1)
+            .unwrap();
+        let err = store.reload(file).unwrap_err();
+        assert_eq!(err.invalid_file(), Some(file));
+        let budget = std::error::Error::source(&err)
+            .and_then(|s| s.downcast_ref::<BudgetExceeded>())
+            .copied();
+        assert_eq!(budget.map(|b| b.limit), Some(DEFAULT_GEO_LIMIT), "{err}");
+    }
 }

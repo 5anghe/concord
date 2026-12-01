@@ -279,12 +279,7 @@ pub fn parse_upstreams(
             continue;
         }
         let upstream = parse_upstream(server)
-            .map_err(|err| {
-                ConfigError::new(format!(
-                    "DNS NameServer[{index}] format error: {}",
-                    err.message
-                ))
-            })
+            .map_err(|err| ConfigError::new(format!("DNS NameServer[{index}] format error: {err}")))
             .map_err(|err| err.prefixed(&format!("{what}: ")))?;
         if !out.iter().any(|existing| existing.same_target(&upstream)) {
             out.push(upstream);
@@ -507,10 +502,7 @@ fn fake_ip_rules(lines: &[String]) -> Result<Vec<RuleDef>> {
     let mut out = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
         let rule = rule::parse_rule(line).map_err(|err| {
-            ConfigError::new(format!(
-                "dns.fake-ip-filter[{index}] [{line}] error: {}",
-                err.message
-            ))
+            ConfigError::new(format!("dns.fake-ip-filter[{index}] [{line}] error: {err}"))
         })?;
         let action = rule.target.to_lowercase();
         if action != "fake-ip" && action != "real-ip" {
@@ -696,10 +688,7 @@ impl DnsConfig {
                 dns.fallback_filter
                     .ipcidr
                     .push(cidr_entry(text).map_err(|err| {
-                        ConfigError::new(format!(
-                            "DNS FallbackIP[{index}] format error: {}",
-                            err.message
-                        ))
+                        ConfigError::new(format!("DNS FallbackIP[{index}] format error: {err}"))
                     })?);
             }
         }
@@ -906,7 +895,7 @@ mod tests {
         }));
         assert!(
             bad.unwrap_err()
-                .message
+                .message()
                 .contains("only domain-based rules allowed")
         );
     }

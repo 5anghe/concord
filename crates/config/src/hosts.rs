@@ -217,7 +217,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.message.contains("cycle in domain name mapping"),
+            err.message().contains("cycle in domain name mapping"),
             "{err}"
         );
         assert!(parse(json!({"a.example": "b.example", "b.example": "9.9.9.9"})).is_ok());
@@ -256,7 +256,7 @@ mod tests {
         map.insert("h0.example".into(), json!("h1100.example"));
         let err = parse(serde_json::Value::Object(map)).unwrap_err();
         assert!(
-            err.message.contains("cycle in domain name mapping"),
+            err.message().contains("cycle in domain name mapping"),
             "{err}"
         );
     }

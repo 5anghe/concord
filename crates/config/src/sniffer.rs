@@ -82,9 +82,7 @@ fn ip_entries(values: Vec<String>, what: &str) -> Result<SniffIps> {
                         })
                         .map_err(|_| ConfigError::new(format!("invalid CIDR {text}")))
                 })
-                .map_err(|err| {
-                    ConfigError::new(format!("error in {what}, error:{}", err.message))
-                })?;
+                .map_err(|err| ConfigError::new(format!("error in {what}, error:{err}")))?;
             out.cidrs.push(cidr);
         }
     }

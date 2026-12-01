@@ -120,7 +120,7 @@ fn each_checked_rule<'a>(
             ConfigError::new(format!("{format}[{index}] [{line}] error: {message}"))
                 .with_line(source_lines.get(index).copied())
         };
-        let rule = parse_rule(line).map_err(|err| fail(&err.message))?;
+        let rule = parse_rule(line).map_err(|err| fail(&err.message()))?;
         types.clear();
         cond_types(&rule.cond, &mut types);
         if let Some(unsupported) = types

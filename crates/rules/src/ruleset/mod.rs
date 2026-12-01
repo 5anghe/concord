@@ -4,7 +4,6 @@ mod convert;
 mod lines;
 
 use std::collections::HashMap;
-use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
@@ -81,24 +80,19 @@ impl From<RuleFormat> for Format {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RuleSetError {
+    #[error("file must have a `payload` field")]
     NoPayload,
+    #[error("invalid format")]
     InvalidFormat,
-    Mrs(FormatError),
+    #[error("{0}")]
+    Mrs(
+        #[source]
+        #[from]
+        FormatError,
+    ),
 }
-
-impl fmt::Display for RuleSetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RuleSetError::NoPayload => f.write_str("file must have a `payload` field"),
-            RuleSetError::InvalidFormat => f.write_str("invalid format"),
-            RuleSetError::Mrs(err) => err.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for RuleSetError {}
 
 enum Body {
     Domain(Option<DomainSet>),
@@ -225,12 +219,14 @@ impl RuleSet {
         }
     }
 
-    /// Reads rule-set file contents the way a rule provider does.
-    pub fn parse(
+    /// Reads rule-set file contents the way a rule provider does, capping `.mrs` uncompressed
+    /// expansion at `mrs_inflate_limit`.
+    pub fn parse_bounded(
         behavior: Behavior,
         format: Format,
         bytes: &[u8],
         env: &CompileEnv,
+        mrs_inflate_limit: u64,
     ) -> Result<ParsedRuleSet, RuleSetError> {
         match format {
             Format::Mrs => {
@@ -239,7 +235,8 @@ impl RuleSet {
                     Behavior::IpCidr => MrsBehavior::IpCidr,
                     Behavior::Classical => return Err(RuleSetError::InvalidFormat),
                 };
-                let file = mrs::decode(bytes, mrs_behavior).map_err(RuleSetError::Mrs)?;
+                let file = mrs::decode_bounded(bytes, mrs_behavior, mrs_inflate_limit)
+                    .map_err(RuleSetError::Mrs)?;
                 let body = match file.payload {
                     MrsPayload::Domain(set) => Body::Domain(Some(set)),
                     MrsPayload::IpCidr(set) => Body::Ip(set),

@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use concord_common::budget::{BudgetExceeded, ByteBudget};
+use concord_common::redirect::RedirectOrigin;
 use concord_common::{Address, BoxStream, Tasks};
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 use http::{HeaderMap, Method};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -17,6 +19,12 @@ pub enum HttpError {
     Tls(String),
     #[error("{0}")]
     Protocol(String),
+    #[error("{0}")]
+    Budget(
+        #[source]
+        #[from]
+        BudgetExceeded,
+    ),
 }
 
 fn protocol(err: impl std::fmt::Display) -> HttpError {
@@ -34,32 +42,51 @@ pub struct Target {
 impl Target {
     pub fn parse(text: &str) -> Result<Target, HttpError> {
         let url = url::Url::parse(text).map_err(|err| HttpError::Url(err.to_string()))?;
+        Self::from_url(&url)
+    }
+
+    pub fn from_url(url: &url::Url) -> Result<Target, HttpError> {
         let tls = match url.scheme() {
             "https" => true,
             "http" => false,
-            _ => return Err(HttpError::Url(format!("{text} scheme not Support"))),
+            _ => {
+                return Err(HttpError::Url(format!(
+                    "{} scheme not Support",
+                    url.as_str()
+                )));
+            }
         };
         let host = url
             .host_str()
             .filter(|host| !host.is_empty())
-            .ok_or_else(|| HttpError::Url(format!("{text} has no host")))?;
+            .ok_or_else(|| HttpError::Url(format!("{} has no host", url.as_str())))?;
         let mut path = url.path().to_string();
         if let Some(query) = url.query() {
             path.push('?');
             path.push_str(query);
         }
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| HttpError::Url(format!("{} scheme not Support", url.as_str())))?;
         Ok(Target {
             tls,
             host: host.trim_matches(['[', ']']).to_string(),
-            port: url
-                .port_or_known_default()
-                .unwrap_or(if tls { 443 } else { 80 }),
+            port,
             path,
         })
     }
 
     pub fn address(&self) -> Address {
         Address::new(&self.host, self.port)
+    }
+
+    /// Strict RFC 6454 origin for this target.
+    pub fn origin(&self) -> RedirectOrigin {
+        RedirectOrigin::new(
+            if self.tls { "https" } else { "http" },
+            &self.host,
+            self.port,
+        )
     }
 
     fn authority(&self) -> String {
@@ -83,19 +110,21 @@ pub struct Response {
     pub body: Bytes,
 }
 
-/// A response whose body is read as it arrives.
+/// A response whose body is read as it arrives under a `u64` wire-byte budget.
 pub struct Streaming {
     pub status: u16,
     pub headers: HeaderMap,
-    body: Limited<Incoming>,
+    body: Incoming,
+    budget: ByteBudget,
 }
 
 impl Streaming {
-    /// The next piece of the body, `None` past its end. A body longer than the limit
+    /// The next piece of the body, `None` past its end. A body longer than the `u64` limit
     /// `open` was given is an error.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
         while let Some(frame) = self.body.frame().await {
             if let Ok(data) = frame.map_err(protocol)?.into_data() {
+                self.budget.charge_usize(data.len())?;
                 return Ok(Some(data));
             }
         }
@@ -165,13 +194,17 @@ impl Connection {
         method: Method,
         headers: &[(String, String)],
         body: Bytes,
-        limit: usize,
+        limit: u64,
     ) -> Result<Response, HttpError> {
-        let response = self.open(method, headers, body, limit).await?;
+        let mut response = self.open(method, headers, body, limit).await?;
+        let mut collected = BytesMut::new();
+        while let Some(chunk) = response.chunk().await? {
+            collected.extend_from_slice(&chunk);
+        }
         Ok(Response {
             status: response.status,
             headers: response.headers,
-            body: response.body.collect().await.map_err(protocol)?.to_bytes(),
+            body: collected.freeze(),
         })
     }
 
@@ -181,13 +214,16 @@ impl Connection {
         method: Method,
         headers: &[(String, String)],
         body: Bytes,
-        limit: usize,
+        limit: u64,
     ) -> Result<Streaming, HttpError> {
         let mut builder = http::Request::builder()
             .method(method)
             .uri(self.target.path.as_str())
             .header(http::header::HOST, self.target.authority());
         for (name, value) in headers {
+            if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
             builder = builder.header(name.as_str(), value.as_str());
         }
         let request = builder.body(Full::new(body)).map_err(protocol)?;
@@ -196,7 +232,8 @@ impl Connection {
         Ok(Streaming {
             status: parts.status.as_u16(),
             headers: parts.headers,
-            body: Limited::new(body, limit),
+            body,
+            budget: ByteBudget::new(limit),
         })
     }
 }
@@ -355,5 +392,29 @@ mod tests {
             outcome = cut.chunk().await;
         }
         assert!(outcome.is_err());
+        let err = outcome.err().unwrap();
+        assert!(
+            matches!(err, HttpError::Budget(BudgetExceeded { limit: 4, .. })),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn target_origin_distinguishes_scheme_even_on_same_port() {
+        let https = Target::parse("https://Example.Test:8443/a").unwrap();
+        let http = Target::parse("http://example.test:8443/b").unwrap();
+        assert_eq!(
+            https.origin(),
+            Target::parse("https://example.test:8443/c")
+                .unwrap()
+                .origin()
+        );
+        assert_ne!(https.origin(), http.origin());
+        assert_ne!(
+            Target::parse("https://example.test/a").unwrap().origin(),
+            Target::parse("https://sub.example.test/a")
+                .unwrap()
+                .origin()
+        );
     }
 }

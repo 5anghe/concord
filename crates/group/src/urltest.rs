@@ -91,14 +91,24 @@ impl Outbounds {
             .await
             .map_err(|err| err.to_string())?;
         let first = connection
-            .send(Method::HEAD, &head_headers(), Bytes::new(), HEAD_LIMIT)
+            .send(
+                Method::HEAD,
+                &head_headers(),
+                Bytes::new(),
+                HEAD_LIMIT as u64,
+            )
             .await
             .map_err(|err| err.to_string())?;
         let mut status = first.status;
         if unified {
             let second = Instant::now();
             match connection
-                .send(Method::HEAD, &head_headers(), Bytes::new(), HEAD_LIMIT)
+                .send(
+                    Method::HEAD,
+                    &head_headers(),
+                    Bytes::new(),
+                    HEAD_LIMIT as u64,
+                )
                 .await
             {
                 Ok(response) => {
