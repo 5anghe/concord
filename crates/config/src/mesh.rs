@@ -33,9 +33,8 @@ impl MeshConfig {
     pub fn read(map: &Map) -> Result<MeshConfig> {
         let mut f = Fields::new(map, "mesh", false);
         let tailscale = match f.sub("tailscale")? {
-            Some(mut fields) => Some(TailscaleMesh::read(&mut fields)?),
-            // Written with every key left out or commented away, which still joins.
-            None if map.contains_key("tailscale") => Some(TailscaleMesh::default()),
+            Some(mut fields) => TailscaleMesh::read(&mut fields)?,
+            // Omitted, empty, or null `tailscale:` defaults `enable` to false and does not join.
             None => None,
         };
         Ok(MeshConfig { tailscale })
@@ -66,7 +65,8 @@ fn names_a_server(url: &str) -> bool {
 }
 
 impl TailscaleMesh {
-    fn read(f: &mut Fields<'_>) -> Result<TailscaleMesh> {
+    fn read(f: &mut Fields<'_>) -> Result<Option<TailscaleMesh>> {
+        let enable = f.boolean("enable")?;
         let mesh = TailscaleMesh {
             hostname: f.string("hostname")?,
             auth_key: f.string("auth-key")?,
@@ -91,7 +91,7 @@ impl TailscaleMesh {
                 "'mesh.tailscale.dialer-proxy' cannot be TAILSCALE: the tailnet cannot carry itself",
             ));
         }
-        Ok(mesh)
+        Ok(enable.then_some(mesh))
     }
 }
 
@@ -106,18 +106,32 @@ mod tests {
     }
 
     #[test]
-    fn writing_the_section_joins_with_the_defaults() {
-        assert_eq!(read(json!({})).unwrap().tailscale, None);
-        for written in [json!({"tailscale": {}}), json!({"tailscale": null})] {
-            let mesh = read(written).unwrap().tailscale.unwrap();
-            assert_eq!(mesh, TailscaleMesh::default());
-            assert!(!mesh.accept_routes && !mesh.ephemeral);
+    fn tailscale_joins_only_when_enable_is_true() {
+        for disabled in [
+            json!({}),
+            json!({"tailscale": {}}),
+            json!({"tailscale": null}),
+            json!({"tailscale": {"hostname": "laptop", "state-dir": "ts"}}),
+            json!({"tailscale": {"enable": false, "hostname": "laptop", "state-dir": "ts"}}),
+        ] {
+            assert_eq!(
+                read(disabled.clone()).unwrap().tailscale,
+                None,
+                "{disabled}"
+            );
         }
+        let mesh = read(json!({"tailscale": {"enable": true}}))
+            .unwrap()
+            .tailscale
+            .unwrap();
+        assert_eq!(mesh, TailscaleMesh::default());
+        assert!(!mesh.accept_routes && !mesh.ephemeral);
     }
 
     #[test]
     fn the_keys_are_read_as_written() {
         let mesh = read(json!({"tailscale": {
+            "enable": true,
             "hostname": "laptop", "auth-key": "tskey-auth-k", "control-url": "https://hs.test",
             "state-dir": "ts", "ephemeral": true, "accept-routes": true,
             "exit-node": " auto:any ", "exit-node-allow-lan-access": true,
@@ -153,10 +167,11 @@ mod tests {
     fn a_wrong_type_or_value_refuses_the_profile() {
         for bad in [
             json!({"tailscale": []}),
+            json!({"tailscale": {"enable": "maybe"}}),
             json!({"tailscale": {"accept-routes": "maybe"}}),
-            json!({"tailscale": {"hostname": {"a": 1}}}),
+            json!({"tailscale": {"enable": false, "hostname": {"a": 1}}}),
             json!({"tailscale": {"control-url": "hs.test"}}),
-            json!({"tailscale": {"dialer-proxy": "TAILSCALE"}}),
+            json!({"tailscale": {"enable": true, "dialer-proxy": "TAILSCALE"}}),
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }

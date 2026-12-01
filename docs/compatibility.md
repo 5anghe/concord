@@ -339,7 +339,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   SOCKS5, Shadowsocks, Trojan, VMess, VLESS, Hysteria2 and TUIC, where mihomo fails to open a UDP listener. A UDP
   packet over 4096 bytes on that path is dropped. A build that pins the
   library's SHA-256 refuses any other library, so a library swapped in beside a core started with privileges does
-  not run in it.
+  not run in it. Joining a tailnet via `mesh.tailscale` requires `enable: true` (default `false`, matching `tun`,
+  `dns`, `sniffer` and `ntp`): omitting `enable`, leaving `mesh.tailscale:` empty, or setting `enable: false`
+  leaves the tailnet off without claiming tailnet names or routes or touching `state-dir`, so profiles that
+  previously wrote `mesh.tailscale` without `enable` no longer join until `enable: true` is added.
 - **mieru:** both transports work against mihomo's mieru listener; the UDP transport with a `dialer-proxy` is
   rejected when the node is built, and padding statistics are approximated.
 - **Hysteria2 `realm-opts`:** works against mihomo's `hysteria2-realm` listener, including through two NATs; it speaks

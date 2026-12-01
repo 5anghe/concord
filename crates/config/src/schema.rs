@@ -30,6 +30,7 @@ fn section_defaults(section: &str) -> Value {
         "ntp" => keys::ntp_defaults(),
         "geox-url" => keys::geox_defaults(),
         "profile" => keys::profile_defaults(),
+        "mesh.tailscale" => keys::mesh_tailscale_defaults(),
         _ => Map::new(),
     })
 }
@@ -207,5 +208,11 @@ mod tests {
             schema["proxy-values"]["ip-stack.congestion-controller"],
             json!(CONGESTION_CONTROLLERS)
         );
+    }
+
+    #[test]
+    fn mesh_tailscale_defaults_to_disabled() {
+        let schema = config_schema();
+        assert_eq!(schema["mesh.tailscale"]["defaults"]["enable"], json!(false));
     }
 }

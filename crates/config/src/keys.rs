@@ -337,6 +337,7 @@ pub const SNIFFER_T1: &[&str] = &[
 pub const SNIFFER_T2: &[&str] = &[];
 
 pub const MESH_TAILSCALE_KEYS: &[&str] = &[
+    "enable",
     "hostname",
     "auth-key",
     "control-url",
@@ -529,6 +530,12 @@ pub fn mitm_defaults() -> Map {
         "script": null,
         "h2": false,
         "limits": {},
+    }))
+}
+
+pub fn mesh_tailscale_defaults() -> Map {
+    into_map(json!({
+        "enable": false,
     }))
 }
 

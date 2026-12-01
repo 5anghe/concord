@@ -395,6 +395,7 @@
   "mesh.tailscale": {
     "t0": [],
     "t1": [
+      "enable",
       "hostname",
       "auth-key",
       "control-url",
@@ -409,7 +410,9 @@
     ],
     "t2": [],
     "inert": [],
-    "defaults": {}
+    "defaults": {
+      "enable": false
+    }
   },
   "geox-url": {
     "t0": [
