@@ -24,6 +24,8 @@ mod watchdog;
 pub(crate) use arbiter::{InitGuard, PressureArbiter};
 #[cfg(test)]
 pub(crate) use host::EngineTestHooks;
+#[cfg(test)]
+pub(crate) use phase::PhaseKind;
 pub(crate) use watchdog::MemoryWatchdog;
 
 // Adaptive timer and threshold constants from `sing-box v1.15.0-alpha.13`

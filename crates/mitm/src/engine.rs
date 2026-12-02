@@ -102,6 +102,9 @@ pub(crate) struct Core {
     sessions: AtomicUsize,
     quic: Mutex<QuicCache>,
     trust: Arc<TrustStore>,
+    /// Keeps resource files referenced by this engine pinned on disk for as long as the engine
+    /// or any in-flight request using it remains alive.
+    _pin: Arc<crate::facade::SnapshotPin>,
     client_h2: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     client_h1: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     unverified_h2: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
@@ -364,6 +367,8 @@ impl MitmEngine {
     pub(crate) fn new(
         config: Config,
         shared: Arc<Shared>,
+        trust: Arc<TrustStore>,
+        pin: Arc<crate::facade::SnapshotPin>,
         prepared_ca: Option<PreparedCa>,
         tasks: concord_common::Tasks,
     ) -> MitmEngine {
@@ -377,7 +382,6 @@ impl MitmEngine {
             config.limits.max_body_size,
         );
         let limits = config.limits;
-        let trust = shared.trust.load_full();
         shared
             .script_pool
             .configure(limits.script_memory as usize, limits.script_concurrency);
@@ -386,6 +390,7 @@ impl MitmEngine {
             config,
             shared,
             trust,
+            _pin: pin,
             bodies: Arc::new(Semaphore::new(
                 usize::try_from(limits.body_buffer).unwrap_or(1),
             )),
@@ -417,6 +422,10 @@ impl MitmEngine {
 
     pub(crate) fn trusts(&self, store: &Arc<TrustStore>) -> bool {
         Arc::ptr_eq(&self.core.trust, store)
+    }
+
+    pub(crate) fn trust_store(&self) -> Arc<TrustStore> {
+        self.core.trust.clone()
     }
 
     pub fn match_tcp(&self, flow: &InterceptFlow) -> bool {

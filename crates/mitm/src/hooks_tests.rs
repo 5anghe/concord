@@ -17,7 +17,7 @@ async fn scripts(
     for (name, source) in files {
         std::fs::write(rig.resources().join(name), source).unwrap();
     }
-    let errors = rig.config(json!({"enable": true, "script": lines}));
+    let errors = rig.config(json!({"enable": true, "script": lines})).await;
     assert!(errors.is_empty(), "{errors:?}");
     let hooks = rig.mitm.script_hooks();
     (server, rig, hooks)
@@ -114,7 +114,7 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
         DnsScriptAnswer::Resolve
     );
 
-    rig.config(json!({"enable": false}));
+    rig.config(json!({"enable": false})).await;
     assert_eq!(hooks.dns("dns", "one.test").await, DnsScriptAnswer::Resolve);
 }
 
@@ -125,12 +125,14 @@ async fn the_generation_changes_with_the_scripts_in_force_and_only_then() {
     let first = hooks.generation();
     assert!(
         rig.config(json!({"enable": true, "script": lines}))
+            .await
             .is_empty()
     );
     assert_eq!(hooks.generation(), first);
     let other = ["pick = type=dns,script-path=pick.js,timeout=3"];
     assert!(
         rig.config(json!({"enable": true, "script": other}))
+            .await
             .is_empty()
     );
     assert_ne!(hooks.generation(), first);

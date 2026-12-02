@@ -4,7 +4,7 @@ use concord_config::mitm::module::{ModuleOff, NetworkDef, ResourceKind};
 use concord_config::mitm::modules::{AppliedModule, ModuleProblem, RefusedRule, host_network};
 use serde::Serialize;
 
-use super::store::ModuleResources;
+use super::store::ResourceStore;
 pub use super::store::{FailureReason, FetchFailure, ResourceState};
 
 #[derive(Clone, Debug, Serialize)]
@@ -37,7 +37,7 @@ pub struct ResourceStatus {
     pub error: Option<FetchFailure>,
 }
 
-pub(super) fn module_status(module: &AppliedModule, resources: &ModuleResources) -> ModuleStatus {
+pub(super) fn module_status(module: &AppliedModule, resources: &ResourceStore) -> ModuleStatus {
     ModuleStatus {
         name: module.spec.name.clone(),
         enabled: module.spec.enabled,
@@ -49,12 +49,13 @@ pub(super) fn module_status(module: &AppliedModule, resources: &ModuleResources)
             .resources
             .iter()
             .map(|resource| {
-                let (state, error) = resources.state(&resource.url);
+                let (file, state, error) =
+                    resources.state_of_for_module(&module.spec.name, &resource.url);
                 ResourceStatus {
                     url: resource.url.clone(),
                     kind: resource.kind,
                     lines: resource.lines.clone(),
-                    file: resources.stored(&resource.url),
+                    file,
                     state,
                     error,
                 }

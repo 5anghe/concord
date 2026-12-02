@@ -435,7 +435,7 @@ async fn watchdog_logs_emit_outside_authority_permit_slot_and_intent_locks() {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     let records = Arc::new(Mutex::new(LockCheckRecords::default()));
     let _sub = tracing::subscriber::set_default(LockCheckingSubscriber {
         engine: fx.engine.clone(),

@@ -75,11 +75,11 @@ impl Drop for InFlightGuard {
 }
 
 /// Exclusive ownership guard for `Engine::init` / `init_with_home` / `init_async`.
-pub(crate) struct InitGuard<'a> {
-    arbiter: Option<&'a PressureArbiter>,
+pub(crate) struct InitGuard {
+    arbiter: Option<Arc<PressureArbiter>>,
 }
 
-impl InitGuard<'_> {
+impl InitGuard {
     pub(crate) fn commit(mut self) {
         if let Some(arbiter) = self.arbiter.take() {
             arbiter.end_init(InitEnd::Committed);
@@ -87,7 +87,7 @@ impl InitGuard<'_> {
     }
 }
 
-impl Drop for InitGuard<'_> {
+impl Drop for InitGuard {
     fn drop(&mut self) {
         if let Some(arbiter) = self.arbiter.take() {
             arbiter.end_init(InitEnd::Aborted);
@@ -117,8 +117,8 @@ impl Drop for ShutdownGuard<'_> {
     }
 }
 
-enum InitAttempt<'a> {
-    Acquired(InitGuard<'a>),
+enum InitAttempt {
+    Acquired(InitGuard),
     Busy(&'static str),
     TeardownOwed,
 }
@@ -422,7 +422,7 @@ impl PressureArbiter {
         }
     }
 
-    fn attempt_init_locked(&self, state: &mut ArbiterState) -> InitAttempt<'_> {
+    fn attempt_init_locked(self: &Arc<Self>, state: &mut ArbiterState) -> InitAttempt {
         match state.phase {
             Phase::Open { in_flight } => {
                 state.phase = Phase::Initializing {
@@ -430,7 +430,7 @@ impl PressureArbiter {
                     rollback: InitRollback::Open,
                 };
                 InitAttempt::Acquired(InitGuard {
-                    arbiter: Some(self),
+                    arbiter: Some(Arc::clone(self)),
                 })
             }
             Phase::Closed => {
@@ -439,7 +439,7 @@ impl PressureArbiter {
                     rollback: InitRollback::Closed,
                 };
                 InitAttempt::Acquired(InitGuard {
-                    arbiter: Some(self),
+                    arbiter: Some(Arc::clone(self)),
                 })
             }
             Phase::Initializing { .. } => InitAttempt::Busy("initializing"),
@@ -450,7 +450,7 @@ impl PressureArbiter {
         }
     }
 
-    pub(crate) fn try_begin_init(&self) -> Result<InitGuard<'_>, Failure> {
+    pub(crate) fn try_begin_init(self: &Arc<Self>) -> Result<InitGuard, Failure> {
         match self.attempt_init_locked(&mut lock(&self.state)) {
             InitAttempt::Acquired(guard) => Ok(guard),
             InitAttempt::Busy(reason) => Err(Failure::EngineBusy(reason)),
@@ -458,7 +458,7 @@ impl PressureArbiter {
         }
     }
 
-    pub(crate) async fn begin_init_async(&self) -> Result<InitGuard<'_>, Failure> {
+    pub(crate) async fn begin_init_async(self: &Arc<Self>) -> Result<InitGuard, Failure> {
         self.wait_phase(
             |state| match self.attempt_init_locked(state) {
                 InitAttempt::Acquired(guard) => Some(Ok(guard)),

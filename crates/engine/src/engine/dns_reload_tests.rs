@@ -4,7 +4,7 @@
 
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use concord_common::sync::lock;
-use concord_common::{Change, CoreEvent, EventSink};
+use concord_common::{CoreEvent, EventSink};
 use concord_platform::NativePlatform;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -94,11 +94,7 @@ async fn ask(listen: u16, name: &str) -> Option<[u8; 4]> {
     answered(&asking(listen, name).await).await
 }
 
-/// Stops the second config on its way into force: after its runtime is installed, before
-/// the DNS listener is given it. Keeps the outbound chain of every connection made.
 struct Halfway {
-    applied: AtomicUsize,
-    go_on: Mutex<mpsc::Receiver<()>>,
     chains: Mutex<Vec<String>>,
 }
 
@@ -108,14 +104,8 @@ impl EventSink for Halfway {
     }
 
     fn publish(&self, event: CoreEvent) {
-        match event {
-            CoreEvent::State(state) if matches!(state.change, Change::Applied) => {
-                if self.applied.fetch_add(1, Ordering::SeqCst) == 1 {
-                    let _ = lock(&self.go_on).recv_timeout(Duration::from_secs(10));
-                }
-            }
-            CoreEvent::Request(record) => lock(&self.chains).push(record.chains.join(" ")),
-            _ => {}
+        if let CoreEvent::Request(record) = event {
+            lock(&self.chains).push(record.chains.join(" "));
         }
     }
 }
@@ -141,10 +131,7 @@ async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_co
              rules:\n  - MATCH,{rule}\n"
         )
     };
-    let (go_on, held) = mpsc::channel();
     let sink = Arc::new(Halfway {
-        applied: AtomicUsize::new(0),
-        go_on: Mutex::new(held),
         chains: Mutex::default(),
     });
     let engine = Engine::new(EngineConfig {
@@ -169,14 +156,17 @@ async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_co
         format!("mixed-port: {mixed}\n{new}"),
     )
     .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (go_on, held) = tokio::sync::oneshot::channel();
+    *lock(&engine.pause_after_apply_before_dns) = Some((entered_tx, held));
     let taking_over = tokio::spawn({
         let engine = engine.clone();
         async move { engine.setup(setup_request()).await }
     });
-    until("the second config's runtime is in force", || {
-        sink.applied.load(Ordering::SeqCst) == 2
-    })
-    .await;
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("the second config's runtime is in force")
+        .unwrap();
 
     assert_eq!(ask(listen, "halfway.example").await, Some([10, 0, 0, 1]));
     assert_eq!(*lock(&sink.chains), ["DIRECT", "old-way"]);
@@ -312,11 +302,7 @@ async fn generations() -> Generations {
              rules:\n  - MATCH,{rule}\n"
         )
     };
-    let (go_on, held) = mpsc::channel();
-    go_on.send(()).unwrap();
     let sink = Arc::new(Halfway {
-        applied: AtomicUsize::new(0),
-        go_on: Mutex::new(held),
         chains: Mutex::default(),
     });
     let engine = Engine::new(EngineConfig {

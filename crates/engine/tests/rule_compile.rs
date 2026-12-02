@@ -12,7 +12,10 @@ async fn local_rule_compilation_keeps_the_source_and_writes_a_readable_mrs() {
         platform: Arc::new(NativePlatform::new()),
     });
     let home = tempfile::tempdir().unwrap();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let rules = home.path().join("providers/rules");
     std::fs::create_dir_all(&rules).unwrap();
     let source = b"payload:\n  - '+.example.com'\n";

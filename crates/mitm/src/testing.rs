@@ -318,6 +318,21 @@ impl EventSink for Notices {
     }
 }
 
+pub(crate) fn target_from_def(
+    def: concord_config::mitm::MitmDef,
+    android: bool,
+    trust: Arc<TrustStore>,
+) -> crate::PrepareTarget {
+    let limits = crate::resolve_limits(def.limits, android).unwrap();
+    crate::PrepareTarget::from_def(
+        def,
+        limits,
+        trust,
+        crate::SnapshotPin::empty(),
+        std::collections::HashMap::new(),
+    )
+}
+
 pub(crate) struct Rig {
     pub mitm: Mitm,
     pub dialer: Arc<TestDialer>,
@@ -327,16 +342,64 @@ pub(crate) struct Rig {
 }
 
 impl Rig {
-    pub fn config(&self, value: serde_json::Value) -> Vec<String> {
+    pub async fn config(&self, value: serde_json::Value) -> Vec<String> {
         let raw: RawConfig = serde_json::from_value(value).unwrap();
-        self.mitm.apply(Some(raw))
+        let def = concord_config::mitm::MitmDef::read(&raw);
+        let limits = match crate::resolve_limits(def.limits, false) {
+            Ok(limits) => limits,
+            Err(err) => return vec![err.to_string()],
+        };
+        let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+        let prepared = match self
+            .mitm
+            .prepare(
+                crate::PrepareTarget::from_def(
+                    def,
+                    limits,
+                    self.mitm.current_trust(),
+                    crate::SnapshotPin::empty(),
+                    std::collections::HashMap::new(),
+                ),
+                &tasks,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(err) => return vec![err.to_string()],
+        };
+        self.mitm.commit(prepared, tasks).unwrap().all_errors
     }
 
     /// As `config`, with the engine running on `tasks`, as the host's apply does.
-    pub fn config_on(&self, value: serde_json::Value, tasks: concord_common::Tasks) -> Vec<String> {
+    pub async fn config_on(
+        &self,
+        value: serde_json::Value,
+        tasks: concord_common::Tasks,
+    ) -> Vec<String> {
         let raw: RawConfig = serde_json::from_value(value).unwrap();
-        self.mitm
-            .apply_section(Some(concord_config::mitm::MitmDef::read(&raw)), tasks)
+        let def = concord_config::mitm::MitmDef::read(&raw);
+        let limits = match crate::resolve_limits(def.limits, false) {
+            Ok(limits) => limits,
+            Err(err) => return vec![err.to_string()],
+        };
+        let prepared = match self
+            .mitm
+            .prepare(
+                crate::PrepareTarget::from_def(
+                    def,
+                    limits,
+                    self.mitm.current_trust(),
+                    crate::SnapshotPin::empty(),
+                    std::collections::HashMap::new(),
+                ),
+                &tasks,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(err) => return vec![err.to_string()],
+        };
+        self.mitm.commit(prepared, tasks).unwrap().errors
     }
 
     pub fn resources(&self) -> std::path::PathBuf {

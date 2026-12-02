@@ -12,13 +12,15 @@ fn named(name: &'static str) -> Handler {
     std::sync::Arc::new(move |seen| Reply::ok(&format!("{name}|{}", seen.path)))
 }
 
-fn listed(rig: &Rig, host: &str) {
-    let errors = rig.config(json!({
-        "enable": true,
-        "hostname": [host],
-        "skip-server-cert-verify": true,
-        "h2": true,
-    }));
+async fn listed(rig: &Rig, host: &str) {
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": [host],
+            "skip-server-cert-verify": true,
+            "h2": true,
+        }))
+        .await;
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -30,7 +32,7 @@ fn routed(rig: &Rig) -> Vec<Option<String>> {
 async fn a_direct_exception_ahead_of_a_reject_is_reached_once_the_request_is_read() {
     let server = start_server(true, &["http/1.1"], named("origin")).await;
     let rig = rig_for(&server, None);
-    listed(&rig, "a.test");
+    listed(&rig, "a.test").await;
     rig.mitm.set_capture(true);
     rig.dialer.reject("a.test");
     rig.dialer
@@ -69,7 +71,7 @@ async fn each_request_leaves_through_its_own_route(alpn: &'static str) {
     let a = start_server(true, &[alpn], named("a")).await;
     let b = start_server(true, &[alpn], named("b")).await;
     let rig = rig_for(&a, None);
-    listed(&rig, "b.test");
+    listed(&rig, "b.test").await;
     rig.dialer.route_url("/x", "A", Some(a.addr));
     rig.dialer.route_url("/y", "B", Some(b.addr));
     let mut client = Client::tls(&rig, "b.test", 443, &[alpn]).await.unwrap();
@@ -111,7 +113,7 @@ async fn each_request_leaves_through_its_own_route_over_http2() {
 async fn a_request_routed_to_the_pre_dialed_chain_uses_that_connection() {
     let server = start_server(true, &["http/1.1"], named("origin")).await;
     let rig = rig_for(&server, None);
-    listed(&rig, "c.test");
+    listed(&rig, "c.test").await;
     rig.dialer.route_url("/elsewhere", "B", Some(server.addr));
     let mut client = Client::tls(&rig, "c.test", 443, &["http/1.1"])
         .await
@@ -126,7 +128,7 @@ async fn a_request_routed_to_the_pre_dialed_chain_uses_that_connection() {
 async fn a_request_rejected_by_a_variant_gets_its_reply() {
     let server = start_server(true, &["http/1.1"], named("origin")).await;
     let rig = rig_for(&server, None);
-    listed(&rig, "ads.test");
+    listed(&rig, "ads.test").await;
     rig.dialer.route_url("/gif", "REJECT-TINYGIF", None);
     rig.dialer.route_url("/dict", "REJECT-DICT", None);
     rig.dialer.route_url("/array", "REJECT-ARRAY", None);
@@ -173,7 +175,8 @@ async fn plain_http_is_read_while_the_rules_read_requests() {
     let server = start_server(false, &[], named("origin")).await;
     let other = start_server(false, &[], named("other")).await;
     let rig = rig_for(&server, None);
-    rig.config(json!({"enable": true, "hostname": ["listed.test"]}));
+    rig.config(json!({"enable": true, "hostname": ["listed.test"]}))
+        .await;
     let engine = rig.mitm.engine().unwrap();
     assert!(!engine.match_tcp(&flow("anywhere.test", 80)));
     rig.dialer.route_url("/to-other", "B", Some(other.addr));
@@ -188,7 +191,7 @@ async fn plain_http_is_read_while_the_rules_read_requests() {
 async fn without_http_rules_a_session_routes_once() {
     let server = start_server(true, &["http/1.1"], named("origin")).await;
     let rig = rig_for(&server, None);
-    listed(&rig, "d.test");
+    listed(&rig, "d.test").await;
     let mut client = Client::tls(&rig, "d.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -201,12 +204,14 @@ async fn without_http_rules_a_session_routes_once() {
 async fn each_captured_request_names_its_rule_and_chain() {
     let a = start_server(true, &["http/1.1"], named("a")).await;
     let rig = rig_for(&a, None);
-    let errors = rig.config(json!({
-        "enable": true,
-        "hostname": ["e.test"],
-        "skip-server-cert-verify": true,
-        "url-rewrite": [r"^https://e\.test/ad _ reject-dict"],
-    }));
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["e.test"],
+            "skip-server-cert-verify": true,
+            "url-rewrite": [r"^https://e\.test/ad _ reject-dict"],
+        }))
+        .await;
     assert!(errors.is_empty(), "{errors:?}");
     rig.mitm.set_capture(true);
     rig.dialer.route_url("/x", "A", Some(a.addr));

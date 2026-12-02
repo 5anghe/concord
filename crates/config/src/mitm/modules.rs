@@ -24,29 +24,46 @@ use crate::{LoadReport, Map};
 /// engine's `AUTHORITY_DIR` and the `resources` it keeps there.
 pub const MITM_DIR: &str = "mitm";
 pub const RESOURCES_DIR: &str = "mitm/resources";
+pub const MANAGED_SUBDIR: &str = "managed";
+pub const MANAGED_DIR: &str = "mitm/resources/managed";
 
-/// The file a remote file's content is stored in: the first 32 hex digits of the content's
-/// SHA-256, then the extension the URL's path ends in when it is 1 to 8 letters or digits, so a
-/// script keeps the type its loader goes by.
+/// The file a remote file's content is stored in: the full 64 lowercase hex digits of the
+/// content's SHA-256, then the extension the URL's path ends in when it is 1 to 8 ASCII letters
+/// or digits, so a script keeps the type its loader goes by.
 pub fn stored_name(url: &str, bytes: &[u8]) -> String {
     stored_name_of(url, &Sha256::digest(bytes))
 }
 
+fn is_valid_managed_ext(ext: &str) -> bool {
+    (1..=8).contains(&ext.len()) && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 /// [stored_name] by the content's SHA-256.
 pub fn stored_name_of(url: &str, sha256: &[u8]) -> String {
-    let digest = hex::encode(sha256);
-    let hash = digest.get(..32).unwrap_or(&digest);
+    let hash = hex::encode(sha256);
     let path = url.split(['?', '#']).next().unwrap_or_default();
     let last = path.rsplit('/').next().unwrap_or_default();
     match last.rsplit_once('.') {
-        Some((_, extension))
-            if (1..=8).contains(&extension.len())
-                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
-        {
-            format!("{hash}.{extension}")
-        }
-        _ => hash.to_string(),
+        Some((_, extension)) if is_valid_managed_ext(extension) => format!("{hash}.{extension}"),
+        _ => hash,
     }
+}
+
+/// Returns whether `name` strictly matches a managed content-addressed filename
+/// (`<64 lowercase hex digits>[.<1..=8 ascii alnum ext>]`).
+pub fn is_managed_file_name(name: &str) -> bool {
+    let (digest, ext) = match name.split_once('.') {
+        Some((digest, ext)) => (digest, Some(ext)),
+        None => (name, None),
+    };
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return false;
+    }
+    ext.is_none_or(is_valid_managed_ext)
 }
 
 /// Why the engine could not read a module the section names by `path`.

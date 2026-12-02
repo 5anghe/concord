@@ -334,7 +334,7 @@ async fn stop_listeners_revokes_before_false_blocks_open_window_and_clears_befor
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_applied_unlocked() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
 
@@ -446,6 +446,15 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
     tokio::pin!(wait_exit);
     wait_exit.as_mut().enable();
 
+    // Drain the initial setup's async OrderedEvents Applied delivery before Reload #1.
+    tokio::time::timeout(GATE_TIMEOUT, async {
+        while lock(&sink.observed).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("OrderedEvents delivered initial Applied to sink");
+
     // Reload #1 with identical Available config: zero probe, does not block on A's sample().
     lock(&sink.observed).clear();
     engine
@@ -464,6 +473,13 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
         probes_initial,
         "same-config reload must reuse proven Available policy without re-probing"
     );
+    tokio::time::timeout(GATE_TIMEOUT, async {
+        while lock(&sink.observed).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("OrderedEvents delivered Applied to sink");
     assert_eq!(
         *lock(&sink.observed),
         vec![None],
@@ -527,6 +543,13 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
         })
         .await
         .unwrap();
+    tokio::time::timeout(GATE_TIMEOUT, async {
+        while lock(&sink.observed).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("OrderedEvents delivered Open reload Applied to sink");
     assert_eq!(
         lock(&sink.observed)
             .last()

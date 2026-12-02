@@ -87,12 +87,14 @@ async fn a_request_script_rewrites_answers_and_aborts() {
         ("never", never),
     ])
     .await;
-    let errors = rig.config(config(json!([
-        r"A = type=http-request,pattern=^https://example\.test/rewrite,script-path=rewrite.js",
-        r"B = type=http-request,pattern=^https://example\.test/answer,script-path=answer.js",
-        r"C = type=http-request,pattern=^https://example\.test/abort,script-path=abort.js",
-        r"D = type=http-response,pattern=^https://example\.test/answer,script-path=never.js",
-    ])));
+    let errors = rig
+        .config(config(json!([
+            r"A = type=http-request,pattern=^https://example\.test/rewrite,script-path=rewrite.js",
+            r"B = type=http-request,pattern=^https://example\.test/answer,script-path=answer.js",
+            r"C = type=http-request,pattern=^https://example\.test/abort,script-path=abort.js",
+            r"D = type=http-response,pattern=^https://example\.test/answer,script-path=never.js",
+        ])))
+        .await;
     assert!(errors.is_empty(), "{errors:?}");
     rig.mitm.set_capture(true);
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
@@ -157,7 +159,7 @@ async fn a_response_script_rewrites_status_and_body() {
     let (_server, rig) = scripted(vec![("respond", program)]).await;
     rig.config(config(json!([
         r"R = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=respond.js",
-    ])));
+    ]))).await;
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -186,7 +188,8 @@ async fn a_failing_script_leaves_the_exchange_alone_and_the_first_match_runs() {
     rig.config(config(json!([
         r"A = type=http-request,pattern=^https://example\.test/,script-path=first.js",
         r"B = type=http-request,pattern=^https://example\.test/,script-path=second.js",
-    ])));
+    ])))
+    .await;
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -224,7 +227,7 @@ async fn a_script_runs_only_on_the_heads_its_conditions_match() {
         r"A = type=http-request,pattern=^https://example\.test/,request-head=^POST,script-path=adds.js",
         r#"M = type=http-response,pattern=^https://example\.test/,response-head="^\S+ 404 ",requires-body=1,script-path=missing.js"#,
         r#"F = type=http-response,pattern=^https://example\.test/,request-head="^GET ",requires-body=1,script-path=found.js"#,
-    ])));
+    ]))).await;
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -253,7 +256,8 @@ async fn pressure_sheds_scripts_then_bodies_then_the_relay() {
         "skip-server-cert-verify": true,
         "script": [r"A = type=http-request,pattern=^https://example\.test/,script-path=count.js"],
         "body-rewrite": [r"http-response ^https://example\.test/ world there"],
-    }));
+    }))
+    .await;
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -307,7 +311,7 @@ async fn pressure_sheds_scripts_then_bodies_then_the_relay() {
 #[tokio::test]
 async fn sessions_past_the_limit_are_relayed() {
     let (_server, rig) = scripted(vec![]).await;
-    rig.config(json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true, "limits": {"max-sessions": 1}}));
+    rig.config(json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true, "limits": {"max-sessions": 1}})).await;
     let mut first = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -334,7 +338,8 @@ async fn captures_file_exchanges_under_their_connection() {
         "skip-server-cert-verify": true,
         "url-rewrite": [r"^https://example\.test/ad _ reject"],
         "map-local": [r#"^https://example\.test/local data-type=text data="{}""#],
-    }));
+    }))
+    .await;
     rig.mitm.set_capture(true);
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
@@ -367,7 +372,8 @@ async fn an_unreachable_server_is_listed_with_its_error() {
         "hostname": ["example.test"],
         "skip-server-cert-verify": true,
         "url-rewrite": [r"^https://example\.test/(.*) https://down.test/$1"],
-    }));
+    }))
+    .await;
     rig.dialer.reject("down.test");
     rig.mitm.set_capture(true);
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
@@ -401,7 +407,8 @@ async fn tasks_run_while_started_and_the_user_can_run_them() {
     rig.config(config(json!([
         format!("Boot = type=event,event-name={EVENT_ENGINE_STARTED},script-path=task.js"),
         "Tool = script-path=task.js".to_string(),
-    ])));
+    ])))
+    .await;
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     rig.mitm.set_running(true);
     assert!(eventually(|| runs.load(Ordering::SeqCst) == 1).await);
@@ -424,7 +431,7 @@ async fn tasks_run_while_started_and_the_user_can_run_them() {
 async fn the_plain_http_side_works_without_decrypting_tls() {
     let server = start_server(false, &[], echo()).await;
     let rig = rig_for(&server, None);
-    rig.config(json!({"enable": true, "hostname": ["example.test"], "decrypt-tls": false, "url-rewrite": [r"^http://example\.test/ad _ reject"]}));
+    rig.config(json!({"enable": true, "hostname": ["example.test"], "decrypt-tls": false, "url-rewrite": [r"^http://example\.test/ad _ reject"]})).await;
     let mut client = Client::plain(&rig, "example.test", 80).await;
     assert_eq!(client.get("/ad").await.status.as_u16(), 404);
     let hello = crate::engine_tests::hello("example.test", &["http/1.1"]);
@@ -440,7 +447,7 @@ async fn only_the_expected_ca_decrypts_and_a_renewed_one_ends_sessions() {
     let server = start_server(true, &["http/1.1"], echo()).await;
     let rig = rig_for(&server, None);
     let info = rig.mitm.certificate().unwrap().unwrap();
-    rig.config(json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true, "ca-fingerprint": "00".repeat(32)}));
+    rig.config(json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true, "ca-fingerprint": "00".repeat(32)})).await;
     let hello = crate::engine_tests::hello("example.test", &["http/1.1"]);
     let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
     tokio::io::AsyncWriteExt::write_all(&mut near, &hello)
@@ -450,7 +457,7 @@ async fn only_the_expected_ca_decrypts_and_a_renewed_one_ends_sessions() {
 
     let written = crate::ca::generate_ca(rig.mitm.authority().home()).unwrap();
     assert_ne!(written.fingerprint(), info.fingerprint);
-    rig.config(json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true, "ca-fingerprint": written.fingerprint()}));
+    rig.config(json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true, "ca-fingerprint": written.fingerprint()})).await;
     assert_eq!(
         rig.mitm.authority().current().unwrap().fingerprint(),
         written.fingerprint(),
@@ -502,7 +509,7 @@ async fn a_request_script_sees_the_request_and_rewrites_its_url_and_body() {
     let (_server, rig) = scripted(vec![("req", program)]).await;
     rig.config(config(json!([
         r"req = type=http-request,pattern=^https://example\.test/post,requires-body=true,script-path=req.js",
-    ])));
+    ]))).await;
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -576,7 +583,7 @@ async fn a_response_script_gets_a_decoded_body_and_the_request_id() {
             r"tag = type=http-request,pattern=^https://example\.test/api,script-path=tag.js",
             r"resp = type=http-response,pattern=^https://example\.test/api,requires-body=true,script-path=resp.js",
         ],
-    }));
+    })).await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
         .await
@@ -650,7 +657,7 @@ async fn scripts_leave_what_they_fail_on_time_out_on_or_cannot_read() {
         "hangs = type=http-response,pattern=/hangs,requires-body=1,timeout=0.2,script-path=hangs.js",
         "small = type=http-response,pattern=/small,requires-body=1,max-size=4,script-path=small.js",
         "text = type=http-response,pattern=/binary,requires-body=1,script-path=text.js",
-    ])));
+    ]))).await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
@@ -711,7 +718,8 @@ async fn cron_scripts_run_while_started() {
     let (_server, rig) = scripted(vec![("tick", recording(runs.clone()))]).await;
     rig.config(config(json!([
         r#"Tick = type=cron,cronexp="* * * * * *",script-path=tick.js,argument=a"#,
-    ])));
+    ])))
+    .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(lock(&runs).is_empty(), "a cron script ran while stopped");
     rig.mitm.set_running(true);
@@ -744,7 +752,8 @@ async fn event_scripts_run_on_their_event_while_started() {
     let (_server, rig) = scripted(vec![("net", recording(runs.clone()))]).await;
     rig.config(config(json!([format!(
         "Net = type=event,event-name={EVENT_NETWORK_CHANGED},script-path=net.js"
-    ),])));
+    ),])))
+        .await;
     rig.mitm.notify(EVENT_NETWORK_CHANGED);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(lock(&runs).is_empty(), "ran while stopped");
@@ -782,7 +791,8 @@ async fn the_user_runs_a_task_and_sees_what_it_wrote() {
         "Tool = type=generic,script-path=tool.js",
         "Slow = type=generic,script-path=slow.js",
         "Sample = type=http-response,pattern=a,script-path=tool.js",
-    ])));
+    ])))
+    .await;
     let output = rig.mitm.run_script("Tool").await.unwrap();
     assert_eq!(
         (
@@ -813,7 +823,8 @@ async fn the_user_runs_a_task_and_sees_what_it_wrote() {
     rig.config(config(json!([
         "Tool = type=generic,script-path=tool.js",
         r#"Tool = type=cron,cronexp="0 * * * *",script-path=tool.js"#,
-    ])));
+    ])))
+    .await;
     assert!(
         matches!(
             rig.mitm.run_script("Tool").await,
@@ -869,7 +880,7 @@ async fn a_grpc_response_a_binary_script_rewrites_keeps_its_trailers() {
         "script": [
             r"grpc = type=http-response,pattern=^https://example\.test/,requires-body=1,binary-body-mode=1,script-path=grpc.js",
         ],
-    }));
+    })).await;
     let client = Client::tls(&rig, "example.test", 443, &["h2"])
         .await
         .unwrap();
@@ -905,7 +916,7 @@ async fn a_script_line_asks_for_full_header_mode() {
     let (_server, rig) = scripted(vec![("full", program)]).await;
     rig.config(config(json!([
         r"F = type=http-request,pattern=^https://example\.test/,full-header-mode=true,script-path=full.js",
-    ])));
+    ]))).await;
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -941,10 +952,12 @@ async fn max_size_minus_one_reads_a_body_past_the_engine_limit_for_one() {
     for name in ["all", "default"] {
         std::fs::write(rig.resources().join(format!("{name}.js")), name).unwrap();
     }
-    let errors = rig.config(config(json!([
-        "all = type=http-response,pattern=/all,requires-body=1,max-size=-1,script-path=all.js",
-        "default = type=http-response,pattern=/default,requires-body=1,script-path=default.js",
-    ])));
+    let errors = rig
+        .config(config(json!([
+            "all = type=http-response,pattern=/all,requires-body=1,max-size=-1,script-path=all.js",
+            "default = type=http-response,pattern=/default,requires-body=1,script-path=default.js",
+        ])))
+        .await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
@@ -979,7 +992,8 @@ async fn a_script_notification_goes_out_as_an_event() {
     rig.config(config(json!([
         r"N = type=http-request,pattern=^https://example\.test/,script-path=notes.js",
         r"R = type=http-response,pattern=^https://example\.test/,script-path=notes.js",
-    ])));
+    ])))
+    .await;
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
@@ -1014,16 +1028,18 @@ async fn a_script_notification_goes_out_as_an_event() {
 #[tokio::test]
 async fn a_notice_on_a_request_bound_elsewhere_names_no_connection_until_it_is_sent() {
     let (_server, rig) = scripted(vec![("notes", posts_a_notice())]).await;
-    let errors = rig.config(json!({
-        "enable": true,
-        "hostname": ["example.test"],
-        "skip-server-cert-verify": true,
-        "url-rewrite": [r"^https://example\.test/away https://other.test/away"],
-        "script": [
-            r"N = type=http-request,pattern=^https://other\.test/,script-path=notes.js",
-            r"R = type=http-response,pattern=^https://other\.test/,script-path=notes.js",
-        ],
-    }));
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "url-rewrite": [r"^https://example\.test/away https://other.test/away"],
+            "script": [
+                r"N = type=http-request,pattern=^https://other\.test/,script-path=notes.js",
+                r"R = type=http-response,pattern=^https://other\.test/,script-path=notes.js",
+            ],
+        }))
+        .await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
@@ -1079,7 +1095,7 @@ async fn stage_boundaries_rescan_url_after_whole_head_url_rewrite_and_request_sc
         "map-local": [
             r#"^https://example\.test/two data-type=text data="local-two" status-code=200"#,
         ],
-    }));
+    })).await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
@@ -1104,7 +1120,7 @@ async fn stage_boundaries_rescan_url_after_whole_head_url_rewrite_and_request_sc
             r"req = type=http-request,pattern=^https://example\.test/two,script-path=req.js",
             r"resp = type=http-response,pattern=^https://example\.test/three,script-path=resp.js",
         ],
-    }));
+    })).await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
@@ -1186,7 +1202,7 @@ async fn response_precheck_preserves_identity_fallback_sent_headers_and_response
             r"s1 = type=http-response,pattern=^https://example\.test/item,requires-body=1,response-head=X-Mode:\s*on,script-path=first.js",
             r"s2 = type=http-response,pattern=^https://example\.test/item,script-path=second.js",
         ],
-    }));
+    })).await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
@@ -1216,7 +1232,7 @@ async fn response_precheck_preserves_identity_fallback_sent_headers_and_response
             r"http-request ^https://example\.test/cond header-add X-Tag matched",
             r"http-response ^https://example\.test/cond request-head X-Tag:\s*matched header-add X-Saw-Tag yes",
         ],
-    }));
+    })).await;
     assert!(errors.is_empty(), "{errors:?}");
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
@@ -1268,7 +1284,7 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
             r"s2 = type=http-response,pattern=^https://example\.test/grow,requires-body=1,max-size=128,script-path=post.js",
             r"s3 = type=http-response,pattern=^https://example\.test/big,requires-body=1,max-size=-1,script-path=post.js",
         ],
-    }));
+    })).await;
     assert!(errors.is_empty(), "{errors:?}");
     let bodies = rig.mitm.engine().unwrap().core.bodies.clone();
     *lock(&bodies_slot) = Some(bodies.clone());
@@ -1359,4 +1375,1964 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
         "example.test|/same||hello foo"
     );
     assert_eq!(lock(&seen).len(), count_before);
+}
+
+#[tokio::test]
+async fn script_pool_shares_concurrency_and_per_slot_memory_across_all_kinds() {
+    use concord_common::scripts::RuleScriptRequest;
+
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let record = |seen: &Arc<std::sync::Mutex<Vec<u64>>>, value: &'static str| {
+        let seen = seen.clone();
+        sync_program(move |invocation| {
+            lock(&seen).push(invocation.memory_limit);
+            Ok(ScriptResult {
+                value: value.as_bytes().to_vec(),
+                ..ScriptResult::default()
+            })
+        })
+    };
+
+    struct HoldProgram {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        value: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl ScriptProgram for HoldProgram {
+        async fn run(
+            &self,
+            _inv: crate::script::ScriptInvocation,
+        ) -> Result<ScriptResult, ScriptError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(ScriptResult {
+                value: self.value.as_bytes().to_vec(),
+                ..ScriptResult::default()
+            })
+        }
+    }
+
+    let http_entered = Arc::new(tokio::sync::Notify::new());
+    let http_release = Arc::new(tokio::sync::Notify::new());
+    let task_entered = Arc::new(tokio::sync::Notify::new());
+    let task_release = Arc::new(tokio::sync::Notify::new());
+    let rule_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rule_prog = {
+        let flag = rule_started.clone();
+        let seen = observed.clone();
+        sync_program(move |invocation| {
+            flag.store(true, Ordering::SeqCst);
+            lock(&seen).push(invocation.memory_limit);
+            Ok(ScriptResult {
+                value: br#"{"matched":true}"#.to_vec(),
+                ..ScriptResult::default()
+            })
+        })
+    };
+
+    let (server, rig) = scripted(vec![
+        ("req", record(&observed, "")),
+        ("task1", record(&observed, "\"t1\"")),
+        ("rule", rule_prog),
+        (
+            "hold_http",
+            Arc::new(HoldProgram {
+                entered: http_entered.clone(),
+                release: http_release.clone(),
+                value: "",
+            }),
+        ),
+        (
+            "hold_task",
+            Arc::new(HoldProgram {
+                entered: task_entered.clone(),
+                release: task_release.clone(),
+                value: "\"held\"",
+            }),
+        ),
+    ])
+    .await;
+
+    // Default desktop mixed profile: C = 2, script-memory = 240 MiB -> 120 MiB per slot
+    // across HTTP, task, and hook scripts (not divided by script-kind gate count).
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "script": [
+                "http-request ^https://example\\.test/ script-path=req.js, tag=Req",
+                "Task1 = type=generic, script-path=task1.js",
+                "Rule = type=rule, script-path=rule.js",
+            ],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(client.get("/mixed").await.status, 200);
+    let _ = rig.mitm.run_script("Task1").await.unwrap();
+    assert!(
+        rig.mitm
+            .script_hooks()
+            .rule(
+                "Rule",
+                &RuleScriptRequest {
+                    hostname: Some("example.test".to_string()),
+                    ..RuleScriptRequest::default()
+                }
+            )
+            .await
+    );
+    assert_eq!(*lock(&observed), vec![120 << 20, 120 << 20, 120 << 20]);
+    drop(client);
+    lock(&observed).clear();
+
+    // Global C = 2 gate: 1 HTTP + 1 Task in flight block a 3rd script (Rule hook) until a slot frees.
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "limits": { "script-concurrency": 2, "script-memory": 64 << 20 },
+            "script": [
+                "http-request ^https://example\\.test/ script-path=hold_http.js, tag=HoldHttp",
+                "HoldTask = type=generic, script-path=hold_task.js",
+                "Rule = type=rule, script-path=rule.js",
+            ],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    rule_started.store(false, Ordering::SeqCst);
+
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let http_fut = tokio::spawn(async move { client.get("/hold").await });
+    let engine = rig.mitm.engine().unwrap();
+    let task_fut = tokio::spawn(async move { engine.run_script("HoldTask").await });
+    http_entered.notified().await;
+    task_entered.notified().await;
+
+    let hooks = rig.mitm.script_hooks();
+    let rule_fut = tokio::spawn(async move {
+        hooks
+            .rule(
+                "Rule",
+                &RuleScriptRequest {
+                    hostname: Some("example.test".to_string()),
+                    ..RuleScriptRequest::default()
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !rule_started.load(Ordering::SeqCst),
+        "3rd concurrent script across kinds must wait for engine-wide C=2 pool"
+    );
+
+    task_release.notify_one();
+    let _ = task_fut.await.unwrap().unwrap();
+    assert!(rule_fut.await.unwrap());
+    assert!(rule_started.load(Ordering::SeqCst));
+    assert_eq!(*lock(&observed), vec![32 << 20]);
+
+    http_release.notify_one();
+    assert_eq!(http_fut.await.unwrap().status, 200);
+    drop(server);
+}
+
+#[tokio::test]
+async fn script_permit_held_until_runtime_thread_exits_and_shared_across_reloads() {
+    use std::sync::atomic::AtomicBool;
+
+    struct ThreadedPermitProgram {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+    #[async_trait::async_trait]
+    impl ScriptProgram for ThreadedPermitProgram {
+        async fn run(
+            &self,
+            invocation: crate::script::ScriptInvocation,
+        ) -> Result<ScriptResult, ScriptError> {
+            let rx = lock(&self.release).take().expect("release channel");
+            let started = self.started.clone();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                // Move permit onto the runtime OS thread, matching QuickJS execution.
+                let _permit = invocation.permit;
+                started.notify_one();
+                let _ = rx.recv();
+                let _ = done_tx.send(Ok(ScriptResult {
+                    value: b"\"done\"".to_vec(),
+                    ..ScriptResult::default()
+                }));
+            });
+            done_rx.await.map_err(|_| ScriptError("stopped".into()))?
+        }
+    }
+
+    let next_ran = Arc::new(AtomicBool::new(false));
+    let next_prog = {
+        let next_ran = next_ran.clone();
+        sync_program(move |_| {
+            next_ran.store(true, Ordering::SeqCst);
+            Ok(ScriptResult {
+                value: b"\"next\"".to_vec(),
+                ..ScriptResult::default()
+            })
+        })
+    };
+
+    let started1 = Arc::new(tokio::sync::Notify::new());
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let started2 = Arc::new(tokio::sync::Notify::new());
+    let (tx2, rx2) = std::sync::mpsc::channel();
+
+    let (server, rig) = scripted(vec![
+        (
+            "slow1",
+            Arc::new(ThreadedPermitProgram {
+                started: started1.clone(),
+                release: Arc::new(std::sync::Mutex::new(Some(rx1))),
+            }),
+        ),
+        (
+            "slow2",
+            Arc::new(ThreadedPermitProgram {
+                started: started2.clone(),
+                release: Arc::new(std::sync::Mutex::new(Some(rx2))),
+            }),
+        ),
+        ("next", next_prog),
+    ])
+    .await;
+
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "limits": { "script-concurrency": 1, "script-memory": 16 << 20 },
+            "script": [
+                "Slow1 = type=generic, script-path=slow1.js",
+                "Slow2 = type=generic, script-path=slow2.js",
+                "Next = type=generic, script-path=next.js",
+            ],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // Case 1: cancelling the caller future must NOT release the slot until the OS thread exits.
+    let gen1 = rig.mitm.engine().unwrap();
+    let slow_handle = tokio::spawn({
+        let engine = gen1.clone();
+        async move { engine.run_script("Slow1").await }
+    });
+    started1.notified().await;
+    slow_handle.abort();
+    let _ = slow_handle.await;
+
+    let next_handle = tokio::spawn({
+        let engine = gen1.clone();
+        async move { engine.run_script("Next").await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !next_ran.load(Ordering::SeqCst),
+        "slot must stay occupied after caller cancel until runtime thread exits"
+    );
+    tx1.send(()).unwrap();
+    next_handle.await.unwrap().unwrap();
+    assert!(next_ran.load(Ordering::SeqCst));
+
+    // Case 2: reloading config shares the same ScriptPool so gen 2 waits for gen 1's active slot.
+    next_ran.store(false, Ordering::SeqCst);
+    let slow2_handle = tokio::spawn({
+        let engine = gen1.clone();
+        async move { engine.run_script("Slow2").await }
+    });
+    started2.notified().await;
+
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "limits": { "script-concurrency": 1, "script-memory": 16 << 20 },
+            "script": ["Next = type=generic, script-path=next.js"],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let gen2 = rig.mitm.engine().unwrap();
+    let gen2_handle = tokio::spawn(async move { gen2.run_script("Next").await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !next_ran.load(Ordering::SeqCst),
+        "config reload must share the script pool with draining generation 1"
+    );
+    tx2.send(()).unwrap();
+    let _ = slow2_handle.await.unwrap();
+    gen2_handle.await.unwrap().unwrap();
+    assert!(next_ran.load(Ordering::SeqCst));
+    drop(server);
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn quickjs_runtime_enforces_per_slot_memory_share() {
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let rig = rig_for(&server, None);
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    // Allocates ~16 MiB and sets x-added (echoed by TestServer's echo() as host|path|x-added|body).
+    std::fs::write(
+        rig.resources().join("alloc.js"),
+        b"const a = []; for (let i = 0; i < 16; i++) a.push(new Uint8Array(1024 * 1024).fill(1)); $done({ headers: { 'x-added': 'ran' } });",
+    )
+    .unwrap();
+
+    // Control: 64 MiB pool / 2 slots = 32 MiB per slot -> 16 MiB allocation succeeds.
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "limits": { "script-concurrency": 2, "script-memory": 64 << 20 },
+            "script": ["http-request ^https://example\\.test/ script-path=alloc.js, tag=Alloc"],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let ok_reply = client.get("/oom-check").await;
+    assert_eq!(ok_reply.status, 200);
+    assert_eq!(
+        ok_reply.text(),
+        "example.test|/oom-check|ran|",
+        "control with 32 MiB per-slot share must execute and rewrite x-added"
+    );
+    drop(client);
+
+    // Tight share: 32 MiB pool / 4 slots = 8 MiB per slot -> 16 MiB allocation hits QuickJS OOM
+    // even though the 32 MiB total pool would fit it.
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "limits": { "script-concurrency": 4, "script-memory": 32 << 20 },
+            "script": ["http-request ^https://example\\.test/ script-path=alloc.js, tag=Alloc"],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let oom_reply = client.get("/oom-check").await;
+    assert_eq!(oom_reply.status, 200);
+    assert_eq!(
+        oom_reply.text(),
+        "example.test|/oom-check||",
+        "script exceeding its 8 MiB per-slot share must OOM and pass request through unchanged"
+    );
+    drop(client);
+    drop(server);
+}
+
+#[tokio::test]
+async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
+    use concord_config::mitm::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+
+    use crate::config::RawConfig;
+    use crate::cron::UtcClock;
+    use crate::facade::{Mitm, MitmEnv};
+    use crate::limits::Limits;
+    use crate::testing::{Notices, TestDialer};
+
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let home = tempfile::tempdir().unwrap();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("probe".to_string(), {
+        let seen = observed.clone();
+        sync_program(move |invocation| {
+            lock(&seen).push(invocation.memory_limit);
+            Ok(ScriptResult {
+                value: b"\"ok\"".to_vec(),
+                ..ScriptResult::default()
+            })
+        })
+    });
+    let mitm = Mitm::new(MitmEnv {
+        home: Arc::new(HomeDir::new(home.path())),
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer: TestDialer::new(server.addr),
+        clock: Arc::new(UtcClock),
+        runtime: Some(Arc::new(runtime)),
+        events: Arc::new(Notices::default()),
+        tasks: concord_common::Tasks::default(),
+        android: true,
+    });
+    mitm.generate_certificate().unwrap();
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    std::fs::write(mitm.authority().resources_dir().join("probe.js"), "probe").unwrap();
+
+    let raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "script": ["Probe = type=generic, script-path=probe.js"],
+    }))
+    .unwrap();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let def = MitmDef::read(&raw);
+    let limits = crate::resolve_limits(def.limits, true).unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::PrepareTarget::from_def(
+                def,
+                limits,
+                mitm.current_trust(),
+                crate::SnapshotPin::empty(),
+                std::collections::HashMap::new(),
+            ),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    let errors = mitm.commit(prepared, tasks.clone()).unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let expected = Limits {
+        max_body_size: 1 << 20,
+        body_buffer: 4 << 20,
+        certificate_cache: 256,
+        max_sessions: 256,
+        script_concurrency: 2,
+        script_memory: 24 << 20,
+        capture_entries: 500,
+        capture_bytes: 16 << 20,
+    };
+    assert_eq!(mitm.engine().unwrap().core.config.limits, expected);
+
+    let _ = mitm.run_script("Probe").await.unwrap();
+    assert_eq!(*lock(&observed), vec![12 << 20]);
+
+    // Invalid limits (budget too small) must be rejected by resolve_limits before prepare and keep
+    // the active engine intact.
+    let bad: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "limits": { "memory-budget": 1024 },
+        "script": ["Probe = type=generic, script-path=probe.js"],
+    }))
+    .unwrap();
+    assert!(
+        crate::resolve_limits(MitmDef::read(&bad).limits, true).is_err(),
+        "too-small memory-budget must be rejected"
+    );
+    assert_eq!(
+        mitm.engine().unwrap().core.config.limits,
+        expected,
+        "rejected limits must not replace the active engine"
+    );
+    drop(server);
+}
+
+#[tokio::test]
+async fn shrink_reload_caps_delayed_old_gen_and_blocks_new_until_old_exits() {
+    struct HoldWithObserved {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        seen: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+    #[async_trait::async_trait]
+    impl ScriptProgram for HoldWithObserved {
+        async fn run(
+            &self,
+            invocation: crate::script::ScriptInvocation,
+        ) -> Result<ScriptResult, ScriptError> {
+            lock(&self.seen).push(invocation.memory_limit);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(ScriptResult {
+                value: b"\"held\"".to_vec(),
+                ..ScriptResult::default()
+            })
+        }
+    }
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let record = |seen: &Arc<std::sync::Mutex<Vec<u64>>>| {
+        let seen = seen.clone();
+        sync_program(move |invocation| {
+            lock(&seen).push(invocation.memory_limit);
+            Ok(ScriptResult {
+                value: b"\"ok\"".to_vec(),
+                ..ScriptResult::default()
+            })
+        })
+    };
+    let (server, rig) = scripted(vec![
+        (
+            "hold",
+            Arc::new(HoldWithObserved {
+                entered: entered.clone(),
+                release: release.clone(),
+                seen: seen.clone(),
+            }),
+        ),
+        ("probe", record(&seen)),
+    ])
+    .await;
+
+    // Gen 1: 64 MiB pool, C = 2 -> 32 MiB per slot.
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "limits": { "script-concurrency": 2, "script-memory": 64 << 20 },
+            "script": [
+                "Hold = type=generic, script-path=hold.js",
+                "Probe = type=generic, script-path=probe.js",
+            ],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let gen1 = rig.mitm.engine().unwrap();
+    let held_task = tokio::spawn({
+        let engine = gen1.clone();
+        async move { engine.run_script("Hold").await }
+    });
+    entered.notified().await;
+    assert_eq!(*lock(&seen), vec![32 << 20]);
+
+    // Reload to Gen 2: shrink to 16 MiB pool, C = 2 -> 8 MiB per slot.
+    // Gen 1's active 32 MiB runtime exceeds Gen 2's entire 16 MiB pool, so Gen 2 must wait.
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "limits": { "script-concurrency": 2, "script-memory": 16 << 20 },
+            "script": ["Probe = type=generic, script-path=probe.js"],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let gen2 = rig.mitm.engine().unwrap();
+
+    let gen2_task = tokio::spawn({
+        let engine = gen2.clone();
+        async move { engine.run_script("Probe").await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        lock(&seen).len(),
+        1,
+        "Gen 2 must not admit an 8 MiB runtime while Gen 1 still holds 32 MiB (> 16 MiB pool)"
+    );
+
+    release.notify_one();
+    held_task.await.unwrap().unwrap();
+    gen2_task.await.unwrap().unwrap();
+    assert_eq!(*lock(&seen), vec![32 << 20, 8 << 20]);
+
+    // A delayed Gen 1 call entering AFTER Gen 2 took effect must receive Gen 2's 8 MiB quota,
+    // never Gen 1's stale 32 MiB config quota.
+    lock(&seen).clear();
+    gen1.run_script("Probe").await.unwrap();
+    assert_eq!(*lock(&seen), vec![8 << 20]);
+    drop(server);
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn committed_background_compile_queues_behind_busy_slot_and_installs_after_release() {
+    use concord_config::mitm::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+
+    use crate::config::RawConfig;
+    use crate::cron::UtcClock;
+    use crate::facade::{Mitm, MitmEnv};
+    use crate::testing::{Notices, TestDialer};
+
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mitm = Arc::new(Mitm::new(MitmEnv {
+        home,
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer: TestDialer::new(server.addr),
+        clock: Arc::new(UtcClock),
+        runtime: None,
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    }));
+    mitm.generate_certificate().unwrap();
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    let big_src = format!(
+        "const s = \"{}\"; $done({{ ok: true }});",
+        "a".repeat(256 * 1024)
+    );
+    std::fs::write(mitm.authority().resources_dir().join("big.js"), &big_src).unwrap();
+    std::fs::write(
+        mitm.authority().resources_dir().join("small.js"),
+        "$done({ ok: true });",
+    )
+    .unwrap();
+
+    // Start with a tiny 32 KiB script pool (16 KiB/slot) that cannot syntax-check `big.js`.
+    let tiny_raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "limits": {
+            "script-concurrency": 2,
+            "script-memory": 32 * 1024,
+            "capture-bytes": 1 << 20,
+        },
+        "script": [],
+    }))
+    .unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::testing::target_from_def(MitmDef::read(&tiny_raw), false, mitm.current_trust()),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(
+        mitm.commit(prepared, tasks.clone())
+            .unwrap()
+            .errors
+            .is_empty()
+    );
+
+    // Cold `big.js` under tight 16 KiB candidate slot must fail identically in BOTH validate and
+    // prepare/apply (verifying validate respects candidate single-slot memory limit).
+    let tiny_with_big: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "limits": {
+            "script-concurrency": 1,
+            "script-memory": 16 * 1024,
+            "capture-bytes": 1 << 20,
+        },
+        "script": ["Big = type=generic, script-path=big.js"],
+    }))
+    .unwrap();
+    let validated = mitm.validate(&tiny_with_big);
+    assert!(
+        validated
+            .issues
+            .get("script")
+            .is_some_and(|issues| !issues.is_empty()),
+        "validate must fail cold big.js under tight 16 KiB candidate slot: {validated:?}"
+    );
+    let tiny_big_prep = mitm
+        .prepare(
+            crate::testing::target_from_def(
+                MitmDef::read(&tiny_with_big),
+                false,
+                mitm.current_trust(),
+            ),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !mitm
+            .commit(tiny_big_prep, tasks.clone())
+            .unwrap()
+            .errors
+            .is_empty(),
+        "apply must likewise fail cold big.js under tight 16 KiB candidate slot"
+    );
+
+    // Expanding to 16 MiB/C=1 with cold `big.js` prepares on a blocking thread using the
+    // candidate 16 MiB single-slot compile limit outside the live ScriptPool.
+    let big_raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "limits": {
+            "script-concurrency": 1,
+            "script-memory": 16 << 20,
+            "capture-bytes": 1 << 20,
+        },
+        "script": ["Big = type=generic, script-path=big.js"],
+    }))
+    .unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::testing::target_from_def(MitmDef::read(&big_raw), false, mitm.current_trust()),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(
+        mitm.commit(prepared, tasks.clone())
+            .unwrap()
+            .errors
+            .is_empty()
+    );
+    let out = mitm.run_script("Big").await.unwrap();
+    assert!(out.error.is_empty(), "{}", out.error);
+    assert_eq!(out.result, r#"{"ok":true}"#);
+
+    // Hold the sole live ScriptPool slot while preparing and committing cold `small.js` on a
+    // current_thread runtime: compile uses the dedicated CompileGate outside ScriptPool so
+    // prepare/commit succeed immediately without blocking on live scripts.
+    let held = mitm
+        .engine()
+        .unwrap()
+        .core
+        .shared
+        .script_pool
+        .try_enter()
+        .unwrap();
+    let small_raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "limits": {
+            "script-concurrency": 1,
+            "script-memory": 16 << 20,
+            "capture-bytes": 1 << 20,
+        },
+        "script": ["Small = type=generic, script-path=small.js"],
+    }))
+    .unwrap();
+    let prepared = tokio::time::timeout(
+        Duration::from_secs(2),
+        mitm.prepare(
+            crate::testing::target_from_def(MitmDef::read(&small_raw), false, mitm.current_trust()),
+            &tasks,
+        ),
+    )
+    .await
+    .expect("compile outside ScriptPool must not block on held script slot")
+    .unwrap();
+    assert!(
+        mitm.commit(prepared, tasks.clone())
+            .unwrap()
+            .errors
+            .is_empty()
+    );
+    assert_eq!(
+        mitm.engine().unwrap().core.config.script_names(),
+        vec!["Small"],
+        "new generation committed immediately even while live script slot stayed held"
+    );
+
+    drop(held);
+    let out = mitm.run_script("Small").await.unwrap();
+    assert!(out.error.is_empty(), "{}", out.error);
+    assert_eq!(out.result, r#"{"ok":true}"#);
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_generation() {
+    use concord_config::mitm::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+
+    use crate::config::RawConfig;
+    use crate::cron::UtcClock;
+    use crate::facade::{Mitm, MitmEnv};
+    use crate::script::{CompileError, ScriptProgram, ScriptResult, ScriptRuntime};
+    use crate::testing::{Notices, TestDialer};
+
+    struct BlockingRuntime {
+        entered: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        finished: Arc<tokio::sync::Notify>,
+    }
+
+    impl ScriptRuntime for BlockingRuntime {
+        fn compile(
+            &self,
+            name: &str,
+            _source: &[u8],
+        ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
+            if name == "stale.js" {
+                *concord_common::sync::lock(&self.entered.0) = true;
+                self.entered.1.notify_all();
+                let g = concord_common::sync::lock(&self.release.0);
+                let _ = self
+                    .release
+                    .1
+                    .wait_timeout_while(g, Duration::from_secs(2), |done| !*done);
+                self.finished.notify_waiters();
+            }
+            Ok(sync_program(|_| Ok(ScriptResult::default())))
+        }
+    }
+
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let initial_trust = TrustStore::new(&[], Vec::new());
+    let mitm = Arc::new(Mitm::new(MitmEnv {
+        home,
+        trust: initial_trust.clone(),
+        dialer: TestDialer::new(server.addr),
+        clock: Arc::new(UtcClock),
+        runtime: Some(Arc::new(BlockingRuntime {
+            entered: entered.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+        })),
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    }));
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    std::fs::write(mitm.authority().resources_dir().join("stale.js"), "stale").unwrap();
+    std::fs::write(mitm.authority().resources_dir().join("fresh.js"), "fresh").unwrap();
+
+    let gen1: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "script": ["Stale = type=generic, script-path=stale.js"],
+    }))
+    .unwrap();
+    let cancel_trust = TrustStore::new(&[], Vec::new());
+    let prep1 = tokio::spawn({
+        let mitm = mitm.clone();
+        let tasks = tasks.clone();
+        let trust = cancel_trust.clone();
+        async move {
+            mitm.prepare(
+                crate::testing::target_from_def(MitmDef::read(&gen1), false, trust),
+                &tasks,
+            )
+            .await
+        }
+    });
+    tokio::task::spawn_blocking({
+        let entered = entered.clone();
+        move || {
+            let g = concord_common::sync::lock(&entered.0);
+            let (g, _) = entered
+                .1
+                .wait_timeout_while(g, Duration::from_secs(2), |hit| !*hit)
+                .unwrap();
+            assert!(*g, "gen 1 entered blocking compile");
+        }
+    })
+    .await
+    .unwrap();
+
+    // Cancel gen 1 during prepare, then prepare + commit gen 2.
+    prep1.abort();
+    let gen2: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "script": ["Fresh = type=generic, script-path=fresh.js"],
+    }))
+    .unwrap();
+    let fresh_trust = TrustStore::new(&[], Vec::new());
+    let prepared2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        mitm.prepare(
+            crate::testing::target_from_def(MitmDef::read(&gen2), false, fresh_trust.clone()),
+            &tasks,
+        ),
+    )
+    .await
+    .expect("gen 2 prepared")
+    .unwrap();
+    assert!(
+        mitm.commit(prepared2, tasks.clone())
+            .unwrap()
+            .errors
+            .is_empty()
+    );
+    assert_eq!(
+        mitm.engine().unwrap().core.config.script_names(),
+        vec!["Fresh"]
+    );
+    assert!(mitm.engine().unwrap().trusts(&fresh_trust));
+    assert_eq!(mitm.cached_script_count(), 1);
+
+    // Release gen 1's detached blocking thread and deterministically wait for it to exit
+    // before asserting cache and active state remain untouched.
+    let done_wait = finished.notified();
+    tokio::pin!(done_wait);
+    done_wait.as_mut().enable();
+    *concord_common::sync::lock(&release.0) = true;
+    release.1.notify_all();
+    tokio::time::timeout(Duration::from_secs(2), done_wait)
+        .await
+        .expect("gen 1 detached compile thread finished");
+    assert_eq!(
+        mitm.engine().unwrap().core.config.script_names(),
+        vec!["Fresh"]
+    );
+    assert!(mitm.engine().unwrap().trusts(&fresh_trust));
+    assert_eq!(
+        mitm.cached_script_count(),
+        1,
+        "cancelled prepare must not insert stale program into shared cache"
+    );
+    drop(server);
+}
+
+#[tokio::test]
+async fn wire_http1_gzip_chunked_trailers_preserved_on_chained_overflow_and_clean_rewrite() {
+    use concord_common::intercept::Offer;
+    use concord_config::mitm::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::config::RawConfig;
+    use crate::cron::UtcClock;
+    use crate::facade::{Mitm, MitmEnv};
+    use crate::testing::{Notices, TestDialer, flow};
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(b"alpha beta").unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let gz_srv = gz_bytes.clone();
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let head = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Encoding: gzip\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Trailer: x-checksum\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            let chunk_hdr = format!("{:x}\r\n", gz_srv.len());
+            sock.write_all(chunk_hdr.as_bytes()).await.unwrap();
+            sock.write_all(&gz_srv).await.unwrap();
+            sock.write_all(b"\r\n0\r\nx-checksum: keep-me\r\n\r\n")
+                .await
+                .unwrap();
+            sock.shutdown().await.unwrap();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mitm = Mitm::new(MitmEnv {
+        home,
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer: TestDialer::new(upstream_addr),
+        clock: Arc::new(UtcClock),
+        runtime: None,
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    });
+    let raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "limits": {"max-body-size": 64, "body-buffer": 256},
+        "body-rewrite": [
+            r"http-response ^http://example\.test/over alpha ALPHA",
+            r"http-response ^http://example\.test/over beta 0123456789012345678901234567890123456789012345678901234567890123456789",
+            r"http-response ^http://example\.test/ok alpha ALPHA",
+        ],
+    }))
+    .unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::testing::target_from_def(MitmDef::read(&raw), false, mitm.current_trust()),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    let errors = mitm.commit(prepared, tasks).unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+
+    async fn h1_exchange(mitm: &Mitm, path: &str) -> Vec<u8> {
+        let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nConnection: close\r\n\r\n"
+        );
+        let interceptor = mitm.interceptor();
+        let offer = interceptor
+            .offer(
+                &flow("example.test", 80),
+                Box::new(mitm_side),
+                req.into_bytes(),
+            )
+            .await;
+        assert!(matches!(offer, Offer::Taken));
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        wire
+    }
+
+    // Case 1: rule 1 rewrote, rule 2 overflowed -> original gzip bytes, encoding, chunked, trailer.
+    let over_wire = h1_exchange(&mitm, "/over").await;
+    let over_text = String::from_utf8_lossy(&over_wire);
+    let split = over_text.find("\r\n\r\n").expect("HTTP head terminator");
+    let head_lower = over_text[..split].to_ascii_lowercase();
+    assert!(
+        head_lower.contains("content-encoding: gzip"),
+        "{head_lower}"
+    );
+    assert!(
+        head_lower.contains("transfer-encoding: chunked"),
+        "{head_lower}"
+    );
+    assert!(!head_lower.contains("content-length:"), "{head_lower}");
+    let body_wire = &over_wire[split + 4..];
+    assert!(
+        body_wire
+            .windows(gz_bytes.len())
+            .any(|w| w == gz_bytes.as_slice()),
+        "overflow must forward exact untouched raw gzip bytes"
+    );
+    assert!(
+        String::from_utf8_lossy(body_wire)
+            .to_ascii_lowercase()
+            .contains("x-checksum: keep-me"),
+        "overflow must preserve HTTP/1.1 trailers on wire; got head={head_lower:?} body={:?}",
+        String::from_utf8_lossy(body_wire)
+    );
+
+    // Case 2: clean rewrite -> rewritten bytes, Content-Encoding removed, chunked + trailer intact.
+    let ok_wire = h1_exchange(&mitm, "/ok").await;
+    let ok_text = String::from_utf8_lossy(&ok_wire);
+    let split = ok_text.find("\r\n\r\n").expect("HTTP head terminator");
+    let head_lower = ok_text[..split].to_ascii_lowercase();
+    assert!(!head_lower.contains("content-encoding:"), "{head_lower}");
+    assert!(
+        head_lower.contains("transfer-encoding: chunked"),
+        "{head_lower}"
+    );
+    assert!(!head_lower.contains("content-length:"), "{head_lower}");
+    let tail = &ok_text[split + 4..];
+    assert!(tail.contains("ALPHA beta"), "{tail}");
+    assert!(
+        tail.to_ascii_lowercase().contains("x-checksum: keep-me"),
+        "clean rewrite must preserve HTTP/1.1 trailers on wire: {tail}"
+    );
+
+    srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailers_and_get_body() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use concord_common::intercept::Offer;
+    use concord_config::mitm::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
+    use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
+    use hyper::body::Frame;
+    use std::io::Write as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::config::RawConfig;
+    use crate::cron::UtcClock;
+    use crate::facade::{Mitm, MitmEnv};
+    use crate::script::{CompileError, ScriptProgram, ScriptResult, ScriptRuntime};
+    use crate::testing::{Notices, TestDialer, start_service};
+
+    struct CountNoopRuntime(Arc<AtomicUsize>);
+    impl ScriptRuntime for CountNoopRuntime {
+        fn compile(
+            &self,
+            _name: &str,
+            _source: &[u8],
+        ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
+            let count = self.0.clone();
+            Ok(sync_program(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(ScriptResult::default())
+            }))
+        }
+    }
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(b"alpha beta").unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    // 1. Plain HTTP/1.1 origin: handles (a) GET /undeclared (undeclared trailer + gzip) and
+    //    (b) GET /get-body (asserts non-empty chunked gzip body arrived on GET request).
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let h1_gz = gz_bytes.clone();
+    let seen_get_req = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let seen_get_srv = seen_get_req.clone();
+    let h1_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = h1_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let head_end;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    head_end = buf.len();
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    head_end = pos + 4;
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            if head_str.starts_with("GET /get-body ") {
+                // Bounded read of chunked body to terminating `0\r\n\r\n` so missing chunked
+                // framing fails deterministically rather than deadlocking both sides.
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while !buf[head_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                })
+                .await;
+                *concord_common::sync::lock(&seen_get_srv) = buf;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                sock.write_all(resp).await.unwrap();
+            } else {
+                // Deliberately omit `Trailer:` declaration header while sending a chunked trailer.
+                let mut reply = Vec::new();
+                reply.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                reply.extend_from_slice(format!("{:x}\r\n", h1_gz.len()).as_bytes());
+                reply.extend_from_slice(&h1_gz);
+                reply.extend_from_slice(b"\r\n0\r\nx-undeclared: hidden\r\n\r\n");
+                sock.write_all(&reply).await.unwrap();
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    // 2. TLS H2 origin: echoes request gzip + trailers and responds with explicit Content-Length
+    //    AND an H2 trailing HEADERS frame `x-h2-sig: ok`.
+    let h2_gz = gz_bytes.clone();
+    let seen_h2_req = Arc::new(std::sync::Mutex::new((
+        String::new(),
+        Vec::<u8>::new(),
+        Option::<String>::None,
+    )));
+    let seen_h2_srv = seen_h2_req.clone();
+    let h2_server = start_service(
+        &["h2"],
+        Arc::new(move |req: Request<hyper::body::Incoming>| {
+            let h2_gz = h2_gz.clone();
+            let seen_h2_srv = seen_h2_srv.clone();
+            Box::pin(async move {
+                let enc_hdr = req
+                    .headers()
+                    .get("content-encoding")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let mut req_bytes = Vec::new();
+                let mut req_trailer = None;
+                let mut body = req.into_body();
+                while let Some(frame) = body.frame().await {
+                    let frame = frame.unwrap();
+                    match frame.into_data() {
+                        Ok(data) => req_bytes.extend_from_slice(&data),
+                        Err(frame) => {
+                            if let Ok(tr) = frame.into_trailers() {
+                                req_trailer = tr
+                                    .get("x-req-tr")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_string);
+                            }
+                        }
+                    }
+                }
+                if !req_bytes.is_empty() {
+                    *concord_common::sync::lock(&seen_h2_srv) = (enc_hdr, req_bytes, req_trailer);
+                }
+                let mut trailers = HeaderMap::new();
+                trailers.insert(
+                    HeaderName::from_static("x-h2-sig"),
+                    HeaderValue::from_static("ok"),
+                );
+                let data_len = h2_gz.len();
+                let stream = futures_util::stream::iter(vec![
+                    Ok::<_, std::convert::Infallible>(Frame::data(bytes::Bytes::from(h2_gz))),
+                    Ok(Frame::trailers(trailers)),
+                ]);
+                let resp_body = http_body_util::StreamBody::new(stream)
+                    .map_err(|never| match never {})
+                    .boxed();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-encoding", "gzip")
+                    .header("content-length", data_len.to_string())
+                    .body(resp_body)
+                    .unwrap()
+            })
+        }),
+    )
+    .await;
+
+    let script_runs = Arc::new(AtomicUsize::new(0));
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let dialer = TestDialer::new(h1_addr);
+    dialer.route("h2origin.test", h2_server.addr);
+    let mitm = Mitm::new(MitmEnv {
+        home,
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer,
+        clock: Arc::new(UtcClock),
+        runtime: Some(Arc::new(CountNoopRuntime(script_runs.clone()))),
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    });
+    let info = mitm.generate_certificate().unwrap();
+    let (_, pem) = x509_parser::pem::parse_x509_pem(info.pem.as_bytes()).unwrap();
+    let root_cert = rustls::pki_types::CertificateDer::from(pem.contents);
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    std::fs::write(mitm.authority().resources_dir().join("noop.js"), "noop").unwrap();
+
+    let raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "h2": true,
+        "hostname": ["example.test", "h2origin.test"],
+        "skip-server-cert-verify": true,
+        "limits": {"max-body-size": 64, "body-buffer": 512},
+        "body-rewrite": [
+            r"http-response ^http://example\.test/undeclared alpha ALPHA",
+            r"http-response ^http://example\.test/undeclared beta 0123456789012345678901234567890123456789012345678901234567890123456789",
+            r"http-request ^http://example\.test/get-body alpha 0123456789012345678901234567890123456789012345678901234567890123456789",
+            r"http-response ^https://h2origin\.test/ beta 0123456789012345678901234567890123456789012345678901234567890123456789",
+            r"http-request ^https://h2origin\.test/h2-over beta 0123456789012345678901234567890123456789012345678901234567890123456789",
+        ],
+        "script": [
+            r"RespNoop = type=http-response, pattern=^http://example\.test/undeclared, requires-body=1, script-path=noop.js",
+            r"ReqNoop = type=http-request, pattern=^http://example\.test/get-body, requires-body=1, script-path=noop.js",
+            r"H2RespNoop = type=http-response, pattern=^https://h2origin\.test/, requires-body=1, script-path=noop.js",
+            r"H2ReqNoop = type=http-request, pattern=^https://h2origin\.test/h2-over, requires-body=1, script-path=noop.js",
+        ],
+    }))
+    .unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::testing::target_from_def(MitmDef::read(&raw), false, mitm.current_trust()),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+
+    // (1) H1 response with UNDECLARED trailer + overflow + no-op requires-body script.
+    {
+        let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
+        let req = b"GET /undeclared HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nConnection: close\r\n\r\n";
+        let offer = mitm
+            .interceptor()
+            .offer(&flow("example.test", 80), Box::new(mitm_side), req.to_vec())
+            .await;
+        assert!(matches!(offer, Offer::Taken));
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        let text = String::from_utf8_lossy(&wire);
+        let split = text.find("\r\n\r\n").unwrap();
+        let head = text[..split].to_ascii_lowercase();
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        assert!(head.contains("transfer-encoding: chunked"), "{head}");
+        assert!(head.contains("trailer: x-undeclared"), "{head}");
+        assert!(!head.contains("content-length:"), "{head}");
+        let body = &wire[split + 4..];
+        let (payload, trailers, consumed) = parse_h1_chunked(body);
+        assert_eq!(
+            payload, gz_bytes,
+            "exact gzip payload mismatch on H1 undeclared trailer"
+        );
+        assert_eq!(
+            trailers,
+            vec![("x-undeclared".to_string(), "hidden".to_string())]
+        );
+        assert_eq!(
+            consumed,
+            body.len(),
+            "unexpected trailing bytes after chunked stream"
+        );
+    }
+
+    // (2) H1 GET request with chunked gzip body + overflow + no-op requires-body script.
+    {
+        let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
+        let mut req = Vec::new();
+        req.extend_from_slice(
+            b"GET /get-body HTTP/1.1\r\nHost: example.test\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        req.extend_from_slice(format!("{:x}\r\n", gz_bytes.len()).as_bytes());
+        req.extend_from_slice(&gz_bytes);
+        req.extend_from_slice(b"\r\n0\r\n\r\n");
+        let offer = mitm
+            .interceptor()
+            .offer(&flow("example.test", 80), Box::new(mitm_side), req)
+            .await;
+        assert!(matches!(offer, Offer::Taken));
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        assert!(String::from_utf8_lossy(&wire).contains("200 OK"));
+        let got_req = concord_common::sync::lock(&seen_get_req).clone();
+        let got_str = String::from_utf8_lossy(&got_req);
+        let split = got_str.find("\r\n\r\n").unwrap();
+        let head = got_str[..split].to_ascii_lowercase();
+        assert!(head.contains("transfer-encoding: chunked"), "{head}");
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        let req_body = &got_req[split + 4..];
+        let (payload, trailers, consumed) = parse_h1_chunked(req_body);
+        assert_eq!(
+            payload, gz_bytes,
+            "GET chunked request body must match original gzip bytes exactly on fallback"
+        );
+        assert!(trailers.is_empty(), "{trailers:?}");
+        assert_eq!(consumed, req_body.len());
+    }
+
+    // (3) Cross-protocol H2 upstream (Content-Length + trailer) -> H1 TLS client + overflow.
+    {
+        let (client_io, mitm_io) = tokio::io::duplex(64 * 1024);
+        let interceptor = mitm.interceptor();
+        let server_side = tokio::spawn(async move {
+            let offer = interceptor
+                .offer(&flow("h2origin.test", 443), Box::new(mitm_io), Vec::new())
+                .await;
+            assert!(matches!(offer, Offer::Taken));
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(root_cert.clone()).unwrap();
+        let mut tls_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let name = rustls::pki_types::ServerName::try_from("h2origin.test".to_string()).unwrap();
+        let mut tls = connector.connect(name, client_io).await.unwrap();
+        tls.write_all(
+            b"GET /cross HTTP/1.1\r\nHost: h2origin.test\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut wire = Vec::new();
+        tls.read_to_end(&mut wire).await.unwrap();
+        server_side.await.unwrap();
+
+        let text = String::from_utf8_lossy(&wire);
+        let split = text.find("\r\n\r\n").unwrap();
+        let head = text[..split].to_ascii_lowercase();
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        assert!(head.contains("transfer-encoding: chunked"), "{head}");
+        assert!(head.contains("trailer: x-h2-sig"), "{head}");
+        assert!(
+            !head.contains("content-length:"),
+            "H2->H1 fallback with trailers must remove Content-Length: {head}"
+        );
+        let body = &wire[split + 4..];
+        let (payload, trailers, consumed) = parse_h1_chunked(body);
+        assert_eq!(
+            payload, gz_bytes,
+            "exact gzip payload mismatch on H2->H1 fallback"
+        );
+        assert_eq!(trailers, vec![("x-h2-sig".to_string(), "ok".to_string())]);
+        assert_eq!(consumed, body.len());
+    }
+
+    // (4) H2 client -> H2 upstream request + response overflow with trailers and no-op scripts.
+    {
+        let (client_io, mitm_io) = tokio::io::duplex(64 * 1024);
+        let interceptor = mitm.interceptor();
+        let server_side = tokio::spawn(async move {
+            let offer = interceptor
+                .offer(&flow("h2origin.test", 443), Box::new(mitm_io), Vec::new())
+                .await;
+            assert!(matches!(offer, Offer::Taken));
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(root_cert).unwrap();
+        let mut tls_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let name = rustls::pki_types::ServerName::try_from("h2origin.test".to_string()).unwrap();
+        let tls = connector.connect(name, client_io).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(tls),
+        )
+        .await
+        .unwrap();
+        let conn_task = tokio::spawn(conn);
+        let mut req_trailers = HeaderMap::new();
+        req_trailers.insert(
+            HeaderName::from_static("x-req-tr"),
+            HeaderValue::from_static("req-ok"),
+        );
+        let req_stream = futures_util::stream::iter(vec![
+            Ok::<_, std::convert::Infallible>(Frame::data(bytes::Bytes::from(gz_bytes.clone()))),
+            Ok(Frame::trailers(req_trailers)),
+        ]);
+        let req = Request::builder()
+            .method("POST")
+            .uri("https://h2origin.test/h2-over")
+            .header("content-encoding", "gzip")
+            .body(UnsyncBoxBody::new(http_body_util::StreamBody::new(
+                req_stream,
+            )))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.headers().get("content-encoding").unwrap(), "gzip");
+        let mut resp_bytes = Vec::new();
+        let mut resp_trailer = None;
+        let mut rbody = resp.into_body();
+        while let Some(frame) = rbody.frame().await {
+            let frame = frame.unwrap();
+            match frame.into_data() {
+                Ok(data) => resp_bytes.extend_from_slice(&data),
+                Err(frame) => {
+                    if let Ok(tr) = frame.into_trailers() {
+                        resp_trailer = tr
+                            .get("x-h2-sig")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                    }
+                }
+            }
+        }
+        assert_eq!(resp_bytes, gz_bytes);
+        assert_eq!(resp_trailer.as_deref(), Some("ok"));
+        drop(rbody);
+        drop(sender);
+        let _ = conn_task.await;
+        server_side.await.unwrap();
+
+        let (seen_enc, seen_body, seen_tr) = concord_common::sync::lock(&seen_h2_req).clone();
+        assert_eq!(seen_enc, "gzip");
+        assert_eq!(seen_body, gz_bytes);
+        assert_eq!(seen_tr.as_deref(), Some("req-ok"));
+    }
+
+    assert_eq!(
+        script_runs.load(Ordering::SeqCst),
+        0,
+        "overflow must bypass downstream requires-body scripts so raw encoding/stream stays untouched"
+    );
+
+    h1_srv.await.unwrap();
+    drop(h2_server);
+}
+
+/// Complete RFC 9112 §7.1 HTTP/1.1 chunked-transfer parser returning `(payload, trailers, end)`.
+fn parse_h1_chunked(wire: &[u8]) -> (Vec<u8>, Vec<(String, String)>, usize) {
+    let mut pos = 0;
+    let mut payload = Vec::new();
+    loop {
+        let crlf = wire[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or_else(|| panic!("missing chunk-size CRLF at {pos}: {:?}", &wire[pos..]));
+        let size_line = std::str::from_utf8(&wire[pos..pos + crlf]).unwrap();
+        let size_hex = size_line.split(';').next().unwrap().trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .unwrap_or_else(|err| panic!("invalid chunk size {size_hex:?}: {err}"));
+        pos += crlf + 2;
+        if size == 0 {
+            break;
+        }
+        assert!(
+            pos + size + 2 <= wire.len(),
+            "truncated chunk payload of {size} bytes at {pos}"
+        );
+        payload.extend_from_slice(&wire[pos..pos + size]);
+        pos += size;
+        assert_eq!(&wire[pos..pos + 2], b"\r\n", "missing chunk data CRLF");
+        pos += 2;
+    }
+    let mut trailers = Vec::new();
+    loop {
+        let crlf = wire[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or_else(|| panic!("missing trailer CRLF at {pos}: {:?}", &wire[pos..]));
+        if crlf == 0 {
+            pos += 2;
+            break;
+        }
+        let line = std::str::from_utf8(&wire[pos..pos + crlf]).unwrap();
+        let (k, v) = line
+            .split_once(':')
+            .unwrap_or_else(|| panic!("malformed trailer line {line:?}"));
+        trailers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        pos += crlf + 2;
+    }
+    (payload, trailers, pos)
+}
+
+#[tokio::test]
+async fn wire_http1_connection_trailer_and_header_only_script_after_bypass_preserve_framing() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use std::collections::BTreeMap;
+
+    use concord_config::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+
+    use crate::testing::{Notices, TestDialer};
+    use crate::{CompileError, Mitm, MitmEnv, RawConfig, UtcClock};
+
+    struct ReplaceHeadersRuntime(Arc<AtomicUsize>);
+
+    impl ScriptRuntime for ReplaceHeadersRuntime {
+        fn compile(
+            &self,
+            _name: &str,
+            _source: &[u8],
+        ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
+            let runs = self.0.clone();
+            Ok(sync_program(move |_| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                // Intentionally replace ALL headers: omit Content-Encoding & Trailer and inject a
+                // conflicting Content-Length while keeping a marker header to prove execution.
+                Ok(ScriptResult {
+                    header: Some(BTreeMap::from([
+                        ("X-Header-Script".to_string(), vec!["ran".to_string()]),
+                        ("Content-Length".to_string(), vec!["999".to_string()]),
+                    ])),
+                    ..ScriptResult::default()
+                })
+            }))
+        }
+    }
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(b"alpha beta").unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let seen_reqs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let h1_srv = tokio::spawn({
+        let gz_bytes = gz_bytes.clone();
+        let seen_reqs = seen_reqs.clone();
+        async move {
+            for _ in 0..2 {
+                let (mut sock, _) = h1_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            return buf.len();
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            return pos + 4;
+                        }
+                    }
+                })
+                .await
+                .expect("origin read request headers");
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while !buf[head_end..].ends_with(b"\r\n\r\n") {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                })
+                .await;
+                concord_common::sync::lock(&seen_reqs).push(buf);
+
+                // Inbound response explicitly names `Trailer` inside `Connection:` so
+                // `remove_hop_by_hop` strips inbound `Trailer` before outbound finalization.
+                let mut reply = Vec::new();
+                reply.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nTrailer: x-resp-tr\r\nConnection: close, Trailer\r\n\r\n",
+                );
+                reply.extend_from_slice(format!("{:x}\r\n", gz_bytes.len()).as_bytes());
+                reply.extend_from_slice(&gz_bytes);
+                reply.extend_from_slice(b"\r\n0\r\nx-resp-tr: yes\r\n\r\n");
+                sock.write_all(&reply).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        }
+    });
+
+    let script_runs = Arc::new(AtomicUsize::new(0));
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mitm = Mitm::new(MitmEnv {
+        home,
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer: TestDialer::new(h1_addr),
+        clock: Arc::new(UtcClock),
+        runtime: Some(Arc::new(ReplaceHeadersRuntime(script_runs.clone()))),
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    });
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    std::fs::write(mitm.authority().resources_dir().join("hdr.js"), "hdr").unwrap();
+
+    let raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "limits": {"max-body-size": 64, "body-buffer": 512},
+        "body-rewrite": [
+            r"http-request ^http://example\.test/ alpha 0123456789012345678901234567890123456789012345678901234567890123456789",
+            r"http-response ^http://example\.test/ alpha 0123456789012345678901234567890123456789012345678901234567890123456789",
+        ],
+        "script": [
+            r"ReqHdr = type=http-request, pattern=^http://example\.test/with-script, requires-body=0, script-path=hdr.js",
+            r"RespHdr = type=http-response, pattern=^http://example\.test/with-script, requires-body=0, script-path=hdr.js",
+        ],
+    }))
+    .unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::testing::target_from_def(MitmDef::read(&raw), false, mitm.current_trust()),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+
+    // (1) Pure Connection: Trailer (no script) on both request and response.
+    // (2) Connection: Trailer + requires-body=false script replacing headers after Bypass.
+    for (idx, path, expect_script) in [
+        (0usize, "/conn-trailer", false),
+        (1usize, "/with-script", true),
+    ] {
+        let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
+        let mut req = Vec::new();
+        req.extend_from_slice(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nTrailer: x-req-tr\r\nConnection: close, Trailer\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        req.extend_from_slice(format!("{:x}\r\n", gz_bytes.len()).as_bytes());
+        req.extend_from_slice(&gz_bytes);
+        req.extend_from_slice(b"\r\n0\r\nx-req-tr: ok\r\n\r\n");
+        let offer = mitm
+            .interceptor()
+            .offer(&flow("example.test", 80), Box::new(mitm_side), req)
+            .await;
+        assert!(matches!(offer, Offer::Taken));
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut wire))
+            .await
+            .expect("client read full response")
+            .unwrap();
+
+        let text = String::from_utf8_lossy(&wire);
+        let split = text.find("\r\n\r\n").unwrap();
+        let resp_head = text[..split].to_ascii_lowercase();
+        assert!(resp_head.contains("content-encoding: gzip"), "{resp_head}");
+        assert!(
+            resp_head.contains("transfer-encoding: chunked"),
+            "{resp_head}"
+        );
+        assert!(resp_head.contains("trailer: x-resp-tr"), "{resp_head}");
+        assert!(!resp_head.contains("content-length:"), "{resp_head}");
+        if expect_script {
+            assert!(resp_head.contains("x-header-script: ran"), "{resp_head}");
+        }
+        let resp_body = &wire[split + 4..];
+        let (resp_payload, resp_trailers, resp_end) = parse_h1_chunked(resp_body);
+        assert_eq!(resp_payload, gz_bytes);
+        assert_eq!(
+            resp_trailers,
+            vec![("x-resp-tr".to_string(), "yes".to_string())]
+        );
+        assert_eq!(resp_end, resp_body.len());
+
+        let got_req = concord_common::sync::lock(&seen_reqs)[idx].clone();
+        let req_text = String::from_utf8_lossy(&got_req);
+        let req_split = req_text.find("\r\n\r\n").unwrap();
+        let req_head = req_text[..req_split].to_ascii_lowercase();
+        assert!(req_head.contains("content-encoding: gzip"), "{req_head}");
+        assert!(
+            req_head.contains("transfer-encoding: chunked"),
+            "{req_head}"
+        );
+        assert!(req_head.contains("trailer: x-req-tr"), "{req_head}");
+        assert!(!req_head.contains("content-length:"), "{req_head}");
+        if expect_script {
+            assert!(req_head.contains("x-header-script: ran"), "{req_head}");
+        }
+        let req_body = &got_req[req_split + 4..];
+        let (req_payload, req_trailers, req_end) = parse_h1_chunked(req_body);
+        assert_eq!(req_payload, gz_bytes);
+        assert_eq!(
+            req_trailers,
+            vec![("x-req-tr".to_string(), "ok".to_string())]
+        );
+        assert_eq!(req_end, req_body.len());
+    }
+    assert_eq!(script_runs.load(Ordering::SeqCst), 2);
+    h1_srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn outbound_framing_clears_or_renames_trailers_and_preserves_trailers_when_text_script_skips_binary()
+ {
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use concord_config::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+
+    use crate::testing::{Notices, TestDialer};
+    use crate::{CompileError, Mitm, MitmEnv, RawConfig, UtcClock};
+
+    struct TrailerScriptRuntime;
+
+    impl ScriptRuntime for TrailerScriptRuntime {
+        fn compile(
+            &self,
+            name: &str,
+            _source: &[u8],
+        ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
+            match name {
+                "clear.js" => Ok(sync_program(|_| {
+                    Ok(ScriptResult {
+                        body: Some(b"cleared".to_vec()),
+                        trailers: Some(BTreeMap::new()),
+                        ..ScriptResult::default()
+                    })
+                })),
+                "rename.js" => Ok(sync_program(|_| {
+                    Ok(ScriptResult {
+                        body: Some(b"renamed".to_vec()),
+                        trailers: Some(BTreeMap::from([(
+                            "x-renamed".to_string(),
+                            vec!["v2".to_string()],
+                        )])),
+                        ..ScriptResult::default()
+                    })
+                })),
+                _ => Ok(sync_program(|_| {
+                    panic!("text script must not execute on non-UTF-8 binary body");
+                })),
+            }
+        }
+    }
+
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let bin_bytes: &[u8] = &[0xff, 0xfe, 0x00, 0x80];
+    let h1_srv = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = h1_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf);
+            let mut reply = Vec::new();
+            if head.starts_with("GET /binary ") {
+                reply.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x-bin-tr\r\nConnection: close\r\n\r\n",
+                );
+                reply.extend_from_slice(format!("{:x}\r\n", bin_bytes.len()).as_bytes());
+                reply.extend_from_slice(bin_bytes);
+                reply.extend_from_slice(b"\r\n0\r\nx-bin-tr: ok\r\n\r\n");
+            } else {
+                reply.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x-orig\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\nx-orig: v1\r\n\r\n",
+                );
+            }
+            sock.write_all(&reply).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mitm = Mitm::new(MitmEnv {
+        home,
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer: TestDialer::new(h1_addr),
+        clock: Arc::new(UtcClock),
+        runtime: Some(Arc::new(TrailerScriptRuntime)),
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    });
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    for name in ["clear.js", "rename.js", "text.js"] {
+        std::fs::write(mitm.authority().resources_dir().join(name), name).unwrap();
+    }
+    let raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "script": [
+            r"Clear = type=http-response, pattern=^http://example\.test/clear, requires-body=1, script-path=clear.js",
+            r"Rename = type=http-response, pattern=^http://example\.test/rename, requires-body=1, script-path=rename.js",
+            r"TextOnly = type=http-response, pattern=^http://example\.test/binary, requires-body=1, script-path=text.js",
+        ],
+    }))
+    .unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::testing::target_from_def(MitmDef::read(&raw), false, mitm.current_trust()),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+
+    let fetch_wire = |path: &str| {
+        let mitm = &mitm;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nConnection: close\r\n\r\n"
+        );
+        async move {
+            let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
+            let offer = mitm
+                .interceptor()
+                .offer(
+                    &flow("example.test", 80),
+                    Box::new(mitm_side),
+                    req.into_bytes(),
+                )
+                .await;
+            assert!(matches!(offer, Offer::Taken));
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).await.unwrap();
+            wire
+        }
+    };
+
+    // (a) Script clearing trailers removes stale `Trailer:` header and writes exact Content-Length.
+    let wire_clear = fetch_wire("/clear").await;
+    let text_clear = String::from_utf8_lossy(&wire_clear);
+    let split = text_clear.find("\r\n\r\n").unwrap();
+    let head = text_clear[..split].to_ascii_lowercase();
+    assert!(
+        !head.contains("trailer:"),
+        "cleared trailers must strip stale Trailer header: {head}"
+    );
+    assert!(
+        head.contains("content-length: 7"),
+        "cleared trailers must emit exact Content-Length: {head}"
+    );
+    assert!(!head.contains("transfer-encoding:"), "{head}");
+    assert_eq!(&wire_clear[split + 4..], b"cleared");
+
+    // (b) Script renaming trailers replaces `Trailer:` header with ONLY the new trailer name.
+    let wire_rename = fetch_wire("/rename").await;
+    let text_rename = String::from_utf8_lossy(&wire_rename);
+    let split = text_rename.find("\r\n\r\n").unwrap();
+    let head = text_rename[..split].to_ascii_lowercase();
+    assert!(head.contains("transfer-encoding: chunked"), "{head}");
+    assert!(head.contains("trailer: x-renamed"), "{head}");
+    assert!(
+        !head.contains("x-orig"),
+        "renamed trailers must not retain old Trailer name: {head}"
+    );
+    assert!(!head.contains("content-length:"), "{head}");
+    let (payload, trailers, consumed) = parse_h1_chunked(&wire_rename[split + 4..]);
+    assert_eq!(payload, b"renamed");
+    assert_eq!(trailers, vec![("x-renamed".to_string(), "v2".to_string())]);
+    assert_eq!(consumed, wire_rename[split + 4..].len());
+
+    // (c) Text script skipping buffered non-UTF-8 body STILL preserves chunked Trailer framing.
+    let wire_bin = fetch_wire("/binary").await;
+    let split = wire_bin.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&wire_bin[..split]).to_ascii_lowercase();
+    assert!(head.contains("transfer-encoding: chunked"), "{head}");
+    assert!(head.contains("trailer: x-bin-tr"), "{head}");
+    assert!(!head.contains("content-length:"), "{head}");
+    let (payload, trailers, consumed) = parse_h1_chunked(&wire_bin[split + 4..]);
+    assert_eq!(payload, bin_bytes);
+    assert_eq!(trailers, vec![("x-bin-tr".to_string(), "ok".to_string())]);
+    assert_eq!(consumed, wire_bin[split + 4..].len());
+
+    h1_srv.await.unwrap();
 }

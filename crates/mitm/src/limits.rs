@@ -681,6 +681,11 @@ impl JqSlots {
     pub(crate) fn in_flight(&self) -> usize {
         lock(&self.state).in_flight
     }
+
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> usize {
+        lock(&self.state).limit
+    }
 }
 
 #[cfg(test)]

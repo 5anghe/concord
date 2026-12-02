@@ -144,6 +144,7 @@ async fn a_module_rule_goes_ahead_of_the_profiles_through_the_mapped_policy() {
         .unwrap();
     rig.engine.start_listeners().await;
     until(&rig, ResourceState::Ok).await;
+    answered_locally(&rig, origin).await;
     let mut stream = open(&rig, origin).await;
     assert_eq!(
         body_of(&mut stream, origin, "/viaproxy").await,
@@ -222,7 +223,7 @@ async fn a_file_that_failed_to_fetch_takes_effect_once_fetched_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stash_script_carried_in_the_text_is_written_out_on_apply() {
+async fn a_stash_script_carried_in_the_text_runs_from_memory_without_disk_write() {
     let text = "name: Inline\n\
                   http:\n  script:\n    - match: ^https://a\\.test/\n      name: inline\n      type: request\n\
                   script-providers:\n  inline:\n    payload: '$done({})'\n";
@@ -239,12 +240,24 @@ async fn a_stash_script_carried_in_the_text_is_written_out_on_apply() {
     .unwrap();
     let status = module(&rig).await;
     assert!(status.in_force, "{status:?}");
-    let file = rig
-        .home
-        .path()
-        .join(RESOURCES_DIR)
-        .join(stored_name("inline.js", b"$done({})"));
-    assert_eq!(std::fs::read_to_string(file).unwrap(), "$done({})");
+    let inline_name = stored_name("inline.js", b"$done({})");
+    assert!(
+        !rig.home
+            .path()
+            .join(RESOURCES_DIR)
+            .join(&inline_name)
+            .exists(),
+        "inline script must stay in candidate memory and not write to mitm/resources/"
+    );
+    assert!(
+        !rig.home
+            .path()
+            .join(RESOURCES_DIR)
+            .join("managed")
+            .join(&inline_name)
+            .exists(),
+        "inline script must stay in candidate memory and not write to mitm/resources/managed/"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -288,7 +301,13 @@ async fn a_module_turned_off_keeps_its_file_until_the_host_no_longer_lists_it() 
     rig.apply(&without("  enable: true\n  modules: []\n"))
         .await
         .unwrap();
-    assert!(!stored.is_file());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stored.is_file() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("evicted module file unlinked after updated index persisted");
 }
 
 /// A SOCKS request through the core for `host:port`, the answer left unread past its reply.
@@ -442,7 +461,7 @@ async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() {
+async fn shared_module_resource_refreshes_independently_per_module_and_retries_next_batch() {
     let origin = plain_echo_server().await.port();
     let files = file_server(404).await;
     let (a_port, _) = upstream_socks().await;
@@ -480,15 +499,34 @@ async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() 
             .await,
         "initial failed batch did not finish"
     );
-    assert_eq!(files.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(files.asked.load(Ordering::SeqCst), 2);
+    let mut failed_events = 0usize;
     for name in ["m0", "m1"] {
         let phases = phases_of(name);
         assert!(
             matches!(
                 phases.as_slice(),
-                [ResourcePhase::Updating, ResourcePhase::Failed(_)]
+                [
+                    ResourcePhase::Updating,
+                    ResourcePhase::Failed(_) | ResourcePhase::Unchanged
+                ]
             ),
             "{name}: {phases:?}"
+        );
+        if matches!(phases.get(1), Some(ResourcePhase::Failed(_))) {
+            failed_events += 1;
+        }
+    }
+    assert!(
+        failed_events >= 1,
+        "at least the accepted refresh must emit Failed on 404"
+    );
+    for status in rig.engine.mitm().module_status().unwrap() {
+        assert_eq!(
+            status.resources[0].state,
+            ResourceState::Failed,
+            "module {} must see committed 404 failure",
+            status.name
         );
     }
 
@@ -501,12 +539,17 @@ async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() 
             .await,
         "retry batch did not finish"
     );
-    assert_eq!(files.asked.load(Ordering::SeqCst), 2);
+    assert_eq!(files.asked.load(Ordering::SeqCst), 4);
     for name in ["m0", "m1"] {
         let phases = phases_of(name);
-        assert_eq!(
-            &phases[2..4],
-            &[ResourcePhase::Updating, ResourcePhase::Updated],
+        assert!(
+            matches!(
+                &phases[2..4],
+                [
+                    ResourcePhase::Updating,
+                    ResourcePhase::Updated | ResourcePhase::Unchanged
+                ]
+            ),
             "{name}: {phases:?}"
         );
     }
@@ -519,7 +562,7 @@ async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() 
             .await,
         "unchanged batch did not finish"
     );
-    assert_eq!(files.asked.load(Ordering::SeqCst), 3);
+    assert_eq!(files.asked.load(Ordering::SeqCst), 6);
     for name in ["m0", "m1"] {
         let phases = phases_of(name);
         assert_eq!(

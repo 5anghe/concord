@@ -344,7 +344,7 @@ fn active_and_report_only_actions_are_observable_through_spy() {
 
 #[tokio::test]
 async fn disabled_samples_zero_and_lifecycle_follows_start_stop_start_and_patch() {
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     let source = CountingSource::new(true, sample(96 * MIB, Some(256 * MIB)));
     let spy = SpyHost::new(5);
     fx.engine.set_watchdog_source(source.clone());
@@ -411,7 +411,7 @@ async fn disabled_samples_zero_and_lifecycle_follows_start_stop_start_and_patch(
 #[tokio::test]
 async fn same_runtime_patch_and_repeated_start_preserve_watchdog_state() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     let source = CountingSource::new(false, sample(99 * MIB, None));
     fx.engine.set_watchdog_source(source.clone());
     fx.setup_yaml(
@@ -566,7 +566,7 @@ async fn late_sample_after_stop_or_reload_cannot_overwrite_or_close() {
 #[tokio::test]
 async fn report_only_keeps_live_connection_and_active_mode_closes_it() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     fx.engine
         .set_watchdog_source(CountingSource::new(false, sample(96 * MIB, None)));
     fx.setup_yaml(
@@ -612,8 +612,8 @@ async fn report_only_keeps_live_connection_and_active_mode_closes_it() {
 #[tokio::test]
 async fn concurrent_engine_without_watchdog_shutdown_does_not_clear_other_engine_pressure() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx_a = EngineFixture::new();
-    let fx_b = EngineFixture::new();
+    let fx_a = EngineFixture::new_async().await;
+    let fx_b = EngineFixture::new_async().await;
     fx_a.engine
         .set_watchdog_source(CountingSource::new(false, sample(91 * MIB, None)));
     fx_a.setup_yaml(

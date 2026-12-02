@@ -1,7 +1,11 @@
 mod bounded;
 pub mod framed;
+mod ops;
 mod string_map;
 mod subdir;
+#[cfg(unix)]
+use self::ops::is_unsupported_dir_sync;
+use self::ops::sync_parent_dir;
 pub use string_map::StringMapFile;
 mod plain;
 #[cfg(unix)]
@@ -128,7 +132,7 @@ impl HomeReadDir {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum Backend {
     Plain,
     #[cfg(unix)]
@@ -137,7 +141,7 @@ enum Backend {
     Windows(win_secure::Guard),
 }
 
-enum Resolved<'a> {
+pub(super) enum Resolved<'a> {
     Plain(PathBuf),
     #[cfg(unix)]
     Unix {
@@ -186,39 +190,6 @@ pub struct HomeDir {
     alias: Option<PathBuf>,
     backend: Backend,
     counter: AtomicU64,
-}
-
-/// Parent-directory sync errors indicating the filesystem does not support syncing a directory
-/// descriptor. Treated as succeeded by [`sync_parent_dir`] and the secure Unix backend so
-/// filesystems without directory `fsync` do not emit spurious persistence warnings on every
-/// atomic update.
-#[cfg(unix)]
-pub(super) fn is_unsupported_dir_sync(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-    ) || err.raw_os_error() == Some(libc::EINVAL)
-        || err.raw_os_error() == Some(libc::ENOTSUP)
-        || err.raw_os_error() == Some(libc::EOPNOTSUPP)
-}
-
-/// Syncs the parent directory after an atomic rename on Unix. Filesystems that report
-/// directory `fsync` as unsupported ([`is_unsupported_dir_sync`]) return `Ok(())`; only
-/// genuine directory open/sync failures surface as [`ReplaceError::Unsynced`].
-#[cfg(unix)]
-fn sync_parent_dir(parent: &Path) -> io::Result<()> {
-    match File::open(parent)?.sync_all() {
-        Err(err) if is_unsupported_dir_sync(&err) => Ok(()),
-        other => other,
-    }
-}
-
-/// Non-Unix platforms (including Windows) have no separate parent-directory sync stage:
-/// `Ok(())` guarantees the atomic replacement succeeded and [`ReplaceError::Unsynced`] is
-/// not returned on these platforms.
-#[cfg(not(unix))]
-fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 /// Why an atomic write failed, by whether it replaced the file.
@@ -371,6 +342,12 @@ impl HomeDir {
         &self.root
     }
 
+    /// Returns whether `self` and `other` enforce the same filesystem access policy (privilege
+    /// backend and canonicalized alias) for a home directory.
+    pub fn same_access(&self, other: &HomeDir) -> bool {
+        self.backend == other.backend && self.alias == other.alias
+    }
+
     /// Returns whether the current process itself is running with elevated desktop privileges
     /// (Unix setuid-root / Linux Helper `euid=0` with non-root real uid, or Windows elevated /
     /// `SYSTEM` / active Administrators token).
@@ -478,7 +455,7 @@ impl HomeDir {
         Ok((base, names))
     }
 
-    fn resolve(&self, path: impl AsRef<Path>) -> io::Result<Resolved<'_>> {
+    pub(super) fn resolve(&self, path: impl AsRef<Path>) -> io::Result<Resolved<'_>> {
         self.resolve_confined(self.confine(path)?)
     }
 

@@ -3,17 +3,163 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use concord_common::sync::lock;
-use concord_common::{Change, FindProcessMode, GeneralChange, LogLevel, Origin, TunnelMode};
+use concord_common::{
+    Change, CoreOptions, FindProcessMode, GeneralChange, LogLevel, Origin, TunnelMode,
+};
 use concord_config::general::General;
 
+use super::Engine;
 use super::views::users_of;
-use super::{Engine, UpdateRequest};
 use crate::apply::Applied;
 use crate::error::Failure;
 use crate::lan::LanPatch;
 use crate::resources::GeoUrls;
 
+pub struct TunPatch {
+    pub enable: bool,
+    pub device: Option<String>,
+    pub auto_route: Option<bool>,
+}
+
+#[derive(Default)]
+pub struct UpdateRequest {
+    pub tun: Option<TunPatch>,
+    pub allow_lan: Option<bool>,
+    pub bind_address: Option<String>,
+    pub lan_allowed_ips: Option<Vec<String>>,
+    pub lan_disallowed_ips: Option<Vec<String>>,
+    pub mixed_port: Option<u16>,
+    pub find_process_mode: Option<String>,
+    pub mode: Option<String>,
+    pub log_level: Option<String>,
+    pub ipv6: Option<bool>,
+    pub tcp_concurrent: Option<bool>,
+    pub unified_delay: Option<bool>,
+    pub authentication: Option<Vec<String>>,
+    /// `user:pass`; empty clears it.
+    pub host_credential: Option<String>,
+    pub geo_auto_update: Option<bool>,
+    pub geo_update_interval: Option<i64>,
+    pub geox_url: BTreeMap<String, String>,
+    pub options: Option<CoreOptions>,
+}
+
 impl Engine {
+    fn commit_init_home(
+        &self,
+        guard: crate::oom::InitGuard,
+        home: Arc<concord_platform::HomeDir>,
+        sdk: i32,
+    ) {
+        self.sdk_version.store(sdk, Ordering::SeqCst);
+        #[cfg(test)]
+        self.test_hooks.pause_mid_init();
+        self.shared.geo.set_home(home.clone());
+        self.shared.geo.reopen();
+        self.shared.geo.store.set_dir(home.root());
+        home.reclaim();
+        #[cfg(not(feature = "mitm"))]
+        self.home.store(Some(home));
+        self.initialized.store(true, Ordering::SeqCst);
+        guard.commit();
+    }
+
+    async fn start_mitm(
+        &self,
+        home: Arc<concord_platform::HomeDir>,
+    ) -> Result<Arc<concord_platform::HomeDir>, Failure> {
+        #[cfg(feature = "mitm")]
+        if let Some(current) = self.mitm.current_home()
+            && current.root() == home.root()
+        {
+            if !current.same_access(&home) {
+                return Err(Failure::core(
+                    "cannot re-initialize same home directory with a different access policy",
+                ));
+            }
+            return Ok(current);
+        }
+        #[cfg(not(feature = "mitm"))]
+        if let Some(current) = self.home()
+            && current.root() == home.root()
+        {
+            if !current.same_access(&home) {
+                return Err(Failure::core(
+                    "cannot re-initialize same home directory with a different access policy",
+                ));
+            }
+            return Ok(current);
+        }
+        self.mitm
+            .start(
+                &home,
+                &self.shared.tunnel,
+                self.shared.proxy_tasks.tasks(),
+                &self.pressure,
+            )
+            .await?;
+        if let Some(hooks) = self.mitm.script_hooks() {
+            self.shared.scripts.set(hooks);
+        }
+        Ok(home)
+    }
+
+    pub(super) async fn run_init_switch(
+        self: Arc<Self>,
+        guard: crate::oom::InitGuard,
+        mut home: concord_platform::HomeDir,
+        sdk: i32,
+    ) -> Result<(), Failure> {
+        let result = match home.validate_root() {
+            Err(err) => {
+                drop(guard);
+                Err(err.into())
+            }
+            Ok(()) => match self.start_mitm(Arc::new(home)).await {
+                Err(err) => {
+                    drop(guard);
+                    Err(err)
+                }
+                Ok(effective_home) => {
+                    self.commit_init_home(guard, effective_home, sdk);
+                    Ok(())
+                }
+            },
+        };
+        #[cfg(test)]
+        self.test_hooks.pause_before_resync();
+        self.watchdog.resync();
+        result
+    }
+
+    #[cfg(feature = "mitm")]
+    pub(super) fn snapshot_setup_target(
+        &self,
+    ) -> Result<(Arc<concord_platform::HomeDir>, super::mitm::ActiveTerm), Failure> {
+        let term = self.mitm.snapshot_active()?;
+        let home = Arc::clone(term.home());
+        Ok((home, term))
+    }
+
+    #[cfg(not(feature = "mitm"))]
+    pub(super) fn snapshot_setup_target(
+        &self,
+    ) -> Result<(Arc<concord_platform::HomeDir>, super::mitm::ActiveTerm), Failure> {
+        let home = self
+            .home()
+            .ok_or_else(|| Failure::core(super::NOT_INITIALIZED))?;
+        Ok((home, super::mitm::ActiveTerm))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn pause_after_setup_read(&self) {
+        let hook = lock(&self.pause_after_setup_read_before_prepare).take();
+        if let Some((entered_tx, resume_rx)) = hook {
+            let _ = entered_tx.send(());
+            let _ = resume_rx.await;
+        }
+    }
+
     pub fn set_cli_watchdog_options(&self, options: &concord_common::CoreOptions) {
         self.cli_watchdog
             .store(Arc::new(concord_common::CoreOptions {
@@ -25,7 +171,10 @@ impl Engine {
             }));
     }
 
-    pub(super) fn apply_options(&self, options: &concord_common::CoreOptions) {
+    pub(super) fn merge_options(
+        &self,
+        options: &concord_common::CoreOptions,
+    ) -> concord_common::CoreOptions {
         let mut current = (**self.shared.options.current.load()).clone();
         if !options.test_url.is_empty() {
             current.test_url.clone_from(&options.test_url);
@@ -35,9 +184,7 @@ impl Engine {
         }
         current.skip_cert_verify = options.skip_cert_verify;
         current.mitm_capture = options.mitm_capture;
-        self.mitm.set_capture(options.mitm_capture);
         current.mitm_trusted_ca.clone_from(&options.mitm_trusted_ca);
-        self.mitm.set_trusted_ca(options.mitm_trusted_ca.clone());
         if options.memory_watchdog.is_some() {
             current.memory_watchdog = options.memory_watchdog;
         }
@@ -50,15 +197,33 @@ impl Engine {
         if options.memory_report_only.is_some() {
             current.memory_report_only = options.memory_report_only;
         }
-        self.shared.options.current.store(Arc::new(current));
+        current
     }
 
-    pub(super) fn watchdog_config_for(&self, applied: &Applied) -> crate::oom::WatchdogConfig {
+    pub(super) fn install_merged_options(&self, merged: concord_common::CoreOptions) {
+        self.mitm.set_capture(merged.mitm_capture);
+        self.mitm.set_trusted_ca(merged.mitm_trusted_ca.clone());
+        self.shared.options.current.store(Arc::new(merged));
+    }
+
+    pub(super) fn apply_options(&self, options: &concord_common::CoreOptions) {
+        self.install_merged_options(self.merge_options(options));
+    }
+
+    pub(super) fn watchdog_config_for_options(
+        &self,
+        options: &concord_common::CoreOptions,
+        applied: &Applied,
+    ) -> crate::oom::WatchdogConfig {
         crate::oom::WatchdogConfig::from_sources(
-            &self.shared.options.current.load(),
+            options,
             &self.cli_watchdog.load(),
             &applied.general,
         )
+    }
+
+    pub(super) fn watchdog_config_for(&self, applied: &Applied) -> crate::oom::WatchdogConfig {
+        self.watchdog_config_for_options(&self.shared.options.current.load(), applied)
     }
 
     pub(super) fn sync_watchdog(&self, applied: &Applied) {
@@ -323,4 +488,186 @@ fn geox_url_of(urls: &GeoUrls) -> BTreeMap<String, String> {
         .into_iter()
         .map(|(key, url)| (key.to_string(), url.to_string()))
         .collect()
+}
+impl Engine {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "non-cancellable setup handover owning prepared state, gates, and services"
+    )]
+    pub(super) async fn commit_prepared_setup(
+        self: Arc<Self>,
+        mut state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
+        home: Arc<concord_platform::HomeDir>,
+        origin: Origin,
+        options: CoreOptions,
+        globals: crate::apply::Globals,
+        warnings: Vec<crate::views::WarningView>,
+        selected_file: Option<Arc<concord_platform::StringMapFile>>,
+        outbounds: Arc<concord_group::Outbounds>,
+        runtime: Arc<concord_tunnel::Runtime>,
+        selections: Arc<concord_group::SelectionStore>,
+        deferred_geo: Vec<concord_rules::geo::GeoFile>,
+        rule_providers: Arc<crate::resources::RuleProviders>,
+        apply_guard: impl Drop,
+        prepared_mitm: super::mitm::PreparedApplyOpt,
+        publish_guard: super::mitm::PublishGuardOpt,
+        applied: Applied,
+    ) -> Result<(), Failure> {
+        let persisted = self
+            .mitm
+            .persist_prepared(prepared_mitm, publish_guard)
+            .await?;
+        let merged_options = self.merge_options(&options);
+        let next_watchdog = self
+            .is_running()
+            .then(|| self.watchdog_config_for_options(&merged_options, &applied));
+        let resolver = runtime.dns.clone();
+        let mut post_commit: Option<super::mitm::AppliedPostCommitOpt> = None;
+        let mut persisted_slot = Some(persisted);
+        let mut options_slot = Some(merged_options);
+        let mut globals_slot = Some(globals);
+        let mut warnings_slot = Some(warnings);
+        let mut selected_slot = Some(selected_file);
+        let mut applied_slot = Some(applied);
+        self.reload_watchdog_and_install(origin, next_watchdog, || {
+            let post = self.install_committed_state(
+                &mut state,
+                options_slot.take().expect("install runs once"),
+                globals_slot.take().expect("install runs once"),
+                warnings_slot.take().expect("install runs once"),
+                selected_slot.take().expect("install runs once"),
+                &outbounds,
+                &runtime,
+                persisted_slot.take().expect("install runs once"),
+                applied_slot.take().expect("install runs once"),
+            );
+            post_commit = Some(post);
+        })
+        .await;
+        let post_commit = post_commit.expect("install ran");
+        self.mitm.finish_post_commit(post_commit).await;
+        drop(apply_guard);
+        #[cfg(test)]
+        self.test_hooks.pause_after_install().await;
+        #[cfg(test)]
+        {
+            let hook = lock(&self.pause_after_apply_before_dns).take();
+            if let Some((entered_tx, resume_rx)) = hook {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.await;
+            }
+        }
+        let applied_ref = state.as_ref().expect("applied installed in commit");
+        self.start_applied_services(
+            &home,
+            applied_ref,
+            resolver,
+            outbounds,
+            selections,
+            deferred_geo,
+            rule_providers,
+        )
+        .await;
+        drop(state);
+        self.own
+            .spawn_blocking(concord_platform::release_free_memory);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "synchronous commit snapshot installing prepared engine state atomically"
+    )]
+    fn install_committed_state(
+        &self,
+        state: &mut Option<Applied>,
+        merged_options: CoreOptions,
+        globals: crate::apply::Globals,
+        warnings: Vec<crate::views::WarningView>,
+        selected_file: Option<Arc<concord_platform::StringMapFile>>,
+        outbounds: &Arc<concord_group::Outbounds>,
+        runtime: &Arc<concord_tunnel::Runtime>,
+        persisted_mitm: super::mitm::PersistedApplyOpt,
+        applied: Applied,
+    ) -> super::mitm::AppliedPostCommitOpt {
+        let post_commit = self.mitm.commit_apply_locked(persisted_mitm);
+        self.install_merged_options(merged_options);
+        if let Some(old) = state.take() {
+            old.stop.cancel();
+        }
+        globals.put_in_force(&self.shared);
+        self.warnings.store(Arc::new(warnings));
+        if let Some(servers) = lock(&self.system_dns).clone() {
+            runtime.dns.set_system_servers(servers);
+        }
+        self.selected_file.install(selected_file, outbounds);
+        self.reconcile_mesh_for_setup(applied.mesh.clone());
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.before_install).take() {
+            hook();
+        }
+        {
+            let stats_enabled = lock(&self.rule_stats_enabled);
+            self.shared.tunnel.install(runtime.clone());
+            runtime.program.set_stats_enabled(*stats_enabled);
+        }
+        *state = Some(applied);
+        post_commit
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "activates post-commit profile services from destructured apply::Built"
+    )]
+    pub(super) async fn start_applied_services(
+        &self,
+        home: &Arc<concord_platform::HomeDir>,
+        applied: &super::Applied,
+        resolver: Arc<concord_dns::Resolver>,
+        outbounds: Arc<concord_group::Outbounds>,
+        selections: Arc<concord_group::SelectionStore>,
+        deferred_geo: Vec<concord_rules::geo::GeoFile>,
+        rule_providers: Arc<crate::resources::RuleProviders>,
+    ) {
+        self.shared
+            .tunnel
+            .set_status(concord_tunnel::TunnelStatus::Running);
+        if applied.store_fake_ip {
+            crate::fake_ip_store::start(
+                self.shared.fake_ip_store.clone(),
+                &self.own,
+                home.clone(),
+                resolver,
+                applied.stop.clone(),
+            );
+        }
+        self.sync_dns_server(applied).await;
+        self.start_ntp(applied, &outbounds);
+        let answered = concord_common::sync::lock(&self.answered).clone();
+        outbounds.start_background(applied.stop.clone(), answered.clone());
+        self.own
+            .spawn_to_end(super::proxies::report_selection_changes(
+                selections,
+                self.intent.clone(),
+                self.ordered_events.clone(),
+                applied.stop.clone(),
+            ));
+        self.shared.geo.fetch_deferred(
+            &deferred_geo,
+            self.shared.fetcher.clone(),
+            &applied.stop,
+            &answered,
+            &self.tasks,
+        );
+        rule_providers.start(applied.stop.clone(), answered, &self.tasks);
+        self.shared.rule_providers.store(Some(rule_providers));
+        self.reconcile_listeners(applied).await;
+        self.route.reset(self.is_running());
+        self.shared.geo.sync_auto(
+            applied.general.geo_auto_update,
+            applied.general.geo_update_interval,
+            self.shared.fetcher.clone(),
+            &self.tasks,
+        );
+    }
 }

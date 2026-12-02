@@ -102,7 +102,7 @@ async fn watchdog_critical_resets_production_smux_under_permit_and_keeps_post_re
         }
     });
 
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     let src = CountingSource::new(false, sample(20 * MIB, None));
     let mut receipts = fx.engine.watchdog.subscribe_receipts();
     fx.engine.set_watchdog_source(src.clone());
@@ -348,7 +348,7 @@ async fn watchdog_critical_resets_production_smux_under_permit_and_keeps_post_re
 #[tokio::test(flavor = "current_thread")]
 async fn single_thread_sync_init_returns_busy_while_init_async_progresses_with_shutdown() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     fx.setup_yaml("mixed-port: 0\n", CoreOptions::default())
         .await;
 
@@ -365,11 +365,24 @@ async fn single_thread_sync_init_returns_busy_while_init_async_progresses_with_s
         .expect("shutdown paused on single-thread runtime")
         .unwrap();
 
-    // Sync init on the SAME single-thread executor must return busy immediately instead of
-    // deadlocking the executor.
+    // Sync init on a current_thread runtime fails immediately before any side effects and directs
+    // callers to init_async; sync init from an off-runtime thread still sees EngineBusy immediately.
     let home_dir = fx.dir.path().to_str().unwrap().to_string();
+    let ct_err = fx
+        .engine
+        .init(&home_dir, 0)
+        .expect_err("sync init on current_thread runtime must fail immediately");
+    assert!(
+        ct_err.to_string().contains("init_async"),
+        "expected current_thread init error to advise init_async, got: {ct_err}"
+    );
+    let busy_res = {
+        let e = fx.engine.clone();
+        let h = home_dir.clone();
+        std::thread::spawn(move || e.init(&h, 0)).join().unwrap()
+    };
     assert!(matches!(
-        fx.engine.init(&home_dir, 0),
+        busy_res,
         Err(crate::Failure::EngineBusy("shutting_down"))
     ));
 
@@ -402,7 +415,7 @@ async fn single_thread_sync_init_returns_busy_while_init_async_progresses_with_s
 #[tokio::test(start_paused = true)]
 async fn first_poll_waits_min_interval_and_set_pressure_wakes_and_drains_all_pools() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     let tun_pool = concord_tun::testing::registered_chunk_pool();
     let source = CountingSource::new(false, sample(40 * MIB, None));
     fx.engine.set_watchdog_source(source.clone());
@@ -444,7 +457,7 @@ async fn first_poll_waits_min_interval_and_set_pressure_wakes_and_drains_all_poo
 async fn run_reload_window(
     skip_reload_handover: bool,
 ) -> (EngineFixture, BlockHandle, SampleOutcome, bool, usize) {
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     let mut receipt_rx = fx.engine.watchdog.subscribe_receipts();
     let (blocking1, gate1) = BlockingSource::new(sample(99 * MIB, None));
     fx.engine.set_watchdog_source(blocking1);
@@ -599,7 +612,7 @@ async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrad
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let dir2 = tempfile::tempdir().unwrap();
     let dir3 = tempfile::tempdir().unwrap();
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     fx.engine.set_pressure_hold(Duration::from_millis(80));
 
     fx.engine.set_pressure(3);
@@ -607,7 +620,10 @@ async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrad
     assert_eq!(fx.engine.mitm().pressure(), 3);
 
     fx.engine.set_pressure(1);
-    fx.engine.init(dir2.path().to_str().unwrap(), 0).unwrap();
+    fx.engine
+        .init_async(dir2.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     #[cfg(feature = "mitm")]
     assert_eq!(fx.engine.mitm().pressure(), 3);
 
@@ -618,7 +634,10 @@ async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrad
     );
     #[cfg(feature = "mitm")]
     assert_eq!(fx.engine.mitm().pressure(), 0);
-    fx.engine.init(dir3.path().to_str().unwrap(), 0).unwrap();
+    fx.engine
+        .init_async(dir3.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     #[cfg(feature = "mitm")]
     assert_eq!(fx.engine.mitm().pressure(), 0);
 
@@ -662,7 +681,7 @@ async fn production_host_actions_close_reset_clear_dns_drain_pools_and_schedule_
         }
     });
 
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     fx.setup_yaml(
         &format!(
             "mixed-port: 0\ndns:\n  enable: true\n  nameserver:\n    - tcp://127.0.0.1:{dns_port}\n"

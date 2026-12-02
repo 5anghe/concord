@@ -632,6 +632,7 @@ fn fetch_failure(failure: FetchFailure) -> MitmFetchFailure {
         reason,
         status,
         detail,
+        ..
     } = failure;
     MitmFetchFailure {
         reason: match reason {
@@ -960,11 +961,11 @@ mod tests {
                             lines: vec![2],
                             file: some("ab12.js"),
                             state: ResourceState::Failed,
-                            error: Some(FetchFailure {
-                                reason: FailureReason::Http,
-                                status: Some(404),
-                                detail: "not found".into(),
-                            }),
+                            error: Some(FetchFailure::new(
+                                FailureReason::Http,
+                                Some(404),
+                                "not found",
+                            )),
                         },
                         ResourceStatus {
                             url: "https://a.test/j".into(),

@@ -49,7 +49,7 @@ async fn echoes(rig: &Rig) {
     assert_eq!(&reply, b"ping");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_script_rule_routes_by_its_verdict_and_a_failing_one_does_not_match() {
     let (rig, a, b) =
         scripted("  - SCRIPT,throws,B\n  - SCRIPT,silent,B\n  - SCRIPT,pick,A\n  - MATCH,B\n")
@@ -64,7 +64,7 @@ async fn a_script_rule_routes_by_its_verdict_and_a_failing_one_does_not_match() 
     assert_eq!((lock(&a).len(), lock(&b).len()), (1, 0));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rule_naming_no_script_loads_and_never_matches() {
     let (rig, a, b) = scripted("  - SCRIPT,missing,A\n  - MATCH,B\n").await;
     echoes(&rig).await;

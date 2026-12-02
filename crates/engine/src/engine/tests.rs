@@ -128,7 +128,7 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
         selected: BTreeMap::new(),
         options: CoreOptions::default(),
     };
-    engine.init(home_dir, 0).unwrap();
+    engine.init_async(home_dir, 0).await.unwrap();
     engine.setup(request()).await.unwrap();
     engine.start_listeners().await;
     assert!(engine.faults.list().is_empty());
@@ -168,7 +168,7 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
         "a DNS stream outlived shutdown"
     );
     drop((rebound_udp, rebound_tcp));
-    engine.init(home_dir, 0).unwrap();
+    engine.init_async(home_dir, 0).await.unwrap();
     engine.setup(request()).await.unwrap();
     engine.start_listeners().await;
     assert!(engine.faults.list().is_empty());
@@ -361,7 +361,10 @@ pub(super) async fn running_as(
         format!("mixed-port: {port}\n{config}"),
     )
     .unwrap();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     (engine, port, home)
@@ -401,6 +404,7 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
         &home_dir,
         profile,
         Arc::new(SelectionStore::new()),
+        false,
     )
     .await;
     assert!(built.is_err(), "the country database cannot be downloaded");
@@ -913,20 +917,56 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     #[cfg(feature = "mitm")]
     {
         use crate::engine::mitm::ModuleResources;
-        let index_file = mitm_dir.join("module-resources.json");
+        let store_dir = tempfile::tempdir().unwrap();
+        let store_meta = std::fs::metadata(store_dir.path()).unwrap();
+        let store_home = Arc::new(HomeDir::with_owner(
+            store_dir.path(),
+            store_meta.uid(),
+            store_meta.gid(),
+        ));
+        let store_mitm_dir = store_dir.path().join("mitm");
+        let res_dir = store_mitm_dir.join("resources");
+        std::fs::create_dir_all(&res_dir).unwrap();
+        std::fs::write(res_dir.join("x.js"), b"x-body").unwrap();
+        let index_file = store_mitm_dir.join("module-resources.json");
         let index_body = r#"{"urls":{"https://a.test/x":{"file":"x.js"}}}"#;
-        std::fs::write(dir.path().join("orig_index.json"), index_body).unwrap();
-        std::fs::hard_link(dir.path().join("orig_index.json"), &index_file).unwrap();
-        let hard_store = ModuleResources::open(home.clone(), engine.shared.fetcher.clone());
+        std::fs::write(store_dir.path().join("orig_index.json"), index_body).unwrap();
+        std::fs::hard_link(store_dir.path().join("orig_index.json"), &index_file).unwrap();
+        let hard_store = ModuleResources::open(super::mitm::StoreHandles {
+            home: store_home.clone(),
+            fetcher: engine.shared.fetcher.clone(),
+            events: engine.ordered_events.clone(),
+            table: engine.table.clone(),
+            io_tasks: engine.shared.proxy_tasks.tasks(),
+            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+        })
+        .unwrap();
         assert_eq!(
             hard_store.stored("https://a.test/x"),
             None,
             "ModuleResources::open must reject hard-linked module-resources.json when elevated"
         );
+        drop(hard_store);
         std::fs::remove_file(&index_file).unwrap();
         std::fs::write(&index_file, index_body).unwrap();
-        let ok_store = ModuleResources::open(home.clone(), engine.shared.fetcher.clone());
-        assert_eq!(ok_store.stored("https://a.test/x").as_deref(), Some("x.js"));
+        let ok_store = ModuleResources::open(super::mitm::StoreHandles {
+            home: store_home,
+            fetcher: engine.shared.fetcher.clone(),
+            events: engine.ordered_events.clone(),
+            table: engine.table.clone(),
+            io_tasks: engine.shared.proxy_tasks.tasks(),
+            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+        })
+        .unwrap();
+        let expected = format!(
+            "managed/{}",
+            concord_config::mitm::modules::stored_name("https://a.test/x", b"x-body")
+        );
+        assert_eq!(
+            ok_store.stored("https://a.test/x").as_deref(),
+            Some(expected.as_str())
+        );
+        drop(ok_store);
     }
 
     // 5. ruleSet.compile rejects hard-linked local file and reads single-link file.

@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::ReplaceError;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
     pub uid: u32,
     pub gid: u32,
@@ -69,10 +69,25 @@ fn unlinkat(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
 }
 
 fn renameat(dir: BorrowedFd<'_>, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    renameat_between(dir, from, dir, to)
+}
+
+fn renameat_between(
+    from_dir: BorrowedFd<'_>,
+    from: &OsStr,
+    to_dir: BorrowedFd<'_>,
+    to: &OsStr,
+) -> io::Result<()> {
     let (from, to) = (name_of(from)?, name_of(to)?);
-    let fd = dir.as_raw_fd();
-    // SAFETY: `dir` is open and both names are NUL-terminated.
-    cvt(unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) })
+    // SAFETY: `from_dir` and `to_dir` are open directory descriptors and both names are NUL-terminated.
+    cvt(unsafe {
+        libc::renameat(
+            from_dir.as_raw_fd(),
+            from.as_ptr(),
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+        )
+    })
 }
 
 /// Opens each component relative to its parent without following a symlink, so
@@ -130,6 +145,38 @@ fn verify_modifiable_regular(file: &File, owner: Owner) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+pub fn sync_dir_path(base: &Path, names: &[OsString]) -> io::Result<()> {
+    let dir = open_dir(base, names, None)?;
+    sync_dir(dir.as_fd())
+}
+
+pub fn create_new_file(base: &Path, names: &[OsString], owner: Owner) -> io::Result<File> {
+    let (parents, name) = split_name(names)?;
+    let dir = open_dir(base, parents, Some(owner))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let file = File::from(openat(dir.as_fd(), name, flags, 0o600)?);
+    if let Err(err) = fchown(&file, Some(owner.uid), Some(owner.gid)) {
+        drop(file);
+        let _ = unlinkat(dir.as_fd(), name);
+        return Err(err);
+    }
+    Ok(file)
+}
+
+pub fn rename_file(
+    from_base: &Path,
+    from_names: &[OsString],
+    to_base: &Path,
+    to_names: &[OsString],
+    owner: Owner,
+) -> io::Result<()> {
+    let (from_parents, from_name) = split_name(from_names)?;
+    let (to_parents, to_name) = split_name(to_names)?;
+    let from_dir = open_dir(from_base, from_parents, None)?;
+    let to_dir = open_dir(to_base, to_parents, Some(owner))?;
+    renameat_between(from_dir.as_fd(), from_name, to_dir.as_fd(), to_name)
 }
 
 pub fn write_file(

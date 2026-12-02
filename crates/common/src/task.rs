@@ -167,6 +167,55 @@ impl Tasks {
         true
     }
 
+    /// Spawns a task on this runtime handle without registering it on `self.tracker`, for
+    /// lifecycle switches already serialized by an external guard (such as `InitGuard`).
+    pub fn spawn_independent<F>(&self, task: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle().spawn(task)
+    }
+
+    /// Runs blocking work on this runtime's blocking pool without registering it on `self.tracker`,
+    /// for lifecycle switches already serialized by an external guard (such as `InitGuard`).
+    pub fn spawn_blocking_independent<F, R>(&self, work: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.handle().spawn_blocking(work)
+    }
+
+    /// Returns whether the calling thread is currently running on a `current_thread` Tokio runtime.
+    pub fn is_current_thread() -> bool {
+        Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        })
+    }
+
+    /// Runs `future` to completion synchronously on this handle's runtime: directly via
+    /// `Handle::block_on` off a worker, or via `block_in_place` on a multi-thread worker.
+    /// Panics on a `current_thread` runtime; callers must check [`Self::is_current_thread`] and
+    /// direct callers to async entry points instead.
+    pub fn block_on<F>(&self, future: F) -> F::Output
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        match Handle::try_current() {
+            Err(_) => self.handle().block_on(future),
+            Ok(current)
+                if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| self.handle().block_on(future))
+            }
+            Ok(_) => panic!(
+                "Tasks::block_on cannot run on a current_thread runtime; use an async entry point"
+            ),
+        }
+    }
+
     pub fn stopped(&self) -> WaitForCancellationFuture<'_> {
         self.stop.cancelled()
     }

@@ -26,13 +26,12 @@ mod index;
 mod resource;
 mod views;
 
-use resource::local_file;
-pub(crate) use resource::{
-    FileKind, FileRecord, FileRef, ResourceSeen, read_resource, read_resource_seen,
-};
-pub use resource::{LocalBody, ResourceDir};
 #[cfg(test)]
-pub(crate) use resource::{local_file_seen, resource_digest};
+pub(crate) use resource::ResourceReadHook;
+#[cfg(test)]
+pub(crate) use resource::read_resource;
+pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources, ResourceSeen};
+pub use resource::{LocalBody, ResourceDir};
 
 /// The piece a map-local file is answered in. A file no larger than one piece stays in memory:
 /// answering it from disk would take its whole size per answer anyway.
@@ -236,7 +235,7 @@ impl HeaderRewrite {
 
 pub(crate) fn compile_body_rewrite(
     def: &BodyRewriteDef,
-    resources: &ResourceDir,
+    prepared: &PreparedResources,
     files: &mut Vec<FileRecord>,
 ) -> Result<BodyRewrite, LineError> {
     let action = match &def.action {
@@ -254,7 +253,15 @@ pub(crate) fn compile_body_rewrite(
         BodyActionDef::Jq(expression) => BodyAction::Jq(Jq::compile(expression)?),
         BodyActionDef::JqFile(name) => {
             let file = FileRef::new("jq file", name, FileKind::Whole);
-            let code = match read_resource_seen(resources, "jq file", name) {
+            let fetched = match prepared.whole_entry("jq file", name) {
+                Some(Ok((bytes, digest))) => Ok((bytes.to_vec(), digest)),
+                Some(Err(err)) => Err(err),
+                None => Err(LineError::resource(format!(
+                    "jq file {} was not prepared",
+                    quote(name)
+                ))),
+            };
+            let code = match fetched {
                 Ok((bytes, digest)) => {
                     files.push(FileRecord {
                         file,
@@ -349,7 +356,7 @@ impl BodyRewrite {
 /// directory when the line names a file.
 pub(crate) fn compile_map_local(
     def: &MapLocalDef,
-    resources: &ResourceDir,
+    prepared: &PreparedResources,
     files: &mut Vec<FileRecord>,
 ) -> Result<(MapLocal, LineView), LineError> {
     let body = match &def.body {
@@ -358,7 +365,13 @@ pub(crate) fn compile_map_local(
         MapLocalBody::Base64(bytes) => LocalBody::Bytes(bytes.clone().into()),
         MapLocalBody::File { base64: false } => {
             let file = FileRef::new("data", &def.data, FileKind::LocalRaw);
-            match local_file(resources, &def.data) {
+            let fetched = prepared.local_entry(&def.data).unwrap_or_else(|| {
+                Err(LineError::resource(format!(
+                    "data {} was not prepared",
+                    quote(&def.data)
+                )))
+            });
+            match fetched {
                 Ok((body, digest)) => {
                     files.push(FileRecord {
                         file,
@@ -377,7 +390,15 @@ pub(crate) fn compile_map_local(
         }
         MapLocalBody::File { base64: true } => {
             let file = FileRef::new("data", &def.data, FileKind::Whole);
-            let text = match read_resource_seen(resources, "data", &def.data) {
+            let fetched = match prepared.whole_entry("data", &def.data) {
+                Some(Ok((bytes, digest))) => Ok((bytes.to_vec(), digest)),
+                Some(Err(err)) => Err(err),
+                None => Err(LineError::resource(format!(
+                    "data {} was not prepared",
+                    quote(&def.data)
+                ))),
+            };
+            let text = match fetched {
                 Ok((bytes, digest)) => {
                     files.push(FileRecord {
                         file,
@@ -433,11 +454,14 @@ pub(crate) fn parse_header_rewrite(line: &str) -> Result<HeaderRewrite, LineErro
 
 #[cfg(test)]
 pub(crate) fn parse_body_rewrite(line: &str) -> Result<BodyRewrite, LineError> {
-    compile_body_rewrite(
-        &concord_config::mitm::parse_body_rewrite(line)?,
-        &ResourceDir::from_dir(""),
-        &mut Vec::new(),
-    )
+    let def = concord_config::mitm::parse_body_rewrite(line)?;
+    let prepared = match &def.action {
+        BodyActionDef::JqFile(name) => {
+            PreparedResources::read_whole(&ResourceDir::from_dir(""), "jq file", name)
+        }
+        _ => PreparedResources::default(),
+    };
+    compile_body_rewrite(&def, &prepared, &mut Vec::new())
 }
 
 #[cfg(test)]
@@ -446,11 +470,16 @@ pub(crate) fn parse_map_local(
     resources: &Path,
     request: bool,
 ) -> Result<(MapLocal, LineView), LineError> {
-    compile_map_local(
-        &concord_config::mitm::parse_map_local(line, request)?,
-        &ResourceDir::from_dir(resources),
-        &mut Vec::new(),
-    )
+    let def = concord_config::mitm::parse_map_local(line, request)?;
+    let dir = ResourceDir::from_dir(resources);
+    let prepared = match &def.body {
+        MapLocalBody::File { base64: false } => PreparedResources::read_local(&dir, &def.data),
+        MapLocalBody::File { base64: true } => {
+            PreparedResources::read_whole(&dir, "data", &def.data)
+        }
+        _ => PreparedResources::default(),
+    };
+    compile_map_local(&def, &prepared, &mut Vec::new())
 }
 
 fn first_local<'r>(
@@ -685,6 +714,7 @@ impl Rules {
 
 #[cfg(test)]
 mod tests {
+    use super::resource::{local_file, read_resource_seen};
     use super::*;
 
     fn rewrite(line: &str) -> (UrlAction, String) {
@@ -984,7 +1014,7 @@ mod tests {
         .unwrap();
         assert!(jq.conditions.response.is_some() && jq.conditions.request.is_some());
         assert_eq!(
-            jq.apply(r#"{"ad":true}"#, 1024, None),
+            jq.apply(r#"{"ad":true}"#, usize::MAX, None),
             RuleRewrite::Rewritten(r#"{"ad":false}"#.to_string())
         );
         for line in [
@@ -1047,7 +1077,7 @@ mod tests {
             r#"http-response ^https://a\.test "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
         )
         .unwrap();
-        let got = rule.apply("{\"ad\":true}\nline\nkeep line", 1024, None);
+        let got = rule.apply("{\"ad\":true}\nline\nkeep line", usize::MAX, None);
         assert_eq!(
             got,
             RuleRewrite::Rewritten("{\"ad\":false}\nreplaced\nkeep line".to_string())
@@ -1121,18 +1151,18 @@ mod tests {
         std::fs::write(dir.path().join("small"), b"small").unwrap();
         let whole: [u8; 32] = Sha256::digest(&content).into();
         assert_eq!(
-            resource_digest(&res, "file", "large"),
+            read_resource_seen(&res, "file", "large").map(|(_, seen)| seen),
             Ok(ResourceSeen::Content(whole))
         );
         assert_eq!(
-            local_file_seen(&res, "large"),
+            local_file(&res, "large").map(|(_, seen)| seen),
             Ok(ResourceSeen::ReadAtAnswer)
         );
         assert_eq!(
-            local_file_seen(&res, "small"),
+            local_file(&res, "small").map(|(_, seen)| seen),
             Ok(ResourceSeen::Content(Sha256::digest(b"small").into()))
         );
-        assert!(local_file_seen(&res, "gone").is_err());
+        assert!(local_file(&res, "gone").is_err());
     }
 
     #[test]
@@ -1263,22 +1293,25 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(compile_map_local(&raw_ok, &res, &mut Vec::new()).is_ok());
+        let prep_ok = PreparedResources::read_local(&res, &raw_ok.data);
+        assert!(compile_map_local(&raw_ok, &prep_ok, &mut Vec::new()).is_ok());
 
         let raw_hard = concord_config::mitm::parse_map_local(
             r#"^https://a\.test/x data-type=file data="hard.txt""#,
             false,
         )
         .unwrap();
+        let prep_hard = PreparedResources::read_local(&res, &raw_hard.data);
         assert!(
-            compile_map_local(&raw_hard, &res, &mut Vec::new()).is_err(),
+            compile_map_local(&raw_hard, &prep_hard, &mut Vec::new()).is_err(),
             "hard-linked map-local file must be rejected when elevated"
         );
 
         let mut b64_hard = raw_hard.clone();
         b64_hard.body = MapLocalBody::File { base64: true };
+        let prep_b64 = PreparedResources::read_whole(&res, "data", &b64_hard.data);
         assert!(
-            compile_map_local(&b64_hard, &res, &mut Vec::new()).is_err(),
+            compile_map_local(&b64_hard, &prep_b64, &mut Vec::new()).is_err(),
             "hard-linked base64 map-local file must be rejected when elevated"
         );
 
@@ -1287,16 +1320,19 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(compile_map_local(&raw_link_parent, &res, &mut Vec::new()).is_err());
+        let prep_link = PreparedResources::read_local(&res, &raw_link_parent.data);
+        assert!(compile_map_local(&raw_link_parent, &prep_link, &mut Vec::new()).is_err());
 
         let mut jq_def =
             concord_config::mitm::parse_body_rewrite(r"http-response-jq ^https://a\.test/ '.'")
                 .unwrap();
         jq_def.action = BodyActionDef::JqFile("ok.jq".into());
-        assert!(compile_body_rewrite(&jq_def, &res, &mut Vec::new()).is_ok());
+        let prep_jq_ok = PreparedResources::read_whole(&res, "jq file", "ok.jq");
+        assert!(compile_body_rewrite(&jq_def, &prep_jq_ok, &mut Vec::new()).is_ok());
         jq_def.action = BodyActionDef::JqFile("hard.jq".into());
+        let prep_jq_hard = PreparedResources::read_whole(&res, "jq file", "hard.jq");
         assert!(
-            compile_body_rewrite(&jq_def, &res, &mut Vec::new()).is_err(),
+            compile_body_rewrite(&jq_def, &prep_jq_hard, &mut Vec::new()).is_err(),
             "hard-linked jq file must be rejected when elevated"
         );
 

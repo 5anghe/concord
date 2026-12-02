@@ -388,7 +388,10 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
 async fn mesh_state_dir_enforces_protected_home_confinement() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
 
     for bad in [
         "mitm",
@@ -446,7 +449,10 @@ async fn mesh_state_dir_rejects_both_lexical_and_canonical_symlinked_home_root()
     std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
 
     let engine = Engine::new(quiet_config());
-    engine.init(link_home.to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(link_home.to_str().unwrap(), 0)
+        .await
+        .unwrap();
 
     let canonical_real = std::fs::canonicalize(&real_home).unwrap();
     for bad in [
@@ -2057,7 +2063,10 @@ async fn short_name_misses_first_search_domain_hits_second_without_concord_leak(
     )
     .unwrap();
     let engine = Engine::with_mesh(quiet_config(), stub.clone());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
 
     let rt = engine.runtime().unwrap();

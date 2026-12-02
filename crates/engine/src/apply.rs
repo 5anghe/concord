@@ -8,11 +8,10 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::mesh::MeshClaims;
 use concord_common::{ClockOffset, CoreOptions, EventSink, SockOpts};
 use concord_config::general::General;
-use concord_config::mitm::modules::{ModuleTexts, Unreadable};
 use concord_config::ntp::NtpConfig;
 use concord_config::sniffer::{SniffProtocol, SnifferConfig};
 use concord_config::tun::TunConfig;
-use concord_config::{Capabilities, ConfigError, LoadOptions, Profile, RawConfig};
+use concord_config::{Capabilities, ConfigError, Profile};
 use concord_dns::{
     DnsError, DomainMatch, GeoIpLookup, Resolver, ResolverDeps, RuleEnv, RuleError,
     domain_matchers, ip_matchers,
@@ -328,6 +327,7 @@ pub(crate) struct Built {
 pub(crate) struct Globals {
     geo_urls: Arc<GeoUrls>,
     identity: Arc<Identity>,
+    skip_cert_verify: bool,
     ip4p: bool,
     unified_delay: bool,
     pub(super) mesh: Option<Arc<dyn MeshClaims>>,
@@ -398,76 +398,6 @@ pub(crate) enum ApplyError {
     OutboundsTask(tokio::task::JoinError),
 }
 
-pub(crate) async fn load_profile(
-    shared: &Shared,
-    home: &Arc<HomeDir>,
-    base: Option<(String, String)>,
-) -> Result<Profile, ApplyError> {
-    let android = shared.android;
-    let home = home.clone();
-    on_parse_stack(move || {
-        let path = home.join("config.yaml");
-        let raw = match base {
-            Some((source, overlay)) => {
-                let source = home.read_caller(&source).map_err(|err| ApplyError::Open {
-                    path: source,
-                    source: err,
-                })?;
-                let merged = concord_config::merge_document(&source, &overlay, None)?;
-                drop(source);
-                let raw = RawConfig::from_document(merged)?;
-                let text = concord_config::raw_to_yaml(&raw);
-                home.write_atomic(&path, text.as_bytes())
-                    .map_err(ApplyError::Save)?;
-                drop(text);
-                raw
-            }
-            None => {
-                let bytes = home.read(&path).map_err(|err| ApplyError::Open {
-                    path: path.display().to_string(),
-                    source: err,
-                })?;
-                concord_config::parse_raw(&bytes)?
-            }
-        };
-        let options = LoadOptions {
-            capabilities: capabilities(),
-            android,
-            age_secret_key: None,
-            modules: module_texts(&home, &raw.mitm),
-        };
-        Ok(concord_config::load_raw(raw, &options)?)
-    })
-    .await
-    .map_err(ApplyError::Parse)?
-}
-
-/// The text of each module the `mitm` section names by a path in the MITM directory, or why
-/// it cannot be read.
-fn module_texts(home: &HomeDir, section: &concord_config::Map) -> ModuleTexts {
-    let dir = home.join(concord_config::mitm::modules::MITM_DIR);
-    concord_config::mitm::modules::module_paths(section)
-        .into_iter()
-        .map(|(name, path)| {
-            let inside = std::path::Path::new(&path)
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)));
-            let text = if inside {
-                home.read(dir.join(&path))
-                    .map_err(|err| Unreadable(err.to_string()))
-                    .and_then(|bytes| {
-                        String::from_utf8(bytes).map_err(|err| Unreadable(err.to_string()))
-                    })
-            } else {
-                Err(Unreadable(format!(
-                    "{path} is not a path inside the MITM directory"
-                )))
-            };
-            (name, text)
-        })
-        .collect()
-}
-
 async fn compile_program(
     shared: &Shared,
     globals: &Globals,
@@ -510,7 +440,9 @@ async fn fetch_geo(
     problem: GeoProblem,
 ) -> Result<(), ApplyError> {
     let urls = &globals.geo_urls;
-    let fetcher = shared.fetcher.fetch_as(&globals.identity);
+    let fetcher = shared
+        .fetcher
+        .fetch_as_with_skip(&globals.identity, globals.skip_cert_verify);
     match problem {
         GeoProblem::Missing(file) => shared.geo.fetch_missing(file, urls, &fetcher).await,
         GeoProblem::Invalid(file) => shared.geo.replace_invalid(file, urls, &fetcher).await,
@@ -535,6 +467,7 @@ pub(crate) async fn build(
     home: &Arc<HomeDir>,
     mut profile: Profile,
     selections: Arc<SelectionStore>,
+    skip_cert_verify: bool,
 ) -> Result<Built, ApplyError> {
     let trust = shared
         .trust
@@ -546,6 +479,7 @@ pub(crate) async fn build(
             user_agent: user_agent(&profile.general),
             trust: trust.clone(),
         }),
+        skip_cert_verify,
         ip4p: profile.dialer_ip4p_convert,
         unified_delay: profile.general.unified_delay,
         mesh: mesh_claims,
@@ -778,7 +712,11 @@ fn user_agent(general: &General) -> String {
 }
 
 mod env;
+mod profile;
 use env::{dial_env, stage_mesh, tailscale_spec};
+#[cfg(test)]
+pub(crate) use profile::load_profile;
+pub(crate) use profile::load_profile_checked;
 
 #[cfg(test)]
 mod tests {

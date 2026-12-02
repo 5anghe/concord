@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test(start_paused = true)]
 async fn arbiter_separates_host_hold_and_watchdog_continuous_state() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
 
     fx.engine.pressure.set_watchdog(MemoryPressure::Warning);
     tokio::time::advance(Duration::from_secs(120)).await;
@@ -38,7 +38,7 @@ async fn arbiter_separates_host_hold_and_watchdog_continuous_state() {
 #[tokio::test(start_paused = true)]
 async fn host_pressure_hold_expires_without_watchdog_and_renews_monotonically() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     fx.setup_yaml("mixed-port: 0\n", CoreOptions::default())
         .await;
     assert!(fx.engine.watchdog_config().is_none());
@@ -114,7 +114,7 @@ async fn host_pressure_hold_expires_without_watchdog_and_renews_monotonically() 
 }
 
 async fn run_direct_drop_check(hold_strong_across_select: bool) {
-    let fx_drop = EngineFixture::new();
+    let fx_drop = EngineFixture::new_async().await;
     assert!(fx_drop.engine.watchdog_config().is_none());
     fx_drop
         .engine
@@ -156,7 +156,7 @@ async fn run_direct_drop_check(hold_strong_across_select: bool) {
 #[tokio::test]
 async fn shutdown_closes_arbiter_against_late_host_pressure_and_drop_reclaims_arbiter() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new();
+    let fx = EngineFixture::new_async().await;
     fx.setup_yaml("mixed-port: 0\n", CoreOptions::default())
         .await;
     fx.engine.set_pressure(3);
@@ -201,7 +201,10 @@ async fn shutdown_closes_arbiter_against_late_host_pressure_and_drop_reclaims_ar
     #[cfg(feature = "mitm")]
     assert_eq!(fx.engine.mitm().pressure(), 0);
 
-    fx.engine.init(fx.dir.path().to_str().unwrap(), 0).unwrap();
+    fx.engine
+        .init_async(fx.dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     fx.engine.set_pressure(2);
     assert_eq!(
         concord_common::pressure::memory_pressure(),

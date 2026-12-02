@@ -59,7 +59,7 @@ impl RootIdentity {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OwnerSidConfig {
     Unset,
     Valid(String),
@@ -67,7 +67,7 @@ enum OwnerSidConfig {
     DetectFailed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Guard {
     process_user: String,
     process_default_owner: String,
@@ -422,6 +422,46 @@ fn open_dir(
 pub(super) fn create_dir_all(base: &Path, names: &[OsString], guard: &Guard) -> io::Result<()> {
     open_dir(base, names, true, true, guard)?;
     Ok(())
+}
+
+pub(super) fn sync_dir_path(base: &Path, names: &[OsString], guard: &Guard) -> io::Result<()> {
+    open_dir(base, names, false, false, guard)?;
+    Ok(())
+}
+
+pub(super) fn create_new_file(base: &Path, names: &[OsString], guard: &Guard) -> io::Result<File> {
+    let (parents, name) = split_name(names)?;
+    let dir = open_dir(base, parents, true, true, guard)?;
+    let handle = nt_create_relative(
+        &dir,
+        name,
+        FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
+        FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE,
+    )?;
+    Ok(File::from(handle))
+}
+
+pub(super) fn rename_file(
+    from_base: &Path,
+    from_names: &[OsString],
+    to_base: &Path,
+    to_names: &[OsString],
+    guard: &Guard,
+) -> io::Result<()> {
+    let (from_parents, from_name) = split_name(from_names)?;
+    let (to_parents, to_name) = split_name(to_names)?;
+    let from_dir = open_dir(from_base, from_parents, false, false, guard)?;
+    let to_dir = open_dir(to_base, to_parents, true, true, guard)?;
+    let handle = nt_create_relative(
+        &from_dir,
+        from_name,
+        DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE,
+    )?;
+    verify_modifiable_regular(&handle, guard)?;
+    rename_in_dir(handle.as_raw_handle(), &to_dir, to_name)
 }
 
 pub(super) fn write_file(

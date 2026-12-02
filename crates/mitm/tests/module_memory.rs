@@ -110,7 +110,30 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
     mitm.set_running(true);
     let before = live();
 
-    assert!(mitm.apply(Some(module("first.example.com"))).is_empty());
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let apply = |raw: RawConfig| {
+        let mitm = &mitm;
+        let tasks = tasks.clone();
+        async move {
+            let def = concord_config::mitm::MitmDef::read(&raw);
+            let limits = concord_mitm::resolve_limits(def.limits, false).unwrap();
+            let prepared = mitm
+                .prepare(
+                    concord_mitm::PrepareTarget::from_def(
+                        def,
+                        limits,
+                        mitm.current_trust(),
+                        concord_mitm::SnapshotPin::empty(),
+                        std::collections::HashMap::new(),
+                    ),
+                    &tasks,
+                )
+                .await
+                .unwrap();
+            mitm.commit(prepared, tasks).unwrap().all_errors
+        }
+    };
+    assert!(apply(module("first.example.com")).await.is_empty());
     let added = live() - before;
     assert!(added < 4 << 20, "adding the module kept {added} bytes");
 
@@ -121,7 +144,8 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
                 .is_empty()
         );
         assert!(
-            mitm.apply(Some(module(&format!("round{round}.example.com"))))
+            apply(module(&format!("round{round}.example.com")))
+                .await
                 .is_empty()
         );
     }

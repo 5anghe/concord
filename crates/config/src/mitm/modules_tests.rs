@@ -300,17 +300,22 @@ fn the_section_in_force_follows_the_profiles_lines_with_stored_files() {
 #[test]
 fn a_stored_file_is_named_by_its_content_and_keeps_its_extension() {
     let name = stored_name("https://cdn.test/a/b.js?v=2#x", b"body");
-    assert_eq!(name, "230d8358dc8e8890b4c58deeb62912ee.js");
+    let full = "230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5";
+    assert_eq!(name, format!("{full}.js"));
     assert_eq!(stored_name("https://cdn.test/a/b.js", b"body"), name);
-    assert_eq!(
-        stored_name("https://cdn.test/a/b", b"body"),
-        "230d8358dc8e8890b4c58deeb62912ee"
-    );
+    assert_eq!(stored_name("https://cdn.test/a/b", b"body"), full);
     assert_eq!(
         stored_name("https://cdn.test/a.b/c.toolongext", b"body"),
-        "230d8358dc8e8890b4c58deeb62912ee"
+        full
     );
     assert_ne!(stored_name("https://cdn.test/b.js", b"other"), name);
+    assert!(is_managed_file_name(&name));
+    assert!(is_managed_file_name(full));
+    assert!(!is_managed_file_name(".concord-managed"));
+    assert!(!is_managed_file_name("rs-host.js"));
+    assert!(!is_managed_file_name(&format!("{full}.toolongext")));
+    assert!(!is_managed_file_name(&format!("{full}.js.bak")));
+    assert!(!is_managed_file_name(&full.to_ascii_uppercase()));
 }
 
 #[test]

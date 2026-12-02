@@ -1,6 +1,10 @@
 use std::io::{self, BufRead, Read};
 use std::path::Path;
+#[cfg(feature = "mitm")]
+use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(feature = "mitm")]
+use std::task::{Context, Poll};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -46,6 +50,7 @@ pub(crate) struct Identity {
 pub(crate) struct FetchAs<'a> {
     fetcher: &'a TunnelFetcher,
     identity: &'a Identity,
+    skip_cert_verify: Option<bool>,
 }
 
 fn fetch_error(kind: FetchErrorKind, message: impl Into<String>) -> FetchError {
@@ -75,6 +80,19 @@ impl TunnelFetcher {
         FetchAs {
             fetcher: self,
             identity,
+            skip_cert_verify: None,
+        }
+    }
+
+    pub(crate) fn fetch_as_with_skip<'a>(
+        &'a self,
+        identity: &'a Identity,
+        skip_cert_verify: bool,
+    ) -> FetchAs<'a> {
+        FetchAs {
+            fetcher: self,
+            identity,
+            skip_cert_verify: Some(skip_cert_verify),
         }
     }
 }
@@ -119,7 +137,9 @@ impl FetchAs<'_> {
         let mut scope = HeaderScope::new(hop.target.origin(), headers);
         let tls = TlsSettings {
             trust: self.identity.trust.clone(),
-            skip_cert_verify: self.fetcher.options.load().skip_cert_verify,
+            skip_cert_verify: self
+                .skip_cert_verify
+                .unwrap_or_else(|| self.fetcher.options.load().skip_cert_verify),
         };
         let mut hops = Vec::new();
         let exchange = async {
@@ -449,6 +469,114 @@ pub(crate) fn digest_open_stream(reader: impl Read, limit: u64) -> io::Result<[u
         hasher.update(chunk);
     })?;
     Ok(hasher.finalize().into())
+}
+
+/// Error from [`download_into_sink`], keeping local staging write/flush failures distinct from
+/// remote transport, HTTP status, or response-budget failures.
+#[cfg(feature = "mitm")]
+#[derive(Debug)]
+pub(crate) enum StagedDownloadError {
+    Remote(ResourceError),
+    LocalWrite(io::Error),
+}
+
+#[cfg(feature = "mitm")]
+struct Hashing<W> {
+    file: W,
+    budget: ByteBudget,
+    hasher: Sha256,
+    local_error: Option<io::Error>,
+}
+
+#[cfg(feature = "mitm")]
+impl<W> Hashing<W> {
+    fn record_local_error(&mut self, err: io::Error) -> io::Error {
+        let kind = err.kind();
+        let detail = err.to_string();
+        self.local_error = Some(err);
+        io::Error::new(kind, detail)
+    }
+}
+
+#[cfg(feature = "mitm")]
+impl<W: AsyncWrite + Unpin> AsyncWrite for Hashing<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if let Err(err) = this.budget.check_write(buf.len()) {
+            return Poll::Ready(Err(err.into_io()));
+        }
+        match Pin::new(&mut this.file).poll_write(cx, buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(0)) => Poll::Ready(Err(this.record_local_error(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            )))),
+            Poll::Ready(Ok(written)) => {
+                let slice = buf.get(..written).unwrap_or_default();
+                this.budget
+                    .charge_usize(written)
+                    .map_err(BudgetExceeded::into_io)?;
+                this.hasher.update(slice);
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(this.record_local_error(err))),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.file).poll_flush(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(this.record_local_error(err))),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
+    }
+}
+
+/// Streams a remote response into a local `AsyncWrite` sink under `request.budget.decoded_bytes`,
+/// flushes, and returns its SHA-256 digest together with the sink.
+#[cfg(feature = "mitm")]
+pub(crate) async fn download_into_sink<W: AsyncWrite + Send + Unpin>(
+    fetcher: &dyn Fetcher,
+    request: FetchRequest,
+    file: W,
+) -> Result<([u8; 32], W), StagedDownloadError> {
+    let mut sink = Hashing {
+        file,
+        budget: ByteBudget::new(request.budget.decoded_bytes),
+        hasher: Sha256::new(),
+        local_error: None,
+    };
+    let head = match fetcher.get_into(request, &mut sink).await {
+        Ok(head) => head,
+        Err(err) => {
+            if let Some(local) = sink.local_error.take() {
+                return Err(StagedDownloadError::LocalWrite(local));
+            }
+            return Err(StagedDownloadError::Remote(ResourceError::Fetch(err)));
+        }
+    };
+    if !head.is_success() {
+        return Err(StagedDownloadError::Remote(ResourceError::Status(
+            head.status,
+        )));
+    }
+    if let Err(err) = sink.flush().await {
+        let local = sink.local_error.take().unwrap_or(err);
+        return Err(StagedDownloadError::LocalWrite(local));
+    }
+    Ok((sink.hasher.finalize().into(), sink.file))
 }
 
 /// Streams a remote resource into an unnamed temporary file under `dir` and treats any status

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{Change, DelayResult, EventSink, Origin};
+use concord_common::{Change, DelayResult, Origin};
 use concord_group::{NodeStateView, ProxyViews, SelectError, SelectionStore, StatusRanges};
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -127,7 +127,7 @@ impl Engine {
 pub(super) async fn report_selection_changes(
     selections: Arc<SelectionStore>,
     intent: Arc<Mutex<u64>>,
-    events: Arc<dyn EventSink>,
+    ordered_events: super::events::OrderedEvents,
     stop: CancellationToken,
 ) {
     loop {
@@ -145,7 +145,7 @@ pub(super) async fn report_selection_changes(
                     group: group.to_string(),
                     proxy: pick.as_deref().unwrap_or_default().to_owned(),
                 };
-                super::publish_change(&*events, &mut seq, Origin::Core, change);
+                ordered_events.enqueue_state(&mut seq, Origin::Core, change);
             }
         }
     }
