@@ -15,16 +15,13 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::time::Instant;
 
 use super::forwarder::JlsForwarder;
+use super::state::canonical_peer;
 use crate::util::lock;
 
 /// `metacubex/jls-quic-go 732f2fc9a34d` `jls_forwarder.go:22` (`jlsRateLimitBurstPeriod`).
 const RATE_LIMIT_BURST_PERIOD: Duration = Duration::from_millis(10);
 /// `metacubex/jls-quic-go 732f2fc9a34d` `internal/protocol/protocol.go:111`.
 const MAX_PACKET_BUFFER_SIZE: f64 = 1452.0;
-
-fn canonical(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::new(addr.ip().to_canonical(), addr.port())
-}
 
 pub(super) async fn send_raw(
     raw: &Weak<dyn AsyncUdpSocket>,
@@ -126,7 +123,10 @@ impl AsyncUdpSocket for JlsUdpSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        if self.fwd.allow_outgoing(transmit.contents) {
+        if self
+            .fwd
+            .allow_outgoing(transmit.destination, transmit.contents)
+        {
             self.raw.try_send(transmit)
         } else {
             Ok(())
@@ -154,7 +154,7 @@ impl AsyncUdpSocket for JlsUdpSocket {
                     continue;
                 };
                 let stride = m.stride.max(1).min(len.max(1));
-                let peer = canonical(m.addr);
+                let peer = canonical_peer(m.addr);
 
                 if len <= stride {
                     let deliver = bufs

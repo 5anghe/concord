@@ -45,15 +45,13 @@ const TICKET_BASE_LEN: usize = 73;
 /// Go `jls-tls` `defaults.go:75-95` TLS 1.3 cipher suite preference orders.
 const SUITES_AES_FIRST: [u16; 3] = [0x1301, 0x1302, 0x1303];
 const SUITES_CHACHA_FIRST: [u16; 3] = [0x1303, 0x1301, 0x1302];
-/// Go `jls-tls` `cipher_suites.go:390-403`: AES-GCM suites recognized by Go's server.
-const GO_AES_GCM_SUITES: [u16; 8] = [
-    0x1301, 0x1302, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0x009c, 0x009d,
-];
+/// Go `jls-tls` `cipher_suites.go:376-385` (`aesgcmCiphers`): AES-GCM suites that trigger AES preference.
+const GO_AES_GCM_SUITES: [u16; 6] = [0x1301, 0x1302, 0xc02b, 0xc02f, 0xc02c, 0xc030];
 /// Go `jls-tls` `cipher_suites.go:668-694`: all 25 TLS 1.2 + TLS 1.3 cipher suites.
 const GO_KNOWN_SUITES: [u16; 25] = [
     0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc027, 0xc023, 0xc009,
     0xc013, 0xc00a, 0xc014, 0x009c, 0x009d, 0x003c, 0x002f, 0x0035, 0xc012, 0x000a, 0x0005, 0xc011,
-    0x0007,
+    0xc007,
 ];
 
 /// Configuration for [`JlsServer`] (`mihomo/transport/jls/jls.go:121-174`).
@@ -1250,6 +1248,10 @@ mod tests {
         const AES: u16 = 0x1301;
         const CHACHA: u16 = 0x1303;
         const GREASE: u16 = 0x0a0a;
+        const GO_ECDHE_ECDSA_RC4: u16 = 0xc007;
+        const UNKNOWN_0007: u16 = 0x0007;
+        const RSA_AES_128_GCM: u16 = 0x009c;
+        const RSA_AES_256_GCM: u16 = 0x009d;
         for (offered, hardware, want) in [
             (&[CHACHA, AES][..], true, CHACHA),
             (&[CHACHA, AES], false, CHACHA),
@@ -1257,6 +1259,10 @@ mod tests {
             (&[GREASE, AES, CHACHA], false, CHACHA),
             (&[AES, CHACHA], true, AES),
             (&[GREASE, AES, CHACHA], true, AES),
+            (&[GO_ECDHE_ECDSA_RC4, AES, CHACHA], true, CHACHA),
+            (&[UNKNOWN_0007, AES, CHACHA], true, AES),
+            (&[RSA_AES_128_GCM, AES, CHACHA], true, CHACHA),
+            (&[RSA_AES_256_GCM, AES, CHACHA], true, CHACHA),
         ] {
             let got = pick_suite(offered, hardware).unwrap().id();
             assert_eq!(got, want, "{offered:x?} hardware={hardware}");

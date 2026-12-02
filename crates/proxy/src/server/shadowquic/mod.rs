@@ -138,8 +138,9 @@ impl ShadowQuic {
         &self,
         fwd: &Arc<JlsForwarder>,
         congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
+        peer: Option<std::net::SocketAddr>,
     ) -> quinn::ServerConfig {
-        let crypto = Arc::new(self.shared_crypto.bind(fwd.clone()));
+        let crypto = Arc::new(self.shared_crypto.bind(fwd.clone(), peer));
         let mut config = quinn::ServerConfig::with_crypto(crypto);
         config.transport_config(
             Transport {
@@ -217,7 +218,7 @@ impl QuicServer for ShadowQuic {
     }
 
     fn server_config(&self, fwd: &Arc<JlsForwarder>) -> quinn::ServerConfig {
-        self.connection_config(fwd, None)
+        self.connection_config(fwd, None, None)
     }
 
     fn connection(
@@ -229,7 +230,11 @@ impl QuicServer for ShadowQuic {
     ) -> ServeFuture {
         Box::pin(async move {
             let controllers = SwitchFactory::new(self.initial_controller());
-            let config = Arc::new(self.connection_config(&fwd, Some(controllers.clone())));
+            let config = Arc::new(self.connection_config(
+                &fwd,
+                Some(controllers.clone()),
+                Some(incoming.remote_address()),
+            ));
             let Ok(connecting) = incoming.accept_with(config) else {
                 return;
             };

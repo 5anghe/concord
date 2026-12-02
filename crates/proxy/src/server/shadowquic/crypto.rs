@@ -5,6 +5,7 @@
 
 use std::any::Any;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use aws_lc_rs::aead;
@@ -79,11 +80,16 @@ impl JlsQuicShared {
         })
     }
 
-    pub(super) fn bind(&self, fwd: Arc<JlsForwarder>) -> JlsQuicServerConfig {
+    pub(super) fn bind(
+        &self,
+        fwd: Arc<JlsForwarder>,
+        peer: Option<SocketAddr>,
+    ) -> JlsQuicServerConfig {
         JlsQuicServerConfig {
             initial: self.initial.clone(),
             jls: self.jls.clone(),
             fwd,
+            peer,
         }
     }
 }
@@ -93,6 +99,7 @@ pub(super) struct JlsQuicServerConfig {
     initial: Arc<QuicServerConfig>,
     jls: Arc<JlsQuicServer>,
     fwd: Arc<JlsForwarder>,
+    peer: Option<SocketAddr>,
 }
 
 impl ServerConfig for JlsQuicServerConfig {
@@ -119,6 +126,9 @@ impl ServerConfig for JlsQuicServerConfig {
         let mut server_tp = Vec::new();
         params.write(&mut server_tp);
         let (orig_dcid, initial_scid) = extract_server_cids(&server_tp);
+        let capture_id = self
+            .peer
+            .and_then(|peer| self.fwd.claim_capture(&orig_dcid, peer));
         let ticket_extra = quic_session_ticket_extra_len(&server_tp);
         Box::new(JlsQuicSession {
             version,
@@ -131,6 +141,7 @@ impl ServerConfig for JlsQuicServerConfig {
             route: RouteState::Capturing {
                 orig_dcid,
                 initial_scid,
+                capture_id,
             },
             peer_params: None,
             handshake_data: None,
@@ -150,6 +161,7 @@ enum RouteState {
     Capturing {
         orig_dcid: Vec<u8>,
         initial_scid: Option<[u8; LOCAL_CID_LEN]>,
+        capture_id: Option<u64>,
     },
     Authenticated {
         _lease: AuthHandle,
@@ -175,12 +187,23 @@ struct JlsQuicSession {
 }
 
 impl JlsQuicSession {
+    fn take_capturing(&mut self, next: RouteState) -> Option<(Vec<u8>, u64)> {
+        if !matches!(self.route, RouteState::Capturing { .. }) {
+            return None;
+        }
+        match std::mem::replace(&mut self.route, next) {
+            RouteState::Capturing {
+                orig_dcid,
+                capture_id,
+                ..
+            } => Some((orig_dcid, capture_id?)),
+            _ => None,
+        }
+    }
+
     fn fall_back(&mut self) {
-        if matches!(self.route, RouteState::Capturing { .. })
-            && let RouteState::Capturing { orig_dcid, .. } =
-                std::mem::replace(&mut self.route, RouteState::FellBack)
-        {
-            self.fwd.fallback(&orig_dcid);
+        if let Some((orig_dcid, capture_id)) = self.take_capturing(RouteState::FellBack) {
+            self.fwd.fallback_claimed(&orig_dcid, capture_id);
         }
     }
 
@@ -190,11 +213,8 @@ impl JlsQuicSession {
     }
 
     fn fail_rejected(&mut self, alert: u8, reason: &'static str) -> TransportError {
-        if matches!(self.route, RouteState::Capturing { .. })
-            && let RouteState::Capturing { orig_dcid, .. } =
-                std::mem::replace(&mut self.route, RouteState::Rejected)
-        {
-            self.fwd.permit_rejected_close(&orig_dcid);
+        if let Some((orig_dcid, capture_id)) = self.take_capturing(RouteState::Rejected) {
+            self.fwd.permit_rejected_close(&orig_dcid, capture_id);
         }
         crypto_error(alert, reason)
     }
@@ -203,11 +223,13 @@ impl JlsQuicSession {
         let RouteState::Capturing {
             orig_dcid,
             initial_scid: Some(initial_scid),
+            capture_id,
         } = &self.route
         else {
             return Err(self.fail_unauthenticated());
         };
         let initial_scid = *initial_scid;
+        let capture_id = *capture_id;
         let Ok(peer_params) = TransportParameters::read(
             Side::Server,
             &mut io::Cursor::new(&flight.peer_transport_params),
@@ -231,7 +253,9 @@ impl JlsQuicSession {
         let next_client = flight.suite.next_secret(&flight.client_app_secret);
         let next_server = flight.suite.next_secret(&flight.server_app_secret);
 
-        let lease = self.fwd.authenticate(orig_dcid, initial_scid);
+        let lease = self
+            .fwd
+            .authenticate_claimed(orig_dcid, initial_scid, capture_id);
         self.route = RouteState::Authenticated { _lease: lease };
 
         self.peer_params = Some(peer_params);
@@ -623,7 +647,7 @@ mod tests {
         let (jls, shared) = make_jls_quic_shared(&auth);
         let (fwd, stop) = make_test_forwarder();
         // Warm up the mutex (lazy-allocated on Darwin) before counting allocations.
-        fwd.fallback(&[]);
+        fwd.fallback(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), &[]);
         let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
         let pub_bytes = client_sk.compute_public_key().unwrap();
         let tp = client_tp(&[1, 2, 3, 4]);
@@ -644,6 +668,7 @@ mod tests {
             route: RouteState::Capturing {
                 orig_dcid: vec![0xd1; 8],
                 initial_scid: None,
+                capture_id: None,
             },
             peer_params: None,
             handshake_data: None,
