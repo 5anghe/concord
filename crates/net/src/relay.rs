@@ -614,7 +614,7 @@ fn attach(a: &mut Option<BoxStream>, b: &mut Option<BoxStream>) -> Attach {
 }
 
 fn duplicate(socket: &tokio::net::TcpStream) -> io::Result<tokio::net::TcpStream> {
-    let copy: std::net::TcpStream = socket2::SockRef::from(socket).try_clone()?.into();
+    let copy = crate::duplicate_tcp_std(socket)?;
     copy.set_nonblocking(true)?;
     tokio::net::TcpStream::from_std(copy)
 }

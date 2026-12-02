@@ -72,7 +72,12 @@ impl Mux {
     pub(super) fn over(serve: &Arc<MuxServe>, stream: &tokio::net::TcpStream) -> Self {
         Mux {
             serve: serve.clone(),
-            socket: serve.brutal.as_ref().and_then(|_| duplicate(stream)),
+            socket: serve
+                .brutal
+                .as_ref()
+                .filter(|_| cfg!(unix))
+                .and_then(|_| concord_net::duplicate_tcp_std(stream).ok())
+                .map(Arc::new),
         }
     }
 
@@ -80,19 +85,6 @@ impl Mux {
     pub(super) fn may_run_brutal(&self) -> bool {
         self.socket.is_some()
     }
-}
-
-#[cfg(unix)]
-fn duplicate(stream: &tokio::net::TcpStream) -> Option<Arc<std::net::TcpStream>> {
-    use std::os::fd::AsFd;
-
-    let fd = stream.as_fd().try_clone_to_owned().ok()?;
-    Some(Arc::new(std::net::TcpStream::from(fd)))
-}
-
-#[cfg(not(unix))]
-fn duplicate(_stream: &tokio::net::TcpStream) -> Option<Arc<std::net::TcpStream>> {
-    None
 }
 
 /// Runs one session until it ends. Its streams reach the socket weakly, so the duplicate

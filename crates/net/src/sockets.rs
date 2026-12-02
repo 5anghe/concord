@@ -25,6 +25,12 @@ const ANY_GLOBAL_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 
 
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
+/// Duplicates the underlying TCP socket handle so a caller can inspect or configure the
+/// live socket independently of `stream`'s ownership.
+pub fn duplicate_tcp_std(stream: &TcpStream) -> io::Result<std::net::TcpStream> {
+    Ok(socket2::SockRef::from(stream).try_clone()?.into())
+}
+
 /// The one place an outbound socket is created, so no path can skip the
 /// descriptor-pressure gate, `protect`, or the interface binding. A socket the platform cannot
 /// protect yet is held until `protect_held`.
@@ -613,5 +619,35 @@ mod tests {
             ..SockOpts::default()
         };
         sockets(&platform).connect_tcp(addr, &quiet).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_tcp_std_shares_socket_with_independent_handle_lifetime() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let platform = Arc::new(FakePlatform::default());
+        let (listener, addr) = loopback_listener().await;
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let mut stream = sockets(&platform)
+            .connect_tcp(addr, &SockOpts::default())
+            .await
+            .unwrap();
+        let mut peer = accept.await.unwrap();
+
+        let copy = duplicate_tcp_std(&stream).unwrap();
+        assert_eq!(copy.local_addr().unwrap(), stream.local_addr().unwrap());
+        assert_eq!(copy.peer_addr().unwrap(), stream.peer_addr().unwrap());
+
+        copy.set_nodelay(false).unwrap();
+        assert!(!stream.nodelay().unwrap());
+        copy.set_nodelay(true).unwrap();
+        assert!(stream.nodelay().unwrap());
+
+        // Dropping the duplicate must leave the original async stream open and usable.
+        drop(copy);
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
     }
 }
