@@ -103,7 +103,7 @@ impl MockReality {
             .hello
             .ok_or_else(|| bad("not a ClientHello"))?
             .message;
-        let parsed = ClientHello::parse(&hello)?;
+        let parsed = ClientHello::parse(&hello).map_err(|err| bad(&format!("{err:?}")))?;
 
         if self.fault == Fault::Garbage {
             io.write_all(&[0x99; 600]).await?;

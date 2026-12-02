@@ -32,11 +32,11 @@ const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 const TLS_LEGACY_VERSION: u16 = 0x0303;
 const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 /// TLS alert descriptions matching `jls-tls` `alert.go`, RFC 8446 §6.2, and RFC 9001 §4.8.
-pub(super) const ALERT_HANDSHAKE_FAILURE: u8 = 40;
-pub(super) const ALERT_ILLEGAL_PARAMETER: u8 = 47;
-pub(super) const ALERT_PROTOCOL_VERSION: u8 = 70;
-pub(super) const ALERT_MISSING_EXTENSION: u8 = 109;
-pub(super) const ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
+const ALERT_HANDSHAKE_FAILURE: u8 = 40;
+const ALERT_ILLEGAL_PARAMETER: u8 = 47;
+const ALERT_PROTOCOL_VERSION: u8 = 70;
+const ALERT_MISSING_EXTENSION: u8 = 109;
+const ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
 /// `jls-tls` `common.go:83` `maxSessionTicketLifetime = 7 * 24 * time.Hour`.
 const TICKET_LIFETIME_SECS: u32 = 7 * 24 * 3600;
 /// `jls-tls` `ticket.go:112-177,334`: AES IV (16) + SessionState fixed header (25) + HMAC-SHA256 (32).

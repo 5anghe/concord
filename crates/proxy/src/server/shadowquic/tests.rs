@@ -17,6 +17,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+pub(super) mod alloc;
+
 use super::forwarder::{
     AUTH_CAPTURE_TTL, AUTH_DRAIN_TTL, FALLBACK_QUEUE, FORWARD_IDLE_TIMEOUT, JlsForwarder,
     LOCAL_CID_LEN, MAX_AUTHENTICATING_CONNS, MAX_AUTHENTICATING_CONNS_PER_CLIENT,
@@ -967,97 +969,114 @@ async fn non_v1_long_header_with_authenticated_cid_is_dropped_and_vn_blocked() {
     stop.cancel();
 }
 
+pub(super) fn make_test_forwarder() -> (Arc<JlsForwarder>, CancellationToken) {
+    let (fwd, _raw, _handler, stop) = make_forwarder(1);
+    (fwd, stop)
+}
+
+pub(super) fn client_tp(scid: &[u8]) -> Vec<u8> {
+    let mut tp = vec![0x04, 0x01, 0x01, 0x0f, scid.len() as u8];
+    tp.extend_from_slice(scid);
+    tp
+}
+
+pub(super) fn build_jls_quic_ch(
+    x25519_pub: &[u8],
+    versions: &[u16],
+    alpn: Option<&[u8]>,
+    tp: &[u8],
+    early_data: bool,
+) -> Vec<u8> {
+    let mut exts = Vec::new();
+    let sni = b"sq.test";
+    exts.extend_from_slice(&0u16.to_be_bytes());
+    exts.extend_from_slice(&((5 + sni.len()) as u16).to_be_bytes());
+    exts.extend_from_slice(&((3 + sni.len()) as u16).to_be_bytes());
+    exts.push(0);
+    exts.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+    exts.extend_from_slice(sni);
+    exts.extend_from_slice(&[0, 10, 0, 4, 0, 2, 0x00, 0x1d]);
+    exts.extend_from_slice(&[0, 13, 0, 4, 0, 2, 0x04, 0x03]);
+    if let Some(proto) = alpn {
+        let list_len = 1 + proto.len();
+        exts.extend_from_slice(&16u16.to_be_bytes());
+        exts.extend_from_slice(&((2 + list_len) as u16).to_be_bytes());
+        exts.extend_from_slice(&(list_len as u16).to_be_bytes());
+        exts.push(proto.len() as u8);
+        exts.extend_from_slice(proto);
+    }
+    let vers_len = versions.len() * 2;
+    exts.extend_from_slice(&43u16.to_be_bytes());
+    exts.extend_from_slice(&((1 + vers_len) as u16).to_be_bytes());
+    exts.push(vers_len as u8);
+    for &v in versions {
+        exts.extend_from_slice(&v.to_be_bytes());
+    }
+    let entry_len = 4 + x25519_pub.len();
+    exts.extend_from_slice(&51u16.to_be_bytes());
+    exts.extend_from_slice(&((2 + entry_len) as u16).to_be_bytes());
+    exts.extend_from_slice(&(entry_len as u16).to_be_bytes());
+    exts.extend_from_slice(&0x001du16.to_be_bytes());
+    exts.extend_from_slice(&(x25519_pub.len() as u16).to_be_bytes());
+    exts.extend_from_slice(x25519_pub);
+    exts.extend_from_slice(&0x0039u16.to_be_bytes());
+    exts.extend_from_slice(&(tp.len() as u16).to_be_bytes());
+    exts.extend_from_slice(tp);
+    if early_data {
+        exts.extend_from_slice(&[0x00, 0x2a, 0x00, 0x00]);
+    }
+
+    let mut body = vec![3, 3];
+    body.extend_from_slice(&[0u8; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    let len = body.len() as u32;
+    let mut msg = vec![1, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+    msg.extend_from_slice(&body);
+    msg
+}
+
+pub(super) fn seal_client_hello(auth: &concord_tls::JlsAuth, hello: &mut [u8]) {
+    let mut auth_data = hello.to_vec();
+    auth_data[6..38].fill(0);
+    let random = auth.seal_random(&auth_data).unwrap();
+    hello[6..38].copy_from_slice(&random);
+}
+
+pub(super) fn make_jls_quic_shared(
+    auth: &concord_tls::JlsAuth,
+) -> (
+    Arc<concord_tls::server::JlsQuicServer>,
+    super::crypto::JlsQuicShared,
+) {
+    let (cert_der, cert_key) = super::super::certs::jls_p256().unwrap();
+    let jls = concord_tls::server::JlsQuicServer::new(
+        concord_tls::server::JlsQuicOptions {
+            users: vec![auth.clone()],
+            server_name: "sq.test".into(),
+            alpn: vec!["h3".into()],
+            cert_der: cert_der.clone(),
+            cert_key: cert_key.clone(),
+        },
+        Arc::new(concord_tls::server::JlsReplays::default()),
+    )
+    .unwrap();
+    let shared = super::crypto::JlsQuicShared::new(cert_der, cert_key, jls.clone()).unwrap();
+    (jls, shared)
+}
+
 #[tokio::test(start_paused = true)]
 async fn quic_endpoint_initial_close_delivers_post_auth_alerts_and_blocks_stranger() {
     use aws_lc_rs::agreement::{EphemeralPrivateKey, X25519};
     use aws_lc_rs::rand::SystemRandom;
     use bytes::BytesMut;
     use concord_tls::JlsAuth;
-    use concord_tls::server::{JlsQuicOptions, JlsQuicServer, JlsReplays};
     use quinn_proto::crypto::{Keys, ServerConfig as _};
     use quinn_proto::{ConnectionId, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
-    use rcgen::{
-        CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
-    };
-
-    use super::crypto::JlsQuicShared;
 
     const QUIC_V1: u32 = 0x0000_0001;
-    const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
-
-    fn build_ch(
-        x25519_pub: &[u8],
-        versions: &[u16],
-        alpn: Option<&[u8]>,
-        early_data: bool,
-    ) -> Vec<u8> {
-        let mut exts = Vec::new();
-        // SNI: sq.test
-        let sni = b"sq.test";
-        let mut sni_list = vec![0u8];
-        sni_list.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-        sni_list.extend_from_slice(sni);
-        exts.extend_from_slice(&0u16.to_be_bytes());
-        exts.extend_from_slice(&((2 + sni_list.len()) as u16).to_be_bytes());
-        exts.extend_from_slice(&(sni_list.len() as u16).to_be_bytes());
-        exts.extend_from_slice(&sni_list);
-        // supported_groups: X25519
-        exts.extend_from_slice(&[0, 10, 0, 4, 0, 2, 0x00, 0x1d]);
-        // signature_algorithms: ecdsa_secp256r1_sha256
-        exts.extend_from_slice(&13u16.to_be_bytes());
-        exts.extend_from_slice(&4u16.to_be_bytes());
-        exts.extend_from_slice(&2u16.to_be_bytes());
-        exts.extend_from_slice(&SIG_ECDSA_P256_SHA256.to_be_bytes());
-        // ALPN
-        if let Some(proto) = alpn {
-            let list_len = 1 + proto.len();
-            exts.extend_from_slice(&16u16.to_be_bytes());
-            exts.extend_from_slice(&((2 + list_len) as u16).to_be_bytes());
-            exts.extend_from_slice(&(list_len as u16).to_be_bytes());
-            exts.push(proto.len() as u8);
-            exts.extend_from_slice(proto);
-        }
-        // supported_versions
-        let vers_len = versions.len() * 2;
-        exts.extend_from_slice(&43u16.to_be_bytes());
-        exts.extend_from_slice(&((1 + vers_len) as u16).to_be_bytes());
-        exts.push(vers_len as u8);
-        for &v in versions {
-            exts.extend_from_slice(&v.to_be_bytes());
-        }
-        // key_share: X25519
-        let entry_len = 4 + x25519_pub.len();
-        exts.extend_from_slice(&51u16.to_be_bytes());
-        exts.extend_from_slice(&((2 + entry_len) as u16).to_be_bytes());
-        exts.extend_from_slice(&(entry_len as u16).to_be_bytes());
-        exts.extend_from_slice(&0x001du16.to_be_bytes());
-        exts.extend_from_slice(&(x25519_pub.len() as u16).to_be_bytes());
-        exts.extend_from_slice(x25519_pub);
-        // valid RFC 9000 quic_transport_parameters: initial_max_data = 1
-        exts.extend_from_slice(&[0x00, 0x39, 0x00, 0x03, 0x04, 0x01, 0x01]);
-        if early_data {
-            exts.extend_from_slice(&[0x00, 0x2a, 0x00, 0x00]);
-        }
-
-        let mut body = vec![3, 3];
-        body.extend_from_slice(&[0u8; 32]);
-        body.push(0);
-        body.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
-        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
-        body.extend_from_slice(&exts);
-
-        let len = body.len() as u32;
-        let mut msg = vec![1, (len >> 16) as u8, (len >> 8) as u8, len as u8];
-        msg.extend_from_slice(&body);
-        msg
-    }
-
-    fn seal_client_hello(auth: &JlsAuth, hello: &mut [u8]) {
-        let mut auth_data = hello.to_vec();
-        auth_data[6..38].fill(0);
-        let random = auth.seal_random(&auth_data).unwrap();
-        hello[6..38].copy_from_slice(&random);
-    }
 
     fn read_varint(bytes: &[u8]) -> (u64, usize) {
         let len = 1usize << (bytes[0] >> 6);
@@ -1133,23 +1152,7 @@ async fn quic_endpoint_initial_close_delivers_post_auth_alerts_and_blocks_strang
         username: "alice".into(),
         password: "secret".into(),
     };
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params.serial_number = Some(SerialNumber::from(vec![1]));
-    let cert = params.self_signed(&key).unwrap();
-    let jls = JlsQuicServer::new(
-        JlsQuicOptions {
-            users: vec![auth.clone()],
-            server_name: "sq.test".into(),
-            alpn: vec!["h3".into()],
-            cert_der: cert.der().to_vec(),
-            cert_key: key.serialize_der(),
-        },
-        Arc::new(JlsReplays::default()),
-    )
-    .unwrap();
-    let shared = JlsQuicShared::new(cert.der().to_vec(), key.serialize_der(), jls).unwrap();
+    let (_jls, shared) = make_jls_quic_shared(&auth);
     let (fwd, raw, handler, stop) = make_forwarder(1);
     let crypto_cfg = Arc::new(shared.bind(fwd.clone()));
     let srv_cfg = Arc::new(ServerConfig::with_crypto(crypto_cfg.clone()));
@@ -1204,7 +1207,13 @@ async fn quic_endpoint_initial_close_delivers_post_auth_alerts_and_blocks_strang
         let keys = crypto_cfg
             .initial_keys(QUIC_V1, &ConnectionId::new(&dcid))
             .unwrap();
-        let mut ch = build_ch(pub_bytes.as_ref(), &versions, alpn, early_data);
+        let mut ch = build_jls_quic_ch(
+            pub_bytes.as_ref(),
+            &versions,
+            alpn,
+            &client_tp(&client_scid),
+            early_data,
+        );
         seal_client_hello(&auth, &mut ch);
         let initial_pkt = encrypt_client_initial(&keys, &dcid, &client_scid, &ch);
 
@@ -1284,7 +1293,13 @@ async fn quic_endpoint_initial_close_delivers_post_auth_alerts_and_blocks_strang
     let stranger_keys = crypto_cfg
         .initial_keys(QUIC_V1, &ConnectionId::new(&stranger_dcid))
         .unwrap();
-    let stranger_ch = build_ch(pub_bytes.as_ref(), &[0x0304, 0x0303], None, true);
+    let stranger_ch = build_jls_quic_ch(
+        pub_bytes.as_ref(),
+        &[0x0304, 0x0303],
+        None,
+        &client_tp(&stranger_scid),
+        true,
+    );
     let stranger_pkt =
         encrypt_client_initial(&stranger_keys, &stranger_dcid, &stranger_scid, &stranger_ch);
     assert!(fwd.on_incoming(stranger_peer, &stranger_pkt));
@@ -1474,5 +1489,96 @@ async fn concurrent_auth_close_records_drain_timestamp_inside_lock() {
         .last_auth_closed_for_test()
         .expect("AuthHandle drop must record last_auth_closed");
     assert!(recorded >= before_drop);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn install_flight_falls_back_on_missing_initial_scid_and_malformed_peer_tp() {
+    use aws_lc_rs::agreement::{EphemeralPrivateKey, X25519};
+    use aws_lc_rs::rand::SystemRandom;
+    use concord_tls::JlsAuth;
+    use quinn_proto::crypto::ServerConfig as _;
+    use quinn_proto::transport_parameters::TransportParameters;
+    use quinn_proto::{Side, TransportErrorCode};
+
+    const QUIC_V1: u32 = 0x0000_0001;
+    const MALFORMED_TP: &[u8] = &[0x04, 0x05, 0x01];
+
+    fn server_tp(orig_dcid: &[u8], initial_scid: Option<&[u8]>) -> TransportParameters {
+        let mut raw = vec![0x00, orig_dcid.len() as u8];
+        raw.extend_from_slice(orig_dcid);
+        if let Some(scid) = initial_scid {
+            raw.push(0x0f);
+            raw.push(scid.len() as u8);
+            raw.extend_from_slice(scid);
+        }
+        TransportParameters::read(Side::Client, &mut io::Cursor::new(&raw)).unwrap()
+    }
+
+    let valid_tp = client_tp(&[1, 2, 3, 4]);
+    let mut roundtrip = Vec::new();
+    TransportParameters::read(Side::Server, &mut io::Cursor::new(&valid_tp))
+        .expect("client TP fixture must decode")
+        .write(&mut roundtrip);
+    assert!(roundtrip.windows(6).any(|w| w == [0x0f, 4, 1, 2, 3, 4]));
+
+    let auth = JlsAuth {
+        username: "alice".into(),
+        password: "secret".into(),
+    };
+    let (_jls, shared) = make_jls_quic_shared(&auth);
+    let (fwd, _raw, _handler, stop) = make_forwarder(3);
+    let crypto_cfg = Arc::new(shared.bind(fwd.clone()));
+
+    let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+    let pub_bytes = client_sk.compute_public_key().unwrap();
+    let signed = |tp: &[u8]| {
+        let mut ch = build_jls_quic_ch(pub_bytes.as_ref(), &[0x0304], Some(b"h3"), tp, false);
+        seal_client_hello(&auth, &mut ch);
+        ch
+    };
+
+    // Positive control: valid server SCID + valid client TP authenticates cleanly.
+    let dcid_ok = [0xd0; 8];
+    assert!(fwd.on_incoming(
+        SocketAddr::from((Ipv4Addr::new(10, 93, 0, 1), 44_001)),
+        &v1_initial(&dcid_ok)
+    ));
+    let mut sess_ok = crypto_cfg
+        .clone()
+        .start_session(QUIC_V1, &server_tp(&dcid_ok, Some(&[0xaa; LOCAL_CID_LEN])));
+    assert!(sess_ok.read_handshake(&signed(&valid_tp)).unwrap());
+    assert_eq!((fwd.authenticating_count(), fwd.fallback_count()), (0, 0));
+    drop(sess_ok);
+
+    // Both missing server initial_scid and present-but-malformed peer TP fall back once.
+    let scid_bad_tp = [0xab; LOCAL_CID_LEN];
+    for (idx, (label, dcid, scid, tp)) in [
+        ("missing initial_scid", [0xd1; 8], None, valid_tp.as_slice()),
+        (
+            "malformed peer TP",
+            [0xd2; 8],
+            Some(scid_bad_tp.as_slice()),
+            MALFORMED_TP,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let peer = SocketAddr::from((Ipv4Addr::new(10, 93, 0, (idx + 2) as u8), 44_002));
+        assert!(fwd.on_incoming(peer, &v1_initial(&dcid)), "{label}");
+        let mut sess = crypto_cfg
+            .clone()
+            .start_session(QUIC_V1, &server_tp(&dcid, scid));
+        let err = sess.read_handshake(&signed(tp)).expect_err(label);
+        assert_eq!(err.code, TransportErrorCode::crypto(80), "{label}");
+        assert_eq!(
+            (fwd.authenticating_count(), fwd.fallback_count()),
+            (0, idx + 1),
+            "{label}"
+        );
+        drop(sess);
+        assert_eq!(fwd.fallback_count(), idx + 1, "{label}");
+    }
     stop.cancel();
 }

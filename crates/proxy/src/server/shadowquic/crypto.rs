@@ -200,20 +200,20 @@ impl JlsQuicSession {
     }
 
     fn install_flight(&mut self, flight: JlsQuicFlight) -> Result<bool, TransportError> {
-        if !matches!(
-            self.route,
-            RouteState::Capturing {
-                initial_scid: Some(_),
-                ..
-            }
-        ) {
+        let RouteState::Capturing {
+            orig_dcid,
+            initial_scid: Some(initial_scid),
+        } = &self.route
+        else {
             return Err(self.fail_unauthenticated());
-        }
-        let peer_params = TransportParameters::read(
+        };
+        let initial_scid = *initial_scid;
+        let Ok(peer_params) = TransportParameters::read(
             Side::Server,
             &mut io::Cursor::new(&flight.peer_transport_params),
-        )
-        .map_err(|_| self.fail_unauthenticated())?;
+        ) else {
+            return Err(self.fail_unauthenticated());
+        };
         let Some(hs_keys) = build_keys(
             flight.suite,
             &flight.server_handshake_secret,
@@ -231,16 +231,8 @@ impl JlsQuicSession {
         let next_client = flight.suite.next_secret(&flight.client_app_secret);
         let next_server = flight.suite.next_secret(&flight.server_app_secret);
 
-        let RouteState::Capturing {
-            orig_dcid,
-            initial_scid: Some(initial_scid),
-        } = std::mem::replace(&mut self.route, RouteState::FellBack)
-        else {
-            return Err(self.fail_unauthenticated());
-        };
-        self.route = RouteState::Authenticated {
-            _lease: self.fwd.authenticate(&orig_dcid, initial_scid),
-        };
+        let lease = self.fwd.authenticate(orig_dcid, initial_scid);
+        self.route = RouteState::Authenticated { _lease: lease };
 
         self.peer_params = Some(peer_params);
         self.handshake_data = Some(JlsQuicHandshakeData { user: flight.user });
@@ -607,5 +599,74 @@ fn crypto_error(alert: u8, reason: &str) -> TransportError {
         code: TransportErrorCode::crypto(alert),
         frame: None,
         reason: reason.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::agreement::{EphemeralPrivateKey, X25519};
+    use aws_lc_rs::rand::SystemRandom;
+    use concord_tls::JlsAuth;
+
+    use super::super::tests::{
+        alloc, build_jls_quic_ch, client_tp, make_jls_quic_shared, make_test_forwarder,
+        seal_client_hello,
+    };
+    use super::*;
+
+    #[tokio::test]
+    async fn install_flight_route_guard_runs_before_tp_and_key_derivation() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let (jls, shared) = make_jls_quic_shared(&auth);
+        let (fwd, stop) = make_test_forwarder();
+        // Warm up the mutex (lazy-allocated on Darwin) before counting allocations.
+        fwd.fallback(&[]);
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+        let tp = client_tp(&[1, 2, 3, 4]);
+        let make_flight = || {
+            let mut ch = build_jls_quic_ch(pub_bytes.as_ref(), &[0x0304], Some(b"h3"), &tp, false);
+            seal_client_hello(&auth, &mut ch);
+            jls.start_handshake(Vec::new())
+                .read_handshake(&ch)
+                .unwrap()
+                .unwrap()
+        };
+
+        let mut sess = JlsQuicSession {
+            version: QUIC_V1,
+            initial: shared.initial.clone(),
+            handshake: jls.start_handshake(Vec::new()),
+            fwd,
+            route: RouteState::Capturing {
+                orig_dcid: vec![0xd1; 8],
+                initial_scid: None,
+            },
+            peer_params: None,
+            handshake_data: None,
+            pending_initial: Vec::new(),
+            pending_handshake: Vec::new(),
+            pending_1rtt: Vec::new(),
+            pending_hs_keys: None,
+            pending_app_keys: None,
+            next_app_secrets: None,
+        };
+
+        for label in ["missing initial_scid", "already FellBack"] {
+            let flight = make_flight();
+            let (res, allocs) = alloc::measure(|| sess.install_flight(flight));
+            let err = res.expect_err(label);
+            assert_eq!(err.code, TransportErrorCode::crypto(80), "{label}");
+            assert!(matches!(sess.route, RouteState::FellBack), "{label}");
+            // Only `crypto_error`'s static reason string allocates; TP decode and HKDF/AEAD never run.
+            assert_eq!(
+                allocs, 1,
+                "{label}: route guard must fail before TP/HKDF/AEAD work (got {allocs} allocs)"
+            );
+        }
+        stop.cancel();
     }
 }

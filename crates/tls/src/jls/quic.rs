@@ -361,10 +361,7 @@ mod tests {
     };
 
     use super::super::hello::TLS13;
-    use super::super::server::{
-        ALERT_HANDSHAKE_FAILURE, ALERT_ILLEGAL_PARAMETER, ALERT_MISSING_EXTENSION,
-        ALERT_NO_APPLICATION_PROTOCOL, ALERT_PROTOCOL_VERSION, SIG_ECDSA_P256_SHA256,
-    };
+    use super::super::server::SIG_ECDSA_P256_SHA256;
     use super::*;
     use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
     use crate::tls13::schedule::{finished_verify_data, handshake_secrets};
@@ -372,8 +369,10 @@ mod tests {
     use crate::tls13::share::testing::client;
     use crate::tls13::wire::put_u24;
 
-    /// Valid RFC 9000 QUIC transport parameters encoding `initial_max_data = 1`.
-    const VALID_QUIC_TP: &[u8] = &[0x04, 0x01, 0x01];
+    /// Valid RFC 9000 client QUIC transport parameters: `initial_max_data = 1` (0x04) and
+    /// `initial_source_connection_id` (0x0f, required by RFC 9000 §7.3/§18.2 and `jls-quic-go`
+    /// `transport_parameters.go:239-241`).
+    const VALID_QUIC_TP: &[u8] = &[0x04, 0x01, 0x01, 0x0f, 0x08, 1, 2, 3, 4, 5, 6, 7, 8];
 
     fn test_server(users: Vec<JlsAuth>, sni: &str) -> Arc<JlsQuicServer> {
         test_server_with_alpn(users, sni, &["h3"])
@@ -731,10 +730,7 @@ mod tests {
         auth.seal(&mut ch).unwrap();
         assert!(matches!(
             server.start_handshake(Vec::new()).read_handshake(&ch),
-            Err(JlsQuicError::Rejected {
-                alert: ALERT_PROTOCOL_VERSION,
-                ..
-            })
+            Err(JlsQuicError::Rejected { alert: 70, .. })
         ));
     }
 
@@ -763,10 +759,7 @@ mod tests {
             server
                 .start_handshake(Vec::new())
                 .read_handshake(&ch_no_psk),
-            Err(JlsQuicError::Rejected {
-                alert: ALERT_ILLEGAL_PARAMETER,
-                ..
-            })
+            Err(JlsQuicError::Rejected { alert: 47, .. })
         ));
 
         // early_data paired with psk_key_exchange_modes (RFC 8446 §4.2.9) and last-position
@@ -805,8 +798,9 @@ mod tests {
         );
     }
 
-    /// RFC 8446 §4.2.11 `PskBinderEntry<32..255>`; jls-tls `handshake_messages.go:664-693`
-    /// accepts shorter binders. A correctly sealed hello with a 31-byte binder still falls back.
+    /// RFC 8446 §4.2.11 `PskBinderEntry<32..255>`; jls-tls `handshake_messages.go:654-664`
+    /// accepts any non-empty binder. A correctly sealed hello with a 31-byte binder still falls
+    /// back, while the same hello with a 32-byte binder authenticates.
     #[tokio::test]
     async fn quic_sealed_hello_with_short_psk_binder_stays_unauthenticated() {
         let auth = JlsAuth {
@@ -817,29 +811,42 @@ mod tests {
         let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
         let pub_bytes = client_sk.compute_public_key().unwrap();
 
-        let binder_len = 31;
-        let mut psk_ext = vec![0x00, 0x29];
-        psk_ext.extend_from_slice(&(9 + 3 + binder_len as u16).to_be_bytes());
-        psk_ext.extend_from_slice(&[0, 7, 0, 1, 0x41, 0, 0, 0, 1]);
-        psk_ext.extend_from_slice(&(1 + binder_len as u16).to_be_bytes());
-        psk_ext.push(binder_len as u8);
-        psk_ext.extend_from_slice(&[0xab; 31]);
-        let mut ch = build_quic_client_hello(
-            "sq.test",
-            pub_bytes.as_ref(),
-            Some(VALID_QUIC_TP),
-            &[TLS13],
-            Some(b"h3"),
-            &psk_ext,
+        let build_psk_hello = |binder_len: usize| {
+            let mut exts = vec![0x00, 0x2d, 0x00, 0x02, 0x01, 0x01];
+            exts.extend_from_slice(&[0x00, 0x29]);
+            exts.extend_from_slice(&(9 + 3 + binder_len as u16).to_be_bytes());
+            exts.extend_from_slice(&[0, 7, 0, 1, 0x41, 0, 0, 0, 1]);
+            exts.extend_from_slice(&(1 + binder_len as u16).to_be_bytes());
+            exts.push(binder_len as u8);
+            exts.extend(std::iter::repeat_n(0xab, binder_len));
+            let mut ch = build_quic_client_hello(
+                "sq.test",
+                pub_bytes.as_ref(),
+                Some(VALID_QUIC_TP),
+                &[TLS13],
+                Some(b"h3"),
+                &exts,
+            );
+            let binder_start = ch.len() - binder_len;
+            let mut auth_data = ch.clone();
+            auth_data[6..38].fill(0);
+            auth_data[binder_start..].fill(0);
+            let sealed = auth.seal_random(&auth_data).unwrap();
+            ch[6..38].copy_from_slice(&sealed);
+            ch
+        };
+
+        assert!(
+            server
+                .start_handshake(Vec::new())
+                .read_handshake(&build_psk_hello(32))
+                .unwrap()
+                .is_some()
         );
-        let binder_start = ch.len() - binder_len;
-        let mut auth_data = ch.clone();
-        auth_data[6..38].fill(0);
-        auth_data[binder_start..].fill(0);
-        let sealed = auth.seal_random(&auth_data).unwrap();
-        ch[6..38].copy_from_slice(&sealed);
         assert!(matches!(
-            server.start_handshake(Vec::new()).read_handshake(&ch),
+            server
+                .start_handshake(Vec::new())
+                .read_handshake(&build_psk_hello(31)),
             Err(JlsQuicError::Unauthenticated)
         ));
     }
@@ -865,10 +872,7 @@ mod tests {
         auth.seal(&mut ch).unwrap();
         assert!(matches!(
             server.start_handshake(Vec::new()).read_handshake(&ch),
-            Err(JlsQuicError::Rejected {
-                alert: ALERT_NO_APPLICATION_PROTOCOL,
-                ..
-            })
+            Err(JlsQuicError::Rejected { alert: 120, .. })
         ));
     }
 
@@ -895,10 +899,7 @@ mod tests {
         auth.seal(&mut ch).unwrap();
         assert!(matches!(
             server.start_handshake(Vec::new()).read_handshake(&ch),
-            Err(JlsQuicError::Rejected {
-                alert: ALERT_NO_APPLICATION_PROTOCOL,
-                ..
-            })
+            Err(JlsQuicError::Rejected { alert: 120, .. })
         ));
     }
 
@@ -926,10 +927,7 @@ mod tests {
             server
                 .start_handshake(Vec::new())
                 .read_handshake(&all_three),
-            Err(JlsQuicError::Rejected {
-                alert: ALERT_ILLEGAL_PARAMETER,
-                ..
-            })
+            Err(JlsQuicError::Rejected { alert: 47, .. })
         ));
 
         // Violates ALPN + pre-TLS13 -> no_application_protocol (120) wins before protocol_version (70).
@@ -946,10 +944,7 @@ mod tests {
             server
                 .start_handshake(Vec::new())
                 .read_handshake(&alpn_and_ver),
-            Err(JlsQuicError::Rejected {
-                alert: ALERT_NO_APPLICATION_PROTOCOL,
-                ..
-            })
+            Err(JlsQuicError::Rejected { alert: 120, .. })
         ));
     }
 
@@ -989,7 +984,7 @@ mod tests {
                     extra_exts: RENEGOTIATION_INFO,
                     ..base()
                 },
-                Some(ALERT_HANDSHAKE_FAILURE),
+                Some(40),
             ),
             (
                 ":193-196 no shared cipher suite",
@@ -997,7 +992,7 @@ mod tests {
                     suites: &[TLS12_ONLY_SUITE],
                     ..base()
                 },
-                Some(ALERT_HANDSHAKE_FAILURE),
+                Some(40),
             ),
             (
                 ":214-216 no shared group",
@@ -1005,7 +1000,7 @@ mod tests {
                     groups: &[X448],
                     ..base()
                 },
-                Some(ALERT_HANDSHAKE_FAILURE),
+                Some(40),
             ),
             (
                 ":241-246 selected group needs a HelloRetryRequest",
@@ -1021,7 +1016,7 @@ mod tests {
                     shares: zero_share,
                     ..base()
                 },
-                Some(ALERT_ILLEGAL_PARAMETER),
+                Some(47),
             ),
             (
                 ":282-286 missing quic_transport_parameters",
@@ -1029,7 +1024,7 @@ mod tests {
                     quic_tp: None,
                     ..base()
                 },
-                Some(ALERT_MISSING_EXTENSION),
+                Some(109),
             ),
             (
                 ":494-496 missing signature_algorithms",
@@ -1037,7 +1032,7 @@ mod tests {
                     sig_algs: &[],
                     ..base()
                 },
-                Some(ALERT_MISSING_EXTENSION),
+                Some(109),
             ),
             (
                 ":507-512 no signature algorithm for the P-256 certificate",
@@ -1045,7 +1040,7 @@ mod tests {
                     sig_algs: &[SIG_RSA_PSS_RSAE_SHA256],
                     ..base()
                 },
-                Some(ALERT_HANDSHAKE_FAILURE),
+                Some(40),
             ),
         ]
     }
@@ -1072,6 +1067,18 @@ mod tests {
         let pub_bytes = client_sk.compute_public_key().unwrap();
         let share = [(GROUP_X25519, pub_bytes.as_ref())];
         let zero_share = [(GROUP_X25519, &[0u8; 32][..])];
+        let baseline = HelloSpec {
+            shares: &share,
+            ..HelloSpec::default()
+        };
+        assert!(
+            server
+                .start_handshake(Vec::new())
+                .read_handshake(&sealed(&auth, &baseline))
+                .unwrap()
+                .is_some(),
+            "unmodified baseline fixture must succeed so each negative case breaks one field"
+        );
         for (name, spec, want) in post_auth_cases(&share, &zero_share) {
             let got = server
                 .start_handshake(Vec::new())
@@ -1099,7 +1106,7 @@ mod tests {
                     alpn: None,
                     ..HelloSpec::default()
                 },
-                ALERT_NO_APPLICATION_PROTOCOL,
+                120,
             ),
             (
                 "ALPN :267-271 before pickCertificate :507-512",
@@ -1109,7 +1116,7 @@ mod tests {
                     alpn: None,
                     ..HelloSpec::default()
                 },
-                ALERT_NO_APPLICATION_PROTOCOL,
+                120,
             ),
             (
                 "renegotiation_info :159-161 before early_data :163-168",
@@ -1118,7 +1125,7 @@ mod tests {
                     extra_exts: &reneg_and_early,
                     ..HelloSpec::default()
                 },
-                ALERT_HANDSHAKE_FAILURE,
+                40,
             ),
             (
                 "key share :260-265 before ALPN :267-271",
@@ -1127,7 +1134,7 @@ mod tests {
                     alpn: None,
                     ..HelloSpec::default()
                 },
-                ALERT_ILLEGAL_PARAMETER,
+                47,
             ),
             (
                 "cipher suite :193-196 before key share :260-265",
@@ -1136,7 +1143,7 @@ mod tests {
                     suites: &[TLS12_ONLY_SUITE],
                     ..HelloSpec::default()
                 },
-                ALERT_HANDSHAKE_FAILURE,
+                40,
             ),
         ];
         for (name, spec, want) in cases {
@@ -1196,7 +1203,7 @@ mod tests {
             },
         );
         let first = server.start_handshake(Vec::new()).read_handshake(&ch);
-        assert_outcome("first", first, Some(ALERT_MISSING_EXTENSION));
+        assert_outcome("first", first, Some(109));
         let replay = server.start_handshake(Vec::new()).read_handshake(&ch);
         assert_outcome("replay", replay, None);
     }

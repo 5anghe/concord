@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::io;
 
 use aws_lc_rs::agreement;
 use concord_common::tls_wire::{
@@ -9,11 +8,10 @@ use concord_common::tls_wire::{
 
 use super::super::auth::{AUTH_KEY_LEN, AuthCrypto, AuthPayload, AwsLcAuth, SessionIdAuth};
 use super::super::hello::{SESSION_ID_LEN, SESSION_ID_OFFSET};
-use crate::error::invalid_data;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::tls13::share::{MLKEM768_KEY, X25519_KEY};
 use crate::tls13::wire::{
-    Cursor, SeenExtensions, parse_alpn_list, parse_psk_offer, truncated_io_error, u16_list_chunks,
+    Cursor, SeenExtensions, parse_alpn_list, parse_psk_offer, u16_list_chunks,
 };
 
 pub(super) const CLIENT_HELLO: u8 = HANDSHAKE_TYPE_CLIENT_HELLO;
@@ -45,25 +43,36 @@ pub(crate) struct ClientHello<'a> {
     shares: Vec<(u16, &'a [u8])>,
 }
 
-fn malformed() -> io::Error {
-    invalid_data("REALITY: malformed ClientHello")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParseError {
+    NotClientHello,
+    Truncated,
+    Malformed,
 }
 
-fn map_hello_err(err: ClientHelloError) -> io::Error {
-    match err {
-        ClientHelloError::NotClientHello => invalid_data("REALITY: not a ClientHello"),
-        ClientHelloError::Truncated => truncated_io_error(Truncated),
-        ClientHelloError::TrailingBytes => malformed(),
+impl From<ClientHelloError> for ParseError {
+    fn from(err: ClientHelloError) -> Self {
+        match err {
+            ClientHelloError::NotClientHello => Self::NotClientHello,
+            ClientHelloError::Truncated => Self::Truncated,
+            ClientHelloError::TrailingBytes => Self::Malformed,
+        }
+    }
+}
+
+impl From<Truncated> for ParseError {
+    fn from(_: Truncated) -> Self {
+        Self::Truncated
     }
 }
 
 impl<'a> ClientHello<'a> {
     /// One handshake message, read as Go's `clientHelloMsg.unmarshal` reads it
-    /// (`metacubex/utls v1.8.8` `handshake_messages.go:447-709`).
-    pub(crate) fn parse(message: &'a [u8]) -> io::Result<Self> {
-        let view = ClientHelloView::parse_handshake_exact(message).map_err(map_hello_err)?;
+    /// (`metacubex/utls v1.9.0-alpha.1` `handshake_messages.go:448-710`).
+    pub(crate) fn parse(message: &'a [u8]) -> Result<Self, ParseError> {
+        let view = ClientHelloView::parse_handshake_exact(message)?;
         if !view.cipher_suites.len().is_multiple_of(2) {
-            return Err(malformed());
+            return Err(ParseError::Malformed);
         }
         let mut hello = ClientHello {
             message,
@@ -76,16 +85,16 @@ impl<'a> ClientHello<'a> {
         let mut seen = SeenExtensions::default();
         let mut exts = view.extensions();
         while let Some(ext) = exts.next() {
-            let (kind, data) = ext.map_err(truncated_io_error)?;
+            let (kind, data) = ext?;
             if !seen.insert(kind) {
-                return Err(malformed());
+                return Err(ParseError::Malformed);
             }
             let is_last = exts.is_empty();
             match kind {
                 SERVER_NAME => hello.server_name = Some(host_name(data)?),
                 SUPPORTED_VERSIONS => hello.tls13 = offers_tls13(data)?,
                 KEY_SHARE => hello.shares = key_shares(data)?,
-                _ => validate_go_extension(kind, data, is_last).ok_or_else(malformed)?,
+                _ => validate_go_extension(kind, data, is_last).ok_or(ParseError::Malformed)?,
             }
         }
         Ok(hello)
@@ -139,16 +148,16 @@ impl<'a> ClientHello<'a> {
 }
 
 /// `handshake_messages.go:505-533`.
-fn host_name(extension: &[u8]) -> io::Result<&[u8]> {
-    let list = ServerNameEntries::parse_exact(extension).map_err(map_hello_err)?;
+fn host_name(extension: &[u8]) -> Result<&[u8], ParseError> {
+    let list = ServerNameEntries::parse_exact(extension)?;
     if list.is_empty() {
-        return Err(malformed());
+        return Err(ParseError::Malformed);
     }
     let mut host = None;
     for entry in list {
-        let (kind, name) = entry.map_err(truncated_io_error)?;
+        let (kind, name) = entry?;
         if name.is_empty() || (kind == HOST_NAME && host.is_some()) {
-            return Err(malformed());
+            return Err(ParseError::Malformed);
         }
         if kind == HOST_NAME {
             host = Some(name);
@@ -156,30 +165,30 @@ fn host_name(extension: &[u8]) -> io::Result<&[u8]> {
     }
     let host = host.unwrap_or_default();
     if host.ends_with(b".") {
-        return Err(malformed());
+        return Err(ParseError::Malformed);
     }
     Ok(host)
 }
 
-fn offers_tls13(extension: &[u8]) -> io::Result<bool> {
+fn offers_tls13(extension: &[u8]) -> Result<bool, ParseError> {
     let mut extension = Cursor::new(extension);
-    let mut list = Cursor::new(extension.vec8()?);
+    let mut list = Cursor::new(extension.try_vec8().ok_or(ParseError::Truncated)?);
     if !extension.is_empty() || list.is_empty() {
-        return Err(malformed());
+        return Err(ParseError::Malformed);
     }
     let mut tls13 = false;
     while !list.is_empty() {
-        tls13 |= list.u16()? == TLS13;
+        tls13 |= list.try_u16().ok_or(ParseError::Truncated)? == TLS13;
     }
     Ok(tls13)
 }
 
-fn key_shares(extension: &[u8]) -> io::Result<Vec<(u16, &[u8])>> {
+fn key_shares(extension: &[u8]) -> Result<Vec<(u16, &[u8])>, ParseError> {
     let mut shares = Vec::new();
-    for entry in parse_key_share_entries(extension).map_err(map_hello_err)? {
-        let (group, share) = entry.map_err(truncated_io_error)?;
+    for entry in parse_key_share_entries(extension)? {
+        let (group, share) = entry?;
         if share.is_empty() {
-            return Err(malformed());
+            return Err(ParseError::Malformed);
         }
         shares.push((group, share));
     }
@@ -187,7 +196,7 @@ fn key_shares(extension: &[u8]) -> io::Result<Vec<(u16, &[u8])>> {
 }
 
 /// Validates every ClientHello extension that Go's `clientHelloMsg.unmarshal`
-/// (`metacubex/utls v1.8.8` `handshake_messages.go:531-705`) parses beyond the
+/// (`metacubex/utls v1.9.0-alpha.1` `handshake_messages.go:532-706`) parses beyond the
 /// three extensions REALITY extracts (`server_name`, `supported_versions`, `key_share`).
 /// Zero-allocation on both success and failure paths; opaque extensions (`session_ticket` 35,
 /// `quic_transport_parameters` 57, `encrypted_client_hello` 0xfe0d) and unknown IDs pass through.
@@ -894,9 +903,10 @@ mod tests {
     #[test]
     fn client_hello_parse_preserves_error_diagnostics_and_empty_extension_semantics() {
         for wrong_type in [&[2u8][..], &[2, 0][..], &[2, 0, 0][..], &[2, 0, 0, 0][..]] {
-            let err = ClientHello::parse(wrong_type).err().unwrap();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(err.to_string(), "REALITY: not a ClientHello");
+            assert_eq!(
+                ClientHello::parse(wrong_type).err(),
+                Some(ParseError::NotClientHello)
+            );
         }
 
         for short_hdr in [
@@ -905,16 +915,16 @@ mod tests {
             &[CLIENT_HELLO, 0][..],
             &[CLIENT_HELLO, 0, 0][..],
         ] {
-            let err = ClientHello::parse(short_hdr).err().unwrap();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(err.to_string(), "truncated tls message");
+            assert_eq!(
+                ClientHello::parse(short_hdr).err(),
+                Some(ParseError::Truncated)
+            );
         }
 
-        let truncated_body = ClientHello::parse(&[CLIENT_HELLO, 0, 0, 10, 3, 3])
-            .err()
-            .unwrap();
-        assert_eq!(truncated_body.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(truncated_body.to_string(), "truncated tls message");
+        assert_eq!(
+            ClientHello::parse(&[CLIENT_HELLO, 0, 0, 10, 3, 3]).err(),
+            Some(ParseError::Truncated)
+        );
 
         // Complete slice > 64 KiB (e.g. 65,534-byte cipher suites) remains accepted by ClientHello::parse.
         let mut large_body = vec![3, 3];
@@ -934,9 +944,10 @@ mod tests {
         let body_len = trailing_after_exts.len() - 4;
         trailing_after_exts[1..4]
             .copy_from_slice(&u32::try_from(body_len).unwrap().to_be_bytes()[1..]);
-        let trailing_err = ClientHello::parse(&trailing_after_exts).err().unwrap();
-        assert_eq!(trailing_err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(trailing_err.to_string(), "REALITY: malformed ClientHello");
+        assert_eq!(
+            ClientHello::parse(&trailing_after_exts).err(),
+            Some(ParseError::Malformed)
+        );
 
         // Explicit empty extensions block behaves identically to absent extensions.
         let empty_exts_msg = hello([7; 32], Some(&[]));
@@ -949,6 +960,80 @@ mod tests {
         let parsed = ClientHello::parse(&non_host_sni).unwrap();
         assert!(parsed.names_a_server());
         assert_eq!(parsed.server_name, Some(&b""[..]));
+    }
+
+    #[test]
+    fn parse_error_paths_do_not_allocate() {
+        fn assert_zero_alloc<T: std::fmt::Debug + PartialEq>(
+            label: &str,
+            f: impl FnOnce() -> T,
+            want: T,
+        ) {
+            let (got, stats) = crate::tests::alloc::measure(f);
+            assert_eq!(got, want, "{label}");
+            assert_eq!(stats.count, 0, "{label} must not allocate: {stats:?}");
+        }
+
+        let mut odd_ciphers = vec![3, 3];
+        odd_ciphers.extend_from_slice(&[7; 32]);
+        odd_ciphers.push(0);
+        odd_ciphers.extend_from_slice(&[0, 3, 0x13, 0x01, 0x00, 1, 0]);
+        let mut odd_msg = vec![CLIENT_HELLO];
+        odd_msg.extend_from_slice(&u32::try_from(odd_ciphers.len()).unwrap().to_be_bytes()[1..]);
+        odd_msg.extend_from_slice(&odd_ciphers);
+
+        let mut trailing = hello([7; 32], Some(&[]));
+        trailing.push(0xaa);
+        let body_len = trailing.len() - 4;
+        trailing[1..4].copy_from_slice(&u32::try_from(body_len).unwrap().to_be_bytes()[1..]);
+
+        for (label, input, want) in [
+            (
+                "wrong type",
+                &[2u8, 0, 0, 0][..],
+                ParseError::NotClientHello,
+            ),
+            (
+                "truncated",
+                &[CLIENT_HELLO, 0, 0, 10, 3, 3][..],
+                ParseError::Truncated,
+            ),
+            ("odd ciphers", &odd_msg[..], ParseError::Malformed),
+            ("trailing", &trailing[..], ParseError::Malformed),
+        ] {
+            assert_zero_alloc(label, || ClientHello::parse(input).err(), Some(want));
+        }
+
+        assert_zero_alloc(
+            "host_name",
+            || host_name(&[0, 6, 0, 0, 3, b'a', b'.', b'.']),
+            Err(ParseError::Malformed),
+        );
+        for (label, input, want) in [
+            (
+                "offers_tls13 truncated",
+                &[4u8, 0x03, 0x04][..],
+                ParseError::Truncated,
+            ),
+            ("offers_tls13 empty", &[0u8][..], ParseError::Malformed),
+            (
+                "offers_tls13 odd",
+                &[3u8, 0x03, 0x04, 0x00][..],
+                ParseError::Truncated,
+            ),
+        ] {
+            assert_zero_alloc(label, || offers_tls13(input), Err(want));
+        }
+        assert_zero_alloc(
+            "key_shares",
+            || key_shares(&[0, 4, 0, 0x1d, 0, 0]),
+            Err(ParseError::Malformed),
+        );
+        assert_zero_alloc(
+            "validate_go_extension",
+            || validate_go_extension(ALPN, &[0, 0], true),
+            None,
+        );
     }
 
     #[test]

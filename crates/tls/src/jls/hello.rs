@@ -263,7 +263,7 @@ impl<'a> ParsedClientHello<'a> {
             }
             EXT_SUPPORTED_VERSIONS => {
                 let mut ext = Cursor::new(data);
-                let list = ext.vec8().ok()?;
+                let list = ext.try_vec8()?;
                 if !ext.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
                     return None;
                 }
@@ -273,7 +273,7 @@ impl<'a> ParsedClientHello<'a> {
             }
             EXT_PSK_KEY_EXCHANGE_MODES => {
                 let mut ext = Cursor::new(data);
-                let modes = ext.vec8().ok()?;
+                let modes = ext.try_vec8()?;
                 if !ext.is_empty() {
                     return None;
                 }
@@ -299,7 +299,7 @@ impl<'a> ParsedClientHello<'a> {
             }
             EXT_RENEGOTIATION_INFO => {
                 let mut ext = Cursor::new(data);
-                let info = ext.vec8().ok()?;
+                let info = ext.try_vec8()?;
                 if !ext.is_empty() {
                     return None;
                 }
@@ -829,5 +829,26 @@ mod tests {
             ),
             Some(Some("h2".to_owned()))
         );
+    }
+
+    #[test]
+    fn truncated_vec8_extensions_reject_without_error_allocation() {
+        let base = minimal_client_hello(&[]);
+        let cases: [(u16, &[u8]); 3] = [
+            (EXT_SUPPORTED_VERSIONS, &[4, 0x03, 0x04]),
+            (EXT_PSK_KEY_EXCHANGE_MODES, &[2, PSK_MODE_DHE]),
+            (EXT_RENEGOTIATION_INFO, &[2, 0x42]),
+        ];
+        for (kind, data) in cases {
+            assert!(ParsedClientHello::parse(&minimal_client_hello(&ext(kind, data))).is_none());
+            let mut parsed = ParsedClientHello::parse(&base).unwrap();
+            let (res, stats) =
+                crate::tests::alloc::measure(|| parsed.parse_extension(kind, data, true, 0, 0));
+            assert!(res.is_none(), "extension {kind:#x} must reject");
+            assert_eq!(
+                stats.count, 0,
+                "extension {kind:#x} parse failure must not allocate: {stats:?}"
+            );
+        }
     }
 }
