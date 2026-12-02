@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::options::Prefix;
 
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid dns-hijack entry {entry:?}")]
@@ -71,7 +71,7 @@ pub(crate) async fn answer_udp(
     to: SocketAddr,
     query: Vec<u8>,
 ) {
-    let Some(answer) = dns_relay::answer_datagram(hijack.as_ref(), &query).await else {
+    let Some(answer) = dns_relay::answer_datagram(hijack.as_ref(), &query, TIMEOUT).await else {
         return;
     };
     let from = Address::Socket(to);
@@ -82,7 +82,7 @@ pub(crate) async fn serve_tcp<S>(stream: S, hijack: Arc<dyn DnsHijack>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    dns_relay::serve_stream(stream, hijack.as_ref(), Some(READ_TIMEOUT)).await;
+    dns_relay::serve_stream(stream, hijack.as_ref(), Some(TIMEOUT), TIMEOUT).await;
 }
 
 #[cfg(test)]
@@ -204,6 +204,7 @@ mod tests {
     async fn a_timed_out_udp_query_gets_servfail() {
         let reply = Arc::new(Captured(Default::default()));
         let q = query(7, 0x01);
+        let started = tokio::time::Instant::now();
         answer_udp(
             Arc::new(Stalled),
             reply.clone(),
@@ -211,6 +212,7 @@ mod tests {
             q.clone(),
         )
         .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
         let sent = lock(&reply.0);
         assert_eq!(sent.as_slice(), &[servfail(&q).unwrap()]);
     }

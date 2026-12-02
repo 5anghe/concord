@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use concord_common::dns_relay::{answer_datagram, serve_stream};
+use concord_common::dns_relay::{RELAY_TIMEOUT, answer_datagram, serve_stream};
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, DialCx, HostResolver, Outbound, OutboundInfo, OutboundKind, PacketBuf,
@@ -59,7 +59,7 @@ impl Outbound for Dns {
         let (near, far) = tokio::io::duplex(PIPE_CAPACITY);
         self.tasks.spawn(async move {
             if let Some(server) = resolver.dns_server() {
-                serve_stream(far, server, None).await;
+                serve_stream(far, server, None, RELAY_TIMEOUT).await;
             }
         });
         Ok(Box::new(near))
@@ -117,7 +117,7 @@ impl PacketSession for DnsSession {
             };
             let answer = tokio::select! {
                 () = answers.closed() => return,
-                answer = answer_datagram(server, &query) => answer,
+                answer = answer_datagram(server, &query, RELAY_TIMEOUT) => answer,
             };
             if let Some(answer) = answer {
                 let _ = answers.send((answer, dst)).await;

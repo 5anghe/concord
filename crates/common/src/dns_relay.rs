@@ -1,12 +1,12 @@
-//! The core answering raw DNS messages itself: TUN `dns-hijack` and the `dns` outbound, both
-//! mihomo's `resolver.RelayDnsConn` and `RelayDnsPacket` (`component/resolver/relay.go`).
+//! The core answering raw DNS messages itself: TUN `dns-hijack` (sing-box `route/dns.go`) and
+//! the `dns` outbound (mihomo `component/resolver/relay.go`), each with its own time limit.
 
 use std::io;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -22,27 +22,45 @@ pub trait DnsHijack: Send + Sync + 'static {
 }
 
 /// The answer to one datagram, or `None` when the bytes carry no question to fail.
-pub async fn answer_datagram(hijack: &dyn DnsHijack, query: &[u8]) -> Option<Vec<u8>> {
-    let answered = timeout(RELAY_TIMEOUT, hijack.answer(query)).await;
+pub async fn answer_datagram(
+    hijack: &dyn DnsHijack,
+    query: &[u8],
+    limit: Duration,
+) -> Option<Vec<u8>> {
+    answer_within(query, limit, hijack.answer(query)).await
+}
+
+/// What `answering` gives within `limit`, else SERVFAIL; `None` when the bytes carry no
+/// question to fail.
+async fn answer_within(
+    query: &[u8],
+    limit: Duration,
+    answering: impl Future<Output = Option<Vec<u8>>>,
+) -> Option<Vec<u8>> {
+    let answered = timeout(limit, answering).await;
     answered.ok().flatten().or_else(|| servfail(query))
 }
 
 /// Answers length-prefixed queries in order until the client closes, a read waits past
 /// `read_timeout`, or a query cannot be answered at all.
-pub async fn serve_stream<S>(mut stream: S, hijack: &dyn DnsHijack, read_timeout: Option<Duration>)
-where
+pub async fn serve_stream<S>(
+    mut stream: S,
+    hijack: &dyn DnsHijack,
+    read_timeout: Option<Duration>,
+    limit: Duration,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = relay_stream(&mut stream, hijack, read_timeout).await;
+    let _ = relay_stream(&mut stream, hijack, read_timeout, limit).await;
     let _ = stream.shutdown().await;
 }
 
-async fn read_exact<S>(stream: &mut S, buf: &mut [u8], limit: Option<Duration>) -> io::Result<()>
+async fn read_exact<S>(stream: &mut S, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<()>
 where
     S: AsyncRead + Unpin,
 {
-    match limit {
-        Some(limit) => timeout(limit, stream.read_exact(buf))
+    match deadline {
+        Some(deadline) => timeout_at(deadline, stream.read_exact(buf))
             .await
             .map_err(|_| io::ErrorKind::TimedOut)?
             .map(drop),
@@ -54,21 +72,20 @@ async fn relay_stream<S>(
     stream: &mut S,
     hijack: &dyn DnsHijack,
     read_timeout: Option<Duration>,
+    limit: Duration,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut query = Vec::new();
     loop {
+        let deadline = read_timeout.map(|limit| Instant::now() + limit);
         let mut prefix = [0u8; 2];
-        read_exact(stream, &mut prefix, read_timeout).await?;
+        read_exact(stream, &mut prefix, deadline).await?;
         query.resize(usize::from(u16::from_be_bytes(prefix)), 0);
-        read_exact(stream, &mut query, read_timeout).await?;
-        let answered = timeout(RELAY_TIMEOUT, hijack.answer_stream(&query)).await;
-        let answer = answered
-            .ok()
-            .flatten()
-            .or_else(|| servfail(&query))
+        read_exact(stream, &mut query, deadline).await?;
+        let answer = answer_within(&query, limit, hijack.answer_stream(&query))
+            .await
             .ok_or(io::ErrorKind::InvalidData)?;
         let framed_len = u16::try_from(answer.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         let mut out = Vec::with_capacity(answer.len() + 2);
@@ -180,15 +197,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_timed_out_datagram_gets_servfail() {
+    async fn a_timed_out_query_gets_servfail_over_a_datagram_and_a_stream() {
         let q = query(7, 0x01);
-        assert_eq!(answer_datagram(&Stalled, &q).await, servfail(&q));
+        assert_eq!(
+            answer_datagram(&Stalled, &q, RELAY_TIMEOUT).await,
+            servfail(&q)
+        );
+        let (mut client, server) = duplex(4096);
+        let task =
+            tokio::spawn(async move { serve_stream(server, &Stalled, None, RELAY_TIMEOUT).await });
+        let started = Instant::now();
+        assert_eq!(Some(exchange(&mut client, &q).await), servfail(&q));
+        assert_eq!(started.elapsed(), RELAY_TIMEOUT);
+        drop(client);
+        task.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn without_a_read_timeout_an_idle_stream_stays_open() {
         let (mut client, server) = duplex(4096);
-        let task = tokio::spawn(async move { serve_stream(server, &Echo, None).await });
+        let task =
+            tokio::spawn(async move { serve_stream(server, &Echo, None, RELAY_TIMEOUT).await });
         tokio::time::sleep(Duration::from_secs(3600)).await;
         assert_eq!(exchange(&mut client, b"abc").await, b"cba");
         drop(client);
@@ -196,10 +225,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_message_whose_body_comes_late_closes_the_stream() {
+        let (mut client, server) = duplex(4096);
+        let task = tokio::spawn(async move {
+            serve_stream(server, &Echo, Some(Duration::from_secs(10)), RELAY_TIMEOUT).await;
+        });
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        client.write_all(&3u16.to_be_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let _ = client.write_all(b"abc").await;
+        task.await.unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "a message read over 12 s was answered");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_read_timeout_closes_an_idle_stream() {
         let (mut client, server) = duplex(4096);
         let task = tokio::spawn(async move {
-            serve_stream(server, &Echo, Some(Duration::from_secs(10))).await;
+            serve_stream(server, &Echo, Some(Duration::from_secs(10)), RELAY_TIMEOUT).await;
         });
         task.await.unwrap();
         let mut rest = Vec::new();
