@@ -1,14 +1,14 @@
 use super::*;
 use crate::wire::{FLAG_ACK, TcpSegment};
 
-fn segment(packet: &[u8]) -> TcpSegment<'_> {
+pub(super) fn segment(packet: &[u8]) -> TcpSegment<'_> {
     let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
         panic!("invalid packet");
     };
     parse_tcp(view.l4).unwrap()
 }
 
-fn from_peer(stack: &mut TcpStack, out: &mut Wire, header: TcpHeader, payload: &[u8]) {
+pub(super) fn from_peer(stack: &mut TcpStack, out: &mut Wire, header: TcpHeader, payload: &[u8]) {
     let mut packet = vec![0; 2048];
     let options = TcpOptions {
         mss: (header.flags & FLAG_SYN != 0).then_some(1460),

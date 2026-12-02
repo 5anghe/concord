@@ -52,12 +52,9 @@ impl Tcb {
         );
         let mut seq = Seq(seg.seq);
         let mut data = payload.tail;
-        if seg.has(FLAG_FIN) && receiving {
-            let fin = Seq(seg.seq) + payload.total_len() as u32;
-            if fin.ge(self.rcv_nxt) {
-                self.peer_fin = Some(fin);
-            }
-        }
+        let edge = self.right_edge();
+        let fin = (seg.has(FLAG_FIN) && receiving).then(|| seq + payload.total_len() as u32);
+        let mut took_payload = false;
         if !payload.is_empty() && receiving {
             if state.dropped && !data.is_empty() {
                 self.commit_received(payload.pre_delivered, payload.pre_delivered, state);
@@ -79,12 +76,15 @@ impl Tcb {
             }
             let accepted = payload.pre_delivered + data.len();
             if accepted > 0 {
+                took_payload = true;
                 if seq == self.rcv_nxt {
                     self.commit_received(accepted, payload.pre_delivered, state);
                     if !data.is_empty() {
                         self.queue_or_gather(data, state, pool, wakes, gather);
                     }
-                    if !self.ooo.is_empty() {
+                    if fin == Some(self.rcv_nxt) {
+                        self.peer_fin = fin;
+                    } else if !self.ooo.is_empty() {
                         self.ack_now = true;
                         gather.write(state, pool);
                         while let Some(ready) = self.ooo.take_ready(self.rcv_nxt) {
@@ -109,12 +109,26 @@ impl Tcb {
                     );
                     self.measure_receive(now, state);
                 } else {
-                    if !self.ooo.insert(seq, data) {
-                        self.dsack = Some((seq, seq + data.len() as u32));
+                    let end = seq + data.len() as u32;
+                    let stored = self.ooo.insert(seq, data);
+                    if !stored {
+                        self.dsack = Some((seq, end));
+                    }
+                    if fin == Some(end) && (stored || self.ooo.covers(seq, end)) {
+                        self.peer_fin = fin;
                     }
                     self.ack_now = true;
                 }
             }
+        }
+        // sing-tun `stack_go_tcp_input.go:604-645`: a FIN with no payload taken is kept in order or
+        // strictly inside the window; one behind taken payload only when none of it was clipped,
+        // and in order before anything queued out of order is joined.
+        if !took_payload
+            && let Some(fin) = fin
+            && (fin == self.rcv_nxt || (fin.gt(self.rcv_nxt) && fin.lt(edge)))
+        {
+            self.peer_fin = Some(fin);
         }
         if let Some(fin) = self.peer_fin
             && fin == self.rcv_nxt

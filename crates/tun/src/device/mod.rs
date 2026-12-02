@@ -9,6 +9,8 @@ mod android;
 mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use self::linux::add_ipv4_addresses;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -225,8 +227,13 @@ impl TunDevice {
     /// Whether [`create`](Self::create) turns on offload where the kernel supports it.
     pub const OFFLOADS: bool = cfg!(target_os = "linux");
 
-    /// Creates the interface with the first address of each family; further addresses are
-    /// not configured.
+    /// Creates the interface with every address of `options`, except further IPv4 addresses on
+    /// Linux, which take netlink and are added by `TunRunner::start`. The builder takes the
+    /// first of each family and the rest are added once it exists, as sing-tun `611d83b7` sets
+    /// each prefix (`tun_linux.go:181-194`, `tun_darwin.go:269`, `:305`, `tun_windows.go:91`,
+    /// `:112`). On Linux an address already there is skipped (`tun_linux.go:185`, `:194`). A
+    /// failure drops the device, and the interface with the addresses already added
+    /// goes with it.
     #[cfg(not(target_os = "android"))]
     pub fn create(options: &TunOptions) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
@@ -282,6 +289,23 @@ impl TunDevice {
             builder = builder.ipv6(addr, first.len());
         }
         let device = builder.build_async()?;
+        for prefix in options.inet6_address.iter().skip(1) {
+            if let std::net::IpAddr::V6(addr) = prefix.addr() {
+                match device.add_address_v6(addr, prefix.len()) {
+                    #[cfg(target_os = "linux")]
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    other => other?,
+                }
+            }
+        }
+        #[cfg(windows)]
+        self::windows::add_ipv4_addresses(device.if_index()?, &options.inet4_address)?;
+        #[cfg(not(any(target_os = "linux", windows)))]
+        for prefix in options.inet4_address.iter().skip(1) {
+            if let std::net::IpAddr::V4(addr) = prefix.addr() {
+                device.add_address_v4(addr, prefix.len())?;
+            }
+        }
         #[cfg(windows)]
         set_windows_dns(&device, options)?;
         #[cfg_attr(

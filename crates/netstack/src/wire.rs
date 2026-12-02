@@ -423,9 +423,10 @@ pub fn fragment_count(packet: &[u8], mtu: usize) -> Option<usize> {
     Some(l4.div_ceil(step))
 }
 
-/// Writes fragment `index` of a whole IP packet to `out`, as gVisor cuts a datagram that
-/// exceeds the route MTU: payload blocks of a multiple of 8 bytes, no DF on IPv4, and a
-/// fragment header after the fixed header on IPv6. `ident` is shared by every fragment.
+/// Writes fragment `index` of a whole IP packet to `out`, as sing-tun cuts a reply datagram that
+/// exceeds the TUN MTU (`stack_go_udp.go:429-454`, `flow_mtu.go:76-128`): payload blocks of a
+/// multiple of 8 bytes, no DF on IPv4, and a fragment header after the fixed header on IPv6.
+/// `ident` is shared by every fragment.
 pub fn write_fragment(
     packet: &[u8],
     mtu: usize,

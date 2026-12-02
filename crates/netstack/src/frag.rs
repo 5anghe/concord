@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use crate::wire::{FragmentView, IPV4_HEADER, IPV6_HEADER, finish, put16, sum_bytes};
 
 const MAX_ENTRIES: usize = 8;
+const MAX_RANGES: usize = 8;
 const MAX_PAYLOAD: usize = 65_535 - IPV4_HEADER;
 const TIMEOUT: u64 = 3_000_000;
 
@@ -18,23 +19,16 @@ struct Entry {
 }
 
 impl Entry {
+    /// Whole only when the ranges have merged into exactly `[0, total)`; a range past the end a
+    /// last fragment set leaves the entry to expire (sing-tun `stack_go_engine.go:994-996`).
     fn complete(&self) -> bool {
-        let Some(total) = self.total else {
-            return false;
-        };
-        let mut covered = 0;
-        for (start, end) in &self.ranges {
-            if *start > covered {
-                return false;
-            }
-            covered = covered.max(*end);
-        }
-        covered >= total
+        self.total.is_some_and(|total| self.ranges == [(0, total)])
     }
 }
 
-/// Collects IP fragments into whole packets. Bounded in entries, size and age; fragments that
-/// overlap with different lengths drop the packet, as RFC 5722 asks for IPv6.
+/// Collects IP fragments into whole packets. Bounded in entries, size, age and the number of
+/// separate ranges; a repeated or overlapping fragment merges into the ranges it touches and its
+/// bytes replace the earlier ones, as in sing-tun (`stack_go_engine.go:969-1026`).
 #[derive(Default)]
 pub struct Reassembler {
     entries: Vec<Entry>,
@@ -78,12 +72,11 @@ impl Reassembler {
         let Some(entry) = self.entries.get_mut(index) else {
             return false;
         };
-        let overlaps = entry
-            .ranges
-            .iter()
-            .any(|(s, e)| frag.offset < *e && *s < end && !(*s == frag.offset && *e == end));
         let conflicting_end = !frag.more && entry.total.is_some_and(|t| t != end);
-        if overlaps || conflicting_end || entry.total.is_some_and(|t| end > t) {
+        if conflicting_end
+            || entry.total.is_some_and(|t| end > t)
+            || !merge(&mut entry.ranges, frag.offset, end)
+        {
             self.entries.remove(index);
             return false;
         }
@@ -99,8 +92,6 @@ impl Reassembler {
         if let Some(dst) = entry.data.get_mut(frag.offset..end) {
             dst.copy_from_slice(frag.payload);
         }
-        let at = entry.ranges.partition_point(|(s, _)| *s < frag.offset);
-        entry.ranges.insert(at, (frag.offset, end));
         if !entry.complete() || entry.header.is_empty() {
             return false;
         }
@@ -111,6 +102,31 @@ impl Reassembler {
     fn expire(&mut self, now: u64) {
         self.entries
             .retain(|entry| now.saturating_sub(entry.started) < TIMEOUT);
+    }
+}
+
+/// Adds `[start, end)` to sorted, disjoint `ranges`, joining every range it touches. False when
+/// it would be one range more than `MAX_RANGES`.
+fn merge(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) -> bool {
+    let first = ranges.partition_point(|&(_, e)| e < start);
+    let last = first
+        + ranges
+            .get(first..)
+            .unwrap_or_default()
+            .partition_point(|&(s, _)| s <= end);
+    match (
+        ranges.get(first),
+        last.checked_sub(1).and_then(|i| ranges.get(i)),
+    ) {
+        (Some(&(s, _)), Some(&(_, e))) if first < last => {
+            ranges.splice(first..last, [(start.min(s), end.max(e))]);
+            true
+        }
+        _ if ranges.len() >= MAX_RANGES => false,
+        _ => {
+            ranges.insert(first, (start, end));
+            true
+        }
     }
 }
 
@@ -226,34 +242,141 @@ mod tests {
         assert!(reassembler.is_empty());
     }
 
-    #[test]
-    fn overlaps_and_age_drop_the_entry() {
-        let mut packet = vec![0u8; 64];
+    fn first_of_three(packet: &mut [u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
         emit_ip(
-            &mut packet,
+            packet,
             "10.0.0.2".parse().unwrap(),
             "8.8.8.8".parse().unwrap(),
             17,
             40,
         )
         .unwrap();
-        let frags = fragments(&packet[..60], 16);
+        for (i, byte) in packet[IPV4_HEADER..60].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        (
+            fragments(&packet[..60], 16),
+            packet[IPV4_HEADER..60].to_vec(),
+        )
+    }
+
+    #[test]
+    fn repeats_and_overlaps_merge_and_the_later_bytes_win() {
+        let mut packet = vec![0u8; 64];
+        let (frags, original) = first_of_three(&mut packet);
         let mut reassembler = Reassembler::default();
         let mut out = Vec::new();
         let Ok(Parsed::Fragment(first)) = parse_packet(&frags[0]) else {
             panic!()
         };
         assert!(!reassembler.push(&first, 0, &mut out));
-        assert_eq!(reassembler.len(), 1);
-        let mut shifted = first;
-        shifted.offset = 8;
+        let repeat = [0xee; 16];
+        for _ in 0..3 {
+            let view = FragmentView {
+                payload: &repeat,
+                ..first
+            };
+            assert!(!reassembler.push(&view, 0, &mut out));
+        }
+        assert_eq!(reassembler.entries[0].ranges, [(0, 16)]);
+        let overlap = [0xdd; 16];
+        let shifted = FragmentView {
+            offset: 8,
+            payload: &overlap,
+            ..first
+        };
         assert!(!reassembler.push(&shifted, 0, &mut out));
+        assert_eq!(reassembler.entries[0].ranges, [(0, 24)]);
+
+        let mut done = false;
+        for frag in &frags[1..] {
+            let Ok(Parsed::Fragment(view)) = parse_packet(frag) else {
+                panic!()
+            };
+            done = reassembler.push(&view, 0, &mut out);
+        }
+        assert!(done);
+        let payload = &out[IPV4_HEADER..];
+        assert_eq!(payload[..8], [0xee; 8]);
+        assert_eq!(payload[8..16], [0xdd; 8]);
+        assert_eq!(payload[16..], original[16..]);
+    }
+
+    #[test]
+    fn a_range_past_the_last_fragment_keeps_the_datagram_from_completing() {
+        let mut packet = vec![0u8; 64];
+        let (frags, _) = first_of_three(&mut packet);
+        let Ok(Parsed::Fragment(first)) = parse_packet(&frags[0]) else {
+            panic!()
+        };
+        let piece = [1u8; 8];
+        let mut reassembler = Reassembler::default();
+        let mut out = Vec::new();
+        let later = [2u8; 16];
+        let beyond = FragmentView {
+            offset: 16,
+            payload: &later,
+            ..first
+        };
+        let last = FragmentView {
+            offset: 8,
+            more: false,
+            payload: &piece,
+            ..first
+        };
+        let head = FragmentView {
+            payload: &piece,
+            ..first
+        };
+        for view in [&beyond, &last, &head] {
+            assert!(!reassembler.push(view, 0, &mut out));
+        }
+        assert_eq!(reassembler.entries[0].ranges, [(0, 32)]);
+    }
+
+    #[test]
+    fn one_range_past_the_bound_drops_the_entry() {
+        let mut packet = vec![0u8; 64];
+        let (frags, _) = first_of_three(&mut packet);
+        let Ok(Parsed::Fragment(first)) = parse_packet(&frags[0]) else {
+            panic!()
+        };
+        let piece = [1u8; 8];
+        let mut reassembler = Reassembler::default();
+        let mut out = Vec::new();
+        for i in 0..MAX_RANGES {
+            let view = FragmentView {
+                offset: 1000 + 16 * i,
+                payload: &piece,
+                ..first
+            };
+            assert!(!reassembler.push(&view, 0, &mut out));
+        }
+        assert_eq!(reassembler.entries[0].ranges.len(), MAX_RANGES);
+        let gap = FragmentView {
+            offset: 8,
+            payload: &piece,
+            ..first
+        };
+        assert!(!reassembler.push(&gap, 0, &mut out));
         assert!(reassembler.is_empty());
+    }
+
+    #[test]
+    fn an_entry_expires_after_its_timeout() {
+        let mut packet = vec![0u8; 64];
+        let (frags, _) = first_of_three(&mut packet);
+        let mut reassembler = Reassembler::default();
+        let mut out = Vec::new();
+        let Ok(Parsed::Fragment(first)) = parse_packet(&frags[0]) else {
+            panic!()
+        };
         assert!(!reassembler.push(&first, 0, &mut out));
         let Ok(Parsed::Fragment(second)) = parse_packet(&frags[1]) else {
             panic!()
         };
         assert!(!reassembler.push(&second, TIMEOUT + 1, &mut out));
         assert_eq!(reassembler.len(), 1);
+        assert_eq!(reassembler.entries[0].ranges, [(16, 32)]);
     }
 }

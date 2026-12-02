@@ -65,6 +65,13 @@ pub trait Egress {
     }
 }
 
+/// Whether the rest of a segment is processed after its acknowledgment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AckOutcome {
+    Continue,
+    DropSegment,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
     SynSent,
@@ -481,8 +488,14 @@ impl Tcb {
         self.rcv_nxt
     }
 
+    /// The right edge of the receive window, counted when a segment carrying it is built; nothing
+    /// past it is taken (sing-tun `stack_go_tcp_input.go:390-403`, `:600-602`).
+    pub(super) fn right_edge(&self) -> Seq {
+        self.rcv_adv.max(self.rcv_nxt)
+    }
+
     pub fn receive_window_room(&self, seq: Seq) -> usize {
-        self.rcv_adv.max(self.rcv_nxt + self.mss).since(seq) as usize
+        self.right_edge().since(seq) as usize
     }
 
     /// Whether `seg`, a SYN, starts a new incarnation of this connection: always once it is
@@ -630,8 +643,8 @@ impl Tcb {
             self.on_established(now, state);
             event.established = true;
         }
-        self.process_ack(seg, payload, now, state, pool, wakes, &mut event);
-        if self.state == State::Closed {
+        let outcome = self.process_ack(seg, payload, now, state, pool, wakes, &mut event);
+        if outcome == AckOutcome::DropSegment || self.state == State::Closed {
             return event;
         }
         self.process_data(seg, payload, now, state, pool, wakes, &mut event, gather);
@@ -694,15 +707,12 @@ impl Tcb {
         let seq = Seq(seg.seq);
         let len = payload.seq_len(seg);
         if len == 0 {
-            // The right edge too, as Linux, gVisor and sing-tun take it: a peer that filled the
-            // window sends its ACKs there, at its SND.NXT.
-            return seq.ge(self.rcv_nxt) && seq.le(self.rcv_adv.max(self.rcv_nxt));
+            // The right edge too, as sing-tun takes it: a peer that filled the window sends its
+            // ACKs there, at its SND.NXT.
+            return seq.ge(self.rcv_nxt) && seq.le(self.right_edge());
         }
-        let wnd = self.rcv_adv.since(self.rcv_nxt).max(1);
-        let in_window = |s: Seq| s.ge(self.rcv_nxt) && s.lt(self.rcv_nxt + wnd);
-        in_window(seq)
-            || in_window(seq + (len - 1))
-            || (seq.lt(self.rcv_nxt) && (seq + len).gt(self.rcv_nxt))
+        let edge = self.right_edge();
+        edge != self.rcv_nxt && self.rcv_nxt.lt(seq + len) && seq.lt(edge)
     }
 
     /// Reacts to the application dropping its handle: unread data turns the close into a

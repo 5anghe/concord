@@ -201,6 +201,38 @@ Concord already takes these from the references; keep them unless the reference 
   `run_output`, and a full 16384-flow table evicts dead/TIME_WAIT flows before SYN-RECEIVED flows
   (`stack_go_tcp_input.go:208-232`) with no separate half-open cap.
 
+- [language-neutral] **TUN TCP receive acceptance** follows sing-tun `611d83b7`: a segment is taken only where it
+  overlaps `[RCV.NXT, edge)`, a closed window takes a zero-length segment at RCV.NXT only
+  (`stack_go_tcp_input.go:390-403`), and payload is cut at the edge (`:600-602`). A FIN behind taken payload is
+  kept when none of that payload was cut, on the edge too, and in order it is taken before segments held out of order
+  are joined (`:619-624`, `:645`); one with no payload taken is kept in order or strictly inside the window
+  (`:604-616`). An ACK beyond what was
+  sent is answered with an ACK and the rest of the segment is dropped in the synchronized states, established and
+  closing (`stack_go_tcp_ack.go:102-109`), before any payload reaches a socket, the inline receive path included; in
+  the passive handshake an ACK other than ISS+1 sets a reset first (F308). The edge counted is the unrounded one of the
+  last window field built (`stack_go_tcp_output.go:826-834`); sing-tun's own moves forward as the reader consumes
+  (`stack_go_tcp_input.go:778-789`), which takes more only from a peer that sends past the window it was told.
+  `a_closed_receive_window_takes_no_more_payload`, `a_fin_past_the_window_is_not_kept_for_later`,
+  `a_fin_on_the_right_edge_in_order_is_taken`, `a_fin_on_the_right_edge_behind_a_hole_is_kept_with_its_payload`,
+  `a_bare_fin_on_the_right_edge_behind_a_hole_is_not_kept`, `an_in_order_fin_is_taken_before_held_segments_join`,
+  `an_ack_for_unsent_data_in_fin_wait_1_drops_the_whole_segment`,
+  `an_ack_for_unsent_data_in_established_drops_the_payload_too` and
+  `a_segment_acknowledging_unsent_data_is_not_written_inline` hold it.
+
+- [language-neutral] **TUN IP fragment reassembly** follows sing-tun `611d83b7`: a repeated or overlapping fragment
+  joins every range it touches and its bytes replace the earlier ones, and an entry that would need a ninth separate
+  range is dropped (`stack_go_engine.go:969-1026`). sing-tun copies the bytes before it merges the range (`:989-990`);
+  Concord merges first and copies once the merge has kept the entry, which a failed merge discards either way. A
+  datagram is whole only when its ranges have merged into exactly `[0, total)` (`:994-996`). Entries, ranges and age
+  are rows under Tunables.
+  `repeats_and_overlaps_merge_and_the_later_bytes_win`, `one_range_past_the_bound_drops_the_entry` and
+  `a_range_past_the_last_fragment_keeps_the_datagram_from_completing` hold it.
+
+- [language-neutral] **TUN interface addresses** follow sing-tun `611d83b7`: every prefix of each family goes on the
+  interface, one at a time on Linux and macOS (`tun_linux.go:181-194`, `tun_darwin.go:269`, `:305`) and as one list
+  on Windows (`tun_windows.go:91`, `:112`). `every_prefix_is_on_the_interface_and_its_dns_address_hijacked` holds it on
+  Linux.
+
 - [language-neutral] **A protocol server's UDP flows** are told apart by the connection that carries them, as mihomo
   gives each packet connection a fresh SNAT key (`listener/sing/sing.go:158`, `:202`): the UDP streams one gun
   connection multiplexes share its peer address but not their NAT, and an AEAD-2022 session keeps its flows when the
@@ -1072,6 +1104,7 @@ each row's value to the code.
 | `netstack::engine::MAX_CONNECTIONS` | 16384 | B | sing-tun goFlowCapacity = 16384 (`stack_go_profile_default.go:12`); same value. |
 | `netstack::engine::MIN_FLOW_CAPACITY` | 1024 | B | sing-tun floors each engine's flow table at 1024 when splitting across engines (`max(goFlowCapacity/engineCount, 1024)`, `stack_go_engine.go:220`); same value. |
 | `netstack::frag::MAX_ENTRIES` | 8 | B | sing-tun goReassemblyEntries = 8 (`stack_go_profile_default.go:17`); same value. |
+| `netstack::frag::MAX_RANGES` | 8 | B | sing-tun goReassemblyMaxRanges = 8 (`stack_go_engine.go:851`, `:1007-1009`); same value. |
 | `netstack::frag::TIMEOUT` | 3000000 | B | sing-tun goReassemblyTimeout = 3 s (`stack_go_engine.go:848`); same value. |
 | `netstack::stream::DIRECT_SLICES` | 8 | C | Linux UIO_FASTIOV = 8 (`include/uapi/linux/uio.h:26`); same derivation as `net::relay::TCP_BATCH_BUFFERS`. |
 | `netstack::stream::WINDOW_NOTIFY` | `CHUNK` | B | sing-tun announces the window when a read crosses a slab boundary or empties the queue (`stack_go_conn.go:635`): a whole freed chunk. |

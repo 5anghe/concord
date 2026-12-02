@@ -46,3 +46,50 @@ pub(super) fn wintun_path(options: &TunOptions) -> io::Result<String> {
     };
     Ok(path.to_string_lossy().into_owned())
 }
+
+/// Adds the IPv4 prefixes after the first through IP Helper, as tun-rs does for IPv6
+/// (`vendor/tun-rs/src/platform/windows/ffi.rs`, `add_address`); tun-rs reaches it for IPv4
+/// only through its `address-management` feature.
+pub(super) fn add_ipv4_addresses(
+    index: u32,
+    prefixes: &[crate::options::Prefix],
+) -> io::Result<()> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, IN_ADDR, IN_ADDR_0, IpDadStatePreferred, SOCKADDR_IN,
+    };
+
+    for prefix in prefixes.iter().skip(1) {
+        let std::net::IpAddr::V4(addr) = prefix.addr() else {
+            continue;
+        };
+        let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+        #[allow(unsafe_code, reason = "IP Helper fills the row's defaults")]
+        // SAFETY: `row` is a valid, writable MIB_UNICASTIPADDRESS_ROW.
+        unsafe {
+            InitializeUnicastIpAddressEntry(&mut row);
+        }
+        row.InterfaceIndex = index;
+        row.Address.Ipv4 = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: 0,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes(addr.octets()),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        row.OnLinkPrefixLength = prefix.len();
+        row.DadState = IpDadStatePreferred;
+        #[allow(unsafe_code, reason = "IP Helper adds the address")]
+        // SAFETY: `row` was initialized above and outlives the call, which only reads it.
+        let status = unsafe { CreateUnicastIpAddressEntry(&row) };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+    }
+    Ok(())
+}

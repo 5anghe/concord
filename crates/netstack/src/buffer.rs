@@ -364,6 +364,13 @@ impl Reassembly {
         true
     }
 
+    /// Whether one stored range holds all of `[seq, end)`.
+    pub fn covers(&self, seq: Seq, end: Seq) -> bool {
+        self.ranges
+            .iter()
+            .any(|(s, d)| s.le(seq) && end.le(*s + d.len() as u32))
+    }
+
     /// Removes and returns the data that now continues from `rcv_nxt`, if any.
     pub fn take_ready(&mut self, rcv_nxt: Seq) -> Option<Vec<u8>> {
         while let Some((start, len)) = self.ranges.first().map(|(s, d)| (*s, d.len())) {

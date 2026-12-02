@@ -207,3 +207,35 @@ impl Device for TunDevice {
         self.offload.vnet
     }
 }
+
+/// Adds the IPv4 prefixes after the first to interface `index`: tun-rs sets further ones on
+/// Linux only through its `address-management` feature. An address already there is skipped, as
+/// sing-tun does (`tun_linux.go:185`). Any other failure leaves the caller to drop the device,
+/// and the interface goes with the addresses already added.
+pub(crate) async fn add_ipv4_addresses(
+    index: u32,
+    prefixes: &[crate::options::Prefix],
+) -> io::Result<()> {
+    let (connection, handle, _) = rtnetlink::new_connection()?;
+    let add = async {
+        for prefix in prefixes.iter().skip(1) {
+            if prefix.addr().is_ipv4() {
+                let added = handle
+                    .address()
+                    .add(index, prefix.addr(), prefix.len())
+                    .execute()
+                    .await;
+                match added {
+                    Err(rtnetlink::Error::NetlinkError(message))
+                        if message.raw_code().abs() == libc::EEXIST => {}
+                    other => other.map_err(io::Error::other)?,
+                }
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {
+        added = add => added,
+        () = connection => Err(io::Error::other("the netlink connection ended")),
+    }
+}

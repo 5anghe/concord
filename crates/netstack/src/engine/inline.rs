@@ -235,7 +235,7 @@ impl TcpStack {
         let Some(conn) = slot.conn.as_deref() else {
             return false;
         };
-        if !conn.tcb.can_inline_receive() {
+        if !conn.tcb.can_inline_receive() || conn.tcb.acks_unsent(seg.ack) {
             return false;
         }
         let expected_seq = conn.tcb.rcv_nxt();
@@ -371,6 +371,55 @@ mod tests {
         .unwrap();
         raw.truncate(n);
         raw
+    }
+
+    #[test]
+    fn a_segment_acknowledging_unsent_data_is_not_written_inline() {
+        let mut h = setup(true);
+        let payload = b"only-once";
+        let bad = make_pkt(
+            h.remote,
+            h.local,
+            h.peer_seq,
+            h.client_seq.wrapping_add(1_000),
+            FLAG_ACK,
+            payload,
+        );
+        let mut wrote = 0;
+        assert!(!h.tcp.try_inline_packet_with(&bad, |_, data| {
+            wrote += data.len();
+            Ok(data.len())
+        }));
+        assert_eq!(wrote, 0);
+        let mut sink = Sink::default();
+        let view = parse_ip(&bad).unwrap();
+        {
+            let _g = h.rt.enter();
+            h.tcp
+                .input(view.src, view.dst, view.l4, &mut sink, |_, _| Admit::Reject);
+        }
+        let conn = h.tcp.slots[0].conn.as_deref().unwrap();
+        assert_eq!(conn.tcb.rcv_nxt().0, h.peer_seq);
+
+        let good = make_pkt(
+            h.remote,
+            h.local,
+            h.peer_seq,
+            h.client_seq,
+            FLAG_ACK,
+            payload,
+        );
+        assert!(h.tcp.try_inline_packet_with(&good, |socket, data| {
+            crate::attach::try_write(socket, &[io::IoSlice::new(data)])
+        }));
+        {
+            let _g = h.rt.enter();
+            h.tcp.poll(&mut sink);
+        }
+        let mut got = [0u8; 9];
+        h.peer_sock.read_exact(&mut got).unwrap();
+        assert_eq!(&got, payload);
+        assert_eq!(h.handle.as_ref().unwrap().moved().0, payload.len() as u64);
     }
 
     fn setup(enable_inline: bool) -> Harness {

@@ -135,6 +135,20 @@ pub struct TunRunner {
     notes: Vec<String>,
 }
 
+/// Creates the device with every address of `options`; on Linux, IPv4 addresses after the
+/// first go on through netlink once it exists.
+async fn create_device(options: &TunOptions) -> io::Result<TunDevice> {
+    let device = TunDevice::create(options)?;
+    #[cfg(target_os = "linux")]
+    {
+        let index = device
+            .index()
+            .ok_or_else(|| io::Error::other("the device has no interface index"))?;
+        crate::device::add_ipv4_addresses(index, &options.inet4_address).await?;
+    }
+    Ok(device)
+}
+
 impl TunRunner {
     /// Opens the device, starts the stack and installs the platform's routes.
     pub async fn start(
@@ -144,7 +158,7 @@ impl TunRunner {
     ) -> Result<Self, StartError> {
         let dns = dns_config(options, &deps)?;
         let device = match source {
-            DeviceSource::Create => TunDevice::create(options),
+            DeviceSource::Create => create_device(options).await,
             #[cfg(unix)]
             DeviceSource::Adopt(fd) => TunDevice::adopt(fd),
         }
