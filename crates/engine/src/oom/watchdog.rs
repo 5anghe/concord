@@ -56,9 +56,37 @@ enum ResolvedIntent {
     Apply(WatchdogIntent),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchdogNotice {
+    ProbeUnknown,
+}
+
+impl WatchdogNotice {
+    pub(crate) fn emit(self) {
+        match self {
+            WatchdogNotice::ProbeUnknown => tracing::warn!(
+                "[OOM] available memory capability probe failed; keeping proven watchdog state"
+            ),
+        }
+    }
+}
+
 enum ProbeDecision {
     Ready(ResolvedIntent),
+    ProbeFailed(ResolvedIntent),
     NeedProbe(u64),
+}
+
+impl ProbeDecision {
+    fn into_resolved(self) -> Result<(ResolvedIntent, Option<WatchdogNotice>), u64> {
+        match self {
+            ProbeDecision::Ready(resolved) => Ok((resolved, None)),
+            ProbeDecision::ProbeFailed(resolved) => {
+                Ok((resolved, Some(WatchdogNotice::ProbeUnknown)))
+            }
+            ProbeDecision::NeedProbe(epoch) => Err(epoch),
+        }
+    }
 }
 
 enum Revoked {
@@ -255,6 +283,16 @@ impl MemoryWatchdog {
     }
 
     #[cfg(test)]
+    pub(super) fn authority_is_unlocked(&self) -> bool {
+        self.authority.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn slot_is_unlocked(&self) -> bool {
+        self.slot.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_source(&self, source: Arc<dyn MemorySource>) {
         self.stop_for_listeners();
         self.source.set(source);
@@ -312,53 +350,62 @@ impl MemoryWatchdog {
         wait_pause_hook(&self.hooks.pause_before_configure_enter);
         let mut prepared: Option<PreparedProbe> = None;
         loop {
-            let mut state = lock(&self.slot);
-            let host = self.host.get();
-            let admission = host.enter_action();
-            if matches!(admission, ActionAdmission::Rejected) {
-                self.seal_discard_locked(&mut state);
-                return;
-            }
-            let resolved = match Self::resolve_intent_locked(&state, config, prepared.take()) {
-                ProbeDecision::Ready(resolved) => resolved,
-                ProbeDecision::NeedProbe(observed_epoch) => {
-                    drop(admission);
-                    drop(state);
-                    prepared = Some(self.run_off_lock_probe(observed_epoch));
-                    continue;
+            let notice = {
+                let mut state = lock(&self.slot);
+                let host = self.host.get();
+                let admission = host.enter_action();
+                if matches!(admission, ActionAdmission::Rejected) {
+                    self.seal_discard_locked(&mut state);
+                    return;
                 }
-            };
-            match resolved {
-                ResolvedIntent::NoOp(_) => {}
-                ResolvedIntent::KeepLive(_) => {
-                    if matches!(state.slot, WatchdogSlot::PendingOverRunning { .. })
-                        && let WatchdogSlot::PendingOverRunning { live, .. } = state.take()
+                let (resolved, notice) =
+                    match Self::resolve_intent_locked(&state, config, prepared.take())
+                        .into_resolved()
                     {
-                        state.set(WatchdogSlot::Running(live));
+                        Ok(pair) => pair,
+                        Err(observed_epoch) => {
+                            drop(admission);
+                            drop(state);
+                            prepared = Some(self.run_off_lock_probe(observed_epoch));
+                            continue;
+                        }
+                    };
+                match resolved {
+                    ResolvedIntent::NoOp(_) => {}
+                    ResolvedIntent::KeepLive(_) => {
+                        if matches!(state.slot, WatchdogSlot::PendingOverRunning { .. })
+                            && let WatchdogSlot::PendingOverRunning { live, .. } = state.take()
+                        {
+                            state.set(WatchdogSlot::Running(live));
+                        }
                     }
-                }
-                ResolvedIntent::Apply(intent) => match admission {
-                    ActionAdmission::Admitted(permit) => {
-                        self.commit_under_permit_locked(&mut state, intent, host, permit, || {})
-                    }
-                    ActionAdmission::DeferForOpenInit => {
-                        let next = match state.take() {
-                            WatchdogSlot::Running(live)
-                            | WatchdogSlot::PendingOverRunning { live, .. } => {
-                                WatchdogSlot::PendingOverRunning {
-                                    live,
-                                    pending: intent,
+                    ResolvedIntent::Apply(intent) => match admission {
+                        ActionAdmission::Admitted(permit) => {
+                            self.commit_under_permit_locked(&mut state, intent, host, permit, || {})
+                        }
+                        ActionAdmission::DeferForOpenInit => {
+                            let next = match state.take() {
+                                WatchdogSlot::Running(live)
+                                | WatchdogSlot::PendingOverRunning { live, .. } => {
+                                    WatchdogSlot::PendingOverRunning {
+                                        live,
+                                        pending: intent,
+                                    }
                                 }
-                            }
-                            WatchdogSlot::PendingClear { proven, .. } => {
-                                Self::slot_without_live(Revoked::OwesClear { proven }, intent)
-                            }
-                            _ => Self::slot_without_live(Revoked::NoDebt, intent),
-                        };
-                        state.set(next);
-                    }
-                    ActionAdmission::Rejected => unreachable!("handled above"),
-                },
+                                WatchdogSlot::PendingClear { proven, .. } => {
+                                    Self::slot_without_live(Revoked::OwesClear { proven }, intent)
+                                }
+                                _ => Self::slot_without_live(Revoked::NoDebt, intent),
+                            };
+                            state.set(next);
+                        }
+                        ActionAdmission::Rejected => unreachable!("handled above"),
+                    },
+                }
+                notice
+            };
+            if let Some(notice) = notice {
+                notice.emit();
             }
             return;
         }
@@ -404,29 +451,36 @@ impl MemoryWatchdog {
         next_config: Option<WatchdogConfig>,
         probe: Option<PreparedProbe>,
         install: F,
-    ) -> Result<(), (u64, F)> {
+    ) -> Result<Option<WatchdogNotice>, (u64, F)> {
         let mut state = lock(&self.slot);
         let host = self.host.get();
         let admission = host.enter_action();
         if matches!(admission, ActionAdmission::Rejected) {
             self.seal_discard_locked(&mut state);
             install();
-            return Ok(());
+            return Ok(None);
         }
-        let next_intent = match next_config {
-            None => WatchdogIntent::Disable(StoppedCause::Explicit),
-            Some(config) => match Self::resolve_intent_locked(&state, config, probe) {
-                ProbeDecision::Ready(ResolvedIntent::NoOp(cause)) => WatchdogIntent::Disable(cause),
-                ProbeDecision::Ready(ResolvedIntent::KeepLive(run)) => WatchdogIntent::Run(run),
-                ProbeDecision::Ready(ResolvedIntent::Apply(intent)) => intent,
-                ProbeDecision::NeedProbe(epoch) => {
-                    drop(admission);
-                    return Err((epoch, install));
+        let (next_intent, notice) = match next_config {
+            None => (WatchdogIntent::Disable(StoppedCause::Explicit), None),
+            Some(config) => {
+                match Self::resolve_intent_locked(&state, config, probe).into_resolved() {
+                    Ok((resolved, notice)) => {
+                        let intent = match resolved {
+                            ResolvedIntent::NoOp(cause) => WatchdogIntent::Disable(cause),
+                            ResolvedIntent::KeepLive(run) => WatchdogIntent::Run(run),
+                            ResolvedIntent::Apply(intent) => intent,
+                        };
+                        (intent, notice)
+                    }
+                    Err(epoch) => {
+                        drop(admission);
+                        return Err((epoch, install));
+                    }
                 }
-            },
+            }
         };
         self.apply_revoking_locked(&mut state, next_intent, host, admission, install);
-        Ok(())
+        Ok(notice)
     }
 
     fn apply_revoking_locked(
@@ -489,18 +543,18 @@ impl MemoryWatchdog {
         let Some(support) = probe.filter(|p| p.epoch == state.epoch).map(|p| p.support) else {
             return ProbeDecision::NeedProbe(state.epoch);
         };
-        ProbeDecision::Ready(match ActivePolicy::select(config, || support) {
+        match ActivePolicy::select(config, || support) {
             PolicyResolution::Run(policy) => {
-                ResolvedIntent::Apply(WatchdogIntent::Run(RunIntent { config, policy }))
+                ProbeDecision::Ready(ResolvedIntent::Apply(WatchdogIntent::Run(RunIntent {
+                    config,
+                    policy,
+                })))
             }
             PolicyResolution::Disable(cause) => {
-                ResolvedIntent::Apply(WatchdogIntent::Disable(cause))
+                ProbeDecision::Ready(ResolvedIntent::Apply(WatchdogIntent::Disable(cause)))
             }
             PolicyResolution::ProbeUnknown => {
-                tracing::warn!(
-                    "[OOM] available memory capability probe failed; keeping proven watchdog state"
-                );
-                if let Some(live) = slot.live() {
+                let resolved = if let Some(live) = slot.live() {
                     ResolvedIntent::KeepLive(live.intent)
                 } else if let WatchdogSlot::PendingClear {
                     proven: Some(proven),
@@ -510,9 +564,10 @@ impl MemoryWatchdog {
                     ResolvedIntent::Apply(WatchdogIntent::Run(*proven))
                 } else {
                     ResolvedIntent::Apply(WatchdogIntent::Disable(StoppedCause::RetryAfterUnknown))
-                }
+                };
+                ProbeDecision::ProbeFailed(resolved)
             }
-        })
+        }
     }
 
     fn slot_without_live(revoked: Revoked, next: WatchdogIntent) -> WatchdogSlot {

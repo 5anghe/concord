@@ -357,3 +357,204 @@ async fn t7_off_lock_probe_discards_stale_result_on_concurrent_slot_epoch_change
     fx.engine.pressure.wait_drained().await;
     sd_guard.finish();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn watchdog_logs_emit_outside_authority_permit_slot_and_intent_locks() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+
+    #[derive(Default)]
+    struct LockCheckRecords {
+        enforce_error: usize,
+        report_warn: usize,
+        warning_warn: usize,
+        eased_info: usize,
+        probe_unknown_warn: usize,
+        violations: Vec<String>,
+    }
+
+    struct MessageVisitor(String);
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_string();
+            }
+        }
+    }
+
+    struct LockCheckingSubscriber {
+        engine: Arc<Engine>,
+        records: Arc<Mutex<LockCheckRecords>>,
+    }
+
+    impl tracing::Subscriber for LockCheckingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            let msg = &visitor.0;
+            if !msg.contains("[OOM]") {
+                return;
+            }
+            let auth_ok = self.engine.watchdog.authority_is_unlocked();
+            let slot_ok = self.engine.watchdog.slot_is_unlocked();
+            let intent_ok = self.engine.intent_is_unlocked();
+            let phase = self.engine.pressure.phase_kind();
+            let permit_ok = matches!(phase, PhaseKind::Open(0));
+
+            let mut rec = lock(&self.records);
+            if !auth_ok || !slot_ok || !intent_ok || !permit_ok {
+                rec.violations.push(format!(
+                    "locked log `{msg}`: auth_ok={auth_ok} slot_ok={slot_ok} intent_ok={intent_ok} phase={phase:?}"
+                ));
+            }
+            if msg.contains("memory watchdog triggered; closed connections") {
+                rec.enforce_error += 1;
+            } else if msg.contains("memory limit triggered (report-only)") {
+                rec.report_warn += 1;
+            } else if msg.contains("memory pressure armed") {
+                rec.warning_warn += 1;
+            } else if msg.contains("memory pressure eased") {
+                rec.eased_info += 1;
+            } else if msg.contains("available memory capability probe failed") {
+                rec.probe_unknown_warn += 1;
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let fx = EngineFixture::new();
+    let records = Arc::new(Mutex::new(LockCheckRecords::default()));
+    let _sub = tracing::subscriber::set_default(LockCheckingSubscriber {
+        engine: fx.engine.clone(),
+        records: records.clone(),
+    });
+
+    let src = ControllableSource::new(AvailableSupport::Supported, sample(40 * MIB, None));
+    let mut receipts = fx.engine.watchdog.subscribe_receipts();
+    fx.engine.set_watchdog_source(src.clone());
+    fx.setup_yaml(
+        "mixed-port: 0\n",
+        CoreOptions {
+            memory_watchdog: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    fx.engine.start_listeners().await;
+
+    // 1. ProbeUnknown via configure() (Engine::update) with a live watchdog (KeepLive branch):
+    //    slot and ActionPermit must both be released before tracing::warn! fires.
+    src.set_support(AvailableSupport::Unknown);
+    fx.engine
+        .update(UpdateRequest {
+            options: Some(CoreOptions {
+                memory_watchdog: Some(true),
+                memory_safety_margin: Some(16 * MIB),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(lock(&records).probe_unknown_warn, 1);
+
+    // 2. ProbeUnknown via reload_watchdog_and_install() (Engine::setup):
+    //    slot, Engine.intent, and ActionPermit must all be released before tracing::warn! fires.
+    fx.setup_yaml(
+        "mixed-port: 0\n",
+        CoreOptions {
+            memory_watchdog: Some(true),
+            memory_safety_margin: Some(24 * MIB),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(lock(&records).probe_unknown_warn, 2);
+
+    // 3. Sampler ticks: Warning -> Eased (None) -> Enforce (ERROR) -> Report (WARN).
+    //    authority, slot, Engine.intent, and ActionPermit must all be released before each log.
+    fx.setup_yaml(
+        "mixed-port: 0\n",
+        CoreOptions {
+            memory_limit: Some(100 * MIB),
+            memory_safety_margin: Some(0),
+            memory_report_only: Some(false),
+            ..Default::default()
+        },
+    )
+    .await;
+    while receipts.try_recv().is_ok() {}
+
+    for mem in [92 * MIB, 40 * MIB, 98 * MIB] {
+        src.set_sample(sample(mem, None));
+        fx.engine.watchdog.notify_external_pressure();
+        tokio::time::timeout(GATE_TIMEOUT, async {
+            loop {
+                let r = receipts.recv().await.expect("receipt channel open");
+                if matches!(r.outcome, SampleOutcome::Applied { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("sampler tick applied");
+    }
+
+    fx.setup_yaml(
+        "mixed-port: 0\n",
+        CoreOptions {
+            memory_limit: Some(100 * MIB),
+            memory_safety_margin: Some(0),
+            memory_report_only: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    while receipts.try_recv().is_ok() {}
+    src.set_sample(sample(98 * MIB, None));
+    fx.engine.watchdog.notify_external_pressure();
+    tokio::time::timeout(GATE_TIMEOUT, async {
+        loop {
+            let r = receipts.recv().await.expect("receipt channel open");
+            if matches!(r.outcome, SampleOutcome::Applied { triggered: true }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("report-only tick applied");
+
+    {
+        let snap = lock(&records);
+        assert!(
+            snap.violations.is_empty(),
+            "OOM logs fired while holding locks/permits: {:?}",
+            snap.violations
+        );
+        assert!(snap.warning_warn >= 1, "Warning log must have fired");
+        assert!(snap.eased_info >= 1, "Eased log must have fired");
+        assert!(snap.enforce_error >= 1, "Enforce ERROR log must have fired");
+        assert!(
+            snap.report_warn >= 1,
+            "Report-only WARN log must have fired"
+        );
+        assert_eq!(
+            snap.probe_unknown_warn, 2,
+            "both ProbeUnknown WARNs must have fired"
+        );
+    }
+    fx.engine.shutdown().await;
+}

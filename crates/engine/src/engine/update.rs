@@ -86,7 +86,14 @@ impl Engine {
                 return self.publish_change(&mut seq, origin, Change::Applied);
             }
             match self.watchdog.try_reload_handover(next, probe.take(), f) {
-                Ok(()) => return self.publish_change(&mut seq, origin, Change::Applied),
+                Ok(notice) => {
+                    self.publish_change(&mut seq, origin, Change::Applied);
+                    drop(seq);
+                    if let Some(notice) = notice {
+                        notice.emit();
+                    }
+                    return;
+                }
                 Err((epoch, retry)) => {
                     drop(seq);
                     install = Some(retry);
@@ -94,6 +101,11 @@ impl Engine {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn intent_is_unlocked(&self) -> bool {
+        self.intent.try_lock().is_ok()
     }
 
     pub async fn update(&self, request: UpdateRequest) -> Result<(), Failure> {
