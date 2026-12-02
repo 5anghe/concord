@@ -226,7 +226,6 @@ impl ResKind {
             ApplyResult::Applied => Self::Applied,
             ApplyResult::LeaseAcquired => Self::LeaseAcquired,
             ApplyResult::Started { .. } => Self::Started,
-            ApplyResult::Retired(_) => Self::Retired,
             ApplyResult::Rejected => Self::Rejected,
             ApplyResult::BadDigest(_) => Self::BadDigest,
         }
@@ -376,11 +375,36 @@ struct Expected {
     gen_delta: u64,
 }
 
-struct HoldDrop(std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+struct HoldDrop {
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl HoldDrop {
+    fn new(rx: std::sync::mpsc::Receiver<()>) -> Self {
+        Self {
+            entered: std::sync::Mutex::new(None),
+            release: std::sync::Mutex::new(Some(rx)),
+        }
+    }
+
+    fn with_entered(
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> Self {
+        Self {
+            entered: std::sync::Mutex::new(Some(entered)),
+            release: std::sync::Mutex::new(Some(release)),
+        }
+    }
+}
 
 impl Drop for HoldDrop {
     fn drop(&mut self) {
-        if let Some(rx) = lock(&self.0).take() {
+        if let Some(tx) = lock(&self.entered).take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = lock(&self.release).take() {
             let _ = rx.recv();
         }
     }
@@ -415,7 +439,7 @@ fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<
     };
     let (launch, _bridge) = Launch::spawn_with(start, &node_tasks, |_| {
         Ok(ManagedNode::Stub {
-            _guard: Box::new(HoldDrop(std::sync::Mutex::new(Some(rx)))),
+            _guard: Box::new(HoldDrop::new(rx)),
             sent_packets: None,
             dns: None,
         })
@@ -1092,13 +1116,16 @@ async fn slot_phase_by_event_transition_matrix() {
             let (res_kind, apply_res) = if event == EventKind::PrepareKeep {
                 (
                     ResKind::of_decision(&slot.prepare_same_slot_commit(
-                        false,
+                        CommitTarget::Running,
                         &lease_flag,
                         &env,
                         &opts,
                     )),
                     None,
                 )
+            } else if matches!(event, EventKind::Retire) {
+                let _ = slot.retire();
+                (ResKind::Retired, None)
             } else {
                 let ev = match event {
                     EventKind::AcquireNew => SlotEvent::Acquire(AcquireKind::NewSlot),
@@ -1202,7 +1229,7 @@ async fn slot_phase_by_event_transition_matrix() {
                         reason: ExitReason::GoFailed("err".into()),
                     },
                     EventKind::StopConfigure => SlotEvent::ConfigureStopped { lease: &lease_flag },
-                    EventKind::Retire => SlotEvent::Retire,
+                    EventKind::Retire => unreachable!(),
                 };
                 let applied = slot.apply(ev);
                 (ResKind::of(&applied), Some(applied))
@@ -1415,6 +1442,7 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
     attempt_b.node.set_generation(1);
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_start_tx, release_start_rx) = std::sync::mpsc::channel();
+    let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel();
     let (release_drop_tx, release_drop_rx) = std::sync::mpsc::channel();
     let node_b = attempt_b.node.clone();
     let start_thread = std::thread::spawn(move || {
@@ -1422,7 +1450,7 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
             let _ = entered_tx.send(());
             let _ = release_start_rx.recv();
             Ok(ManagedNode::Stub {
-                _guard: Box::new(HoldDrop(std::sync::Mutex::new(Some(release_drop_rx)))),
+                _guard: Box::new(HoldDrop::with_entered(drop_entered_tx, release_drop_rx)),
                 sent_packets: None,
                 dns: None,
             })
@@ -1446,13 +1474,24 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
         .take_close_ticket()
         .expect("original CloseTicket must hold the mid-start handle");
     ticket.dispatch_on(&tracked.tasks);
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    drop_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("CloseTicket did not enter cts_stop/Drop");
     assert!(
         !*attempt_b.receipt.done.borrow(),
         "receipt must remain Pending while cts_stop/Drop is still running"
     );
-    let _ = release_drop_tx.send(());
     let mut done_rx = attempt_b.receipt.done.clone();
+    {
+        let mut changed = std::pin::pin!(done_rx.changed());
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(
+            changed.as_mut().poll(&mut cx).is_pending(),
+            "receipt watch must stay Pending while cts_stop/Drop is held"
+        );
+    }
+    let _ = release_drop_tx.send(());
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !*done_rx.borrow() {
             done_rx.changed().await.unwrap();
@@ -1625,7 +1664,7 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
         ResKind::Rejected
     );
     assert!(matches!(
-        slot.prepare_same_slot_commit(false, &lease_flag, &env, &opts),
+        slot.prepare_same_slot_commit(CommitTarget::Running, &lease_flag, &env, &opts),
         SameSlotDecision::AssistTeardown(_)
     ));
     assert!(matches!(
@@ -2107,6 +2146,12 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
         .expect("admitted call must pause inside Gate 2 before FFI");
     assert_eq!(e_hits.load(Ordering::SeqCst), 0);
 
+    let (drain_contended_tx, drain_contended_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    e_attempt
+        .node
+        .set_on_drain_contended(Some(Arc::new(move || {
+            let _ = drain_contended_tx.try_send(());
+        })));
     let (pub_done_tx, pub_done_rx) = std::sync::mpsc::channel();
     let slot_pub = slot_e.clone();
     let pub_thread = std::thread::spawn(move || {
@@ -2117,7 +2162,9 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
         });
         let _ = pub_done_tx.send(matches!(res, ApplyResult::Applied));
     });
-    std::thread::sleep(Duration::from_millis(30));
+    drain_contended_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Stage 2 drain() did not contend on NodeSlot.inner while Gate 2 held it");
     assert!(
         pub_done_rx.try_recv().is_err(),
         "Stage 2 drain() must block Stage 3 view publication while in-flight FFI holds Gate 2"
@@ -2522,10 +2569,7 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
         json: r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"peers":[{"id":"pa","name":"peer-a","addrs":["100.64.0.9"]}],"dns":{"extra":[{"name":"solo.a.test","type":"A","value":"100.64.0.9"}]}}"#,
         links: &[],
     });
-    let frozen_a = match slot_a.apply(SlotEvent::Retire) {
-        ApplyResult::Retired(f) => f,
-        other => panic!("expected Retired, got {other:?}"),
-    };
+    let frozen_a = slot_a.retire();
 
     let slot_b = TailnetSlot::for_mesh(
         Arc::new(Tailnet::ephemeral()),
@@ -2607,4 +2651,255 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
     ready_stop.cancel();
     a_attempt.revoke();
     slot_a.finish_close(1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254() {
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    let tracked = crate::testing::Tracked::new();
+    let slot = TailnetSlot::for_mesh(
+        Arc::new(Tailnet::ephemeral()),
+        PathBuf::from("/tmp/ts-f254-apply-rev"),
+        DirReceipts::default(),
+        tracked.tasks.clone(),
+    );
+    let (attempt, _node_tasks, _tracker) = Attempt::new_for_unit(1, &tracked.tasks);
+    assert!(
+        attempt
+            .node
+            .launch(|| Ok(ManagedNode::Stub {
+                _guard: Box::new(()),
+                sent_packets: None,
+                dns: None,
+            }))
+            .is_ok()
+    );
+    assert!(matches!(
+        slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        })),
+        ApplyResult::Started { generation: 1 }
+    ));
+    assert!(matches!(
+        slot.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"forward":["r0.example"]}}"#,
+            links: &[],
+        }),
+        ApplyResult::Applied
+    ));
+    let r0_view = slot.view();
+    let NameVerdict::Answer(r0_permit) = r0_view.judge_name("app.r0.example") else {
+        panic!("expected production Answer permit for r0.example");
+    };
+    let r0 = r0_permit.rev;
+
+    // Pause Thread A strictly AFTER Stage 2 drain() for rev (r0 + 1) and BEFORE Stage 3 publish.
+    let (a_drained_tx, a_drained_rx) = std_mpsc::sync_channel::<()>(1);
+    let (a_release_tx, a_release_rx) = std_mpsc::sync_channel::<()>(1);
+    slot.set_after_drain_hook(Some(Box::new(move || {
+        let _ = a_drained_tx.try_send(());
+        a_release_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread A Stage-3 release timed out");
+    })));
+    let slot_a = slot.clone();
+    let thread_a = std::thread::spawn(move || {
+        slot_a.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"forward":["r1.example"]}}"#,
+            links: &[],
+        })
+    });
+    a_drained_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Thread A did not reach after_drain_hook");
+    assert_eq!(slot.view().rev, r0);
+
+    // Park a real Gate 2 control RPC (`with_admitted`, bound to generation rather than a
+    // fabricated future rev) inside `NodeSlot.inner`.
+    let (gate_entered_tx, gate_entered_rx) = std_mpsc::sync_channel::<()>(1);
+    let (gate_release_tx, gate_release_rx) = std_mpsc::sync_channel::<()>(1);
+    let node_gate = attempt.node.clone();
+    let gate_thread = std::thread::spawn(move || {
+        node_gate.with_admitted(r0_permit.generation, |_| {
+            let _ = gate_entered_tx.try_send(());
+            gate_release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("in-flight control RPC release timed out");
+        })
+    });
+    gate_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("in-flight control RPC did not park inside NodeSlot.inner");
+
+    // Start Thread B applying rev (r0 + 2): Stage 1 bumps state.rev -> r0 + 2, then Stage 2
+    // blocks in NodeSlot::drain() waiting for the in-flight control RPC.
+    let (drain_contended_tx, drain_contended_rx) = std_mpsc::sync_channel::<()>(1);
+    attempt.node.set_on_drain_contended(Some(Arc::new(move || {
+        let _ = drain_contended_tx.try_send(());
+    })));
+    let slot_b = slot.clone();
+    let thread_b = std::thread::spawn(move || {
+        slot_b.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"forward":["r2.example"]}}"#,
+            links: &[],
+        })
+    });
+    drain_contended_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Thread B did not block in Stage 2 NodeSlot::drain()");
+
+    // Let Thread A finish Stage 3 while Thread B is STILL blocked in drain(): Thread A must
+    // publish ONLY its own drained rev (r0 + 1), NEVER the undrained newer rev (r0 + 2).
+    a_release_tx.send(()).unwrap();
+    assert!(matches!(thread_a.join().unwrap(), ApplyResult::Applied));
+    let mid_view = slot.view();
+    let NameVerdict::Answer(mid_permit) = mid_view.judge_name("app.r1.example") else {
+        panic!("Thread A must publish its drained r1.example snapshot");
+    };
+    assert_eq!(
+        mid_permit.rev,
+        r0 + 1,
+        "Thread A must publish only its own drained target_rev, not undrained newer state.rev"
+    );
+    assert_eq!(
+        mid_view.snapshot.digest.dns.forward,
+        vec!["r1.example".to_string()]
+    );
+
+    // Release in-flight control RPC so Thread B finishes drain() and publishes rev (r0 + 2).
+    gate_release_tx.send(()).unwrap();
+    assert!(gate_thread.join().unwrap().is_ok());
+    assert!(matches!(thread_b.join().unwrap(), ApplyResult::Applied));
+    let final_view = slot.view();
+    let NameVerdict::Answer(final_permit) = final_view.judge_name("app.r2.example") else {
+        panic!("Thread B must publish r2.example after drain");
+    };
+    assert_eq!(final_permit.rev, r0 + 2);
+    assert_eq!(
+        final_view.snapshot.digest.dns.forward,
+        vec!["r2.example".to_string()]
+    );
+
+    attempt.revoke();
+    slot.finish_close(1);
+}
+
+#[tokio::test]
+async fn undrained_netmap_does_not_leak_remembered_suffix_before_stage2_drain_f254() {
+    use concord_common::mesh::{MeshClaims, NameClaim, NameClaimOutcome, resolve_name_claim};
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    use crate::remembered::StateFile;
+    let tracked = crate::testing::Tracked::new();
+    let file = Arc::new(crate::remembered::testing::MemoryFile::default());
+    file.replace(br#"["old.example"]"#).unwrap();
+    let loaded = crate::remembered::read_state_file(&*file);
+    let tailnet = Arc::new(Tailnet::from_store(
+        crate::remembered::SuffixStore::from_loaded(file, loaded, None),
+    ));
+    let slot = TailnetSlot::for_mesh(
+        tailnet,
+        PathBuf::new(),
+        DirReceipts::default(),
+        tracked.tasks.clone(),
+    );
+    let claims = ScopedClaims::new(slot.clone());
+    let (attempt, _, _) = Attempt::new_for_unit(1, &tracked.tasks);
+    attempt
+        .node
+        .launch(|| {
+            Ok(crate::launch::ManagedNode::Stub {
+                _guard: Box::new(()),
+                sent_packets: None,
+                dns: None,
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        })),
+        ApplyResult::Started { generation: 1 }
+    ));
+    let r0 = slot.view().rev;
+    assert_eq!(claims.name("db.old.example"), NameClaim::Unsettled);
+
+    // Park a real control RPC holding `NodeSlot.inner`.
+    let (rpc_entered_tx, rpc_entered_rx) = std_mpsc::sync_channel::<()>(1);
+    let (rpc_release_tx, rpc_release_rx) = std_mpsc::sync_channel::<()>(1);
+    let node_rpc = attempt.node.clone();
+    let rpc_thread = std::thread::spawn(move || {
+        node_rpc.with_admitted(1, |_| {
+            let _ = rpc_entered_tx.try_send(());
+            rpc_release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("control RPC release timed out");
+        })
+    });
+    rpc_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("control RPC did not park inside NodeSlot.inner");
+
+    // Apply a Netmap replacing remembered `old.example` with `new.example`; Stage 1 updates the
+    // shared SuffixStore, then Stage 2 blocks in `NodeSlot::drain()` on the in-flight control RPC.
+    let (drain_tx, drain_rx) = std_mpsc::sync_channel::<()>(1);
+    attempt.node.set_on_drain_contended(Some(Arc::new(move || {
+        let _ = drain_tx.try_send(());
+    })));
+    let slot_netmap = slot.clone();
+    let netmap_thread = std::thread::spawn(move || {
+        slot_netmap.apply(SlotEvent::Netmap {
+            generation: 1,
+            json: r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"forward":["new.example"]}}"#,
+            links: &[],
+        })
+    });
+    drain_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Netmap Stage 2 did not contend on NodeSlot::drain()");
+
+    // Before Stage 2 drain completes, the published view (rev r0) MUST still retain its
+    // snapshotted remembered suffixes so `db.old.example` stays Wait/Unsettled (never NotMine).
+    assert_eq!(slot.view().rev, r0);
+    assert_eq!(
+        slot.view().judge_name("db.old.example"),
+        NameVerdict::Wait {
+            rev: r0,
+            guarded: false,
+        }
+    );
+    assert_eq!(claims.name("db.old.example"), NameClaim::Unsettled);
+    assert_eq!(
+        resolve_name_claim(&claims, "db.old.example", Duration::from_millis(10)).await,
+        NameClaimOutcome::TimedOut,
+        "undrained Stage-1 suffix replacement must not flip published view to NotMine"
+    );
+
+    // Release control RPC so Stage 2 drain & Stage 3 publish complete; now `old.example` is NotMine.
+    rpc_release_tx.send(()).unwrap();
+    assert!(rpc_thread.join().unwrap().is_ok());
+    assert!(matches!(
+        netmap_thread.join().unwrap(),
+        ApplyResult::Applied
+    ));
+    assert_eq!(slot.view().rev, r0 + 1);
+    assert_eq!(claims.name("db.old.example"), NameClaim::No);
+    assert_eq!(
+        resolve_name_claim(&claims, "db.old.example", Duration::from_millis(10)).await,
+        NameClaimOutcome::NotMine
+    );
+    assert_eq!(claims.name("db.new.example"), NameClaim::Yes);
+
+    attempt.revoke();
+    slot.finish_close(1);
 }

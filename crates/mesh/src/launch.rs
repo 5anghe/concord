@@ -790,38 +790,12 @@ pub(super) mod tests {
     }
 
     fn mock_harness(tasks: &Tasks, swap_grace: Duration, state: Arc<MockState>) -> MockHarness {
-        let slot = TailnetSlot::for_mesh(
-            Arc::new(Tailnet::ephemeral()),
+        let (start, slot, attempt, node_tasks) = crate::tunnel::tests::test_start_fixture(
+            "ts",
             PathBuf::from("/tmp/launch-mock"),
-            DirReceipts::default(),
-            tasks.clone(),
+            tasks,
         );
-        let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, tasks);
-        let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
-            attempt: attempt.clone(),
-            gen_env: gen_env.clone(),
-            lease: crate::slot::StartLease::Current,
-        })) else {
-            panic!("expected Started");
-        };
-        attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
-        let start = Start {
-            name: "ts".into(),
-            config: String::new(),
-            gen_env,
-            slot: slot.clone(),
-            attempt: attempt.clone(),
-            exit: Arc::new(Mutex::new(Some(exit))),
-            platform: crate::testing::test_platform(),
-            version: IpVersion::default(),
-        };
+        let generation = attempt.generation;
         let (launch, bridge) = Launch::spawn_with_grace(start, &node_tasks, swap_grace, |_| {
             Ok(ManagedNode::Mock(MockNode {
                 state: state.clone(),
@@ -1847,7 +1821,11 @@ pub(super) mod tests {
         })
         .await;
 
-        assert!(second.stop_stack(SWAP_WAIT).await);
+        assert!(
+            second
+                .stop_stack_until(tokio::time::Instant::now() + SWAP_WAIT)
+                .await
+        );
         let after_stop = h.state.handover.inline_calls.load(Ordering::SeqCst);
         let bridge_for_thread = h.bridge.clone();
         std::thread::spawn(move || bridge_for_thread.readable())

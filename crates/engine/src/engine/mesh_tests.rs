@@ -858,23 +858,20 @@ fn engine_with_mesh_starter(
 async fn pause_setup_after_stage(
     engine: &Arc<Engine>,
 ) -> (
-    tokio::sync::OwnedMutexGuard<u64>,
+    tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), Failure>>,
 ) {
-    let before = engine.shared.mesh.stage_progress_marker();
-    let hold = engine.intent.clone().lock_owned().await;
+    let (staged_tx, staged_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    *lock(&engine.pause_after_setup_read_before_prepare) = Some((staged_tx, resume_rx));
     let reload = tokio::spawn({
         let engine = engine.clone();
         async move { engine.setup(setup_request()).await }
     });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while engine.shared.mesh.stage_progress_marker() == before {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .expect("reload did not finish mesh stage before intent lock");
-    (hold, reload)
+    staged_rx
+        .await
+        .expect("reload dropped before post-stage pause");
+    (resume_tx, reload)
 }
 
 fn build_and_load_ctstest_tsnet() -> concord_mesh::test_support::TestLibrary {
@@ -1128,12 +1125,16 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
         .shared
         .mesh
         .stage(
-            &concord_config::mesh::TailscaleMesh::default(),
+            &concord_config::mesh::TailscaleMesh {
+                ephemeral: true,
+                ..Default::default()
+            },
             &dir.path().join("ts-c"),
             &[],
             None,
         )
-        .await;
+        .await
+        .unwrap();
     let dial_c = DialCx::new(
         &env_b,
         Initiator::Direct,
@@ -2863,17 +2864,23 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
 
     // Acquire a `ScopedClaims` handle to Node A's live slot, then drop the temporary stage lease
     // so Node A is in its normal running/unsettled state with zero active stage leases.
-    let home = concord_platform::HomeDir::new(dir.path());
+    let home = Arc::new(concord_platform::HomeDir::new(dir.path()));
     let confined_a = home.confine_profile_subdir("ts-a").unwrap();
     let cfg_a = TailscaleMesh {
         state_dir: "ts-a".into(),
         ..Default::default()
     };
+    let file_a: Arc<dyn concord_common::mesh::StateFile> =
+        Arc::new(crate::mesh_state::HomeFile::new(
+            home.clone(),
+            confined_a.join(concord_mesh::SUFFIXES_FILE),
+        ));
     let staged_a = engine
         .shared
         .mesh
-        .stage(&cfg_a, &confined_a, &[], None)
-        .await;
+        .stage(&cfg_a, &confined_a, &[], Some(file_a))
+        .await
+        .unwrap();
     let claims_a = staged_a.claims;
     drop(staged_a.token);
 
@@ -4081,7 +4088,12 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
 
     // (d) `start_listeners` (`StartCurrent`) MUST NOT start Sealed B; A's claims stay refused.
     engine.start_listeners().await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        engine.shared.mesh.active_starting_receipt().is_none(),
+        "Sealed slot must not spawn a Starting attempt on StartCurrent"
+    );
+    assert!(!engine.shared.mesh.running());
+    engine.shared.mesh.drained().await;
     assert_eq!(
         starts.load(Ordering::SeqCst),
         1,

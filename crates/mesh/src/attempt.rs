@@ -165,6 +165,8 @@ pub(crate) struct NodeSlot {
     inner: Mutex<NodeSlotInner>,
     #[cfg(test)]
     before_gate_ffi: Mutex<Option<GatePause>>,
+    #[cfg(test)]
+    on_drain_contended: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl NodeSlot {
@@ -179,6 +181,8 @@ impl NodeSlot {
             }),
             #[cfg(test)]
             before_gate_ffi: Mutex::new(None),
+            #[cfg(test)]
+            on_drain_contended: Mutex::new(None),
         });
         (slot, receipt)
     }
@@ -186,6 +190,11 @@ impl NodeSlot {
     #[cfg(test)]
     pub(crate) fn set_before_gate_ffi(&self, pause: Option<GatePause>) {
         *lock(&self.before_gate_ffi) = pause;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_drain_contended(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.on_drain_contended) = hook;
     }
 
     #[cfg(test)]
@@ -216,7 +225,15 @@ impl NodeSlot {
     /// slot/current locks so any synchronous FFI call that already passed the `(Open, g, rev)`
     /// check finishes enqueuing before the new view becomes visible.
     pub(crate) fn drain(&self) {
-        let _guard = lock(&self.inner);
+        #[cfg(test)]
+        if matches!(
+            self.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) && let Some(hook) = lock(&self.on_drain_contended).clone()
+        {
+            hook();
+        }
+        drop(lock(&self.inner));
     }
 
     /// One-way revocation (Step 2 of teardown). Idempotent; must be called off slot/current locks.
@@ -314,6 +331,21 @@ impl NodeSlot {
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 
+    fn check_admitted_rev(
+        &self,
+        inner: &NodeSlotInner,
+        generation: u64,
+        rev: u64,
+    ) -> Result<(), GateReject> {
+        if inner.stage != GateStage::Open || self.generation.load(Ordering::SeqCst) != generation {
+            return Err(GateReject::Revoked);
+        }
+        if self.rev.load(Ordering::SeqCst) != rev {
+            return Err(GateReject::StaleRev);
+        }
+        Ok(())
+    }
+
     /// Gate 2 (view-authorized DNS): checks `(Open, generation, rev)` inside `NodeSlot.inner`
     /// and executes `f(node)` under that same lock so view revision invalidation (`set_rev` +
     /// `drain()`) and FFI submission are strictly serialized (`§13.7 ③.2`, 三审 3).
@@ -324,12 +356,7 @@ impl NodeSlot {
         f: impl FnOnce(&ManagedNode) -> R,
     ) -> Result<R, GateReject> {
         let inner = lock(&self.inner);
-        if inner.stage != GateStage::Open || self.generation.load(Ordering::SeqCst) != generation {
-            return Err(GateReject::Revoked);
-        }
-        if self.rev.load(Ordering::SeqCst) != rev {
-            return Err(GateReject::StaleRev);
-        }
+        self.check_admitted_rev(&inner, generation, rev)?;
         #[cfg(test)]
         if let Some((entered, release)) = lock(&self.before_gate_ffi).take() {
             let _ = entered.send(());
@@ -348,13 +375,7 @@ impl NodeSlot {
     /// connected TCP stream or bound UDP session to the caller.
     pub(crate) fn admit_publish_rev(&self, generation: u64, rev: u64) -> Result<(), GateReject> {
         let inner = lock(&self.inner);
-        if inner.stage != GateStage::Open || self.generation.load(Ordering::SeqCst) != generation {
-            return Err(GateReject::Revoked);
-        }
-        if self.rev.load(Ordering::SeqCst) != rev {
-            return Err(GateReject::StaleRev);
-        }
-        Ok(())
+        self.check_admitted_rev(&inner, generation, rev)
     }
 
     #[cfg(test)]

@@ -35,8 +35,8 @@ use crate::service_start::{StartTask, run_start, tsnet_starter};
 #[cfg(test)]
 use crate::service_start::{load_library_with, node_config};
 use crate::slot::{
-    ApplyResult, ClosingTarget, DirReceipts, ExitReason, GenerationEnv, SameSlotDecision,
-    SlotEvent, StartLease, StartRequest, TailnetSlot, TeardownEvent,
+    ApplyResult, ClosingTarget, CommitTarget, DirReceipts, ExitReason, GenerationEnv,
+    SameSlotDecision, SlotEvent, StartLease, StartRequest, TailnetSlot, TeardownEvent,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::slot_view::WaitDrainingHook;
@@ -135,18 +135,11 @@ pub struct Mesh {
     inner: Arc<Inner>,
 }
 
-#[derive(Clone, Copy)]
-enum CandidateTarget {
-    Stopped,
-    Running,
-}
-
-enum CandidatePrep {
+enum CommitPrep {
     Done(ReconcileOutcome),
-    Proceed {
-        to_revoke: Vec<Attempt>,
-        assist_close: Option<u64>,
-    },
+    SameSlotAssist(Attempt),
+    ReplaceOther(Attempt),
+    Ready,
 }
 
 impl Mesh {
@@ -225,10 +218,10 @@ impl Mesh {
         match goal {
             ReconcileGoal::Clear => self.clear(),
             ReconcileGoal::ConfigureStopped(spec) => {
-                self.commit_candidate(spec, CandidateTarget::Stopped)
+                self.commit_candidate(spec, CommitTarget::Stopped)
             }
             ReconcileGoal::EnsureRunning(spec) => {
-                self.commit_candidate(spec, CandidateTarget::Running)
+                self.commit_candidate(spec, CommitTarget::Running)
             }
             ReconcileGoal::StartCurrent => self.start_current(),
         }
@@ -303,11 +296,7 @@ impl Mesh {
 
     /// Step (i) of `commit_candidate`: validates candidate under `current` lock and declares
     /// teardown for any active attempt on the replaced or target slot.
-    fn prepare_candidate_commit(
-        &self,
-        spec: &TailscaleSpec,
-        target: CandidateTarget,
-    ) -> CandidatePrep {
+    fn prepare_candidate_commit(&self, spec: &TailscaleSpec, target: CommitTarget) -> CommitPrep {
         let mut current = self.lock_current();
         if spec.token.owner_id != self.inner.id
             || spec.token.epoch != current.epoch
@@ -315,7 +304,7 @@ impl Mesh {
         {
             drop(current);
             spec.disarm_stage();
-            return CandidatePrep::Done(ReconcileOutcome::StaleCandidate);
+            return CommitPrep::Done(ReconcileOutcome::StaleCandidate);
         }
         let same_node_and_slot = current
             .spec
@@ -323,8 +312,8 @@ impl Mesh {
             .is_some_and(|cur| cur.same_node(spec) && cur.same_slot(spec));
 
         if same_node_and_slot {
-            match spec.slot().prepare_same_slot_commit(
-                matches!(target, CandidateTarget::Stopped),
+            return match spec.slot().prepare_same_slot_commit(
+                target,
                 spec.lease_flag(),
                 &spec.env,
                 &spec.sock_opts,
@@ -332,48 +321,37 @@ impl Mesh {
                 SameSlotDecision::Terminal => {
                     drop(current);
                     spec.disarm_stage();
-                    return CandidatePrep::Done(ReconcileOutcome::StaleCandidate);
+                    CommitPrep::Done(ReconcileOutcome::StaleCandidate)
                 }
                 SameSlotDecision::Kept => {
                     let slot = spec.slot().clone();
                     let replaced = current.spec.clone();
                     self.commit_active(&mut current, Some(spec.clone()), slot);
                     drop(current);
-                    if matches!(target, CandidateTarget::Stopped) {
+                    if target == CommitTarget::Stopped {
                         spec.disarm_stage();
                     }
                     drop(replaced);
-                    return CandidatePrep::Done(ReconcileOutcome::Applied);
+                    CommitPrep::Done(ReconcileOutcome::Applied)
                 }
-                SameSlotDecision::AssistTeardown(attempt) => {
-                    let assist_id = attempt.id;
-                    return CandidatePrep::Proceed {
-                        to_revoke: vec![attempt],
-                        assist_close: Some(assist_id),
-                    };
-                }
-                SameSlotDecision::Ready => {
-                    return CandidatePrep::Proceed {
-                        to_revoke: Vec::new(),
-                        assist_close: None,
-                    };
-                }
-            }
+                SameSlotDecision::AssistTeardown(attempt) => CommitPrep::SameSlotAssist(attempt),
+                SameSlotDecision::Ready => CommitPrep::Ready,
+            };
         }
 
-        let mut revoke = Vec::new();
-        if let Some(prev) = current.spec.as_ref()
-            && !prev.same_slot(spec)
-            && let Some(attempt) = prev.slot().declare_teardown(TeardownEvent::Admin {
-                target: ClosingTarget::Retired,
-                reason: None,
-            })
-        {
-            revoke.push(attempt);
-        }
-        CandidatePrep::Proceed {
-            to_revoke: revoke,
-            assist_close: None,
+        let revoke = current
+            .spec
+            .as_ref()
+            .filter(|prev| !prev.same_slot(spec))
+            .and_then(|prev| {
+                prev.slot().declare_teardown(TeardownEvent::Admin {
+                    target: ClosingTarget::Retired,
+                    reason: None,
+                })
+            });
+        match revoke {
+            Some(attempt) => CommitPrep::ReplaceOther(attempt),
+            None => CommitPrep::Ready,
         }
     }
 
@@ -381,20 +359,21 @@ impl Mesh {
     fn commit_candidate(
         self: &Arc<Self>,
         spec: TailscaleSpec,
-        target: CandidateTarget,
+        target: CommitTarget,
     ) -> ReconcileOutcome {
-        let (to_revoke, assist_close) = match self.prepare_candidate_commit(&spec, target) {
-            CandidatePrep::Done(outcome) => return outcome,
-            CandidatePrep::Proceed {
-                to_revoke,
-                assist_close,
-            } => (to_revoke, assist_close),
+        let assist_close = match self.prepare_candidate_commit(&spec, target) {
+            CommitPrep::Done(outcome) => return outcome,
+            CommitPrep::SameSlotAssist(attempt) => {
+                let id = attempt.id;
+                attempt.revoke();
+                Some(id)
+            }
+            CommitPrep::ReplaceOther(attempt) => {
+                attempt.revoke();
+                None
+            }
+            CommitPrep::Ready => None,
         };
-
-        // Step (ii): revoke off `current` and `slot` locks.
-        for attempt in to_revoke {
-            attempt.revoke();
-        }
 
         // Step (iii): publish retirement/reopen/adopt, start/stop, and active slot under `current`.
         let mut current = self.lock_current();
@@ -442,7 +421,7 @@ impl Mesh {
         }
 
         let outcome = match target {
-            CandidateTarget::Stopped => {
+            CommitTarget::Stopped => {
                 let (res, stop_deferred) =
                     spec.slot().apply_deferred(SlotEvent::ConfigureStopped {
                         lease: spec.lease_flag(),
@@ -461,7 +440,7 @@ impl Mesh {
                 drop(current);
                 ReconcileOutcome::Applied
             }
-            CandidateTarget::Running => {
+            CommitTarget::Running => {
                 let lease = spec.token.guard.clone();
                 self.spawn_start_locked(current, spec, StartLease::Candidate(lease.active_flag()))
             }
@@ -681,18 +660,6 @@ impl Mesh {
     pub fn active_starting_receipt(&self) -> Option<watch::Receiver<bool>> {
         self.inner.active.load().starting_receipt()
     }
-
-    #[cfg(feature = "test-support")]
-    pub fn stage_progress_marker(&self) -> (usize, usize) {
-        let current = self.lock_current();
-        let Some(spec) = current.spec.as_ref() else {
-            return (0, 0);
-        };
-        (
-            spec.slot().staged_leases_count(),
-            current.dirs.live_strong_count(&spec.token.canonical_dir),
-        )
-    }
 }
 
 #[cfg(test)]
@@ -709,7 +676,6 @@ mod tests {
 
     use super::*;
     use crate::launch::ManagedNode;
-    use crate::remembered::SuffixStore;
     use crate::slot::{AddrVerdict, Authority, FrozenClaims, PublishedView};
     use crate::slot_view::{ClaimsState, ExitReason};
     use crate::testing::{test_env, test_platform};
@@ -735,9 +701,13 @@ mod tests {
         custom_root_cas: Vec<Vec<u8>>,
         remembered: Option<Arc<dyn StateFile>>,
     ) -> TailscaleSpec {
+        let remembered = remembered.or_else(|| {
+            (!config.ephemeral).then(|| Arc::new(MemStateFile::default()) as Arc<dyn StateFile>)
+        });
         let staged = mesh
             .stage(&config, &state_dir, &custom_root_cas, remembered)
-            .await;
+            .await
+            .unwrap();
         staged.token.into_spec(test_env(), SockOpts::default())
     }
 
@@ -820,9 +790,10 @@ mod tests {
                 &base_config(false),
                 Path::new("/tmp/ts-state"),
                 &[vec![1, 2, 3]],
-                None,
+                Some(Arc::new(MemStateFile::default())),
             )
-            .await;
+            .await
+            .unwrap();
         let b = staged_b.token.into_spec(test_env(), opts);
         assert!(a.same_node(&b));
         let c = stage_spec(
@@ -840,7 +811,7 @@ mod tests {
     fn judge_addr_distinguishes_dial_refuse_and_not_mine_regardless_of_exit_node() {
         let peer_ip: IpAddr = "100.64.0.2".parse().unwrap();
         let pub_ip: IpAddr = "1.1.1.1".parse().unwrap();
-        let store = SuffixStore::ephemeral();
+        let remembered = Arc::new(Vec::new());
         let empty = PublishedView {
             generation: 1,
             rev: 1,
@@ -850,7 +821,7 @@ mod tests {
             waiting_guarded: false,
             is_needs_login: false,
             snapshot: Arc::new(Snapshot::default()),
-            store: store.clone(),
+            remembered_suffixes: remembered.clone(),
         };
         assert_eq!(empty.judge_addr(pub_ip), AddrVerdict::NotMine);
         let mut snap = Snapshot::default();
@@ -871,7 +842,7 @@ mod tests {
             waiting_guarded: false,
             is_needs_login: false,
             snapshot: snap.clone(),
-            store: store.clone(),
+            remembered_suffixes: remembered.clone(),
         };
         assert!(matches!(live.judge_addr(peer_ip), AddrVerdict::Dial(_)));
         assert_eq!(live.judge_addr(pub_ip), AddrVerdict::NotMine);
@@ -892,7 +863,7 @@ mod tests {
             waiting_guarded: false,
             is_needs_login: false,
             snapshot: Arc::new(exit_snap),
-            store,
+            remembered_suffixes: remembered,
         };
         assert_eq!(refused.judge_addr(peer_ip), AddrVerdict::Refuse);
         assert_eq!(refused.judge_addr(pub_ip), AddrVerdict::NotMine);
@@ -1093,6 +1064,7 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct MemStateFile(Mutex<Option<Vec<u8>>>);
 
     impl StateFile for MemStateFile {
@@ -1180,7 +1152,8 @@ mod tests {
         let cas = vec![vec![1, 2, 3]];
         let staged = mesh
             .stage(&cfg, &state_dir, &cas, Some(remembered.clone()))
-            .await;
+            .await
+            .unwrap();
         let claims = staged.claims;
         assert_eq!(claims.name("db.corp.example"), NameClaim::Unsettled);
         assert_eq!(
@@ -1941,7 +1914,12 @@ mod tests {
         );
         let live = AtomicBool::new(true);
         assert!(matches!(
-            slot.prepare_same_slot_commit(false, &live, &test_env(), &SockOpts::default()),
+            slot.prepare_same_slot_commit(
+                CommitTarget::Running,
+                &live,
+                &test_env(),
+                &SockOpts::default(),
+            ),
             crate::slot::SameSlotDecision::Ready
         ));
     }
@@ -2164,7 +2142,8 @@ mod tests {
         );
         let staged_b_after_clear = mesh
             .stage(&cfg_b, Path::new("/tmp/ts-rot-b"), &[], None)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             staged_b_after_clear.claims.name("db.b.internal"),
             NameClaim::No,
@@ -2206,7 +2185,12 @@ mod tests {
         // `mesh.stop()` must converge immediately without spinning on a false/closed receipt.
         let live = AtomicBool::new(true);
         assert!(matches!(
-            slot.prepare_same_slot_commit(false, &live, &test_env(), &SockOpts::default()),
+            slot.prepare_same_slot_commit(
+                CommitTarget::Running,
+                &live,
+                &test_env(),
+                &SockOpts::default(),
+            ),
             crate::slot::SameSlotDecision::Ready
         ));
         tokio::time::timeout(Duration::from_secs(2), mesh.stop())
@@ -2405,7 +2389,8 @@ mod tests {
                 &[],
                 Some(spy.clone()),
             )
-            .await;
+            .await
+            .unwrap();
         let spec = staged.token.into_spec(test_env(), SockOpts::default());
         let slot = spec.slot().clone();
         *lock(&spy.slot) = Some(slot.clone());
@@ -2482,7 +2467,8 @@ mod tests {
         cfg_a.hostname = "node-a".into();
         let staged_a = mesh
             .stage(&cfg_a, Path::new("/tmp/ts-clear-a"), &[], None)
-            .await;
+            .await
+            .unwrap();
         let outbound_a = staged_a.outbound;
         let spec_a = staged_a.token.into_spec(test_env(), SockOpts::default());
         assert_eq!(
@@ -2546,7 +2532,8 @@ mod tests {
             cfg_c.hostname = "node-c".into();
             let staged_c = c_mesh
                 .stage(&cfg_c, Path::new("/tmp/ts-clear-c"), &[], None)
-                .await;
+                .await
+                .unwrap();
             let claims_c = staged_c.claims;
             let outbound_c = staged_c.outbound;
             let spec_c = staged_c.token.into_spec(test_env(), SockOpts::default());
@@ -3060,7 +3047,8 @@ mod tests {
                     &[],
                     Some(tmp_file),
                 )
-                .await;
+                .await
+                .unwrap();
             drop(staged);
             assert_eq!(
                 mesh.lock_current().dirs.live_count(),
@@ -3240,7 +3228,10 @@ mod tests {
         // `reconcile` retires slot1 and `run_start` awaits slot1's receipt).
         let mut cfg2 = base_config(false);
         cfg2.hostname = "suf-2".into();
-        let staged2 = mesh.stage(&cfg2, &dir, &[], Some(file.clone())).await;
+        let staged2 = mesh
+            .stage(&cfg2, &dir, &[], Some(file.clone()))
+            .await
+            .unwrap();
         assert_eq!(
             staged2.claims.name("db.stale-slot1.example"),
             NameClaim::Unsettled,
@@ -3329,7 +3320,10 @@ mod tests {
         file.inner.broken.store(false, Ordering::SeqCst);
         let mut cfg3 = base_config(false);
         cfg3.hostname = "suf-3".into();
-        let staged3 = mesh.stage(&cfg3, &dir, &[], Some(file.clone())).await;
+        let staged3 = mesh
+            .stage(&cfg3, &dir, &[], Some(file.clone()))
+            .await
+            .unwrap();
         assert_eq!(
             staged3.claims.name("db.unwritten-pre-clear.example"),
             NameClaim::No,
@@ -3417,7 +3411,7 @@ mod tests {
             let dir = dir.clone();
             let file = file.clone();
             let cfg_c = cfg_c.clone();
-            async move { mesh.stage(&cfg_c, &dir, &[], Some(file)).await }
+            async move { mesh.stage(&cfg_c, &dir, &[], Some(file)).await.unwrap() }
         });
         tokio::time::timeout(Duration::from_secs(2), c_read_rx)
             .await
@@ -3535,7 +3529,7 @@ mod tests {
             let dir = dir.clone();
             let file = file.clone();
             let cfg_c = cfg_c.clone();
-            async move { mesh.stage(&cfg_c, &dir, &[], Some(file)).await }
+            async move { mesh.stage(&cfg_c, &dir, &[], Some(file)).await.unwrap() }
         });
         let mut cfg_d = base_config(false);
         cfg_d.hostname = "node-d".into();
@@ -3544,7 +3538,7 @@ mod tests {
             let dir = dir.clone();
             let file = file.clone();
             let cfg_d = cfg_d.clone();
-            async move { mesh.stage(&cfg_d, &dir, &[], Some(file)).await }
+            async move { mesh.stage(&cfg_d, &dir, &[], Some(file)).await.unwrap() }
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!c_waiter.is_finished() && !d_waiter.is_finished());
@@ -3589,7 +3583,7 @@ mod tests {
             let dir = dir.clone();
             let file = file.clone();
             let cfg_c = cfg_c.clone();
-            async move { mesh.stage(&cfg_c, &dir, &[], Some(file)).await }
+            async move { mesh.stage(&cfg_c, &dir, &[], Some(file)).await.unwrap() }
         });
         tokio::time::timeout(Duration::from_secs(2), f_read_rx)
             .await
@@ -3598,13 +3592,19 @@ mod tests {
         // Trigger lazy prune of `dir` by staging an unrelated directory, then update file & re-create `dir`.
         let other_dir = PathBuf::from("/tmp/ts-v5-3-other");
         let other_file = Arc::new(MemoryFile::default());
-        let _other = mesh.stage(&cfg_d, &other_dir, &[], Some(other_file)).await;
+        let _other = mesh
+            .stage(&cfg_d, &other_dir, &[], Some(other_file))
+            .await
+            .unwrap();
         assert!(
             !mesh.lock_current().dirs.has_entry(&canonical_dir_key(&dir)),
             "(f) lazy prune must remove Vacant entry for other dirs"
         );
         *lock(&file.inner.content) = Some(br#"["after-prune.example"]"#.to_vec());
-        let recreated = mesh.stage(&cfg_d, &dir, &[], Some(file.clone())).await;
+        let recreated = mesh
+            .stage(&cfg_d, &dir, &[], Some(file.clone()))
+            .await
+            .unwrap();
         drop(recreated);
         f_rel_tx.send(()).unwrap();
         let f_staged = f_task.await.unwrap();
@@ -4217,5 +4217,29 @@ mod tests {
             );
             mesh.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn persistent_stage_without_state_file_is_rejected_f254() {
+        let mesh = Mesh::new(test_platform(), Tasks::default());
+        let err = mesh
+            .stage(
+                &base_config(false),
+                Path::new("/tmp/ts-f254-no-file"),
+                &[],
+                None,
+            )
+            .await
+            .err()
+            .expect(
+                "persistent stage without StateFile must fail instead of falling back to ephemeral",
+            );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Ephemeral stage without a StateFile continues to succeed cleanly.
+        assert!(
+            mesh.stage(&base_config(true), Path::new("/tmp/ts-f254-eph"), &[], None)
+                .await
+                .is_ok()
+        );
     }
 }

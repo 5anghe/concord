@@ -19,7 +19,7 @@ pub(crate) use crate::receipts::wait_stopped;
 pub(crate) use crate::receipts::{
     AdmitResult, DirReceipts, LifecycleReceipt, NodeIdentity, canonical_dir_key,
 };
-use crate::remembered::{SuffixStore, SuffixWrite};
+use crate::remembered::SuffixWrite;
 use crate::slot::TailnetSlot;
 use crate::tailnet::Snapshot;
 use crate::tunnel::Tunnel;
@@ -400,7 +400,6 @@ pub(crate) enum SlotEvent<'a> {
     Reopen {
         lease: &'a AtomicBool,
     },
-    Retire,
 }
 
 #[derive(Debug)]
@@ -408,7 +407,6 @@ pub(crate) enum ApplyResult {
     Applied,
     LeaseAcquired,
     Started { generation: u64 },
-    Retired(Arc<FrozenClaims>),
     Rejected,
     BadDigest(serde_json::Error),
 }
@@ -455,7 +453,7 @@ pub(crate) struct PublishedView {
     pub(crate) waiting_guarded: bool,
     pub(crate) is_needs_login: bool,
     pub(crate) snapshot: Arc<Snapshot>,
-    pub(crate) store: Arc<SuffixStore>,
+    pub(crate) remembered_suffixes: Arc<Vec<String>>,
 }
 
 impl PublishedView {
@@ -470,7 +468,7 @@ impl PublishedView {
     pub(crate) fn judge_name(&self, host: &str) -> NameVerdict {
         let permit = self.permit();
         let direct = self.snapshot.claims.name(host);
-        let remembered = under_any(host, &self.store.snapshot_arc());
+        let remembered = under_any(host, &self.remembered_suffixes);
         match &self.authority {
             Authority::Frozen(frozen) => {
                 if frozen.holds_name(host) {
@@ -540,36 +538,25 @@ impl PublishedView {
         }
     }
 
-    pub(crate) fn judge_addr(&self, ip: IpAddr) -> AddrVerdict {
-        let permit = self.permit();
+    fn addr_owner(&self, ip: IpAddr) -> Option<AddrOwner> {
         match &self.authority {
-            Authority::Frozen(frozen) => {
-                if frozen.holds_addr(ip).is_some() {
-                    AddrVerdict::Refuse
-                } else {
-                    AddrVerdict::NotMine
-                }
-            }
-            Authority::Guarded { frozen, .. } => {
-                if self.snapshot.claims.addr(ip).is_some() {
-                    AddrVerdict::Dial(permit)
-                } else if frozen.holds_addr(ip).is_some() {
-                    if self.waiting_guarded {
-                        AddrVerdict::Wait(self.rev)
-                    } else {
-                        AddrVerdict::Refuse
-                    }
-                } else {
-                    AddrVerdict::NotMine
-                }
-            }
-            Authority::Own => {
-                if self.snapshot.claims.addr(ip).is_some() {
-                    AddrVerdict::Dial(permit)
-                } else {
-                    AddrVerdict::NotMine
-                }
-            }
+            Authority::Frozen(frozen) => frozen.holds_addr(ip).map(AddrOwner::Frozen),
+            Authority::Guarded { frozen, .. } => self
+                .snapshot
+                .claims
+                .addr(ip)
+                .map(AddrOwner::Live)
+                .or_else(|| frozen.holds_addr(ip).map(AddrOwner::Frozen)),
+            Authority::Own => self.snapshot.claims.addr(ip).map(AddrOwner::Live),
+        }
+    }
+
+    pub(crate) fn judge_addr(&self, ip: IpAddr) -> AddrVerdict {
+        match self.addr_owner(ip) {
+            Some(AddrOwner::Live(_)) => AddrVerdict::Dial(self.permit()),
+            Some(AddrOwner::Frozen(_)) if self.waiting_guarded => AddrVerdict::Wait(self.rev),
+            Some(AddrOwner::Frozen(_)) => AddrVerdict::Refuse,
+            None => AddrVerdict::NotMine,
         }
     }
 
@@ -583,15 +570,9 @@ impl PublishedView {
     }
 
     pub(crate) fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
-        match &self.authority {
-            Authority::Own => self.snapshot.claims.addr(ip),
-            Authority::Guarded { frozen, .. } => self
-                .snapshot
-                .claims
-                .addr(ip)
-                .or_else(|| frozen.holds_addr(ip)),
-            Authority::Frozen(frozen) => frozen.holds_addr(ip),
-        }
+        self.addr_owner(ip).map(|owner| match owner {
+            AddrOwner::Live(name) | AddrOwner::Frozen(name) => name,
+        })
     }
 
     pub(crate) fn has_subnets(&self) -> bool {
@@ -673,6 +654,18 @@ pub(crate) enum TeardownEvent {
         generation: u64,
         reason: ExitReason,
     },
+}
+
+enum AddrOwner {
+    Live(Arc<str>),
+    Frozen(Arc<str>),
+}
+
+/// Desired target phase for a candidate commit (`ConfigureStopped` vs `EnsureRunning`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitTarget {
+    Stopped,
+    Running,
 }
 
 /// Atomic single-slot-lock decision for `StartCurrent` and same-slot candidate commits.

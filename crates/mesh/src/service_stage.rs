@@ -10,7 +10,7 @@ use concord_common::sync::lock;
 use concord_config::mesh::TailscaleMesh;
 
 use super::{CurrentState, Mesh};
-use crate::remembered::{DirStageStep, StateFile, SuffixBacking, SuffixStore, read_state_file};
+use crate::remembered::{PendingDirStage, StateFile, SuffixBacking, SuffixStore, read_state_file};
 use crate::service_start::{Staged, StagedToken};
 use crate::slot::{ScopedClaims, StagedGuard, TailnetSlot};
 use crate::slot_view::{NodeIdentity, canonical_dir_key};
@@ -55,10 +55,10 @@ impl Mesh {
         file: Arc<dyn StateFile>,
     ) -> (u64, TailnetSlot, Arc<StagedGuard>) {
         loop {
-            let step = {
+            let pending = {
                 let mut current = self.lock_current();
                 match current.dirs.begin_stage(canonical_dir) {
-                    DirStageStep::Live(store) => {
+                    Ok(store) => {
                         return self.bind_candidate_locked(
                             &current,
                             canonical_dir,
@@ -66,12 +66,11 @@ impl Mesh {
                             || store,
                         );
                     }
-                    step => step,
+                    Err(pending) => pending,
                 }
             };
-            match step {
-                DirStageStep::Live(_) => unreachable!(),
-                DirStageStep::WaitDraining { ver, mut rx } => {
+            match pending {
+                PendingDirStage::WaitDraining { ver, mut rx } => {
                     let _ = rx.wait_for(|idle| *idle).await;
                     #[cfg(test)]
                     {
@@ -85,7 +84,7 @@ impl Mesh {
                         .dirs
                         .settle_draining(canonical_dir, ver, &rx);
                 }
-                DirStageStep::LoadDisk { ver } => {
+                PendingDirStage::LoadDisk { ver } => {
                     let loaded = read_state_file(&*file);
                     #[cfg(test)]
                     {
@@ -127,12 +126,18 @@ impl Mesh {
         state_dir: &Path,
         custom_root_cas: &[Vec<u8>],
         remembered: Option<Arc<dyn StateFile>>,
-    ) -> Staged {
+    ) -> io::Result<Staged> {
         let canonical_dir = canonical_dir_key(state_dir);
         let identity = NodeIdentity::new(config, &canonical_dir, custom_root_cas);
         let backing = match (config.ephemeral, remembered) {
-            (true, _) | (false, None) => SuffixBacking::Ephemeral,
+            (true, _) => SuffixBacking::Ephemeral,
             (false, Some(file)) => SuffixBacking::Persistent(file),
+            (false, None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "persistent tailscale mesh staging requires a suffix state file",
+                ));
+            }
         };
         let (epoch, slot, guard) = match backing {
             SuffixBacking::Ephemeral => {
@@ -150,7 +155,7 @@ impl Mesh {
         };
         let claims: Arc<dyn MeshClaims> = Arc::new(ScopedClaims::new(slot.clone()));
         let outbound = self.outbound_for(slot.clone());
-        Staged {
+        Ok(Staged {
             token: StagedToken {
                 owner_id: self.inner.id,
                 epoch,
@@ -164,7 +169,7 @@ impl Mesh {
             },
             claims,
             outbound,
-        }
+        })
     }
 }
 

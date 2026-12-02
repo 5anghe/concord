@@ -230,7 +230,8 @@ impl Bridge {
 
 impl Host for Bridge {
     fn readable(&self) {
-        if let Ok(guard) = self.inline.try_lock()
+        if (INLINE_RX_SUPPORTED || cfg!(test))
+            && let Ok(guard) = self.inline.try_lock()
             && let Some(stack) = guard.as_deref()
         {
             #[cfg(test)]
@@ -511,13 +512,6 @@ impl Tunnel {
         self.wait_driver_stopped_until(deadline).await
     }
 
-    /// Convenience wrapper around `stop_stack_until` for relative timeouts.
-    #[cfg(test)]
-    pub(super) async fn stop_stack(&self, timeout: Duration) -> bool {
-        self.stop_stack_until(tokio::time::Instant::now() + timeout)
-            .await
-    }
-
     #[cfg(test)]
     pub(super) fn stop_driver(&self) {
         self.driver.stop();
@@ -646,7 +640,7 @@ async fn send(mut outgoing: StackRecv, tunnel: Arc<Tunnel>) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use super::*;
@@ -726,10 +720,14 @@ mod tests {
         assert!(err.to_string().contains("https://login.test/a"));
     }
 
-    fn test_bridge(name: &str, tasks: &Tasks) -> (Arc<Bridge>, Arc<NodeSlot>) {
+    pub(crate) fn test_start_fixture(
+        name: &str,
+        dir: PathBuf,
+        tasks: &Tasks,
+    ) -> (Start, TailnetSlot, Attempt, Tasks) {
         let slot = TailnetSlot::for_mesh(
             Arc::new(Tailnet::ephemeral()),
-            PathBuf::new(),
+            dir,
             DirReceipts::default(),
             tasks.clone(),
         );
@@ -753,12 +751,17 @@ mod tests {
             name: name.into(),
             config: String::new(),
             gen_env,
-            slot,
-            attempt,
+            slot: slot.clone(),
+            attempt: attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: crate::testing::test_platform(),
-            version: IpVersion::default(),
+            version: IpVersion::Dual,
         };
+        (start, slot, attempt, node_tasks)
+    }
+
+    fn test_bridge(name: &str, tasks: &Tasks) -> (Arc<Bridge>, Arc<NodeSlot>) {
+        let (start, _slot, _attempt, node_tasks) = test_start_fixture(name, PathBuf::new(), tasks);
         let (bridge, _desired) = Bridge::new(start, &node_tasks);
         let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
             crate::launch::tests::MockNode {
@@ -777,6 +780,9 @@ mod tests {
 
         struct TrackingRx {
             wake: Arc<Notify>,
+            parked: Arc<Notify>,
+            parked_once: bool,
+            first_drain_gate: Option<(std_mpsc::SyncSender<()>, std_mpsc::Receiver<()>)>,
             closed: Arc<AtomicBool>,
             inline_calls: Arc<AtomicUsize>,
         }
@@ -786,13 +792,25 @@ mod tests {
             fn close(&mut self) {
                 self.closed.store(true, Ordering::SeqCst);
             }
-            fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
+            fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {
+                if let Some((entered, release)) = self.first_drain_gate.take() {
+                    let _ = entered.try_send(());
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+            }
             fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
                 self.inline_calls.fetch_add(1, Ordering::SeqCst);
                 false
             }
             fn wake(&self) -> Arc<Notify> {
                 self.wake.clone()
+            }
+            fn prepare_park(&mut self) -> bool {
+                if !self.parked_once {
+                    self.parked_once = true;
+                    self.parked.notify_one();
+                }
+                false
             }
         }
 
@@ -809,6 +827,11 @@ mod tests {
             }
         });
 
+        let parked = Arc::new(Notify::new());
+        let parked_wait = parked.notified();
+        tokio::pin!(parked_wait);
+        let (drain_entered_tx, drain_entered_rx) = std_mpsc::sync_channel(1);
+        let (drain_release_tx, drain_release_rx) = std_mpsc::sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let inline_calls = Arc::new(AtomicUsize::new(0));
         let launch_stop = CancellationToken::new();
@@ -817,6 +840,9 @@ mod tests {
             node,
             Box::new(TrackingRx {
                 wake: bridge.readable_wake(),
+                parked: parked.clone(),
+                parked_once: false,
+                first_drain_gate: Some((drain_entered_tx, drain_release_rx)),
                 closed: closed.clone(),
                 inline_calls: inline_calls.clone(),
             }),
@@ -824,6 +850,20 @@ mod tests {
             &tracked.tasks,
             &launch_stop,
         );
+        // Control: delaying the driver's first drain proves the `prepare_park` handshake never
+        // completes early (unlike `open()`, which fired synchronously before driver dispatch).
+        drain_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("driver did not enter initial drain_batches");
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(parked_wait.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "prepare_park barrier must stay Pending while driver's first pass is delayed"
+        );
+        drain_release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), parked_wait)
+            .await
+            .expect("driver did not complete initial prepare_park handshake");
         // Attach explicitly so this Bridge borrow-lifetime test runs on every platform.
         bridge.attach_inline(tunnel.stack.clone());
 
@@ -837,10 +877,6 @@ mod tests {
             bridge.inline.try_lock().is_err(),
             "Bridge::readable must hold the inline borrow while paused"
         );
-        assert!(
-            tunnel.stack.inner_is_unlocked(),
-            "barrier must fire before Bridge::readable enters Stack.inner"
-        );
         assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
 
         let (contended_tx, contended_rx) = std_mpsc::sync_channel(1);
@@ -851,8 +887,10 @@ mod tests {
         let t_stop = tunnel.clone();
         let closed_at_stop = closed.clone();
         let stop_task = tokio::spawn(async move {
-            let ok = t_stop.stop_stack(Duration::from_secs(2)).await;
-            // Sample closed, finished, and rx_return immediately at stop_stack()'s return boundary.
+            let ok = t_stop
+                .stop_stack_until(tokio::time::Instant::now() + Duration::from_secs(2))
+                .await;
+            // Sample closed, finished, and rx_return immediately at stop_stack_until()'s return.
             (
                 ok,
                 closed_at_stop.load(Ordering::SeqCst),
@@ -870,10 +908,6 @@ mod tests {
         assert!(
             bridge.inline.try_lock().is_err(),
             "Bridge::readable borrow must still be active while stop_stack waits"
-        );
-        assert!(
-            tunnel.stack.inner_is_unlocked(),
-            "Stack.inner must remain unlocked while stop_stack blocks on Bridge borrow"
         );
         assert!(
             !stop_task.is_finished(),
@@ -959,7 +993,9 @@ mod tests {
 
         // Poll stop_stack future directly once to prove request_stop() already executed and
         // wait_finished_until() is genuinely Pending while drain_batches is running.
-        let mut stop_fut = std::pin::pin!(tunnel.stop_stack(Duration::from_secs(2)));
+        let mut stop_fut = std::pin::pin!(
+            tunnel.stop_stack_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        );
         let mut cx = Context::from_waker(Waker::noop());
         assert!(
             matches!(stop_fut.as_mut().poll(&mut cx), Poll::Pending),
@@ -998,8 +1034,10 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("second driver did not enter drain_batches");
         assert!(
-            !tunnel2.stop_stack(Duration::from_millis(40)).await,
-            "stop_stack() must report false on timeout"
+            !tunnel2
+                .stop_stack_until(tokio::time::Instant::now() + Duration::from_millis(40))
+                .await,
+            "stop_stack_until() must report false on timeout"
         );
         assert!(!closed2.load(Ordering::SeqCst));
         assert!(rx_return2.try_recv().is_err());

@@ -3,7 +3,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use concord_common::mesh::{MeshClaims, NameClaim, TAILSCALE};
+#[cfg(test)]
+use concord_common::mesh::NameClaim;
+use concord_common::mesh::{MeshClaims, NameClaimOutcome, TAILSCALE, resolve_name_claim};
 use concord_common::query_trail::traced;
 use concord_common::scripts::RuleScriptRequest;
 use concord_common::{
@@ -271,39 +273,16 @@ async fn decide(
 /// network routes subnets it could resolve into. The flow keeps its name; the address the
 /// network took it for is the one dialed, and the lookup, failed or not, serves the rules if
 /// it took none.
-#[derive(Debug, PartialEq, Eq)]
-enum MeshNameMatch {
-    NotMine,
-    Claimed(Arc<str>),
-    Withdrawn,
-}
-
-async fn claim_mesh_name(host: &str, mesh: &dyn MeshClaims) -> MeshNameMatch {
-    let deadline = tokio::time::Instant::now() + DNS_TIMEOUT;
-    let mut claim = mesh.name(host);
-    let mut waited_guarded = false;
-    while matches!(claim, NameClaim::Unsettled | NameClaim::Guarded) {
-        waited_guarded |= claim == NameClaim::Guarded;
-        let timed_out = tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(deadline) => true,
-            () = mesh.settled() => tokio::time::Instant::now() >= deadline,
-        };
-        if timed_out {
-            break;
-        }
-        claim = mesh.name(host);
-    }
-    // T4 (§13.7 ⑨): a tailnet name that stays Unsettled/Guarded past DNS_TIMEOUT is still treated
-    // as claimed so it routes to TAILSCALE (fail-closed) rather than leaking to DIRECT/MATCH.
-    // §13.7 ⑤.2: a request that waited on an inherited Guarded claim which was withdrawn on confirm
-    // must fail instead of falling through to profile rules/MATCH.
-    match claim {
-        NameClaim::Yes | NameClaim::Unsettled | NameClaim::Guarded => {
-            MeshNameMatch::Claimed(Arc::from(host))
-        }
-        NameClaim::No if waited_guarded => MeshNameMatch::Withdrawn,
-        NameClaim::No => MeshNameMatch::NotMine,
+async fn route_mesh_name(host: &str, mesh: &dyn MeshClaims) -> io::Result<Option<Arc<str>>> {
+    match resolve_name_claim(mesh, host, DNS_TIMEOUT).await {
+        // T4 (§13.7 ⑨): a tailnet name that stays Unsettled/Guarded past DNS_TIMEOUT routes to
+        // TAILSCALE (fail-closed) rather than leaking to DIRECT/MATCH.
+        NameClaimOutcome::Claimed | NameClaimOutcome::TimedOut => Ok(Some(Arc::from(host))),
+        NameClaimOutcome::Withdrawn => Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "tailnet claim was withdrawn during handover",
+        )),
+        NameClaimOutcome::NotMine => Ok(None),
     }
 }
 
@@ -313,17 +292,10 @@ async fn mesh_owner(
     mesh: &dyn MeshClaims,
 ) -> io::Result<Option<Arc<str>>> {
     let host = flow.rule_host();
-    if let Some(host) = host {
-        match claim_mesh_name(host, mesh).await {
-            MeshNameMatch::Claimed(owner) => return Ok(Some(owner)),
-            MeshNameMatch::Withdrawn => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "tailnet claim was withdrawn during handover",
-                ));
-            }
-            MeshNameMatch::NotMine => {}
-        }
+    if let Some(host) = host
+        && let Some(owner) = route_mesh_name(host, mesh).await?
+    {
+        return Ok(Some(owner));
     }
     if let Some(ip) = flow.dst_ip {
         let Some(owner) = mesh.addr(ip) else {
@@ -672,13 +644,13 @@ mod tests {
     async fn unsettled_name_past_dns_timeout_remains_claimed_t4() {
         let mesh = StuckUnsettledMesh;
         assert_eq!(
-            claim_mesh_name("db.corp.example", &mesh).await,
-            MeshNameMatch::Claimed(Arc::from("db.corp.example")),
+            route_mesh_name("db.corp.example", &mesh).await.unwrap(),
+            Some(Arc::from("db.corp.example")),
             "T4: name still Unsettled after DNS_TIMEOUT must remain claimed for TAILSCALE"
         );
         assert_eq!(
-            claim_mesh_name("public.example", &mesh).await,
-            MeshNameMatch::NotMine
+            route_mesh_name("public.example", &mesh).await.unwrap(),
+            None
         );
     }
 }

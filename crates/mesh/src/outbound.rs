@@ -1152,10 +1152,7 @@ mod tests {
             json: r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"gw","addrs":["100.64.0.9"],"routes":["10.99.0.0/24"]}]}"#,
             links: &[],
         });
-        let frozen_a = match slot_a.apply(SlotEvent::Retire) {
-            ApplyResult::Retired(f) => f,
-            other => panic!("expected Retired, got {other:?}"),
-        };
+        let frozen_a = slot_a.retire();
 
         let slot = TailnetSlot::for_mesh(
             Arc::new(Tailnet::ephemeral()),
@@ -1257,10 +1254,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let _ = slot_g.apply(SlotEvent::Adopt(match slot.apply(SlotEvent::Retire) {
-            ApplyResult::Retired(f) => f,
-            other => panic!("expected Retired, got {other:?}"),
-        }));
+        let _ = slot_g.apply(SlotEvent::Adopt(slot.retire()));
         let (attempt_g, node_tasks_g, _tracker_g) = Attempt::new_for_unit(3, &tasks);
         assert!(
             attempt_g
@@ -1290,10 +1284,7 @@ mod tests {
             json: r#"{"state":"Running","self":{"id":"g","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"gw","addrs":["100.64.0.9"],"routes":["10.99.0.0/24"]}]}"#,
             links: &[],
         });
-        let frozen_g = match slot_g.apply(SlotEvent::Retire) {
-            ApplyResult::Retired(f) => f,
-            other => panic!("expected Retired, got {other:?}"),
-        };
+        let frozen_g = slot_g.retire();
         let slot_refuse = TailnetSlot::for_mesh(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r16-3-udp-refuse"),

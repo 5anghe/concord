@@ -5,7 +5,7 @@
 pub const TAILSCALE: &str = "TAILSCALE";
 
 #[cfg(feature = "io")]
-pub use claims::{MeshClaims, NameClaim, policy_for};
+pub use claims::{MeshClaims, NameClaim, NameClaimOutcome, policy_for, resolve_name_claim};
 
 /// A file a network keeps what it remembers in. The engine gives one that reads and replaces
 /// it inside the home directory, under that directory's checks. One network writes it, from
@@ -63,6 +63,44 @@ mod claims {
 
         /// Returns once the network has said what it holds, however long that takes.
         async fn settled(&self);
+    }
+
+    /// Settled outcome of waiting on a tailnet name claim up to a deadline.
+    /// Both DNS and routing share this single decision so `Guarded -> No` withdrawal always
+    /// returns `Withdrawn`, while each caller maps `TimedOut` per its own policy.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NameClaimOutcome {
+        Claimed,
+        NotMine,
+        Withdrawn,
+        TimedOut,
+    }
+
+    pub async fn resolve_name_claim(
+        mesh: &dyn MeshClaims,
+        host: &str,
+        timeout: std::time::Duration,
+    ) -> NameClaimOutcome {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut waited_guarded = false;
+        loop {
+            match mesh.name(host) {
+                NameClaim::Yes => return NameClaimOutcome::Claimed,
+                NameClaim::No if waited_guarded => return NameClaimOutcome::Withdrawn,
+                NameClaim::No => return NameClaimOutcome::NotMine,
+                claim @ (NameClaim::Unsettled | NameClaim::Guarded) => {
+                    waited_guarded |= claim == NameClaim::Guarded;
+                    let timed_out = tokio::select! {
+                        biased;
+                        () = tokio::time::sleep_until(deadline) => true,
+                        () = mesh.settled() => tokio::time::Instant::now() >= deadline,
+                    };
+                    if timed_out {
+                        return NameClaimOutcome::TimedOut;
+                    }
+                }
+            }
+        }
     }
 
     /// The policy that carries `peer` when `mesh` holds it.

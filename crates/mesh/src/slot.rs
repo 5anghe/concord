@@ -14,10 +14,10 @@ use crate::launch::{Attempt, Launch};
 use crate::remembered::SuffixWrite;
 pub use crate::slot_view::StagedGuard;
 pub(crate) use crate::slot_view::{
-    AcquireKind, AddrVerdict, ApplyResult, Authority, ClosingTarget, DirReceipts, ExitReason,
-    FrozenClaims, GenerationEnv, GuardOrigin, LifecycleReceipt, NameVerdict, PublishedView,
-    SameSlotDecision, ScopedClaims, SlotEvent, StartLease, StartRequest, TeardownEvent,
-    TunnelUpdate, ViewPermit,
+    AcquireKind, AddrVerdict, ApplyResult, Authority, ClosingTarget, CommitTarget, DirReceipts,
+    ExitReason, FrozenClaims, GenerationEnv, GuardOrigin, LifecycleReceipt, NameVerdict,
+    PublishedView, SameSlotDecision, ScopedClaims, SlotEvent, StartLease, StartRequest,
+    TeardownEvent, TunnelUpdate, ViewPermit,
 };
 use crate::slot_view::{
     ActiveSub, ClaimsState, FailedClaims, LiveClaims, SlotEffect, SlotPhase, StepOutcome,
@@ -77,7 +77,7 @@ impl SlotState {
             waiting_guarded,
             is_needs_login,
             snapshot,
-            store: self.tailnet.store(),
+            remembered_suffixes: self.tailnet.store().snapshot_arc(),
         }
     }
 
@@ -403,7 +403,7 @@ impl SlotState {
 
     fn prepare_same_slot_commit(
         &mut self,
-        stop_desired: bool,
+        target: CommitTarget,
         lease: &AtomicBool,
         env: &DialEnv,
         opts: &SockOpts,
@@ -414,21 +414,23 @@ impl SlotState {
                 (SameSlotDecision::AssistTeardown(attempt.clone()), false)
             }
             SlotPhase::Sealed { .. } => (SameSlotDecision::Ready, false),
-            SlotPhase::Active { gen_env, .. } => {
-                if !stop_desired {
+            SlotPhase::Active { gen_env, .. } => match target {
+                CommitTarget::Running => {
                     gen_env.swap(env, opts);
                     self.consume_lease(lease);
-                    return (SameSlotDecision::Kept, false);
+                    (SameSlotDecision::Kept, false)
                 }
-                let (attempt, transitioned) = self.declare_teardown(TeardownEvent::Admin {
-                    target: ClosingTarget::Stopped,
-                    reason: None,
-                });
-                let decision =
-                    attempt.map_or(SameSlotDecision::Ready, SameSlotDecision::AssistTeardown);
-                (decision, transitioned)
-            }
-            SlotPhase::Stopped { .. } if stop_desired => {
+                CommitTarget::Stopped => {
+                    let (attempt, transitioned) = self.declare_teardown(TeardownEvent::Admin {
+                        target: ClosingTarget::Stopped,
+                        reason: None,
+                    });
+                    let decision =
+                        attempt.map_or(SameSlotDecision::Ready, SameSlotDecision::AssistTeardown);
+                    (decision, transitioned)
+                }
+            },
+            SlotPhase::Stopped { .. } if target == CommitTarget::Stopped => {
                 self.consume_lease(lease);
                 (SameSlotDecision::Kept, false)
             }
@@ -554,23 +556,24 @@ impl SlotState {
             return StepOutcome::rejected();
         };
         let next = match update {
-            TunnelUpdate::Ready(tunnel) if target_ver == *cur_ver => TunnelState::Ready(tunnel),
-            TunnelUpdate::Ready(_) => return StepOutcome::rejected(),
-            advance => {
-                if !advance_target_ver(cur_ver, target_ver) {
+            TunnelUpdate::Ready(tunnel) => {
+                if target_ver != *cur_ver {
                     return StepOutcome::rejected();
                 }
-                #[cfg(test)]
-                if let Some(hook) = commit_hook {
-                    hook(target_ver);
-                }
-                match advance {
-                    TunnelUpdate::NeedsLogin(url) => TunnelState::NeedsLogin(url),
-                    TunnelUpdate::Cleared => TunnelState::Starting,
-                    TunnelUpdate::Ready(_) => return StepOutcome::rejected(),
-                }
+                TunnelState::Ready(tunnel)
             }
+            TunnelUpdate::NeedsLogin(url) => TunnelState::NeedsLogin(url),
+            TunnelUpdate::Cleared => TunnelState::Starting,
         };
+        if !matches!(next, TunnelState::Ready(_)) {
+            if !advance_target_ver(cur_ver, target_ver) {
+                return StepOutcome::rejected();
+            }
+            #[cfg(test)]
+            if let Some(hook) = commit_hook {
+                hook(target_ver);
+            }
+        }
         *slot = next;
         let old_auth = self.maybe_confirm();
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
@@ -664,22 +667,28 @@ impl SlotState {
             .with_dropped_authority(Some(old_auth))
     }
 
-    fn apply_retire(&mut self) -> StepOutcome {
+    fn retire(&mut self) -> (Arc<FrozenClaims>, StepOutcome) {
         if self.phase.is_retired() {
             let frozen = self
                 .authority
                 .frozen()
                 .cloned()
                 .unwrap_or_else(|| Arc::new(FrozenClaims::default()));
-            return StepOutcome::plain(ApplyResult::Retired(frozen), SlotEffect::None);
+            return (
+                frozen,
+                StepOutcome::plain(ApplyResult::Applied, SlotEffect::None),
+            );
         }
         let frozen = self.freeze();
         let old_auth = std::mem::replace(&mut self.authority, Authority::Frozen(frozen.clone()));
         let (receipt, stop_launch, dropped_launch) = self.teardown_phase();
         self.phase = SlotPhase::Retired { receipt };
-        StepOutcome::plain(ApplyResult::Retired(frozen), SlotEffect::RepublishAndNotify)
-            .with_teardown(stop_launch, dropped_launch)
-            .with_dropped_authority(Some(old_auth))
+        (
+            frozen,
+            StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
+                .with_teardown(stop_launch, dropped_launch)
+                .with_dropped_authority(Some(old_auth)),
+        )
     }
 
     /// Single transition function for ALL slot events: leases, lifecycle, versioned tunnel state,
@@ -739,7 +748,6 @@ impl SlotState {
             SlotEvent::ConfigureStopped { lease } => self.apply_configure_stopped(lease),
             SlotEvent::Adopt(frozen) => self.apply_adopt(frozen),
             SlotEvent::Reopen { lease } => self.apply_reopen(lease),
-            SlotEvent::Retire => self.apply_retire(),
         }
     }
 }
@@ -747,6 +755,7 @@ impl SlotState {
 struct SlotInner {
     state: Mutex<SlotState>,
     view: ArcSwap<PublishedView>,
+    store: Arc<crate::remembered::SuffixStore>,
     notify: Notify,
     events: watch::Sender<u64>,
     tasks: Tasks,
@@ -758,6 +767,8 @@ struct SlotInner {
     settled_waiter_notify: Notify,
     #[cfg(test)]
     before_publish_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_drain_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     on_state_unlock: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }

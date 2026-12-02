@@ -48,7 +48,10 @@ pub(super) async fn stage_mesh(
         let staged = shared
             .mesh
             .stage(ts, &state_dir, &custom_root_cas, remembered)
-            .await;
+            .await
+            .map_err(|err| {
+                ApplyError::Config(ConfigError::new(format!("mesh.tailscale: {err}")))
+            })?;
         return Ok((
             Some(StagedMesh {
                 token: staged.token,

@@ -307,8 +307,7 @@ impl SuffixStore {
     }
 }
 
-pub(crate) enum DirStageStep {
-    Live(Arc<SuffixStore>),
+pub(crate) enum PendingDirStage {
     WaitDraining { ver: u64, rx: watch::Receiver<bool> },
     LoadDisk { ver: u64 },
 }
@@ -339,17 +338,6 @@ impl DirTable {
         self.next_ver
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn live_strong_count(&self, dir: &Path) -> usize {
-        match self.entries.get(dir) {
-            Some(DirEntry {
-                store: DirStore::Live(weak),
-                ..
-            }) => weak.strong_count(),
-            _ => 0,
-        }
-    }
-
     pub(crate) fn prune_except(&mut self, keep: Option<&Path>) {
         self.entries.retain(|path, entry| {
             if keep.is_some_and(|target| path.as_path() == target) {
@@ -363,22 +351,22 @@ impl DirTable {
         });
     }
 
-    pub(crate) fn begin_stage(&mut self, dir: &Path) -> DirStageStep {
+    pub(crate) fn begin_stage(&mut self, dir: &Path) -> Result<Arc<SuffixStore>, PendingDirStage> {
         self.prune_except(Some(dir));
         if let Some(entry) = self.entries.get(dir) {
             match &entry.store {
                 DirStore::Live(weak) => {
                     if let Some(store) = weak.upgrade() {
-                        return DirStageStep::Live(store);
+                        return Ok(store);
                     }
                 }
                 DirStore::Draining(rx) => {
-                    return DirStageStep::WaitDraining {
+                    return Err(PendingDirStage::WaitDraining {
                         ver: entry.ver,
                         rx: rx.clone(),
-                    };
+                    });
                 }
-                DirStore::Vacant => return DirStageStep::LoadDisk { ver: entry.ver },
+                DirStore::Vacant => return Err(PendingDirStage::LoadDisk { ver: entry.ver }),
             }
         }
         let ver = self.alloc_ver();
@@ -389,7 +377,7 @@ impl DirTable {
                 store: DirStore::Vacant,
             },
         );
-        DirStageStep::LoadDisk { ver }
+        Err(PendingDirStage::LoadDisk { ver })
     }
 
     /// Settles `Draining` -> `Vacant` ONLY when the entry still matches `(ver, same_channel)`.

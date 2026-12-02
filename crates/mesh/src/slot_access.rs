@@ -113,6 +113,7 @@ impl TailnetSlot {
     ) -> Self {
         #[cfg(feature = "test-support")]
         let receipts_copy = receipts.clone();
+        let store = tailnet.store();
         let state = SlotState {
             generation: 0,
             rev: 0,
@@ -130,6 +131,7 @@ impl TailnetSlot {
         Self(Arc::new(SlotInner {
             state: Mutex::new(state),
             view,
+            store,
             notify: Notify::new(),
             events: watch::Sender::new(0),
             tasks,
@@ -142,6 +144,8 @@ impl TailnetSlot {
             #[cfg(test)]
             before_publish_hook: Mutex::new(None),
             #[cfg(test)]
+            after_drain_hook: Mutex::new(None),
+            #[cfg(test)]
             on_state_unlock: Mutex::new(None),
         }))
     }
@@ -149,6 +153,11 @@ impl TailnetSlot {
     #[cfg(test)]
     pub(crate) fn set_before_outbound_publish(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
         *lock(&self.0.before_publish_hook) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_drain_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        *lock(&self.0.after_drain_hook) = hook;
     }
 
     #[cfg(test)]
@@ -191,14 +200,26 @@ impl TailnetSlot {
         self.lock_state_raw()
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn staged_leases_count(&self) -> usize {
-        self.lock_state().staged_leases
-    }
-
     #[cfg(test)]
     pub(crate) fn hold_state_for_test(&self) -> impl Sized + '_ {
         self.lock_state()
+    }
+
+    fn finish_deferred_locked(
+        &self,
+        state: &mut SlotState,
+        outcome: StepOutcome,
+    ) -> (StepOutcome, Option<Arc<PublishedView>>) {
+        let old_view = if outcome.effect.republish() {
+            let _ = state.bump_rev();
+            state.published_rev = state.rev;
+            let prev = self.0.view.swap(Arc::new(state.view()));
+            bump_watch(&self.0.events);
+            Some(prev)
+        } else {
+            None
+        };
+        (outcome, old_view)
     }
 
     /// Direct publication safe under `Mesh.current`: caller already revoked any previous gate in
@@ -207,48 +228,49 @@ impl TailnetSlot {
         let (outcome, old_view) = {
             let mut state = self.lock_state();
             let outcome = state.apply(event);
-            let old_view = if outcome.effect.republish() {
-                let _ = state.bump_rev();
-                state.published_rev = state.rev;
-                let prev = self.0.view.swap(Arc::new(state.view()));
-                bump_watch(&self.0.events);
-                Some(prev)
-            } else {
-                None
-            };
-            (outcome, old_view)
+            self.finish_deferred_locked(&mut state, outcome)
         };
         self.split_outcome(outcome, old_view)
     }
 
     /// Three-stage view publication (called off `Mesh.current` lock; `§13.7 ③.2`, 三审 3):
-    /// 1. Under `SlotInner.state`: apply transition, bump `rev`, store `node.rev` (`SeqCst`).
+    /// 1. Under `SlotInner.state`: apply transition, bump `rev`, store `node.rev` (`SeqCst`),
+    ///    and capture the `PublishedView` snapshot bound to that exact `target_rev`.
     /// 2. Off `SlotInner.state`: call `node.drain()` so any synchronous FFI call that won an
-    ///    earlier revision finishes enqueuing before the new view becomes visible.
-    /// 3. Under `SlotInner.state`: publish the new view if `published_rev < target_rev`.
+    ///    earlier revision finishes enqueuing before `target_rev` becomes visible.
+    /// 3. Under `SlotInner.state`: publish `target_rev`'s snapshot only if `published_rev < target_rev`
+    ///    (never publishing an undrained newer `state.rev`).
     pub(crate) fn apply(&self, event: SlotEvent<'_>) -> ApplyResult {
         let (outcome, pending_publish) = {
             let mut state = self.lock_state();
             let outcome = state.apply(event);
             let pending = if outcome.effect.republish() {
-                Some(state.bump_rev())
+                let (target_rev, drain_node) = state.bump_rev();
+                Some((target_rev, drain_node, Arc::new(state.view())))
             } else {
                 None
             };
             (outcome, pending)
         };
-        let old_view = if let Some((target_rev, drain_node)) = pending_publish {
+        let old_view = if let Some((target_rev, drain_node, view)) = pending_publish {
             if let Some(node) = drain_node {
                 node.drain();
             }
+            #[cfg(test)]
+            {
+                let hook = lock(&self.0.after_drain_hook).take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             let mut state = self.lock_state();
             if state.published_rev < target_rev {
-                state.published_rev = state.rev;
-                let prev = self.0.view.swap(Arc::new(state.view()));
+                state.published_rev = target_rev;
+                let prev = self.0.view.swap(view);
                 bump_watch(&self.0.events);
                 Some(prev)
             } else {
-                None
+                Some(view)
             }
         } else {
             None
@@ -295,14 +317,14 @@ impl TailnetSlot {
     /// Atomic single-slot-lock decision for same-slot candidate commits (`§13.7 ③.1/③.2/③.3`).
     pub(crate) fn prepare_same_slot_commit(
         &self,
-        stop_desired: bool,
+        target: CommitTarget,
         lease: &AtomicBool,
         env: &DialEnv,
         opts: &SockOpts,
     ) -> SameSlotDecision {
         let (decision, transitioned) = {
             let mut state = self.lock_state();
-            state.prepare_same_slot_commit(stop_desired, lease, env, opts)
+            state.prepare_same_slot_commit(target, lease, env, opts)
         };
         if transitioned {
             self.0.notify.notify_waiters();
@@ -443,7 +465,7 @@ impl TailnetSlot {
     }
 
     pub(crate) fn suffix_store(&self) -> Arc<crate::remembered::SuffixStore> {
-        self.0.view.load().store.clone()
+        self.0.store.clone()
     }
 
     pub(crate) fn name(&self, host: &str) -> NameClaim {
@@ -496,11 +518,13 @@ impl TailnetSlot {
     }
 
     pub(crate) fn retire_deferred(&self) -> (Arc<FrozenClaims>, SlotDeferred) {
-        let (res, deferred) = self.apply_deferred(SlotEvent::Retire);
-        let frozen = match res {
-            ApplyResult::Retired(frozen) => frozen,
-            _ => Arc::new(FrozenClaims::default()),
+        let (frozen, outcome, old_view) = {
+            let mut state = self.lock_state();
+            let (frozen, outcome) = state.retire();
+            let (outcome, old_view) = self.finish_deferred_locked(&mut state, outcome);
+            (frozen, outcome, old_view)
         };
+        let (_, deferred) = self.split_outcome(outcome, old_view);
         (frozen, deferred)
     }
 

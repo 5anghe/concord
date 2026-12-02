@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
-use concord_common::{IpVersion, OwnedTcp, SockOpts, Stream as _, Tasks};
+use concord_common::{OwnedTcp, Stream as _, Tasks};
 use concord_netstack::wire::{
     FLAG_ACK, FLAG_SYN, L4Checksum, TcpHeader, TcpOptions, emit_tcp, parse_ip, parse_tcp,
 };
@@ -26,13 +26,12 @@ use concord_tsnet::{Host, rx_ring_testing};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::attempt::{Attempt, AttemptExit, NodeSlot};
+use crate::attempt::NodeSlot;
 use crate::inbox::RingRx;
 use crate::launch::ManagedNode;
 use crate::launch::tests::{MockNode, MockState};
-use crate::slot::{ApplyResult, DirReceipts, GenerationEnv, SlotEvent, StartRequest, TailnetSlot};
-use crate::tailnet::Tailnet;
-use crate::tunnel::{Bridge, Start, Tunnel};
+use crate::tunnel::tests::test_start_fixture;
+use crate::tunnel::{Bridge, Tunnel};
 
 struct CountingAlloc;
 
@@ -162,41 +161,9 @@ async fn wait_for_packet(sent: &Arc<Mutex<Vec<Vec<u8>>>>, pred: impl Fn(&[u8]) -
 #[tokio::test(flavor = "current_thread")]
 async fn production_bridge_readable_ring_rx_zero_alloc_and_fallback() {
     let tasks = Tasks::default();
-    let slot = TailnetSlot::for_mesh(
-        Arc::new(Tailnet::ephemeral()),
-        PathBuf::new(),
-        DirReceipts::default(),
-        tasks.clone(),
-    );
-    let gen_env = GenerationEnv::new(crate::testing::test_env(), SockOpts::default());
-    let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, &tasks);
-    let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
-        attempt: attempt.clone(),
-        gen_env: gen_env.clone(),
-        lease: crate::slot::StartLease::Current,
-    })) else {
-        panic!("expected Started");
-    };
-    attempt.generation = generation;
-    let exit = AttemptExit::for_start(
-        slot.clone(),
-        attempt.clone(),
-        node_tasks.clone(),
-        node_tracker,
-    );
-    let (bridge, _desired) = Bridge::new(
-        Start {
-            name: Arc::from("inline-alloc-test"),
-            config: String::new(),
-            gen_env,
-            slot,
-            attempt,
-            exit: Arc::new(Mutex::new(Some(exit))),
-            platform: crate::testing::test_platform(),
-            version: IpVersion::Dual,
-        },
-        &node_tasks,
-    );
+    let (start, _slot, _attempt, node_tasks) =
+        test_start_fixture("inline-alloc-test", PathBuf::new(), &tasks);
+    let (bridge, _desired) = Bridge::new(start, &node_tasks);
 
     // First detached callback on a fresh foreign thread must allocate 0/0/0.
     let b0 = bridge.clone();
@@ -376,9 +343,13 @@ async fn production_bridge_readable_ring_rx_zero_alloc_and_fallback() {
     assert_eq!(&batch_got, b"batch-1:batch-2!");
     peer_seq = expected_after_batch;
 
-    // After stop_stack() returns, DirectRx is already closed/returned and late callback is 0/0/0.
+    // After stop_stack_until() returns, DirectRx is closed/returned and late callback is 0/0/0.
     let mut rx_return = rx_return;
-    assert!(tunnel.stop_stack(Duration::from_secs(2)).await);
+    assert!(
+        tunnel
+            .stop_stack_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+    );
     assert!(rx_return.try_recv().unwrap().is_some());
     let _ = tokio::time::timeout(Duration::from_secs(2), send_task).await;
 

@@ -4,7 +4,7 @@
 
 use std::io;
 
-use concord_common::mesh::{MeshClaims, NameClaim};
+use concord_common::mesh::{MeshClaims, NameClaimOutcome, resolve_name_claim};
 use concord_common::{CoreError, IpVersion, LookupIps};
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
@@ -24,32 +24,14 @@ pub(crate) async fn holder<'a>(
     let Some(mesh) = mesh else {
         return Ok(None);
     };
-    let deadline = tokio::time::Instant::now() + DNS_TIMEOUT;
-    let mut claim = mesh.name(host);
-    let mut waited_guarded = false;
-    while matches!(claim, NameClaim::Unsettled | NameClaim::Guarded) {
-        waited_guarded |= claim == NameClaim::Guarded;
-        let timed_out = tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(deadline) => true,
-            () = mesh.settled() => tokio::time::Instant::now() >= deadline,
-        };
-        if timed_out {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "tailnet DNS claims did not settle before deadline",
-            ));
-        }
-        claim = mesh.name(host);
-    }
-    match claim {
-        NameClaim::Yes => Ok(Some(mesh)),
-        NameClaim::No if waited_guarded => Err(io::Error::new(
+    match resolve_name_claim(mesh, host, DNS_TIMEOUT).await {
+        NameClaimOutcome::Claimed => Ok(Some(mesh)),
+        NameClaimOutcome::NotMine => Ok(None),
+        NameClaimOutcome::Withdrawn => Err(io::Error::new(
             io::ErrorKind::NotConnected,
             "tailnet DNS claim was withdrawn during handover",
         )),
-        NameClaim::No => Ok(None),
-        NameClaim::Unsettled | NameClaim::Guarded => Err(io::Error::new(
+        NameClaimOutcome::TimedOut => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "tailnet DNS claims did not settle before deadline",
         )),
