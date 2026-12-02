@@ -4,18 +4,21 @@ use std::sync::Arc;
 
 use concord_common::BoxStream;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
-use concord_config::listener::Security;
+use concord_config::listener::{
+    HttpCarriers as HttpCarriersDef, Security, ServerTls, XhttpServer as XhttpServerDef,
+};
 use concord_tls::server::{JlsReplays, TlsServer};
 use concord_tls::{Tls13Stream, TlsConn};
 use concord_transport::server::{self, AuthHandle, HttpCarriers, OnStream};
+use concord_transport::{XhttpServer, XhttpServerOptions};
+use tokio::net::TcpStream;
 
-use super::ServerError;
-use super::certs::ServerCerts;
+use super::certs::{ServerCerts, TlsSetup};
 use super::jls::JlsFront;
 use super::mux::{Mux, MuxServe};
 use super::reality::RealityFront;
 use super::shadowtls::ShadowFront;
-use tokio::net::TcpStream;
+use super::{ServerEnv, ServerError};
 
 /// What lies between an accepted connection and the protocol: TLS, ShadowTLS, REALITY or JLS,
 /// then a websocket or gun streams, as the listener's options ask.
@@ -23,6 +26,76 @@ pub(super) struct Front {
     pub(super) tls: Option<(TlsServer, ServerCerts)>,
     pub(super) wrap: Option<Wrap>,
     pub(super) carriers: HttpCarriers,
+}
+
+impl Front {
+    pub(super) fn build(
+        tls: Option<&ServerTls>,
+        security: Option<&Security>,
+        carriers: &HttpCarriersDef,
+        env: &ServerEnv<'_>,
+    ) -> Result<Self, ServerError> {
+        let xhttp = carriers.xhttp.as_ref().map(build_xhttp).transpose()?;
+        let carriers = HttpCarriers {
+            ws_path: carriers.ws_path.clone(),
+            grpc_service_name: carriers.grpc_service_name.clone(),
+            xhttp,
+        };
+        let wrap = match security {
+            Some(Security::ShadowTls(shadow)) => Some(Wrap::ShadowTls(ShadowFront::new(shadow))),
+            Some(Security::Reality(reality)) => Some(Wrap::Reality(RealityFront::new(
+                reality,
+                env.carried.of(env.keep).reality.clone(),
+                env.clock.clone(),
+            )?)),
+            Some(Security::Jls(jls)) => Some(Wrap::Jls(JlsFront::new(
+                jls,
+                env.carried.of(env.keep).jls.clone(),
+            )?)),
+            None => None,
+        };
+        let Some(tls) = tls else {
+            return Ok(Front {
+                tls: None,
+                wrap,
+                carriers,
+            });
+        };
+        let setup = TlsSetup::new(tls, None, env)?;
+        let server = TlsServer::new(&setup.options(carriers.alpn()))?;
+        Ok(Front {
+            tls: Some((server, setup.certs)),
+            wrap,
+            carriers,
+        })
+    }
+}
+
+fn build_xhttp(cfg: &XhttpServerDef) -> Result<Arc<XhttpServer>, ServerError> {
+    XhttpServer::new(XhttpServerOptions {
+        path: cfg.path.clone(),
+        host: cfg.host.clone(),
+        mode: cfg.mode.clone(),
+        x_padding_bytes: cfg.x_padding_bytes.clone(),
+        x_padding_obfs_mode: cfg.x_padding_obfs_mode,
+        x_padding_key: cfg.x_padding_key.clone(),
+        x_padding_header: cfg.x_padding_header.clone(),
+        x_padding_placement: cfg.x_padding_placement.clone(),
+        x_padding_method: cfg.x_padding_method.clone(),
+        uplink_http_method: cfg.uplink_http_method.clone(),
+        session_placement: cfg.session_placement.clone(),
+        session_key: cfg.session_key.clone(),
+        seq_placement: cfg.seq_placement.clone(),
+        seq_key: cfg.seq_key.clone(),
+        uplink_data_placement: cfg.uplink_data_placement.clone(),
+        uplink_data_key: cfg.uplink_data_key.clone(),
+        uplink_chunk_size: cfg.uplink_chunk_size.clone(),
+        no_sse_header: cfg.no_sse_header,
+        sc_stream_up_server_secs: cfg.sc_stream_up_server_secs.clone(),
+        sc_max_buffered_posts: cfg.sc_max_buffered_posts.clone(),
+        sc_max_each_post_bytes: cfg.sc_max_each_post_bytes.clone(),
+    })
+    .map_err(|err| ServerError::Invalid(err.to_string()))
 }
 
 /// A layer in place of the listener's TLS that runs its own handshake against a `dest`.

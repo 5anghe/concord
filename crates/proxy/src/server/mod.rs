@@ -31,25 +31,16 @@ use std::sync::{Arc, Mutex};
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
 use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
-use concord_config::listener::{ClientAuth, ListenerKind, Security, ServerTls, SimpleObfsMode};
+use concord_config::listener::{ListenerKind, SimpleObfsMode};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
-use concord_tls::server::{
-    ClientAuth as TlsClientAuth, JlsReplays, RealityReplays, ServerOptions, ServerTlsError,
-    TlsServer,
-};
+use concord_tls::server::{JlsReplays, RealityReplays, ServerTlsError};
 use concord_transport::ObfsMode;
-use concord_transport::{XhttpServer, XhttpServerOptions};
-
-use self::certs::ServerCerts;
-use concord_transport::server::HttpCarriers;
 use tokio::io::BufReader;
 
-use self::front::{AuthFront, Front, Fronted, Wrap};
-use self::jls::JlsFront;
+use self::certs::TlsSetup;
+use self::front::{AuthFront, Front, Fronted};
 use self::mux::MuxServe;
-use self::reality::RealityFront;
-use self::shadowtls::ShadowFront;
 use crate::BuildError;
 use crate::util::lock;
 
@@ -123,7 +114,7 @@ impl Carried {
 pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol>, ServerError> {
     let (kind, stream) = match kind {
         ListenerKind::Trojan(server) => {
-            let front = front(
+            let front = Front::build(
                 server.tls.as_ref(),
                 server.security.as_ref(),
                 &server.carriers,
@@ -136,7 +127,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             (InboundKind::Trojan, Fronted::service(front, conn))
         }
         ListenerKind::Vless(server) => {
-            let front = front(
+            let front = Front::build(
                 server.tls.as_ref(),
                 server.security.as_ref(),
                 &server.carriers,
@@ -148,7 +139,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             (InboundKind::Vless, Fronted::service(front, conn))
         }
         ListenerKind::AnyTls(server) => {
-            let front = front(
+            let front = Front::build(
                 server.tls.as_ref(),
                 server.security.as_ref(),
                 &Default::default(),
@@ -160,7 +151,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             )
         }
         ListenerKind::Vmess(server) => {
-            let front = front(
+            let front = Front::build(
                 server.tls.as_ref(),
                 server.security.as_ref(),
                 &server.carriers,
@@ -241,120 +232,6 @@ fn quic_protocol<S: quic::QuicServer>(kind: InboundKind, service: S) -> Protocol
         kind,
         stream: None,
         udp: Some(OnUdp::Endpoint(quic::endpoint(service))),
-    }
-}
-
-fn front(
-    tls: Option<&ServerTls>,
-    security: Option<&Security>,
-    carriers: &concord_config::listener::HttpCarriers,
-    env: &ServerEnv<'_>,
-) -> Result<Front, ServerError> {
-    let xhttp = carriers.xhttp.as_ref().map(build_xhttp).transpose()?;
-    let carriers = HttpCarriers {
-        ws_path: carriers.ws_path.clone(),
-        grpc_service_name: carriers.grpc_service_name.clone(),
-        xhttp,
-    };
-    let wrap = match security {
-        Some(Security::ShadowTls(shadow)) => Some(Wrap::ShadowTls(ShadowFront::new(shadow))),
-        Some(Security::Reality(reality)) => Some(Wrap::Reality(RealityFront::new(
-            reality,
-            env.carried.of(env.keep).reality.clone(),
-            env.clock.clone(),
-        )?)),
-        Some(Security::Jls(jls)) => Some(Wrap::Jls(JlsFront::new(
-            jls,
-            env.carried.of(env.keep).jls.clone(),
-        )?)),
-        None => None,
-    };
-    let Some(tls) = tls else {
-        return Ok(Front {
-            tls: None,
-            wrap,
-            carriers,
-        });
-    };
-    let setup = TlsSetup::new(tls, None, env)?;
-    let server = TlsServer::new(&setup.options(carriers.alpn()))?;
-    Ok(Front {
-        tls: Some((server, setup.certs)),
-        wrap,
-        carriers,
-    })
-}
-
-fn build_xhttp(
-    cfg: &concord_config::listener::XhttpServer,
-) -> Result<Arc<XhttpServer>, ServerError> {
-    XhttpServer::new(XhttpServerOptions {
-        path: cfg.path.clone(),
-        host: cfg.host.clone(),
-        mode: cfg.mode.clone(),
-        x_padding_bytes: cfg.x_padding_bytes.clone(),
-        x_padding_obfs_mode: cfg.x_padding_obfs_mode,
-        x_padding_key: cfg.x_padding_key.clone(),
-        x_padding_header: cfg.x_padding_header.clone(),
-        x_padding_placement: cfg.x_padding_placement.clone(),
-        x_padding_method: cfg.x_padding_method.clone(),
-        uplink_http_method: cfg.uplink_http_method.clone(),
-        session_placement: cfg.session_placement.clone(),
-        session_key: cfg.session_key.clone(),
-        seq_placement: cfg.seq_placement.clone(),
-        seq_key: cfg.seq_key.clone(),
-        uplink_data_placement: cfg.uplink_data_placement.clone(),
-        uplink_data_key: cfg.uplink_data_key.clone(),
-        uplink_chunk_size: cfg.uplink_chunk_size.clone(),
-        no_sse_header: cfg.no_sse_header,
-        sc_stream_up_server_secs: cfg.sc_stream_up_server_secs.clone(),
-        sc_max_buffered_posts: cfg.sc_max_buffered_posts.clone(),
-        sc_max_each_post_bytes: cfg.sc_max_each_post_bytes.clone(),
-    })
-    .map_err(|err| ServerError::Invalid(err.to_string()))
-}
-
-/// A listener's certificate and how it asks clients for theirs.
-struct TlsSetup {
-    certs: ServerCerts,
-    client_auth: TlsClientAuth,
-    client_ca: Option<Vec<u8>>,
-}
-
-impl TlsSetup {
-    fn new(
-        tls: &ServerTls,
-        self_signed: Option<&certs::SelfSigned>,
-        env: &ServerEnv<'_>,
-    ) -> Result<Self, ServerError> {
-        let mut certs = certs::load(&tls.certificate, &tls.private_key, self_signed, env)?;
-        if !tls.ech_key.is_empty() {
-            certs = certs.with_ech(certs::load_ech(&tls.ech_key, env)?);
-        }
-        let client_ca = (!tls.client_auth_cert.is_empty())
-            .then(|| certs::read_pem(&tls.client_auth_cert, env.home))
-            .transpose()?;
-        Ok(TlsSetup {
-            certs,
-            client_auth: match tls.client_auth {
-                ClientAuth::None => TlsClientAuth::None,
-                ClientAuth::Request => TlsClientAuth::Request,
-                ClientAuth::RequireAny => TlsClientAuth::RequireAny,
-                ClientAuth::VerifyIfGiven => TlsClientAuth::VerifyIfGiven,
-                ClientAuth::RequireAndVerify => TlsClientAuth::RequireAndVerify,
-            },
-            client_ca,
-        })
-    }
-
-    fn options(&self, alpn: Vec<Vec<u8>>) -> ServerOptions<'_> {
-        ServerOptions {
-            certs: self.certs.certs.clone(),
-            client_auth: self.client_auth,
-            client_ca_pem: self.client_ca.as_deref(),
-            alpn,
-            ech_keys: self.certs.ech_keys.clone(),
-        }
     }
 }
 

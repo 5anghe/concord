@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use self::crypto::{JlsQuicHandshakeData, JlsQuicShared};
 use self::forwarder::{JlsForwarder, UpstreamTarget};
 use self::socket::JlsUdpSocket;
-use super::jls::random_p256_cert;
+use super::certs::jls_p256;
 use super::mux::{Mux, MuxServe};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerError, bounded, flows, packets};
@@ -71,7 +71,7 @@ impl ShadowQuic {
         server: &ShadowQuicServer,
         replays: Arc<JlsReplays>,
     ) -> Result<Self, ServerError> {
-        let (cert_der, cert_key) = random_p256_cert()?;
+        let (cert_der, cert_key) = jls_p256()?;
         let users = server
             .users
             .iter()

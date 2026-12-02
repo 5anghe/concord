@@ -3,16 +3,22 @@
 //! (`component/ca/keypair.go:25-75`).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use concord_config::listener::{ClientAuth, ServerTls};
 use concord_platform::{FileWatch, HomeDir};
-use concord_tls::server::{Certs, EchKeys};
-use rcgen::{CertificateParams, KeyPair, PKCS_RSA_SHA256, RsaKeySize, SerialNumber};
-use time::{Duration, OffsetDateTime};
+use concord_tls::server::{Certs, ClientAuth as TlsClientAuth, EchKeys, ServerOptions};
+use rcgen::{
+    CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
+    PKCS_RSA_SHA256, RsaKeySize, SerialNumber,
+};
+use time::{Date, Duration, Month, OffsetDateTime, Time};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{ServerEnv, ServerError};
 use crate::util::lock;
+
+const SELF_SIGNED_VALIDITY_DAYS: i64 = 365;
 
 /// A certificate made for a listener, kept across reloads so clients that pinned it still
 /// connect, where mihomo makes a new one each time.
@@ -31,20 +37,75 @@ impl SelfSigned {
     }
 }
 
-/// mihomo's `NewRandomTLSKeyPair(KeyPairTypeRSA)`: RSA 2048, serial 1, no subject or names,
-/// valid from a year ago to a year ahead (`keypair.go:116-150`).
-fn self_signed() -> Result<(String, String), ServerError> {
-    let invalid =
-        |err: rcgen::Error| ServerError::Invalid(format!("self-signed certificate: {err}"));
-    let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048).map_err(invalid)?;
+enum SelfSignedProfile {
+    /// mihomo's `NewRandomTLSKeyPair(KeyPairTypeRSA)`: RSA 2048, serial 1, no subject or names,
+    /// valid from a year ago to a year ahead (`keypair.go:116-150`).
+    TlsRsa,
+    /// mihomo's `NewRandomTLSKeyPair(P256)`: P-256, serial 1, empty DN, `now ± 365 days`
+    /// (`component/ca/keypair.go:116-150`).
+    JlsP256,
+    /// Go's `realityServerCert`: Ed25519, serial 0, no names, zero-time validity
+    /// (`reality.go:200-205`).
+    RealityEd25519,
+}
+
+fn generate_self_signed(
+    profile: SelfSignedProfile,
+) -> Result<(rcgen::Certificate, KeyPair), ServerError> {
+    let label = match profile {
+        SelfSignedProfile::TlsRsa => "self-signed certificate",
+        SelfSignedProfile::JlsP256 => "JLS certificate",
+        SelfSignedProfile::RealityEd25519 => "REALITY certificate",
+    };
+    let invalid = |err: rcgen::Error| ServerError::Invalid(format!("{label}: {err}"));
+    let key = match profile {
+        SelfSignedProfile::TlsRsa => KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048),
+        SelfSignedProfile::JlsP256 => KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256),
+        SelfSignedProfile::RealityEd25519 => KeyPair::generate_for(&PKCS_ED25519),
+    }
+    .map_err(invalid)?;
+
     let mut params = CertificateParams::default();
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    params.serial_number = Some(SerialNumber::from(vec![1]));
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::days(365);
-    params.not_after = now + Duration::days(365);
+    params.distinguished_name = DistinguishedName::new();
+    match profile {
+        SelfSignedProfile::TlsRsa | SelfSignedProfile::JlsP256 => {
+            params.serial_number = Some(SerialNumber::from(vec![1]));
+            let now = OffsetDateTime::now_utc();
+            params.not_before = now - Duration::days(SELF_SIGNED_VALIDITY_DAYS);
+            params.not_after = now + Duration::days(SELF_SIGNED_VALIDITY_DAYS);
+        }
+        SelfSignedProfile::RealityEd25519 => {
+            params.serial_number = Some(SerialNumber::from(vec![0]));
+            let zero = Date::from_calendar_date(1, Month::January, 1)
+                .map(|date| OffsetDateTime::new_utc(date, Time::MIDNIGHT))
+                .map_err(|err| ServerError::Invalid(format!("{label}: {err}")))?;
+            params.not_before = zero;
+            params.not_after = zero;
+        }
+    }
     let cert = params.self_signed(&key).map_err(invalid)?;
+    Ok((cert, key))
+}
+
+fn self_signed() -> Result<(String, String), ServerError> {
+    let (cert, key) = generate_self_signed(SelfSignedProfile::TlsRsa)?;
     Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// Random P-256 self-signed DER certificate and PKCS#8 key for TCP and QUIC JLS listeners.
+pub(super) fn jls_p256() -> Result<(Vec<u8>, Vec<u8>), ServerError> {
+    let (cert, key) = generate_self_signed(SelfSignedProfile::JlsP256)?;
+    Ok((cert.der().to_vec(), key.serialize_der()))
+}
+
+/// Process-wide Ed25519 self-signed DER certificate and PKCS#8 key for REALITY listeners.
+pub(super) fn reality_ed25519() -> Result<&'static (Vec<u8>, Vec<u8>), ServerError> {
+    static CERT: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    if let Some(cert) = CERT.get() {
+        return Ok(cert);
+    }
+    let (cert, key) = generate_self_signed(SelfSignedProfile::RealityEd25519)?;
+    Ok(CERT.get_or_init(|| (cert.der().to_vec(), key.serialize_der())))
 }
 
 /// A listener's certificate and ECH keys, and the watches on their files, which end with it.
@@ -339,6 +400,50 @@ async fn reload(
     }
 }
 
+/// A listener's certificate and how it asks clients for theirs.
+pub(super) struct TlsSetup {
+    pub(super) certs: ServerCerts,
+    client_auth: TlsClientAuth,
+    client_ca: Option<Vec<u8>>,
+}
+
+impl TlsSetup {
+    pub(super) fn new(
+        tls: &ServerTls,
+        self_signed: Option<&SelfSigned>,
+        env: &ServerEnv<'_>,
+    ) -> Result<Self, ServerError> {
+        let mut certs = load(&tls.certificate, &tls.private_key, self_signed, env)?;
+        if !tls.ech_key.is_empty() {
+            certs = certs.with_ech(load_ech(&tls.ech_key, env)?);
+        }
+        let client_ca = (!tls.client_auth_cert.is_empty())
+            .then(|| read_pem(&tls.client_auth_cert, env.home))
+            .transpose()?;
+        Ok(TlsSetup {
+            certs,
+            client_auth: match tls.client_auth {
+                ClientAuth::None => TlsClientAuth::None,
+                ClientAuth::Request => TlsClientAuth::Request,
+                ClientAuth::RequireAny => TlsClientAuth::RequireAny,
+                ClientAuth::VerifyIfGiven => TlsClientAuth::VerifyIfGiven,
+                ClientAuth::RequireAndVerify => TlsClientAuth::RequireAndVerify,
+            },
+            client_ca,
+        })
+    }
+
+    pub(super) fn options(&self, alpn: Vec<Vec<u8>>) -> ServerOptions<'_> {
+        ServerOptions {
+            certs: self.certs.certs.clone(),
+            client_auth: self.client_auth,
+            client_ca_pem: self.client_ca.as_deref(),
+            alpn,
+            ech_keys: self.certs.ech_keys.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -402,9 +507,16 @@ mod tests {
     async fn a_listener_naming_neither_part_signs_one_and_keeps_it() {
         let home = Home::new();
         let made = SelfSigned::default();
+        let other = SelfSigned::default();
         let first = home.load("", "", Some(&made)).unwrap();
         let again = home.load("", "", Some(&made)).unwrap();
+        let second = home.load("", "", Some(&other)).unwrap();
         assert_eq!(leaf(&first.certs), leaf(&again.certs));
+        let der_a = leaf(&first.certs);
+        let der_b = leaf(&second.certs);
+        let (_, cert_a) = x509_parser::prelude::parse_x509_certificate(der_a.as_ref()).unwrap();
+        let (_, cert_b) = x509_parser::prelude::parse_x509_certificate(der_b.as_ref()).unwrap();
+        assert_ne!(cert_a.public_key().raw, cert_b.public_key().raw);
         assert!(home.load("", "", None).is_err());
     }
 
@@ -504,7 +616,7 @@ mod tests {
             ech_key: "ech.pem".into(),
         };
         let (server, kept_certs) = {
-            let setup = super::super::TlsSetup::new(&tls, None, &env).unwrap();
+            let setup = TlsSetup::new(&tls, None, &env).unwrap();
             let server = Arc::new(TlsServer::new(&setup.options(vec![])).unwrap());
             (server, setup.certs)
         };
@@ -756,5 +868,65 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         drop(loaded_ech);
+    }
+
+    #[test]
+    fn self_signed_rsa_profile_has_serial_one_empty_dn_and_two_year_validity() {
+        use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+        use rcgen::PublicKeyData;
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use x509_parser::pem::Pem;
+        use x509_parser::public_key::PublicKey;
+
+        const YEAR: i64 = 365 * 86_400;
+
+        let before = OffsetDateTime::now_utc().unix_timestamp();
+        let (cert_pem, key_pem) = self_signed().unwrap();
+        let after = OffsetDateTime::now_utc().unix_timestamp();
+
+        let cert_blocks: Vec<_> = Pem::iter_from_buffer(cert_pem.as_bytes())
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(cert_blocks.len(), 1);
+        assert_eq!(cert_blocks[0].label, "CERTIFICATE");
+
+        let key_blocks: Vec<_> = Pem::iter_from_buffer(key_pem.as_bytes())
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(key_blocks.len(), 1);
+        assert_eq!(key_blocks[0].label, "PRIVATE KEY");
+
+        let (rest, cert) =
+            x509_parser::prelude::parse_x509_certificate(&cert_blocks[0].contents).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(cert.raw_serial(), [1]);
+        assert!(cert.subject().iter().next().is_none());
+        assert!(cert.issuer().iter().next().is_none());
+        assert!(cert.extensions().is_empty());
+        assert_eq!(
+            cert.signature_algorithm.algorithm.to_id_string(),
+            "1.2.840.113549.1.1.11"
+        );
+        match cert.public_key().parsed().unwrap() {
+            PublicKey::RSA(rsa) => assert_eq!(rsa.key_size(), 2048),
+            other => panic!("expected RSA 2048 public key, got {other:?}"),
+        }
+        UnparsedPublicKey::new(
+            &RSA_PKCS1_2048_8192_SHA256,
+            cert.public_key().subject_public_key.as_ref(),
+        )
+        .verify(cert.tbs_certificate.as_ref(), cert.signature_value.as_ref())
+        .unwrap();
+
+        let key_der =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_blocks[0].contents.clone()));
+        let parsed_key = KeyPair::try_from(&key_der).unwrap();
+        assert_eq!(parsed_key.subject_public_key_info(), cert.public_key().raw);
+
+        let nb = cert.validity().not_before.timestamp();
+        let na = cert.validity().not_after.timestamp();
+        assert!(nb >= before - YEAR - 1 && nb <= after - YEAR + 1);
+        assert!(na >= before + YEAR - 1 && na <= after + YEAR + 1);
+        assert_eq!(na - nb, 2 * YEAR);
     }
 }

@@ -2,18 +2,16 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx};
 use concord_common::{Address, ClockOffset};
 use concord_config::listener::{RealityLimit, RealityServer as RealityDef};
 use concord_tls::Tls13Stream;
 use concord_tls::server::{FallbackLimit, RealityReplays, RealityServer, RealityServerOptions};
-use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ED25519, SerialNumber};
-use time::{Date, Month, OffsetDateTime, Time};
 use tokio::net::TcpStream;
 
-use super::{ServerError, inner};
+use super::{ServerError, certs, inner};
 
 pub(super) struct RealityFront {
     server: RealityServer,
@@ -27,7 +25,7 @@ impl RealityFront {
         replays: Arc<RealityReplays>,
         clock: Arc<ClockOffset>,
     ) -> Result<Arc<Self>, ServerError> {
-        let (cert_der, cert_key) = server_cert()?;
+        let (cert_der, cert_key) = certs::reality_ed25519()?;
         let options = RealityServerOptions {
             private_key: def.private_key,
             server_names: def.server_names.iter().cloned().collect(),
@@ -83,27 +81,6 @@ fn limit(limit: &RealityLimit) -> FallbackLimit {
         bytes_per_sec: limit.bytes_per_sec,
         burst_bytes_per_sec: limit.burst_bytes_per_sec,
     }
-}
-
-/// One Ed25519 certificate for the process, shaped as Go's `realityServerCert`
-/// (`reality.go:200-205`): serial 0, no names, the zero time for its validity.
-fn server_cert() -> Result<&'static (Vec<u8>, Vec<u8>), ServerError> {
-    static CERT: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-    if let Some(cert) = CERT.get() {
-        return Ok(cert);
-    }
-    let invalid = |err: rcgen::Error| ServerError::Invalid(format!("REALITY certificate: {err}"));
-    let key = KeyPair::generate_for(&PKCS_ED25519).map_err(invalid)?;
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params.serial_number = Some(SerialNumber::from(vec![0]));
-    let zero = Date::from_calendar_date(1, Month::January, 1)
-        .map(|date| OffsetDateTime::new_utc(date, Time::MIDNIGHT))
-        .map_err(|err| ServerError::Invalid(format!("REALITY certificate: {err}")))?;
-    params.not_before = zero;
-    params.not_after = zero;
-    let cert = params.self_signed(&key).map_err(invalid)?;
-    Ok(CERT.get_or_init(|| (cert.der().to_vec(), key.serialize_der())))
 }
 
 #[cfg(test)]
@@ -204,10 +181,45 @@ mod tests {
 
     #[test]
     fn the_certificate_is_made_once_with_serial_zero_and_no_names() {
-        let (der, _) = server_cert().unwrap();
-        assert!(std::ptr::eq(server_cert().unwrap(), server_cert().unwrap()));
-        let serial_zero = [0x02, 0x01, 0x00];
-        assert!(der.windows(3).any(|window| window == serial_zero));
-        assert!(!der.windows(3).any(|window| window == [0x06, 0x03, 0x55]));
+        use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
+        use rcgen::{KeyPair, PublicKeyData};
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use time::{Date, Month, OffsetDateTime, Time};
+
+        let (der, key) = certs::reality_ed25519().unwrap();
+        assert!(std::ptr::eq(
+            certs::reality_ed25519().unwrap(),
+            certs::reality_ed25519().unwrap()
+        ));
+        let (rest, cert) = x509_parser::prelude::parse_x509_certificate(der).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(cert.raw_serial(), [0]);
+        assert!(cert.subject().iter().next().is_none());
+        assert!(cert.issuer().iter().next().is_none());
+        assert!(cert.extensions().is_empty());
+        assert_eq!(
+            cert.signature_algorithm.algorithm.to_id_string(),
+            "1.3.101.112"
+        );
+        assert_eq!(
+            cert.public_key().algorithm.algorithm.to_id_string(),
+            "1.3.101.112"
+        );
+        assert_eq!(cert.public_key().subject_public_key.data.len(), 32);
+        UnparsedPublicKey::new(&ED25519, cert.public_key().subject_public_key.as_ref())
+            .verify(cert.tbs_certificate.as_ref(), cert.signature_value.as_ref())
+            .unwrap();
+
+        Ed25519KeyPair::from_pkcs8(key).unwrap();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.as_slice()));
+        let parsed_key = KeyPair::try_from(&key_der).unwrap();
+        assert_eq!(parsed_key.subject_public_key_info(), cert.public_key().raw);
+
+        let zero = OffsetDateTime::new_utc(
+            Date::from_calendar_date(1, Month::January, 1).unwrap(),
+            Time::MIDNIGHT,
+        );
+        assert_eq!(cert.validity().not_before.to_datetime(), zero);
+        assert_eq!(cert.validity().not_after.to_datetime(), zero);
     }
 }
