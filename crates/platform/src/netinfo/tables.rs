@@ -108,6 +108,14 @@ impl Tables {
     pub fn is_local_ip(&self, ip: IpAddr) -> bool {
         self.local.contains(&ip)
     }
+
+    pub fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.subnets
+            .iter()
+            .filter(|subnet| !self.excluded.contains(&subnet.name))
+            .map(|subnet| (subnet.addr, subnet.prefix))
+            .collect()
+    }
 }
 
 /// The last `Tables`, read again by the first lookup after a change or `MAX_AGE`, so a

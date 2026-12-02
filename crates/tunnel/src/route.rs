@@ -252,7 +252,7 @@ async fn decide(
         .mesh
         .clone()
         .filter(|_| flow.mesh_use == MeshUse::Allowed)
-        && let Some(owner) = mesh_owner(flow, runtime, mesh.as_ref()).await
+        && let Some(owner) = mesh_owner(flow, runtime, mesh.as_ref()).await?
     {
         return mesh_decision(flow, runtime, host_key, touch, owner);
     }
@@ -271,29 +271,69 @@ async fn decide(
 /// network routes subnets it could resolve into. The flow keeps its name; the address the
 /// network took it for is the one dialed, and the lookup, failed or not, serves the rules if
 /// it took none.
+#[derive(Debug, PartialEq, Eq)]
+enum MeshNameMatch {
+    NotMine,
+    Claimed(Arc<str>),
+    Withdrawn,
+}
+
+async fn claim_mesh_name(host: &str, mesh: &dyn MeshClaims) -> MeshNameMatch {
+    let deadline = tokio::time::Instant::now() + DNS_TIMEOUT;
+    let mut claim = mesh.name(host);
+    let mut waited_guarded = false;
+    while matches!(claim, NameClaim::Unsettled | NameClaim::Guarded) {
+        waited_guarded |= claim == NameClaim::Guarded;
+        let timed_out = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => true,
+            () = mesh.settled() => tokio::time::Instant::now() >= deadline,
+        };
+        if timed_out {
+            break;
+        }
+        claim = mesh.name(host);
+    }
+    // T4 (§13.7 ⑨): a tailnet name that stays Unsettled/Guarded past DNS_TIMEOUT is still treated
+    // as claimed so it routes to TAILSCALE (fail-closed) rather than leaking to DIRECT/MATCH.
+    // §13.7 ⑤.2: a request that waited on an inherited Guarded claim which was withdrawn on confirm
+    // must fail instead of falling through to profile rules/MATCH.
+    match claim {
+        NameClaim::Yes | NameClaim::Unsettled | NameClaim::Guarded => {
+            MeshNameMatch::Claimed(Arc::from(host))
+        }
+        NameClaim::No if waited_guarded => MeshNameMatch::Withdrawn,
+        NameClaim::No => MeshNameMatch::NotMine,
+    }
+}
+
 async fn mesh_owner(
     flow: &mut FlowState,
     runtime: &Runtime,
     mesh: &dyn MeshClaims,
-) -> Option<Arc<str>> {
+) -> io::Result<Option<Arc<str>>> {
     let host = flow.rule_host();
     if let Some(host) = host {
-        let mut claim = mesh.name(host);
-        if claim == NameClaim::Unsettled {
-            let _ = timeout(DNS_TIMEOUT, mesh.settled()).await;
-            claim = mesh.name(host);
-        }
-        if claim == NameClaim::Yes {
-            return Some(Arc::from(host.as_str()));
+        match claim_mesh_name(host, mesh).await {
+            MeshNameMatch::Claimed(owner) => return Ok(Some(owner)),
+            MeshNameMatch::Withdrawn => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "tailnet claim was withdrawn during handover",
+                ));
+            }
+            MeshNameMatch::NotMine => {}
         }
     }
     if let Some(ip) = flow.dst_ip {
-        let owner = mesh.addr(ip)?;
+        let Some(owner) = mesh.addr(ip) else {
+            return Ok(None);
+        };
         flow.mesh_ip = Some(ip);
-        return Some(owner);
+        return Ok(Some(owner));
     }
     if !mesh.has_subnets() {
-        return None;
+        return Ok(None);
     }
     let looked_up = lookup_host(flow, runtime).await;
     let found = flow.looked_up.insert(looked_up).ips();
@@ -301,9 +341,11 @@ async fn mesh_owner(
         .into_iter()
         .flat_map(every)
         .find_map(|ip| Some((ip, mesh.addr(ip)?)));
-    let (ip, owner) = held?;
+    let Some((ip, owner)) = held else {
+        return Ok(None);
+    };
     flow.mesh_ip = Some(ip);
-    Some(owner)
+    Ok(Some(owner))
 }
 
 fn mesh_decision(
@@ -595,5 +637,48 @@ mod tests {
         let only_v6 = LookupIps { v4: Vec::new(), v6 };
         assert_eq!(pick_ip(&only_v6), Some("2001:db8::1".parse().unwrap()));
         assert_eq!(pick_ip(&LookupIps::default()), None);
+    }
+
+    struct StuckUnsettledMesh;
+
+    #[async_trait::async_trait]
+    impl MeshClaims for StuckUnsettledMesh {
+        fn name(&self, host: &str) -> NameClaim {
+            if host.ends_with(".corp.example") {
+                NameClaim::Unsettled
+            } else {
+                NameClaim::No
+            }
+        }
+
+        fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn has_subnets(&self) -> bool {
+            false
+        }
+
+        async fn settled(&self) {
+            std::future::pending::<()>().await;
+        }
+
+        async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
+            Err(io::Error::from(io::ErrorKind::NotConnected))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsettled_name_past_dns_timeout_remains_claimed_t4() {
+        let mesh = StuckUnsettledMesh;
+        assert_eq!(
+            claim_mesh_name("db.corp.example", &mesh).await,
+            MeshNameMatch::Claimed(Arc::from("db.corp.example")),
+            "T4: name still Unsettled after DNS_TIMEOUT must remain claimed for TAILSCALE"
+        );
+        assert_eq!(
+            claim_mesh_name("public.example", &mesh).await,
+            MeshNameMatch::NotMine
+        );
     }
 }

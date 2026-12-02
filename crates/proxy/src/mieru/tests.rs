@@ -302,7 +302,7 @@ fn client(pattern: &str, factor: usize) -> (Arc<Underlay>, Server) {
 
 fn session(underlay: &Arc<Underlay>, id: u32) -> MieruStream {
     let events = underlay.open_session(id).unwrap();
-    MieruStream::new(id, underlay.clone(), events, meta::MAX_PDU)
+    MieruStream::new(id, underlay.clone(), false, events, meta::MAX_PDU)
 }
 
 #[tokio::test]

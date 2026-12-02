@@ -37,6 +37,10 @@ mod claims {
         /// The name was the network's when it was last up, and the network has not said yet
         /// what it holds now.
         Unsettled,
+        /// The name was held by the predecessor during a slot handover (`Guarded`); if withdrawn
+        /// when the successor confirms, the in-flight request that waited on it must fail rather
+        /// than leaking to profile DNS or fallback rules, while subsequent requests see `No`.
+        Guarded,
     }
 
     #[async_trait]
@@ -49,13 +53,13 @@ mod claims {
         fn has_subnets(&self) -> bool;
 
         /// The names a single label stands for in the network, in the order its resolver
-        /// tries them; none for any other name. `exchange` takes each as it is written.
+        /// tries them; none for any other name. `answer` takes each as it is written.
         fn completions(&self, host: &str) -> Vec<String> {
             let _ = host;
             Vec::new()
         }
 
-        async fn exchange(&self, query: &[u8]) -> io::Result<Vec<u8>>;
+        async fn answer(&self, host: &str, query: &[u8]) -> io::Result<Vec<u8>>;
 
         /// Returns once the network has said what it holds, however long that takes.
         async fn settled(&self);

@@ -57,7 +57,11 @@ struct Tuic {
 
 impl Tuic {
     async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let slot = self.tcp.pick(false, self.max_open);
+        let slot = if cx.barred().is_some() {
+            conn::Slot::new(false)
+        } else {
+            self.tcp.pick(false, self.max_open)
+        };
         let live = slot.live(&self.shared, cx).await?;
         let counted = slot.count();
         let (mut send, mut recv) = live.quic.conn.open_bi().await.map_err(io_error)?;
@@ -114,7 +118,11 @@ impl Outbound for Tuic {
             let stream = self.open_stream(cx, &uot::destination(version)).await?;
             return uot::session(stream, version, hint, &self.shared.link.tasks);
         }
-        let slot = self.udp.pick(true, self.max_open);
+        let slot = if cx.barred().is_some() {
+            conn::Slot::new(true)
+        } else {
+            self.udp.pick(true, self.max_open)
+        };
         let live = slot.live(&self.shared, cx).await?;
         let relay = Relay {
             version: self.shared.version,

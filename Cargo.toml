@@ -59,6 +59,7 @@ concord-group = { path = "crates/group" }
 concord-tunnel = { path = "crates/tunnel" }
 concord-mitm = { path = "crates/mitm" }
 concord-inbound = { path = "crates/inbound" }
+concord-mesh = { path = "crates/mesh" }
 concord-netstack = { path = "crates/netstack" }
 concord-tun = { path = "crates/tun" }
 concord-engine = { path = "crates/engine" }

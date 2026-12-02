@@ -65,11 +65,11 @@ impl Drop for Pool {
 impl Pool {
     fn pick(&self, factor: usize) -> Option<Arc<dyn Wire>> {
         let mut underlays = lock(&self.underlays);
-        underlays.live.retain(|underlay| !underlay.is_closed());
+        underlays.live.retain(|wire| !wire.is_closed());
         let active: Vec<_> = underlays
             .live
             .iter()
-            .filter(|underlay| underlay.usable())
+            .filter(|wire| wire.usable())
             .cloned()
             .collect();
         if factor == 0 {
@@ -77,10 +77,10 @@ impl Pool {
         }
         let reuse = active.len() * factor;
         let pick = rand::rng().random_range(0..=reuse);
-        if pick < reuse {
-            return active.get(pick / factor).cloned();
-        }
-        None
+        (pick < reuse)
+            .then(|| active.get(pick / factor))
+            .flatten()
+            .cloned()
     }
 
     fn ticket(&self) -> Ticket {
@@ -89,12 +89,12 @@ impl Pool {
 
     /// Takes in an underlay dialled under `ticket`. On false a reset ran since, and the caller
     /// closes the underlay.
-    fn add(&self, underlay: Arc<dyn Wire>, ticket: Ticket) -> bool {
+    fn add(&self, wire: Arc<dyn Wire>, ticket: Ticket) -> bool {
         let mut underlays = lock(&self.underlays);
         if !underlays.resets.none_since(ticket) {
             return false;
         }
-        underlays.live.push(underlay);
+        underlays.live.push(wire);
         true
     }
 
@@ -104,8 +104,8 @@ impl Pool {
             underlays.resets.bump();
             std::mem::take(&mut underlays.live)
         };
-        for underlay in closing {
-            underlay.close();
+        for wire in closing {
+            wire.close();
         }
     }
 }
@@ -133,14 +133,14 @@ fn request(command: u8, dst: &Address) -> io::Result<Vec<u8>> {
 }
 
 impl Mieru {
-    async fn dial(&self, cx: &DialCx<'_>) -> io::Result<Arc<dyn Wire>> {
+    async fn dial(&self, cx: &DialCx<'_>, pooled: bool) -> io::Result<Arc<dyn Wire>> {
         let (low, high) = self.ports;
         let port = if low == high {
             low
         } else {
             rand::rng().random_range(low..=high)
         };
-        let ticket = self.pool.ticket();
+        let ticket = pooled.then(|| self.pool.ticket());
         let secs = (self.clock)()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0));
@@ -177,7 +177,9 @@ impl Mieru {
                 &self.tasks,
             )
         };
-        if !self.pool.add(underlay.clone(), ticket) {
+        if let Some(ticket) = ticket
+            && !self.pool.add(underlay.clone(), ticket)
+        {
             underlay.close();
             return Err(overtaken());
         }
@@ -210,7 +212,8 @@ impl Mieru {
             Some(low) => padding::max_fragment(low.mode),
             None => meta::MAX_PDU,
         };
-        let reused = self.pool.pick(self.factor);
+        let pooled = cx.barred().is_none();
+        let reused = pooled.then(|| self.pool.pick(self.factor)).flatten();
         let attached = match reused {
             Some(underlay) => Self::open_on(&underlay).map(|(id, events)| (underlay, id, events)),
             None => Err(io::ErrorKind::NotFound.into()),
@@ -218,12 +221,19 @@ impl Mieru {
         let (underlay, id, events) = match attached {
             Ok(found) => found,
             Err(_) => {
-                let fresh = self.dial(cx).await?;
-                let (id, events) = Self::open_on(&fresh)?;
-                (fresh, id, events)
+                let fresh = self.dial(cx, pooled).await?;
+                match Self::open_on(&fresh) {
+                    Ok((id, events)) => (fresh, id, events),
+                    Err(err) => {
+                        if !pooled {
+                            fresh.close();
+                        }
+                        return Err(err);
+                    }
+                }
             }
         };
-        let mut stream = MieruStream::new(id, underlay, events, fragment);
+        let mut stream = MieruStream::new(id, underlay, !pooled, events, fragment);
         match self.handshake {
             Handshake::Standard => stream.handshake(head).await?,
             Handshake::NoWait => stream.set_head(head),

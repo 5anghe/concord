@@ -63,6 +63,10 @@ impl Platform for NativePlatform {
         self.tables().is_local_ip(ip)
     }
 
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.tables().local_prefixes()
+    }
+
     fn set_excluded_interfaces(&self, names: Vec<String>) {
         *sync::write(&self.excluded) = names;
         self.tables.invalidate();

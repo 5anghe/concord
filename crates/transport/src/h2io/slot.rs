@@ -161,38 +161,60 @@ impl ClientSlot {
         Some((sender, live.activity.clone()))
     }
 
+    async fn dial_fresh(
+        dial: &crate::DialFn,
+        builder: &h2::client::Builder,
+        tasks: &Tasks,
+        ping_interval: Option<Duration>,
+        scope: &crate::DialScope,
+    ) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<Activity>)> {
+        let io = scope.scoped(dial()).await?;
+        let (sender, conn) = handshake_split(builder, io).await?;
+        let activity = Activity::new();
+        activity.touch();
+        spawn_connection(tasks, conn, ping_interval, activity.clone());
+        Ok((sender, activity))
+    }
+
     async fn connect(
         &self,
         dial: &crate::DialFn,
         builder: &h2::client::Builder,
         tasks: &Tasks,
         ping_interval: Option<Duration>,
+        scope: &crate::DialScope,
     ) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<Activity>)> {
         let _guard = self.dial_lock.lock().await;
         if let Some(pair) = self.current() {
             return Ok(pair);
         }
-        let io = dial().await?;
-        let (sender, conn) = handshake_split(builder, io).await?;
-        let activity = Activity::new();
-        activity.touch();
-        spawn_connection(tasks, conn, ping_interval, activity.clone());
-        let pair = (sender.clone(), activity.clone());
-        *concord_common::sync::lock(&self.live) = Some(Live::new(sender, activity));
-        Ok(pair)
+        let (sender, activity) =
+            Self::dial_fresh(dial, builder, tasks, ping_interval, scope).await?;
+        *concord_common::sync::lock(&self.live) = Some(Live::new(sender.clone(), activity.clone()));
+        Ok((sender, activity))
     }
 
-    pub(crate) async fn ready_sender(
+    pub(crate) async fn ready_sender_for(
         &self,
         dial: &crate::DialFn,
         builder: &h2::client::Builder,
         tasks: &Tasks,
         ping_interval: Option<Duration>,
+        scope: &crate::DialScope,
     ) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<Activity>)> {
+        if scope.is_barred() {
+            let (sender, activity) =
+                Self::dial_fresh(dial, builder, tasks, ping_interval, scope).await?;
+            let ready = sender.ready().await.map_err(h2_io_error)?;
+            return Ok((ready, activity));
+        }
         for attempt in 0..2 {
             let (current, activity) = match self.current() {
                 Some(pair) => pair,
-                None => self.connect(dial, builder, tasks, ping_interval).await?,
+                None => {
+                    self.connect(dial, builder, tasks, ping_interval, scope)
+                        .await?
+                }
             };
             match current.ready().await {
                 Ok(ready) => return Ok((ready, activity)),

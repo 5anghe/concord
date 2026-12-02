@@ -1,13 +1,16 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use concord_common::sync::lock;
+use concord_group::Outbounds;
 use concord_inbound::ListenSpec;
 
 use super::Engine;
 use crate::apply::{Applied, listen_spec};
 use crate::dns_server::DnsServer;
 use crate::faults::{Service, ServiceFault};
+use crate::ntp::{self, NtpSettings};
 
 impl Engine {
     /// `dns.listen` serves only while the core runs, like the listeners.
@@ -91,10 +94,34 @@ impl Engine {
         }
     }
 
+    pub(super) fn reconcile_mesh_for_setup(&self, mesh: Option<concord_mesh::TailscaleSpec>) {
+        let goal = match mesh {
+            None => concord_mesh::ReconcileGoal::Clear,
+            Some(spec) if self.is_running() => concord_mesh::ReconcileGoal::EnsureRunning(spec),
+            Some(spec) => concord_mesh::ReconcileGoal::ConfigureStopped(spec),
+        };
+        if self.shared.mesh.reconcile(goal) == concord_mesh::ReconcileOutcome::StaleCandidate {
+            tracing::error!(
+                "[Tailscale] mesh candidate was stale at runtime install; skipping mesh apply"
+            );
+        }
+    }
+
     pub async fn start_listeners(&self) {
         let state = self.state.lock().await;
         self.set_running(true);
         if let Some(applied) = state.as_ref() {
+            if applied.mesh.is_some() {
+                let _ = self
+                    .shared
+                    .mesh
+                    .reconcile(concord_mesh::ReconcileGoal::StartCurrent);
+            } else {
+                let _ = self
+                    .shared
+                    .mesh
+                    .reconcile(concord_mesh::ReconcileGoal::Clear);
+            }
             self.reconcile_listeners(applied).await;
             self.sync_dns_server(applied).await;
             self.sync_watchdog(applied);
@@ -106,6 +133,7 @@ impl Engine {
     pub async fn stop_listeners(&self) {
         let _state = self.state.lock().await;
         self.watchdog.stop_for_listeners();
+        self.shared.mesh.halt();
         self.set_running(false);
         self.listeners.stop_all().await;
         self.faults.set_listeners(Vec::new());
@@ -120,5 +148,33 @@ impl Engine {
         }
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
+        self.shared.mesh.drained().await;
+    }
+
+    pub(super) fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {
+        let ntp = &applied.ntp;
+        if !ntp.enable || ntp.server.is_empty() || ntp.interval == 0 {
+            return;
+        }
+        let mut write_to_system = ntp.write_to_system;
+        if write_to_system && self.shared.android {
+            tracing::warn!(
+                "ntp write-to-system ignored: Android does not let apps set the system time"
+            );
+            write_to_system = false;
+        }
+        ntp::start(
+            &self.own,
+            NtpSettings {
+                server: ntp.server.clone(),
+                port: ntp.port,
+                interval: Duration::from_secs(u64::from(ntp.interval) * 60),
+                dialer_proxy: ntp.dialer_proxy.clone(),
+                write_to_system,
+            },
+            outbounds.env(),
+            self.shared.clock.clone(),
+            applied.stop.clone(),
+        );
     }
 }

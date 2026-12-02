@@ -146,12 +146,50 @@ struct Names {
     known: HashSet<String>,
     groups: HashSet<String>,
     quarantined: HashSet<String>,
+    reserved: HashSet<String>,
 }
 
 impl Names {
+    fn initial(mesh: &MeshConfig) -> Names {
+        let mut known: HashSet<String> = builtin::names()
+            .filter(|name| *name != "GLOBAL")
+            .map(str::to_string)
+            .collect();
+        let mut reserved = HashSet::new();
+        if mesh.tailscale.is_some() {
+            known.insert(concord_common::mesh::TAILSCALE.to_string());
+            reserved.insert(concord_common::mesh::TAILSCALE.to_string());
+        }
+        Names {
+            known,
+            groups: HashSet::new(),
+            quarantined: HashSet::new(),
+            reserved,
+        }
+    }
+
     fn resolves(&self, name: &str) -> bool {
         self.known.contains(name) || self.quarantined.contains(name)
     }
+
+    fn proxy_duplicate(&self, name: &str) -> bool {
+        (self.known.contains(name) && !is_builtin(name))
+            || self.reserved.contains(name)
+            || self.quarantined.contains(name)
+    }
+}
+
+fn validate_mesh_dialer(mesh: &MeshConfig, names: &Names) -> Result<()> {
+    if let Some(ts) = &mesh.tailscale
+        && !ts.dialer_proxy.is_empty()
+        && !names.resolves(&ts.dialer_proxy)
+    {
+        return Err(ConfigError::new(format!(
+            "mesh.tailscale dialer-proxy [{}] not found",
+            ts.dialer_proxy
+        )));
+    }
+    Ok(())
 }
 
 fn parse_provider_proxies(
@@ -470,14 +508,8 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         }
     }
 
-    let mut names = Names {
-        known: builtin::names()
-            .filter(|name| *name != "GLOBAL")
-            .map(str::to_string)
-            .collect(),
-        groups: HashSet::new(),
-        quarantined: HashSet::new(),
-    };
+    let mesh = MeshConfig::read(&raw.mesh)?;
+    let mut names = Names::initial(&mesh);
     let mut proxies: Vec<ProxyDef> = Vec::with_capacity(raw.proxies.len());
     let mut quarantined: Vec<Quarantined> = Vec::new();
     for (index, map) in std::mem::take(&mut raw.proxies).into_iter().enumerate() {
@@ -488,7 +520,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
             ProxyParse::Ok(def) => def.name.clone(),
             ProxyParse::Quarantined { name, .. } => name.clone(),
         };
-        if names.known.contains(&name) && !is_builtin(&name) || names.quarantined.contains(&name) {
+        if names.proxy_duplicate(&name) {
             return Err(
                 ConfigError::new(format!("proxy {name} is the duplicate name")).with_line(line),
             );
@@ -561,9 +593,14 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         &mut referenced_quarantined,
     )?;
     validate_dialers(&proxies, &names)?;
+    validate_mesh_dialer(&mesh, &names)?;
     if !names.groups.contains("GLOBAL") {
-        let global = GroupDef::global(&proxies, &groups, DEFAULT_TEST_URL);
-        groups.push(global);
+        let extra: &[&str] = if mesh.tailscale.is_some() {
+            &[concord_common::mesh::TAILSCALE]
+        } else {
+            &[]
+        };
+        groups.push(GroupDef::global(&proxies, &groups, extra, DEFAULT_TEST_URL));
     }
 
     let provider_names: HashSet<&str> = rule_providers.iter().map(|p| p.name.as_str()).collect();
@@ -592,7 +629,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         hosts: hosts_with_scripts(hosts, &mitm, &mut modules.list, &mut report),
         geo,
         ntp,
-        mesh: MeshConfig::read(&raw.mesh)?,
+        mesh,
         proxies,
         quarantined_names: names.quarantined,
         quarantined,
@@ -1305,6 +1342,67 @@ proxy-groups:
         assert_eq!(
             profile.dns.upstream_proxy_names().collect::<Vec<_>>(),
             ["proxy-x"]
+        );
+    }
+
+    #[test]
+    fn mesh_tailscale_reserves_tailscale_builtin_and_excludes_it_from_include_all() {
+        let profile = load_text(
+            "mesh:\n  tailscale: {enable: true}\n\
+             proxies:\n  - {name: hop, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: TAILSCALE}\n\
+             proxy-groups:\n  - {name: all, type: select, include-all-proxies: true}\n\
+             \x20 - {name: pick, type: select, proxies: [TAILSCALE, DIRECT]}\n\
+             rules:\n  - DOMAIN,exit.test,TAILSCALE\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let all = profile.groups.iter().find(|g| g.name == "all").unwrap();
+        assert_eq!(all.proxies, ["hop"]);
+        let pick = profile.groups.iter().find(|g| g.name == "pick").unwrap();
+        assert_eq!(pick.proxies, ["TAILSCALE", "DIRECT"]);
+        let global = profile.groups.iter().find(|g| g.name == "GLOBAL").unwrap();
+        assert!(global.proxies.iter().any(|p| p == "TAILSCALE"));
+
+        assert!(
+            error(
+                "mesh:\n  tailscale: {enable: true}\n\
+                 proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1080}\n",
+            )
+            .contains("duplicate name")
+        );
+        assert!(
+            error(
+                "mesh:\n  tailscale: {enable: true}\n\
+                 proxy-groups:\n  - {name: TAILSCALE, type: select, proxies: [DIRECT]}\n",
+            )
+            .contains("duplicate name")
+        );
+        assert!(
+            error("mesh:\n  tailscale:\n    enable: true\n    dialer-proxy: missing\n")
+                .contains("not found")
+        );
+
+        let without_mesh = load_text(
+            "mesh:\n  tailscale: {}\n\
+             proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1080}\n",
+        )
+        .unwrap();
+        assert_eq!(without_mesh.proxies[0].name, "TAILSCALE");
+    }
+
+    #[test]
+    fn proxy_type_tailscale_is_quarantined_and_points_to_mesh_tailscale() {
+        let profile = load_text(
+            "proxies:\n  - {name: old-ts, type: tailscale, hostname: laptop}\n\
+             rules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        assert!(profile.proxies.is_empty());
+        assert_eq!(profile.quarantined.len(), 1);
+        assert_eq!(profile.quarantined[0].name, "old-ts");
+        assert!(
+            profile.quarantined[0].reason.contains("mesh.tailscale"),
+            "{}",
+            profile.quarantined[0].reason
         );
     }
 }

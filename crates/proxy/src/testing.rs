@@ -225,7 +225,7 @@ pub(crate) fn joined_env(nodes: Arc<dyn NodeDialer>) -> DialEnv {
             false
         }
 
-        async fn exchange(&self, _query: &[u8]) -> io::Result<Vec<u8>> {
+        async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
             Err(io::ErrorKind::Unsupported.into())
         }
 
@@ -244,6 +244,47 @@ pub(crate) fn joined_env(nodes: Arc<dyn NodeDialer>) -> DialEnv {
 pub(crate) struct LoopbackHop {
     pub(crate) datagrams: Arc<AtomicUsize>,
     pub(crate) cut: Arc<Cut>,
+}
+
+/// A loopback `NodeDialer` standing in for `TAILSCALE`, counting dials and datagrams and
+/// enforcing `cx.admits(TAILSCALE)` as the real outbounds table does.
+#[derive(Default)]
+pub(crate) struct TailscaleHop {
+    pub(crate) dials: Arc<AtomicUsize>,
+    pub(crate) datagrams: Arc<AtomicUsize>,
+    pub(crate) cut: Arc<Cut>,
+}
+
+#[async_trait]
+impl NodeDialer for TailscaleHop {
+    async fn dial_via(&self, name: &str, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        cx.admits(name)?;
+        if name != concord_common::mesh::TAILSCALE {
+            return Err(CoreError::UnknownNode(name.to_string()).into());
+        }
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(
+            tokio::net::TcpStream::connect(socket_of(dst)?).await?,
+        ))
+    }
+
+    async fn associate_via(
+        &self,
+        name: &str,
+        cx: &DialCx<'_>,
+        _hint: &Address,
+    ) -> io::Result<Arc<dyn PacketSession>> {
+        cx.admits(name)?;
+        if name != concord_common::mesh::TAILSCALE {
+            return Err(CoreError::UnknownNode(name.to_string()).into());
+        }
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(HopSession {
+            socket: tokio::net::UdpSocket::bind("127.0.0.1:0").await?,
+            sent: self.datagrams.clone(),
+            cut: self.cut.clone(),
+        }))
+    }
 }
 
 /// Once set, the hop's UDP sessions fail both ways, waking a receive parked on one.

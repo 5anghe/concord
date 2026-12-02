@@ -30,7 +30,6 @@ use crate::dns_server::DnsServer;
 use crate::error::Failure;
 use crate::fake_ip_store;
 use crate::faults::Faults;
-use crate::ntp::{self, NtpSettings};
 use crate::oom::{InitGuard, MemoryWatchdog, PressureArbiter};
 use crate::ops;
 use crate::probe::Prober;
@@ -159,6 +158,8 @@ pub struct Engine {
     answered: StdMutex<CancellationToken>,
     #[cfg(test)]
     pub(crate) test_hooks: crate::oom::EngineTestHooks,
+    #[cfg(test)]
+    before_install: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 const NOT_INITIALIZED: &str = "not initialized";
@@ -192,6 +193,15 @@ impl Engine {
         config: EngineConfig,
         loopback_enabled: bool,
         mesh: Option<Arc<dyn MeshClaims>>,
+    ) -> Arc<Self> {
+        Self::build_with(config, loopback_enabled, mesh, concord_mesh::Mesh::new)
+    }
+
+    fn build_with(
+        config: EngineConfig,
+        loopback_enabled: bool,
+        mesh: Option<Arc<dyn MeshClaims>>,
+        make_mesh: impl FnOnce(Arc<dyn Platform>, Tasks) -> Arc<concord_mesh::Mesh>,
     ) -> Arc<Self> {
         let events = config.sink;
         let route = Arc::new(RouteCounters::new(events.clone()));
@@ -234,6 +244,7 @@ impl Engine {
             own.clone(),
         );
         let shared = Shared {
+            mesh: make_mesh(config.platform.clone(), own.clone()),
             platform: config.platform,
             sockets,
             loopback,
@@ -254,7 +265,7 @@ impl Engine {
             proxy_tasks,
             scripts: Arc::default(),
             carried: Arc::default(),
-            mesh,
+            test_mesh: mesh,
         };
         Arc::new(Engine {
             home: ArcSwapOption::empty(),
@@ -288,6 +299,8 @@ impl Engine {
             answered: StdMutex::new(released()),
             #[cfg(test)]
             test_hooks: Default::default(),
+            #[cfg(test)]
+            before_install: StdMutex::new(None),
         })
     }
 
@@ -469,7 +482,7 @@ impl Engine {
             None
         };
         if !standalone {
-            update::host_owns_controller(&mut applied.general, &mut warnings);
+            crate::views::host_owns_controller(&mut applied.general, &mut warnings);
         }
 
         let resolver = runtime.dns.clone();
@@ -486,6 +499,11 @@ impl Engine {
                 resolver.set_system_servers(servers);
             }
             self.selected_file.install(selected_file, &outbounds);
+            self.reconcile_mesh_for_setup(applied.mesh.clone());
+            #[cfg(test)]
+            if let Some(hook) = lock(&self.before_install).take() {
+                hook();
+            }
             let stats_enabled = lock(&self.rule_stats_enabled);
             self.shared.tunnel.install(runtime.clone());
             runtime.program.set_stats_enabled(*stats_enabled);
@@ -567,33 +585,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {
-        let ntp = &applied.ntp;
-        if !ntp.enable || ntp.server.is_empty() || ntp.interval == 0 {
-            return;
-        }
-        let mut write_to_system = ntp.write_to_system;
-        if write_to_system && self.shared.android {
-            tracing::warn!(
-                "ntp write-to-system ignored: Android does not let apps set the system time"
-            );
-            write_to_system = false;
-        }
-        ntp::start(
-            &self.own,
-            NtpSettings {
-                server: ntp.server.clone(),
-                port: ntp.port,
-                interval: Duration::from_secs(u64::from(ntp.interval) * 60),
-                dialer_proxy: ntp.dialer_proxy.clone(),
-                write_to_system,
-            },
-            outbounds.env(),
-            self.shared.clock.clone(),
-            applied.stop.clone(),
-        );
     }
 
     /// Where work the host starts for the engine runs, such as a delay run; shutdown stops it.
@@ -732,6 +723,7 @@ impl Engine {
         };
         self.watchdog.seal_discard();
         let mut state = self.state.lock().await;
+        self.shared.mesh.halt();
         self.set_running(false);
         self.pressure.wait_drained().await;
         #[cfg(test)]
@@ -747,6 +739,7 @@ impl Engine {
         if let Some(stopped) = self.dns_server.lock().await.take() {
             stopped.stop().await;
         }
+        self.shared.mesh.drained().await;
         self.shared.geo.close();
         self.shared.rule_providers.store(None);
         if let Some(applied) = state.take() {

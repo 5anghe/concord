@@ -317,6 +317,11 @@ impl Outbounds {
                 Entry::Leaf(Leaf::new(factory.builtin(Builtin::RejectReply(name)), None)),
             );
         }
+        for outbound in deps.extra_builtins {
+            let name = outbound.info().name.clone();
+            table.insert(name.clone(), Entry::Leaf(Leaf::new(outbound, None)));
+            node_order.push(name);
+        }
         for def in std::mem::take(&mut profile.proxies) {
             let name: Arc<str> = Arc::from(def.name.as_str());
             if table.contains_key(&name) {

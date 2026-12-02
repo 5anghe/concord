@@ -44,7 +44,7 @@ impl MeshClaims for Tailnet {
         false
     }
 
-    async fn exchange(&self, _query: &[u8]) -> std::io::Result<Vec<u8>> {
+    async fn answer(&self, _host: &str, _query: &[u8]) -> std::io::Result<Vec<u8>> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         Err(std::io::ErrorKind::Unsupported.into())
     }
@@ -309,4 +309,4015 @@ async fn nothing_is_made_for_a_networks_own_lookups_unless_a_network_is_joined()
     let (joined, _, _joined_home) = joined(&tailnet, config).await;
     assert!(joined.runtime().unwrap().keeps_own_lookups());
     joined.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = |extra: &str| {
+        format!(
+            "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n{extra}\
+             proxies:\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: 9}}\n\
+             proxy-groups:\n  - {{name: all, type: select, include-all-proxies: true}}\n\
+             rules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    std::fs::write(dir.path().join("config.yaml"), cfg("")).unwrap();
+    let engine = Engine::new(quiet_config());
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+
+    assert!(engine.shared.mesh.configured());
+    assert!(
+        !engine.shared.mesh.running(),
+        "mesh must wait for start_listeners"
+    );
+    let runtime = engine.runtime().unwrap();
+    assert!(runtime.keeps_own_lookups());
+    assert!(runtime.outbounds.node("TAILSCALE").is_some());
+    let all = runtime.outbounds.group("all").unwrap();
+    let names: Vec<String> = all
+        .listing(&all.members())
+        .into_iter()
+        .map(|name| name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["hop".to_string()],
+        "TAILSCALE must stay out of include-all"
+    );
+
+    engine.start_listeners().await;
+    assert!(engine.shared.mesh.configured());
+
+    // Re-applying with unchanged mesh.tailscale keeps the mesh configured without resetting it.
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!("{}\nlog-level: debug\n", cfg("")),
+    )
+    .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    assert!(engine.shared.mesh.configured());
+
+    // Removing mesh.tailscale clears it immediately.
+    std::fs::write(dir.path().join("config.yaml"), "rules:\n  - MATCH,DIRECT\n").unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    assert!(!engine.shared.mesh.configured());
+    assert!(!engine.shared.mesh.running());
+    assert!(
+        engine
+            .runtime()
+            .unwrap()
+            .outbounds
+            .node("TAILSCALE")
+            .is_none()
+    );
+
+    // Restoring mesh.tailscale while running configures it again; stop_listeners stops it.
+    std::fs::write(dir.path().join("config.yaml"), cfg("    hostname: box\n")).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    assert!(engine.shared.mesh.configured());
+    engine.stop_listeners().await;
+    assert!(engine.shared.mesh.configured());
+    assert!(!engine.shared.mesh.running());
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn mesh_state_dir_enforces_protected_home_confinement() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(quiet_config());
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+
+    for bad in [
+        "mitm",
+        "mitm/sub",
+        "database.sqlite",
+        "shared_preferences.json",
+        ".",
+        "../outside",
+    ] {
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!("mesh:\n  tailscale:\n    enable: true\n    state-dir: {bad}\nrules:\n  - MATCH,DIRECT\n"),
+        )
+        .unwrap();
+        let err = engine.setup(setup_request()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("mesh.tailscale.state-dir"),
+            "{bad}: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link-dir")).unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "mesh:\n  tailscale:\n    enable: true\n    state-dir: link-dir\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let err = engine.setup(setup_request()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("mesh.tailscale.state-dir"),
+            "symlink: {err}"
+        );
+    }
+
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-node\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    assert!(dir.path().join("ts-node").is_dir());
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mesh_state_dir_rejects_both_lexical_and_canonical_symlinked_home_root() {
+    let parent = tempfile::tempdir().unwrap();
+    let real_home = parent.path().join("real-home");
+    std::fs::create_dir(&real_home).unwrap();
+    let link_home = parent.path().join("link-home");
+    std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+
+    let engine = Engine::new(quiet_config());
+    engine.init(link_home.to_str().unwrap(), 0).unwrap();
+
+    let canonical_real = std::fs::canonicalize(&real_home).unwrap();
+    for bad in [
+        link_home.to_string_lossy().into_owned(),
+        canonical_real.to_string_lossy().into_owned(),
+        ".".to_string(),
+        "sub/..".to_string(),
+    ] {
+        std::fs::write(
+            link_home.join("config.yaml"),
+            format!("mesh:\n  tailscale:\n    enable: true\n    state-dir: '{bad}'\nrules:\n  - MATCH,DIRECT\n"),
+        )
+        .unwrap();
+        let err = engine.setup(setup_request()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("mesh.tailscale.state-dir"),
+            "{bad}: {err}"
+        );
+    }
+
+    std::fs::write(
+        link_home.join("config.yaml"),
+        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-sub\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    assert!(real_home.join("ts-sub").is_dir());
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_reload_keeps_old_runtime_claims_intact_and_stages_new_profile_claims() {
+    let (up1_port, up1_asked, srv1) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 11)).await;
+    let (up2_port, up2_asked, srv2) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 22)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ts1")).unwrap();
+    std::fs::write(
+        dir.path().join("ts1").join(concord_mesh::SUFFIXES_FILE),
+        r#"["oldcorp.example"]"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("ts2")).unwrap();
+    std::fs::write(
+        dir.path().join("ts2").join(concord_mesh::SUFFIXES_FILE),
+        r#"["newcorp.example"]"#,
+    )
+    .unwrap();
+
+    let cfg1 = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up1_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts1\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), cfg1).unwrap();
+    let engine = Engine::new(quiet_config());
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    let rt1 = engine.runtime().unwrap();
+
+    // Reload to a different mesh node (ts2): staging profile 2 must NOT disturb rt1's claims.
+    let cfg2 = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up2_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts2\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), cfg2).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    let rt2 = engine.runtime().unwrap();
+
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    // rt1 was retired by reload to ts2: its remembered suffix must immediately fail with
+    // NotConnected instead of hanging or leaking to profile 1 upstream.
+    let old_err = tokio::time::timeout(
+        Duration::from_secs(1),
+        rt1.dns
+            .lookup("db.oldcorp.example", IpVersion::Ipv4, Initiator::Direct),
+    )
+    .await
+    .expect("retired runtime must not hang waiting on unsettled oldcorp.example")
+    .expect_err("retired runtime must fail instead of falling through to profile 1 upstream");
+    assert_eq!(old_err.kind(), std::io::ErrorKind::NotConnected);
+    assert_eq!(up1_asked.load(Ordering::SeqCst), 0);
+
+    // rt2's own claims hold newcorp.example (never leaked to up2).
+    let new_wait = tokio::time::timeout(
+        Duration::from_millis(80),
+        rt2.dns
+            .lookup("db.newcorp.example", IpVersion::Ipv4, Initiator::Direct),
+    )
+    .await;
+    assert!(
+        new_wait.is_err(),
+        "new runtime must hold remembered newcorp.example before startup settles"
+    );
+    assert_eq!(up2_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    srv1.abort();
+    srv2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_mesh_same_config_reload_settles_without_hanging() {
+    let (up_port, up_asked, srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 33)).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ts-fail")).unwrap();
+    std::fs::write(
+        dir.path().join("ts-fail").join(concord_mesh::SUFFIXES_FILE),
+        r#"["corp.example"]"#,
+    )
+    .unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-fail\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = Engine::new(quiet_config());
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    // Wait for initial startup to reach Failed (libconcord_tsnet absent in unit test).
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial mesh startup did not enter Failed state");
+
+    // Reload the exact same config: slot 2 adopts slot 1's frozen remembered suffix (`corp.example`),
+    // fails startup, and enters `Sealed` without hanging — refusing `db.corp.example` fail-closed
+    // (`up_asked == 0`) while unrelated names still resolve through the profile upstream (§13.7).
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+
+    let rt = engine.runtime().unwrap();
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        rt.dns
+            .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct),
+    )
+    .await
+    .expect("lookup hung after same-config reload from Failed state")
+    .expect_err("Sealed slot must fail closed on frozen remembered suffix");
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    let found = tokio::time::timeout(
+        Duration::from_secs(3),
+        rt.dns
+            .lookup("public.example", IpVersion::Ipv4, Initiator::Direct),
+    )
+    .await
+    .expect("unrelated lookup hung")
+    .unwrap();
+    assert_eq!(found.v4, [Ipv4Addr::new(192, 0, 2, 33)]);
+    assert!(up_asked.load(Ordering::SeqCst) >= 1);
+
+    engine.shutdown().await;
+    srv.abort();
+}
+
+struct StubTailnetDns {
+    slot: concord_mesh::test_support::TestSlotClaims,
+    answers: StdMutex<std::collections::HashMap<String, Option<Ipv4Addr>>>,
+    asked: StdMutex<Vec<String>>,
+}
+
+impl StubTailnetDns {
+    fn new(answers: &[(&str, Option<Ipv4Addr>)]) -> Arc<Self> {
+        let map = answers.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        Arc::new(Self {
+            slot: concord_mesh::test_support::TestSlotClaims::new(),
+            answers: StdMutex::new(map),
+            asked: StdMutex::new(Vec::new()),
+        })
+    }
+}
+
+fn parse_qname(query: &[u8]) -> (String, usize) {
+    let mut pos = 12;
+    let mut labels = Vec::new();
+    while pos < query.len() {
+        let len = query[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(&query[pos..pos + len]).to_ascii_lowercase());
+        pos += len;
+    }
+    (labels.join("."), pos + 4)
+}
+
+fn dns_a_reply(query: &[u8], answer: Option<Ipv4Addr>) -> Vec<u8> {
+    let (_, qend) = parse_qname(query);
+    let mut out = Vec::with_capacity(qend + 16);
+    out.extend_from_slice(&query[..2]);
+    let flags: u16 = if answer.is_some() { 0x8180 } else { 0x8183 };
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    let ancount: u16 = u16::from(answer.is_some());
+    out.extend_from_slice(&ancount.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&query[12..qend]);
+    if let Some(ip) = answer {
+        out.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        out.extend_from_slice(&ip.octets());
+    }
+    out
+}
+
+#[async_trait]
+impl MeshClaims for StubTailnetDns {
+    fn name(&self, host: &str) -> NameClaim {
+        self.slot.claims().name(host)
+    }
+
+    fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.slot.claims().addr(ip)
+    }
+
+    fn has_subnets(&self) -> bool {
+        self.slot.claims().has_subnets()
+    }
+
+    fn completions(&self, host: &str) -> Vec<String> {
+        self.slot.claims().completions(host)
+    }
+
+    async fn answer(&self, _host: &str, query: &[u8]) -> std::io::Result<Vec<u8>> {
+        let (name, _) = parse_qname(query);
+        lock(&self.asked).push(name.clone());
+        let ip = lock(&self.answers).get(&name).copied().flatten();
+        Ok(dns_a_reply(query, ip))
+    }
+
+    async fn settled(&self) {
+        self.slot.claims().settled().await;
+    }
+}
+
+#[expect(clippy::disallowed_methods, reason = "a server outside the core")]
+async fn udp_dns_stub(ip: Ipv4Addr) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let reply = dns_a_reply(&buf[..n], Some(ip));
+            let _ = sock.send_to(&reply, from).await;
+        }
+    });
+    (port, asked, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Go/cgo toolchain; run by `cargo xtask check-go`"]
+async fn exit_node_filtered_split_route_hands_back_to_concord_dns() {
+    let lib = build_and_load_ctstest_tsnet();
+    let (concord_port, concord_asked, concord_srv) =
+        udp_dns_stub(Ipv4Addr::new(192, 0, 2, 77)).await;
+    let (dropped_port, dropped_asked, dropped_srv) = udp_dns_stub(Ipv4Addr::new(10, 5, 0, 1)).await;
+    let (kept_port, kept_asked, kept_srv) = udp_dns_stub(Ipv4Addr::new(10, 5, 0, 2)).await;
+    let (exit_port, exit_asked, exit_srv) = udp_dns_stub(Ipv4Addr::new(203, 0, 113, 39)).await;
+
+    let starter: concord_mesh::test_support::TestNodeStarter = Arc::new(move |start, tasks, _| {
+        Box::pin(async move { concord_mesh::test_support::spawn_library(start, lib, &tasks) })
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let control_url = format!(
+        "https://ctstest.invalid/exit-filter?dropped=127.0.0.1:{dropped_port}&kept=127.0.0.1:{kept_port}&exit=127.0.0.1:{exit_port}"
+    );
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{concord_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-ffi\n    ephemeral: true\n    control-url: \"{control_url}\"\n\
+             rules:\n  - MATCH,DIRECT\n"
+        ),
+    )
+    .unwrap();
+
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    // Wait for real Go attachDNSConfigHook -> digestLoop -> C FFI CTS_EVENT_NETMAP ->
+    // Rust concord_tsnet::on_event -> Bridge::event(Event::Netmap) -> Tailnet::update.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = engine.shared.mesh.snapshot();
+            if snap.digest.running()
+                && snap.digest.dns.forward.iter().any(|s| s == "corp.example")
+                && snap.digest.dns.forward.iter().any(|s| s == "keep.example")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial FFI netmap digest did not arrive in Rust Tailnet");
+
+    let rt = engine.runtime().unwrap();
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    let before_corp = rt
+        .dns
+        .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(before_corp.v4, [Ipv4Addr::new(10, 5, 0, 1)]);
+    assert_eq!(dropped_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
+    assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
+
+    let before_keep = rt
+        .dns
+        .lookup("db.keep.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(before_keep.v4, [Ipv4Addr::new(10, 5, 0, 2)]);
+    assert_eq!(kept_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
+    assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
+
+    // Trigger real ipnlocal EditPrefs(ExitNodeID) over production FFI cts_control.
+    // This runs dnsConfigForNetmap + useWithExitNodeRoutes -> manager.Set -> attachDNSConfigHook
+    // -> digestLoop -> CTS_EVENT_NETMAP -> Rust on_event -> Bridge -> Tailnet.
+    engine
+        .shared
+        .mesh
+        .control(r#"{"op":"set_exit_node","exit_node":"exit-node-1"}"#)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = engine.shared.mesh.snapshot();
+            if snap.digest.exit_node == "exit-node-1"
+                && !snap.digest.dns.forward.iter().any(|s| s == "corp.example")
+                && snap.digest.dns.forward.iter().any(|s| s == "keep.example")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("filtered FFI netmap digest did not arrive in Rust Tailnet");
+
+    // Filtered split route (corp.example) must hand back to Concord DNS only; dropped split server
+    // and tailnet exit default resolver must receive 0 new queries.
+    let after_corp = rt
+        .dns
+        .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(after_corp.v4, [Ipv4Addr::new(192, 0, 2, 77)]);
+    assert!(concord_asked.load(Ordering::SeqCst) >= 1);
+    assert_eq!(dropped_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
+
+    // Retained split route (keep.example) still resolves through mesh FFI; Concord DNS and tailnet
+    // default resolver receive 0 queries for it.
+    let concord_before_keep = concord_asked.load(Ordering::SeqCst);
+    let after_keep = rt
+        .dns
+        .lookup("db.keep.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(after_keep.v4, [Ipv4Addr::new(10, 5, 0, 2)]);
+    assert_eq!(kept_asked.load(Ordering::SeqCst), 2);
+    assert_eq!(concord_asked.load(Ordering::SeqCst), concord_before_keep);
+    assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    concord_srv.abort();
+    dropped_srv.abort();
+    kept_srv.abort();
+    exit_srv.abort();
+}
+
+fn engine_with_mesh_starter(
+    config: EngineConfig,
+    starter: concord_mesh::test_support::TestNodeStarter,
+) -> Arc<Engine> {
+    let loopback_enabled = !config.android;
+    Engine::build_with(config, loopback_enabled, None, move |platform, tasks| {
+        concord_mesh::test_support::mesh_with_starter(platform, tasks, starter)
+    })
+}
+
+async fn pause_setup_after_stage(
+    engine: &Arc<Engine>,
+) -> (
+    tokio::sync::OwnedMutexGuard<u64>,
+    tokio::task::JoinHandle<Result<(), Failure>>,
+) {
+    let before = engine.shared.mesh.stage_progress_marker();
+    let hold = engine.intent.clone().lock_owned().await;
+    let reload = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.setup(setup_request()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.shared.mesh.stage_progress_marker() == before {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("reload did not finish mesh stage before intent lock");
+    (hold, reload)
+}
+
+fn build_and_load_ctstest_tsnet() -> concord_mesh::test_support::TestLibrary {
+    concord_mesh::test_support::build_and_load_ctstest_library().unwrap()
+}
+
+fn encode_dns_a_query(id: u16, host: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + host.len());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    out.extend_from_slice(&[0; 6]);
+    for label in host.trim_end_matches('.').split('.') {
+        out.push(u8::try_from(label.len()).unwrap());
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&1u16.to_be_bytes()); // Type A
+    out.extend_from_slice(&1u16.to_be_bytes()); // Class IN
+    out
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test client UDP query to dns.listen"
+)]
+async fn udp_query_a(server: std::net::SocketAddr, host: &str) -> Ipv4Addr {
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let query = encode_dns_a_query(0x4242, host);
+    sock.send_to(&query, server).await.unwrap();
+    let mut buf = [0u8; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
+        .await
+        .expect("UDP DNS reply timed out")
+        .unwrap();
+    assert!(n >= 16, "short DNS reply: {n} bytes");
+    let rcode = buf[3] & 0x0f;
+    assert_eq!(rcode, 0, "unexpected DNS rcode {rcode} for {host}");
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]);
+    assert!(ancount >= 1, "expected at least one A answer for {host}");
+    Ipv4Addr::new(buf[n - 4], buf[n - 3], buf[n - 2], buf[n - 1])
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reserve an ephemeral localhost UDP port for dns.listen"
+)]
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_generation() {
+    use concord_common::mesh::TAILSCALE;
+    use concord_common::{DialCx, HostResolver, Initiator, IpVersion, PacketBuf};
+    use concord_mesh::test_support::{StubDnsHandler, TestNodeStarter, spawn_stub};
+    use std::future::poll_fn;
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 99)).await;
+    let dns_listen_port = free_udp_port();
+    let dns_listen_addr: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, dns_listen_port).into();
+
+    let asked_a = Arc::new(AtomicUsize::new(0));
+    let asked_b = Arc::new(AtomicUsize::new(0));
+    let packets_a = Arc::new(AtomicUsize::new(0));
+    let packets_b = Arc::new(AtomicUsize::new(0));
+    let started_count = Arc::new(AtomicUsize::new(0));
+
+    let starter: TestNodeStarter = {
+        let (aa, ab, pa, pb, sc) = (
+            asked_a.clone(),
+            asked_b.clone(),
+            packets_a.clone(),
+            packets_b.clone(),
+            started_count.clone(),
+        );
+        Arc::new(move |start, tasks, _cancel| {
+            let (aa, ab, pa, pb, sc) = (aa.clone(), ab.clone(), pa.clone(), pb.clone(), sc.clone());
+            Box::pin(async move {
+                let is_b = start.config().contains("ts-b");
+                let (sentinel_ip, peer_ip, asked, packets) = if is_b {
+                    (Ipv4Addr::new(100, 64, 20, 2), "100.64.20.2", ab, pb)
+                } else {
+                    (Ipv4Addr::new(100, 64, 10, 1), "100.64.10.1", aa, pa)
+                };
+                let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    let reply = dns_a_reply(query, Some(sentinel_ip));
+                    bridge.dns_answer(id, Ok(&reply));
+                    true
+                });
+                let (node, bridge) = spawn_stub(
+                    start,
+                    &tasks,
+                    Some(packets),
+                    Some(dns_handler),
+                    Box::new(()),
+                );
+                bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                let digest = serde_json::json!({
+                    "state": "Running",
+                    "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                    "peers": [{"id": "p", "name": "peer", "addrs": [peer_ip]}],
+                    "dns": {"forward": ["corp.example"]}
+                })
+                .to_string();
+                bridge.emit_netmap(&digest);
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(node)
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_for = |state_dir: &str| {
+        format!(
+            "dns:\n  enable: true\n  listen: 127.0.0.1:{dns_listen_port}\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: {state_dir}\n\
+             rules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while started_count.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("node A did not start");
+
+    // Before reload: dns.listen and TAILSCALE outbound both hit Node A only.
+    assert_eq!(
+        udp_query_a(dns_listen_addr, "db.corp.example").await,
+        Ipv4Addr::new(100, 64, 10, 1)
+    );
+    assert!(asked_a.load(Ordering::SeqCst) >= 1);
+    assert_eq!(asked_b.load(Ordering::SeqCst), 0);
+
+    let rt_a = engine.runtime().unwrap();
+    let concord_group::Node::Leaf(leaf_a) = rt_a.outbounds.node(TAILSCALE).unwrap() else {
+        panic!("TAILSCALE must be a leaf outbound");
+    };
+    let ob_a = leaf_a.outbound().clone();
+    let env_a = rt_a.outbounds.env();
+    let dial_a = DialCx::new(&env_a, Initiator::Direct, None);
+    let peer_a = Address::Socket("100.64.10.1:53".parse().unwrap());
+    let sess_a = ob_a.associate(&dial_a, &peer_a).await.unwrap();
+    let mut pkt = PacketBuf::from_slice(b"hi-a");
+    poll_fn(|c| sess_a.poll_send(c, &mut pkt, &peer_a))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while packets_a.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node A did not receive outbound packet");
+    assert_eq!(packets_b.load(Ordering::SeqCst), 0);
+
+    // Live reload A -> B on the same dns.listen port and same claimed suffix corp.example.
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-b")).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while started_count.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("node B did not start after reload");
+
+    // After reload: dns.listen serves Node B's sentinel IP.
+    assert_eq!(
+        udp_query_a(dns_listen_addr, "db.corp.example").await,
+        Ipv4Addr::new(100, 64, 20, 2)
+    );
+    assert!(asked_b.load(Ordering::SeqCst) >= 1);
+
+    // Old runtime A and old TAILSCALE outbound A must fail with retired error and NEVER touch Node B.
+    let asked_b_before = asked_b.load(Ordering::SeqCst);
+    let packets_b_before = packets_b.load(Ordering::SeqCst);
+    let old_dns = rt_a
+        .dns
+        .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .expect_err("retired runtime A must not query Node B");
+    assert_eq!(old_dns.kind(), std::io::ErrorKind::NotConnected);
+    assert_eq!(asked_b.load(Ordering::SeqCst), asked_b_before);
+
+    let old_connect = ob_a
+        .connect(&dial_a, &Address::Socket("100.64.20.2:80".parse().unwrap()))
+        .await
+        .err()
+        .expect("retired TAILSCALE outbound A must fail");
+    assert_eq!(old_connect.kind(), std::io::ErrorKind::NotConnected);
+
+    let old_resolve = ob_a
+        .resolve_udp(&dial_a, "db.corp.example")
+        .await
+        .expect("retired outbound A still claims corp.example")
+        .unwrap_err();
+    assert_eq!(old_resolve.kind(), std::io::ErrorKind::NotConnected);
+    assert_eq!(asked_b.load(Ordering::SeqCst), asked_b_before);
+    assert_eq!(packets_b.load(Ordering::SeqCst), packets_b_before);
+
+    // New runtime B's TAILSCALE outbound talks only to Node B.
+    let asked_a_before = asked_a.load(Ordering::SeqCst);
+    let packets_a_before = packets_a.load(Ordering::SeqCst);
+    let rt_b = engine.runtime().unwrap();
+    let concord_group::Node::Leaf(leaf_b) = rt_b.outbounds.node(TAILSCALE).unwrap() else {
+        panic!("TAILSCALE must be a leaf outbound");
+    };
+    let ob_b = leaf_b.outbound().clone();
+    let env_b = rt_b.outbounds.env();
+    let dial_b = DialCx::new(&env_b, Initiator::Direct, None);
+    let resolved_b = ob_b
+        .resolve_udp(&dial_b, "db.corp.example")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved_b, IpAddr::V4(Ipv4Addr::new(100, 64, 20, 2)));
+    let peer_b = Address::Socket("100.64.20.2:53".parse().unwrap());
+    let sess_b = ob_b.associate(&dial_b, &peer_b).await.unwrap();
+    let mut pkt_b = PacketBuf::from_slice(b"hi-b");
+    poll_fn(|c| sess_b.poll_send(c, &mut pkt_b, &peer_b))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while packets_b.load(Ordering::SeqCst) == packets_b_before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node B did not receive outbound packet");
+    assert_eq!(asked_a.load(Ordering::SeqCst), asked_a_before);
+    assert_eq!(packets_a.load(Ordering::SeqCst), packets_a_before);
+
+    // Reverse window: a staged profile C before reconcile must wait on its own slot, never touching Node B.
+    let asked_b_before_c = asked_b.load(Ordering::SeqCst);
+    let packets_b_before_c = packets_b.load(Ordering::SeqCst);
+    let staged_c = engine
+        .shared
+        .mesh
+        .stage(
+            &concord_config::mesh::TailscaleMesh::default(),
+            &dir.path().join("ts-c"),
+            &[],
+            None,
+        )
+        .await;
+    let dial_c = DialCx::new(
+        &env_b,
+        Initiator::Direct,
+        Some(tokio::time::Instant::now() + Duration::from_millis(60)),
+    );
+    let c_err = staged_c
+        .outbound
+        .connect(&dial_c, &Address::Socket("100.64.20.2:80".parse().unwrap()))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(c_err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(asked_b.load(Ordering::SeqCst), asked_b_before_c);
+    assert_eq!(packets_b.load(Ordering::SeqCst), packets_b_before_c);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_until_new_digest() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 44)).await;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let bridge1_slot: Arc<std::sync::Mutex<Option<StubBridge>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let entered_attempt2 = Arc::new(tokio::sync::Notify::new());
+    let release_attempt2 = Arc::new(tokio::sync::Notify::new());
+    let bridge2_slot: Arc<std::sync::Mutex<Option<StubBridge>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let starter: TestNodeStarter = {
+        let (att, b1, ent2, rel2, b2) = (
+            attempt.clone(),
+            bridge1_slot.clone(),
+            entered_attempt2.clone(),
+            release_attempt2.clone(),
+            bridge2_slot.clone(),
+        );
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, b1, ent2, rel2, b2) = (
+                att.clone(),
+                b1.clone(),
+                ent2.clone(),
+                rel2.clone(),
+                b2.clone(),
+            );
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    bridge.emit_netmap(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    *lock(&b1) = Some(bridge);
+                    Ok(node)
+                } else {
+                    ent2.notify_one();
+                    rel2.notified().await;
+                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 30, 3)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-retry\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    // Wait for attempt 1 to settle and persist remembered suffix `corp.example`.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if lock(&bridge1_slot).is_some()
+                && engine
+                    .shared
+                    .mesh
+                    .snapshot()
+                    .digest
+                    .dns
+                    .forward
+                    .iter()
+                    .any(|s| s == "corp.example")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attempt 1 did not settle");
+
+    // Simulate Go async CTS_EVENT_FAILED while Mesh remains in State::Running with launch.alive() == false.
+    lock(&bridge1_slot)
+        .as_ref()
+        .unwrap()
+        .emit_failed("control plane disconnected");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Go Event::Failed did not propagate to Mesh::error");
+
+    // Reload the exact same config: attempt 2 enters starter and blocks on release_attempt2.
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered_attempt2.notified())
+        .await
+        .expect("same-config reload did not retry after Go Event::Failed");
+
+    let rt2 = engine.runtime().unwrap();
+    let lookup_task = tokio::spawn({
+        let dns = rt2.dns.clone();
+        async move {
+            dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+
+    // While 2nd startup is blocked, remembered suffix must stay waiting with 0 profile upstream queries.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !lookup_task.is_finished(),
+        "remembered suffix leaked to upstream instead of waiting during retry after Event::Failed"
+    );
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    // Unblock 2nd startup and deliver its running netmap digest -> waiting lookup resolves via mesh.
+    release_attempt2.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attempt 2 bridge was not created");
+    let bridge2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    bridge2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    bridge2.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["corp.example"]}
+        })
+        .to_string(),
+    );
+
+    let found = tokio::time::timeout(Duration::from_secs(3), lookup_task)
+        .await
+        .expect("waiting lookup did not unblock after new netmap digest")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 30, 3)]);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_zero_upstream_queries()
+ {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 55)).await;
+    let asked_a = Arc::new(AtomicUsize::new(0));
+    let asked_b = Arc::new(AtomicUsize::new(0));
+    let bridge_a_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let started_b = Arc::new(AtomicUsize::new(0));
+
+    let starter: TestNodeStarter = {
+        let (aa, ab, ba, sb) = (
+            asked_a.clone(),
+            asked_b.clone(),
+            bridge_a_slot.clone(),
+            started_b.clone(),
+        );
+        Arc::new(move |start, tasks, _cancel| {
+            let (aa, ab, ba, sb) = (aa.clone(), ab.clone(), ba.clone(), sb.clone());
+            Box::pin(async move {
+                if start.config().contains("ts-b") {
+                    let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
+                        ab.fetch_add(1, Ordering::SeqCst);
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 20, 2)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    bridge.emit_netmap(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    sb.fetch_add(1, Ordering::SeqCst);
+                    Ok(node)
+                } else {
+                    // Real callback-capable Node A left unsettled (`Starting`), so it can emit
+                    // late `Event::Failed` and `Event::Netmap` callbacks even after retirement.
+                    let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
+                        aa.fetch_add(1, Ordering::SeqCst);
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 10, 1)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&ba) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ts-a")).unwrap();
+    std::fs::write(
+        dir.path().join("ts-a").join(concord_mesh::SUFFIXES_FILE),
+        r#"["corp.example"]"#,
+    )
+    .unwrap();
+    let cfg_for = |state_dir: &str| {
+        format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: {state_dir}\n\
+             rules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge_a_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("node A stub bridge was not created");
+    let bridge_a = lock(&bridge_a_slot).as_ref().unwrap().clone();
+
+    // Capture A's runtime while `corp.example` is Unsettled and block a lookup in settled().
+    let rt_a = engine.runtime().unwrap();
+    let lookup_a = tokio::spawn({
+        let dns = rt_a.dns.clone();
+        async move {
+            dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!lookup_a.is_finished(), "lookup on unsettled A should wait");
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    // Replace A with B (retiring A), then fire late Go callbacks (`Failed` + empty `Stopped`
+    // `Netmap`) from A BEFORE re-checking A's claims. `Retired` must absorb and discard both.
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-b")).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while started_b.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("node B did not start");
+
+    bridge_a.emit_failed("late go stop error after retirement");
+    bridge_a.emit_netmap(r#"{"state":"Stopped","self":{"id":"s"}}"#);
+
+    let err_a = tokio::time::timeout(Duration::from_secs(1), lookup_a)
+        .await
+        .expect("retired unsettled lookup hung until DNS_TIMEOUT")
+        .unwrap()
+        .expect_err("retired unsettled lookup must fail instead of falling through");
+    assert_eq!(err_a.kind(), std::io::ErrorKind::NotConnected);
+
+    // Post-retirement re-check barrier: a brand-new lookup on retired `rt_a` AFTER late A
+    // callbacks must STILL fail with NotConnected (zero queries to A, B, or profile upstream).
+    let post_err = tokio::time::timeout(
+        Duration::from_secs(1),
+        rt_a.dns
+            .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct),
+    )
+    .await
+    .expect("post-retirement re-check hung")
+    .expect_err("late callbacks wiped retired A's claims and leaked to profile upstream");
+    assert_eq!(post_err.kind(), std::io::ErrorKind::NotConnected);
+
+    assert_eq!(asked_a.load(Ordering::SeqCst), 0);
+    assert_eq!(asked_b.load(Ordering::SeqCst), 0);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_waiting() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 66)).await;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let bridge1_slot: Arc<std::sync::Mutex<Option<StubBridge>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let bridge2_slot: Arc<std::sync::Mutex<Option<StubBridge>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let starter: TestNodeStarter = {
+        let (att, b1, b2) = (attempt.clone(), bridge1_slot.clone(), bridge2_slot.clone());
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, b1, b2) = (att.clone(), b1.clone(), b2.clone());
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    bridge.emit_netmap(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    *lock(&b1) = Some(bridge);
+                    Ok(node)
+                } else {
+                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 40, 4)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-stage-race\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if lock(&bridge1_slot).is_some()
+                && engine
+                    .shared
+                    .mesh
+                    .snapshot()
+                    .digest
+                    .dns
+                    .forward
+                    .iter()
+                    .any(|s| s == "corp.example")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attempt 1 did not settle");
+
+    let rt1 = engine.runtime().unwrap();
+
+    // Hold `intent` mutex so `Engine::setup` pauses strictly after `apply::build` (`stage`) and
+    // strictly before `mesh.reconcile` + `tunnel.install`.
+    let (hold_reconcile, reload_task) = pause_setup_after_stage(&engine).await;
+
+    // Deliver Go async Event::Failed AND a late empty Stopped NETMAP AFTER `stage` and BEFORE
+    // `mesh.reconcile`: `PendingRestart` must discard the late digest and keep remembered suffixes
+    // waiting.
+    let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
+    bridge1.emit_failed("control plane lost mid-reload");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("mid-reload failure did not publish Failed phase");
+    bridge1.emit_netmap(r#"{"state":"Stopped","self":{"id":"s"}}"#);
+
+    // Queries on the active runtime (same slot) must stay waiting (Unsettled) with 0 upstream
+    // leaks while reconcile is still held.
+    let lookup_task = tokio::spawn({
+        let dns = rt1.dns.clone();
+        async move {
+            dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !lookup_task.is_finished(),
+        "remembered suffix leaked to profile upstream between stage and reconcile after Event::Failed"
+    );
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    // Release reconcile -> ensure_running detects !launch.alive() and restarts attempt 2 on the
+    // same slot; the waiting lookup follows the slot-level watch to the new Tailnet.
+    drop(hold_reconcile);
+    reload_task.await.unwrap().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reconcile did not start attempt 2 after post-stage Event::Failed");
+    let bridge2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    bridge2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    bridge2.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["corp.example"]}
+        })
+        .to_string(),
+    );
+
+    let found = tokio::time::timeout(Duration::from_secs(3), lookup_task)
+        .await
+        .expect("waiting lookup did not unblock after attempt 2 settled")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 40, 4)]);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, TestNodeStarter, spawn_stub};
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 71)).await;
+    let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let attempt = Arc::new(AtomicUsize::new(0));
+
+    let starter: TestNodeStarter = {
+        let (att, b1) = (attempt.clone(), bridge1_slot.clone());
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, b1) = (att.clone(), b1.clone());
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                if n == 1 {
+                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    bridge.emit_netmap(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    *lock(&b1) = Some(bridge);
+                }
+                Ok(node)
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-stall-deadline\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !engine
+            .shared
+            .mesh
+            .snapshot()
+            .digest
+            .dns
+            .forward
+            .iter()
+            .any(|s| s == "corp.example")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attempt 1 did not settle");
+
+    let rt1 = engine.runtime().unwrap();
+    let (hold_reconcile, reload_task) = pause_setup_after_stage(&engine).await;
+
+    let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
+    bridge1.emit_failed("mid-reload failure");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("mid-reload failure did not publish Failed phase");
+    bridge1.emit_netmap(r#"{"state":"Stopped","self":{"id":"s"}}"#);
+
+    // Keep reconcile stalled past the full 5s DNS_TIMEOUT: lookup must end in TimedOut
+    // with ZERO queries sent to the profile upstream.
+    let err = tokio::time::timeout(
+        Duration::from_secs(8),
+        rt1.dns
+            .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct),
+    )
+    .await
+    .expect("lookup did not terminate after DNS_TIMEOUT")
+    .expect_err("stalled PendingRestart lookup leaked to profile upstream");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    drop(hold_reconcile);
+    reload_task.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while attempt.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reconcile did not restart attempt 2 after stall released");
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starter_sync_error_and_early_go_failed_across_stage_never_leak_and_always_restart() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    // Case A: sync starter error arrives AFTER `stage` reused `State::Starting` slot.
+    {
+        let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 72)).await;
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let entered1 = Arc::new(tokio::sync::Notify::new());
+        let fail1 = Arc::new(tokio::sync::Notify::new());
+        let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+
+        let starter: TestNodeStarter = {
+            let (att, e1, f1, b2) = (
+                attempt.clone(),
+                entered1.clone(),
+                fail1.clone(),
+                bridge2_slot.clone(),
+            );
+            Arc::new(move |start, tasks, _cancel| {
+                let (att, e1, f1, b2) = (att.clone(), e1.clone(), f1.clone(), b2.clone());
+                Box::pin(async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        e1.notify_one();
+                        f1.notified().await;
+                        Err(std::io::Error::other("sync starter failed after stage"))
+                    } else {
+                        let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                            let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 51, 1)));
+                            bridge.dns_answer(id, Ok(&reply));
+                            true
+                        });
+                        let (node, bridge) =
+                            spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                        *lock(&b2) = Some(bridge);
+                        Ok(node)
+                    }
+                })
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ts-sync-after")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join("ts-sync-after")
+                .join(concord_mesh::SUFFIXES_FILE),
+            r#"["corp.example"]"#,
+        )
+        .unwrap();
+        let cfg = format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-sync-after\n\
+             rules:\n  - MATCH,DIRECT\n"
+        );
+        std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+        let engine = engine_with_mesh_starter(quiet_config(), starter);
+        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine.setup(setup_request()).await.unwrap();
+        engine.start_listeners().await;
+
+        tokio::time::timeout(Duration::from_secs(2), entered1.notified())
+            .await
+            .expect("attempt 1 did not enter starter");
+        let rt1 = engine.runtime().unwrap();
+        let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
+
+        // Now let attempt 1 fail synchronously while reconcile is still held.
+        fail1.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.shared.mesh.error().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("attempt 1 sync failure did not record");
+
+        let lookup = tokio::spawn({
+            let dns = rt1.dns.clone();
+            async move {
+                dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !lookup.is_finished(),
+            "sync starter error after stage leaked remembered suffix to profile upstream"
+        );
+        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+        drop(hold_reconcile);
+        reload.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lock(&bridge2_slot).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconcile did not start attempt 2 after post-stage sync starter error");
+        let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+        b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+        b2.emit_netmap(
+            &serde_json::json!({
+                "state": "Running",
+                "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                "dns": {"forward": ["corp.example"]}
+            })
+            .to_string(),
+        );
+        let found = tokio::time::timeout(Duration::from_secs(2), lookup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 51, 1)]);
+        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+        engine.shutdown().await;
+        up_srv.abort();
+    }
+
+    // Case B (sync starter error BEFORE stage), Case C1 (Go Failed before Launch registration,
+    // `ensure_running` enters `State::Starting` first), and Case C2 (Go Failed before Launch
+    // registration, `run_start` rejects `RegisterLaunch` before `ensure_running`).
+    #[derive(Clone, Copy)]
+    enum Mode {
+        SyncBeforeStage,
+        EarlyFailedReconcileFirst,
+        EarlyFailedRegisterFirst,
+    }
+    for mode in [
+        Mode::SyncBeforeStage,
+        Mode::EarlyFailedReconcileFirst,
+        Mode::EarlyFailedRegisterFirst,
+    ] {
+        let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 73)).await;
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let failed_emitted = Arc::new(tokio::sync::Notify::new());
+        let release_starter1 = Arc::new(tokio::sync::Notify::new());
+        let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+
+        let starter: TestNodeStarter = {
+            let (att, fe, rel1, b2) = (
+                attempt.clone(),
+                failed_emitted.clone(),
+                release_starter1.clone(),
+                bridge2_slot.clone(),
+            );
+            Arc::new(move |start, tasks, _cancel| {
+                let (att, fe, rel1, b2) = (att.clone(), fe.clone(), rel1.clone(), b2.clone());
+                Box::pin(async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        if matches!(mode, Mode::SyncBeforeStage) {
+                            Err(std::io::Error::other("sync starter failed before stage"))
+                        } else {
+                            let (node, bridge) =
+                                spawn_stub(start, &tasks, None, None, Box::new(()));
+                            fe.notify_one();
+                            rel1.notified().await;
+                            bridge.emit_failed("go failed before launch registration");
+                            fe.notify_one();
+                            rel1.notified().await;
+                            Ok(node)
+                        }
+                    } else {
+                        let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                            let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 52, 2)));
+                            bridge.dns_answer(id, Ok(&reply));
+                            true
+                        });
+                        let (node, bridge) =
+                            spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                        *lock(&b2) = Some(bridge);
+                        Ok(node)
+                    }
+                })
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ts-sync-before")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join("ts-sync-before")
+                .join(concord_mesh::SUFFIXES_FILE),
+            r#"["corp.example"]"#,
+        )
+        .unwrap();
+        let cfg = format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-sync-before\n\
+             rules:\n  - MATCH,DIRECT\n"
+        );
+        std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+        let engine = engine_with_mesh_starter(quiet_config(), starter);
+        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine.setup(setup_request()).await.unwrap();
+        engine.start_listeners().await;
+
+        if matches!(mode, Mode::SyncBeforeStage) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while engine.shared.mesh.error().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("attempt 1 sync failure before stage did not settle");
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), failed_emitted.notified())
+                .await
+                .expect("attempt 1 did not pause inside starter");
+        }
+
+        let rt1 = engine.runtime().unwrap();
+        let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
+
+        if !matches!(mode, Mode::SyncBeforeStage) {
+            release_starter1.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), failed_emitted.notified())
+                .await
+                .expect("attempt 1 did not emit early Go Failed");
+            if matches!(mode, Mode::EarlyFailedRegisterFirst) {
+                // Let `run_start` return and attempt `RegisterLaunch` BEFORE `ensure_running`.
+                release_starter1.notify_one();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while engine.shared.mesh.error().is_none() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("run_start did not reject Launch and move Mesh to Failed");
+            }
+        }
+
+        let lookup = if matches!(mode, Mode::SyncBeforeStage) {
+            // Slot 1 had already Failed before `stage`, so `stage` created fresh slot 2 for `rt2`;
+            // release `hold_reconcile` so `mesh.reconcile` + `tunnel.install(rt2)` atomically install
+            // slot 2, then verify `rt2.dns` waits for attempt 2 with 0 profile upstream queries.
+            drop(hold_reconcile);
+            reload.await.unwrap().unwrap();
+            let rt2 = engine.runtime().unwrap();
+            let lookup = tokio::spawn({
+                let dns = rt2.dns.clone();
+                async move {
+                    dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                        .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !lookup.is_finished(),
+                "remembered suffix leaked to profile upstream"
+            );
+            assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+            lookup
+        } else {
+            let lookup = tokio::spawn({
+                let dns = rt1.dns.clone();
+                async move {
+                    dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                        .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !lookup.is_finished(),
+                "remembered suffix leaked to profile upstream"
+            );
+            assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+            drop(hold_reconcile);
+            reload.await.unwrap().unwrap();
+            if matches!(mode, Mode::EarlyFailedReconcileFirst) {
+                release_starter1.notify_one();
+            }
+            lookup
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lock(&bridge2_slot).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconcile did not start attempt 2 (PendingRestart orphaned!)");
+        let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+        b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+        b2.emit_netmap(
+            &serde_json::json!({
+                "state": "Running",
+                "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                "dns": {"forward": ["corp.example"]}
+            })
+            .to_string(),
+        );
+
+        let found = tokio::time::timeout(Duration::from_secs(2), lookup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 52, 2)]);
+        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+        engine.shutdown().await;
+        up_srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn short_name_misses_first_search_domain_hits_second_without_concord_leak() {
+    let (concord_port, concord_asked, server) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 88)).await;
+    let stub = StubTailnetDns::new(&[
+        ("app.first.example", None),
+        ("app.second.example", Some(Ipv4Addr::new(100, 64, 0, 9))),
+        ("box.first.example", None),
+        ("box.second.example", Some(Ipv4Addr::new(100, 64, 0, 10))),
+    ]);
+    let digest = serde_json::json!({
+        "state": "Running",
+        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+        "peers": [
+            {"id": "p1", "name": "box", "dns_name": "box.second.example", "addrs": ["100.64.0.10"]}
+        ],
+        "dns": {
+            "search": ["first.example", "second.example"],
+            "forward": ["first.example", "second.example"]
+        }
+    })
+    .to_string();
+    stub.slot.apply_netmap(&digest, &[]);
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{concord_port}\n\
+             proxies:\n  - {{name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1}}\n\
+             rules:\n  - MATCH,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    let engine = Engine::with_mesh(quiet_config(), stub.clone());
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+
+    let rt = engine.runtime().unwrap();
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    let found = rt
+        .dns
+        .lookup("app", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 0, 9)]);
+    assert_eq!(
+        *lock(&stub.asked),
+        vec!["app.first.example", "app.second.example"]
+    );
+    assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
+
+    // Local-only search domains also try the first domain, miss, and hit the second peer.
+    let local_digest = serde_json::json!({
+        "state": "Running",
+        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+        "peers": [
+            {"id": "p1", "name": "box", "dns_name": "box.second.example", "addrs": ["100.64.0.10"]}
+        ],
+        "dns": {
+            "search": ["first.example", "second.example"],
+            "local": ["first.example", "second.example"]
+        }
+    })
+    .to_string();
+    stub.slot.apply_netmap(&local_digest, &[]);
+    lock(&stub.asked).clear();
+    let found_peer = rt
+        .dns
+        .lookup("box", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(found_peer.v4, [Ipv4Addr::new(100, 64, 0, 10)]);
+    assert_eq!(
+        *lock(&stub.asked),
+        vec!["box.first.example", "box.second.example"]
+    );
+    assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
+
+    // Unclaimed first search domain (absent from both local and forward) is skipped completely
+    // so only the claimed second search domain is queried and 0 queries leak to Concord DNS.
+    let unclaimed_first = serde_json::json!({
+        "state": "Running",
+        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+        "dns": {
+            "search": ["unclaimed.example", "second.example"],
+            "forward": ["second.example"]
+        }
+    })
+    .to_string();
+    stub.slot.apply_netmap(&unclaimed_first, &[]);
+    lock(&stub.asked).clear();
+    let found_unclaimed = rt
+        .dns
+        .lookup("app", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(found_unclaimed.v4, [Ipv4Addr::new(100, 64, 0, 9)]);
+    assert_eq!(*lock(&stub.asked), vec!["app.second.example"]);
+    assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_digest() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    // Part A: Freeze `Bridge::event(Event::Failed)` strictly between its two publishes
+    // (`slot.apply(SlotEvent::Failed)` and `phase.send_replace(Phase::Failed)`), then run
+    // same-config reload `reconcile` in `State::Starting`. `ensure_running` must NOT disarm
+    // the lease and return; it must immediately restart Attempt 2 with 0 upstream queries.
+    {
+        let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 81)).await;
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let bridge1_ready = Arc::new(tokio::sync::Notify::new());
+        let release_starter1 = Arc::new(tokio::sync::Notify::new());
+        let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+        let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+
+        let starter: TestNodeStarter = {
+            let (att, b1r, rel1, b1, b2) = (
+                attempt.clone(),
+                bridge1_ready.clone(),
+                release_starter1.clone(),
+                bridge1_slot.clone(),
+                bridge2_slot.clone(),
+            );
+            Arc::new(move |start, tasks, _cancel| {
+                let (att, b1r, rel1, b1, b2) = (
+                    att.clone(),
+                    b1r.clone(),
+                    rel1.clone(),
+                    b1.clone(),
+                    b2.clone(),
+                );
+                Box::pin(async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                        *lock(&b1) = Some(bridge);
+                        b1r.notify_one();
+                        rel1.notified().await;
+                        Ok(node)
+                    } else {
+                        let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                            let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 61, 1)));
+                            bridge.dns_answer(id, Ok(&reply));
+                            true
+                        });
+                        let (node, bridge) =
+                            spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                        *lock(&b2) = Some(bridge);
+                        Ok(node)
+                    }
+                })
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ts-midway")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join("ts-midway")
+                .join(concord_mesh::SUFFIXES_FILE),
+            r#"["corp.example"]"#,
+        )
+        .unwrap();
+        let cfg = format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-midway\n\
+             rules:\n  - MATCH,DIRECT\n"
+        );
+        std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+        let engine = engine_with_mesh_starter(quiet_config(), starter);
+        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine.setup(setup_request()).await.unwrap();
+        engine.start_listeners().await;
+
+        tokio::time::timeout(Duration::from_secs(2), bridge1_ready.notified())
+            .await
+            .expect("attempt 1 did not create stub bridge");
+        let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
+
+        let rt1 = engine.runtime().unwrap();
+        let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
+
+        // `Event::Failed` commits atomically while `hold_reconcile` keeps `reconcile` parked
+        // and starter 1 is still parked before `RegisterLaunch`.
+        bridge1.emit_failed("early go failure");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.shared.mesh.error().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("early go failure did not publish Failed phase");
+
+        let lookup = tokio::spawn({
+            let dns = rt1.dns.clone();
+            async move {
+                dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!lookup.is_finished(), "early failure leaked to upstream");
+        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+        drop(hold_reconcile);
+        reload.await.unwrap().unwrap();
+        release_starter1.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lock(&bridge2_slot).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconcile failed to restart attempt 2 at midway Bridge barrier");
+        let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+        b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+        b2.emit_netmap(
+            &serde_json::json!({
+                "state": "Running",
+                "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                "dns": {"forward": ["corp.example"]}
+            })
+            .to_string(),
+        );
+
+        let found = tokio::time::timeout(Duration::from_secs(2), lookup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 61, 1)]);
+        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+        engine.shutdown().await;
+        up_srv.abort();
+    }
+
+    // Part B: After an unleased `Failed` settles a generation to `Settled`, a late `Starting`
+    // NETMAP digest from the independent digestLoop must be rejected by the generation seal
+    // and never revert `claims` back to `Unsettled`.
+    {
+        let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 82)).await;
+        let bridge_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+        let starter: TestNodeStarter = {
+            let bs = bridge_slot.clone();
+            Arc::new(move |start, tasks, _cancel| {
+                let bs = bs.clone();
+                Box::pin(async move {
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    *lock(&bs) = Some(bridge);
+                    Ok(node)
+                })
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ts-seal")).unwrap();
+        std::fs::write(
+            dir.path().join("ts-seal").join(concord_mesh::SUFFIXES_FILE),
+            r#"["corp.example"]"#,
+        )
+        .unwrap();
+        let cfg = format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-seal\n\
+             rules:\n  - MATCH,DIRECT\n"
+        );
+        std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+        let engine = engine_with_mesh_starter(quiet_config(), starter);
+        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine.setup(setup_request()).await.unwrap();
+        engine.start_listeners().await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lock(&bridge_slot).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stub bridge did not start");
+        let bridge = lock(&bridge_slot).as_ref().unwrap().clone();
+        bridge.emit_failed("unleased node failure");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.shared.mesh.error().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("unleased node failure did not publish Failed phase");
+        // Late `Starting` digest from digestLoop must be dropped by the generation seal.
+        bridge.emit_netmap(r#"{"state":"Starting","self":{"id":"s"}}"#);
+
+        assert_eq!(
+            engine.shared.mesh.name("db.corp.example"),
+            concord_common::mesh::NameClaim::No,
+            "late Starting digest after unleased Failed reverted claims back to Unsettled"
+        );
+        tokio::time::timeout(Duration::from_millis(200), engine.shared.mesh.settled())
+            .await
+            .expect("sealed failed generation must remain immediately settled");
+        assert_eq!(
+            engine.shared.mesh.snapshot().digest.state,
+            "Stopped",
+            "late Starting digest must not regress snapshot view"
+        );
+        assert!(!engine.shared.mesh.running());
+        assert_eq!(
+            engine.shared.mesh.error().as_deref(),
+            Some("unleased node failure")
+        );
+        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+        engine.shutdown().await;
+        up_srv.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream_leak() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 83)).await;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let release2 = Arc::new(tokio::sync::Notify::new());
+
+    let starter: TestNodeStarter = {
+        let (att, b1, b2, e2, r2) = (
+            attempt.clone(),
+            bridge1_slot.clone(),
+            bridge2_slot.clone(),
+            entered2.clone(),
+            release2.clone(),
+        );
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, b1, b2, e2, r2) =
+                (att.clone(), b1.clone(), b2.clone(), e2.clone(), r2.clone());
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    bridge.emit_netmap(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    *lock(&b1) = Some(bridge);
+                    Ok(node)
+                } else {
+                    e2.notify_one();
+                    r2.notified().await;
+                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 62, 2)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    // `ephemeral: true` => `remembered = None` (suffixes exist ONLY in memory!).
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !engine
+            .shared
+            .mesh
+            .snapshot()
+            .digest
+            .dns
+            .forward
+            .iter()
+            .any(|s| s == "corp.example")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ephemeral attempt 1 did not settle");
+
+    let rt1 = engine.runtime().unwrap();
+    let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
+
+    lock(&bridge1_slot)
+        .as_ref()
+        .unwrap()
+        .emit_failed("ephemeral control dropped");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ephemeral failure did not publish Failed phase");
+    let pre_lookup = tokio::spawn({
+        let dns = rt1.dns.clone();
+        async move {
+            dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+
+    // Release reconcile so `SlotEvent::Start` swaps in a fresh `Tailnet` with `remembered = None`
+    // while attempt 2 starter is still paused. Both pre-existing and newly arriving lookups MUST
+    // inherit `corp.example` in memory and wait with 0 profile upstream queries.
+    drop(hold_reconcile);
+    reload.await.unwrap().unwrap();
+    let rt2 = engine.runtime().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered2.notified())
+        .await
+        .expect("ephemeral attempt 2 did not enter starter");
+
+    let post_lookup = tokio::spawn({
+        let dns = rt2.dns.clone();
+        async move {
+            dns.lookup("api.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !pre_lookup.is_finished(),
+        "ephemeral pre-reconcile waiter leaked to profile upstream after Start"
+    );
+    assert!(
+        !post_lookup.is_finished(),
+        "ephemeral post-Start lookup leaked to profile upstream"
+    );
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    release2.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ephemeral attempt 2 did not create bridge");
+    let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b2.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["corp.example"]}
+        })
+        .to_string(),
+    );
+
+    let f1 = tokio::time::timeout(Duration::from_secs(2), pre_lookup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let f2 = tokio::time::timeout(Duration::from_secs(2), post_lookup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f1.v4, [Ipv4Addr::new(100, 64, 62, 2)]);
+    assert_eq!(f2.v4, [Ipv4Addr::new(100, 64, 62, 2)]);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_completes() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    struct BlockingDrop {
+        entered: std::sync::mpsc::Sender<()>,
+        release: StdMutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Drop for BlockingDrop {
+        fn drop(&mut self) {
+            let _ = self.entered.send(());
+            let _ = lock(&self.release).recv();
+        }
+    }
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 84)).await;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let starter2_entered = Arc::new(AtomicUsize::new(0));
+    let bridge1_ready = Arc::new(tokio::sync::Notify::new());
+    let release_starter1 = Arc::new(tokio::sync::Notify::new());
+    let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel::<()>();
+    let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel::<()>();
+    let drop_slot = Arc::new(StdMutex::new(Some((drop_entered_tx, drop_release_rx))));
+    let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+
+    let starter: TestNodeStarter = {
+        let (att, s2e, b1r, rel1, dslot, b1, b2) = (
+            attempt.clone(),
+            starter2_entered.clone(),
+            bridge1_ready.clone(),
+            release_starter1.clone(),
+            drop_slot.clone(),
+            bridge1_slot.clone(),
+            bridge2_slot.clone(),
+        );
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, s2e, b1r, rel1, dslot, b1, b2) = (
+                att.clone(),
+                s2e.clone(),
+                b1r.clone(),
+                rel1.clone(),
+                dslot.clone(),
+                b1.clone(),
+                b2.clone(),
+            );
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (entered, release) = lock(&dslot).take().unwrap();
+                    let guard = BlockingDrop {
+                        entered,
+                        release: StdMutex::new(release),
+                    };
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
+                    *lock(&b1) = Some(bridge);
+                    b1r.notify_one();
+                    rel1.notified().await;
+                    Ok(node)
+                } else {
+                    s2e.fetch_add(1, Ordering::SeqCst);
+                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 63, 3)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ts-reg-drain")).unwrap();
+    std::fs::write(
+        dir.path()
+            .join("ts-reg-drain")
+            .join(concord_mesh::SUFFIXES_FILE),
+        r#"["corp.example"]"#,
+    )
+    .unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-reg-drain\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(2), bridge1_ready.notified())
+        .await
+        .expect("attempt 1 did not create stub bridge");
+    let start1_rx = engine
+        .shared
+        .mesh
+        .active_starting_receipt()
+        .expect("attempt 1 must have a Starting receipt while blocked in starter 1");
+    assert!(
+        !*start1_rx.borrow(),
+        "attempt 1 Starting receipt must be unfinished while starter 1 is running"
+    );
+    let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
+
+    let rt1 = engine.runtime().unwrap();
+    let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
+
+    // Signal EVERY `watch::Receiver<bool>` channel on which StartTask 2 parks in `wait_stopped`.
+    let (wait_draining_tx, wait_draining_rx) =
+        std::sync::mpsc::channel::<tokio::sync::watch::Receiver<bool>>();
+    engine
+        .shared
+        .mesh
+        .set_on_wait_draining_hook(Some(Arc::new(move |pending_rx| {
+            let _ = wait_draining_tx.send(pending_rx.clone());
+        })));
+
+    // Single-commit `SlotEvent::Fail` moves the slot to `Failed(PendingRestart)` and records
+    // attempt 1's single unified receipt (`start1_rx`) in `DirReceipts` before starter 1 returns.
+    bridge1.emit_failed("early failure before RegisterLaunch");
+    drop_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("attempt 1 supervisor did not dispatch BlockingDrop after Exited cancelled stop");
+    assert!(
+        !*start1_rx.borrow(),
+        "unified attempt 1 receipt must stay unfinished while BlockingDrop is held"
+    );
+
+    let lookup = tokio::spawn({
+        let dns = rt1.dns.clone();
+        async move {
+            dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+
+    // Release starter 1 (RegisterLaunch rejects without touching DirReceipts) and release reconcile.
+    release_starter1.notify_one();
+    drop(hold_reconcile);
+    reload.await.unwrap().unwrap();
+
+    let pending_rx = wait_draining_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("second StartTask did not reach Poll::Pending on start1_rx in wait_stopped");
+    assert!(
+        pending_rx.same_channel(&start1_rx),
+        "second StartTask must wait directly on attempt 1's unified CloseTicket receipt"
+    );
+    engine.shared.mesh.set_on_wait_draining_hook(None);
+    assert!(
+        !*start1_rx.borrow(),
+        "attempt 1 receipt must stay Pending while BlockingDrop release barrier is unreleased"
+    );
+    assert!(
+        engine.shared.mesh.running(),
+        "reconcile must advance slot to Starting for attempt 2"
+    );
+    assert_eq!(engine.shared.mesh.error(), None);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        starter2_entered.load(Ordering::SeqCst),
+        0,
+        "second starter entered same state-dir before rejected Launch finished dropping"
+    );
+    assert!(!lookup.is_finished());
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    // Release node 1's drop -> receipt completes, starter 2 runs and settles.
+    let _ = drop_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second starter did not run after rejected Launch finished dropping");
+    assert_eq!(starter2_entered.load(Ordering::SeqCst), 1);
+    let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b2.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["corp.example"]}
+        })
+        .to_string(),
+    );
+
+    let found = tokio::time::timeout(Duration::from_secs(2), lookup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 63, 3)]);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() {
+    use concord_common::mesh::{MeshClaims, NameClaim};
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_config::mesh::TailscaleMesh;
+    use concord_dns::{NoRules, Resolver, ResolverDeps};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    struct RecheckBarrierClaims {
+        inner: Arc<dyn MeshClaims>,
+        entered_settled: Arc<tokio::sync::Notify>,
+        woke_on_retire: Arc<tokio::sync::Notify>,
+        allow_recheck: Arc<tokio::sync::Notify>,
+        pause_once: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl MeshClaims for RecheckBarrierClaims {
+        fn name(&self, host: &str) -> NameClaim {
+            self.inner.name(host)
+        }
+        fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
+            self.inner.addr(ip)
+        }
+        fn has_subnets(&self) -> bool {
+            self.inner.has_subnets()
+        }
+        fn completions(&self, host: &str) -> Vec<String> {
+            self.inner.completions(host)
+        }
+        async fn answer(&self, host: &str, query: &[u8]) -> std::io::Result<Vec<u8>> {
+            self.inner.answer(host, query).await
+        }
+        async fn settled(&self) {
+            if self.pause_once.swap(false, Ordering::SeqCst) {
+                self.entered_settled.notify_one();
+                self.inner.settled().await;
+                self.woke_on_retire.notify_one();
+                self.allow_recheck.notified().await;
+            } else {
+                self.inner.settled().await;
+            }
+        }
+    }
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 85)).await;
+    let asked_a = Arc::new(AtomicUsize::new(0));
+    let asked_b = Arc::new(AtomicUsize::new(0));
+    let bridge_a_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let started_b = Arc::new(AtomicUsize::new(0));
+
+    let starter: TestNodeStarter = {
+        let (aa, ab, ba, sb) = (
+            asked_a.clone(),
+            asked_b.clone(),
+            bridge_a_slot.clone(),
+            started_b.clone(),
+        );
+        Arc::new(move |start, tasks, _cancel| {
+            let (aa, ab, ba, sb) = (aa.clone(), ab.clone(), ba.clone(), sb.clone());
+            Box::pin(async move {
+                if start.config().contains("ts-b") {
+                    let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
+                        ab.fetch_add(1, Ordering::SeqCst);
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 20, 2)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    bridge.emit_netmap(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    sb.fetch_add(1, Ordering::SeqCst);
+                    Ok(node)
+                } else {
+                    let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
+                        aa.fetch_add(1, Ordering::SeqCst);
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 10, 1)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&ba) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("ts-a");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::write(
+        dir_a.join(concord_mesh::SUFFIXES_FILE),
+        r#"["corp.example"]"#,
+    )
+    .unwrap();
+    let cfg_for = |state_dir: &str| {
+        format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: {state_dir}\n\
+             rules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge_a_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("node A bridge did not start");
+    let bridge_a = lock(&bridge_a_slot).as_ref().unwrap().clone();
+
+    // Acquire a `ScopedClaims` handle to Node A's live slot, then drop the temporary stage lease
+    // so Node A is in its normal running/unsettled state with zero active stage leases.
+    let home = concord_platform::HomeDir::new(dir.path());
+    let confined_a = home.confine_profile_subdir("ts-a").unwrap();
+    let cfg_a = TailscaleMesh {
+        state_dir: "ts-a".into(),
+        ..Default::default()
+    };
+    let staged_a = engine
+        .shared
+        .mesh
+        .stage(&cfg_a, &confined_a, &[], None)
+        .await;
+    let claims_a = staged_a.claims;
+    drop(staged_a.token);
+
+    let entered_settled = Arc::new(tokio::sync::Notify::new());
+    let woke_on_retire = Arc::new(tokio::sync::Notify::new());
+    let allow_recheck = Arc::new(tokio::sync::Notify::new());
+    let barrier_claims = Arc::new(RecheckBarrierClaims {
+        inner: claims_a,
+        entered_settled: entered_settled.clone(),
+        woke_on_retire: woke_on_retire.clone(),
+        allow_recheck: allow_recheck.clone(),
+        pause_once: std::sync::atomic::AtomicBool::new(true),
+    });
+
+    let profile_a = concord_config::load_str(&cfg_for("ts-a"), &Default::default()).unwrap();
+    let upstreams = engine.shared.tunnel.dns_upstreams();
+    let resolver_a = Resolver::new(
+        &profile_a.dns,
+        &profile_a.hosts,
+        ResolverDeps {
+            sockets: engine.shared.sockets.clone(),
+            trust: concord_tls::TrustStore::new(&[], Vec::new()),
+            events: engine.shared.events.clone(),
+            platform: engine.shared.platform.clone(),
+            rules: Arc::new(NoRules),
+            dialer: upstreams.general(),
+            sock_opts: Default::default(),
+            ipv6: false,
+            store_fake_ip: false,
+            tasks: engine.shared.proxy_tasks.tasks(),
+            scripts: engine.shared.scripts.clone(),
+            mesh: Some(barrier_claims),
+            own_dialer: upstreams.own(),
+        },
+    )
+    .unwrap();
+
+    // Start the in-flight query and deterministically wait until it enters `settled()`.
+    let in_flight = tokio::spawn({
+        let resolver_a = resolver_a.clone();
+        async move {
+            resolver_a
+                .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_settled.notified())
+        .await
+        .expect("in-flight query never entered settled()");
+
+    // Replace A with B (retiring A), then wait until the EXACT SAME in-flight query wakes from
+    // `settled()` and is paused strictly BEFORE re-checking `mesh.name(host)`.
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-b")).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), woke_on_retire.notified())
+        .await
+        .expect("in-flight query did not wake on retirement");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while started_b.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("node B did not start");
+
+    // Fire BOTH late A callbacks while the in-flight query is paused right before re-checking.
+    bridge_a.emit_failed("late A failed before in-flight recheck");
+    bridge_a.emit_netmap(r#"{"state":"Stopped","self":{"id":"s"}}"#);
+
+    // Release the SAME in-flight query to perform its post-retirement `name()` re-check.
+    allow_recheck.notify_one();
+    let in_flight_err = tokio::time::timeout(Duration::from_secs(1), in_flight)
+        .await
+        .expect("in-flight query hung after recheck release")
+        .unwrap()
+        .expect_err("in-flight query leaked to profile upstream after late callbacks");
+    assert_eq!(in_flight_err.kind(), std::io::ErrorKind::NotConnected);
+
+    // Control: a fresh query after the late callbacks also fails with NotConnected.
+    let fresh_err = resolver_a
+        .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .expect_err("fresh query on retired A leaked to profile upstream");
+    assert_eq!(fresh_err.kind(), std::io::ErrorKind::NotConnected);
+
+    assert_eq!(asked_a.load(Ordering::SeqCst), 0);
+    assert_eq!(asked_b.load(Ordering::SeqCst), 0);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_upstream_leak() {
+    use concord_common::mesh::{MeshClaims, NameClaim};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    struct BlockingDrop {
+        entered: std::sync::mpsc::Sender<()>,
+        release: StdMutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Drop for BlockingDrop {
+        fn drop(&mut self) {
+            let _ = self.entered.send(());
+            let _ = lock(&self.release).recv();
+        }
+    }
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 86)).await;
+    let dns_listen_port = concord_test_support::free_port();
+    let dns_listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_listen_port));
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel::<()>();
+    let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel::<()>();
+    let drop_slot = Arc::new(StdMutex::new(Some((drop_entered_tx, drop_release_rx))));
+    let starter2_entered = Arc::new(tokio::sync::Notify::new());
+    let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+
+    let starter: TestNodeStarter = {
+        let (att, dslot, s2e, b2) = (
+            attempt.clone(),
+            drop_slot.clone(),
+            starter2_entered.clone(),
+            bridge2_slot.clone(),
+        );
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, dslot, s2e, b2) = (att.clone(), dslot.clone(), s2e.clone(), b2.clone());
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (entered, release) = lock(&dslot).take().unwrap();
+                    let guard = BlockingDrop {
+                        entered,
+                        release: StdMutex::new(release),
+                    };
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
+                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    bridge.emit_netmap(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    Ok(node)
+                } else {
+                    s2e.notify_one();
+                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 64, 4)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  listen: 127.0.0.1:{dns_listen_port}\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !engine
+            .shared
+            .mesh
+            .snapshot()
+            .digest
+            .dns
+            .forward
+            .iter()
+            .any(|s| s == "corp.example")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ephemeral attempt 1 did not settle");
+
+    // Phase 1: Real `stop_listeners()` blocked on old node's drop; wait for the exact Stop
+    // publish point on `watch` before reading the lock-free view and sending a real UDP query.
+    let mut stop_watch = engine.shared.mesh.watch();
+    let stop_task = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.stop_listeners().await }
+    });
+    drop_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("stop_listeners did not begin dropping old node");
+    tokio::time::timeout(Duration::from_secs(2), stop_watch.changed())
+        .await
+        .expect("Stop did not publish updated view before blocking on drop")
+        .unwrap();
+    // `halt()` preserves authority & snapshot while revoking the gate synchronously BEFORE
+    // `set_running(false)` and `drained().await`: `db.corp.example` remains claimed (`Yes`)
+    // and fails closed without reaching the profile upstream (`up_asked == 0`).
+    assert!(!engine.shared.mesh.running());
+    assert_eq!(engine.shared.mesh.name("db.corp.example"), NameClaim::Yes);
+    let during_stop =
+        tokio::spawn(async move { udp_query_a(dns_listen_addr, "db.corp.example").await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        up_asked.load(Ordering::SeqCst),
+        0,
+        "ephemeral suffix leaked to profile upstream during blocked stop_listeners"
+    );
+
+    let _ = drop_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), stop_task)
+        .await
+        .expect("stop_listeners did not finish after old node drop completed")
+        .unwrap();
+    during_stop.abort();
+    assert_eq!(engine.shared.mesh.name("api.corp.example"), NameClaim::Yes);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    // Phase 2: Real `start_listeners()` — hold `dns_server` lock so we prove the new mesh
+    // generation has ALREADY started BEFORE the DNS listener opens to accept its first query.
+    let hold_dns_open = engine.dns_server.lock().await;
+    let start_task = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.start_listeners().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), starter2_entered.notified())
+        .await
+        .expect("start_listeners must start the new mesh generation before opening dns.listen");
+    assert!(engine.shared.mesh.running());
+
+    // Release DNS listener bind while attempt 2's first digest has NOT arrived yet, then send a
+    // real UDP DNS query through `dns.listen`.
+    drop(hold_dns_open);
+    tokio::time::timeout(Duration::from_secs(2), start_task)
+        .await
+        .expect("start_listeners did not finish")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("start_listeners did not create attempt 2 bridge");
+
+    let during_start =
+        tokio::spawn(async move { udp_query_a(dns_listen_addr, "api.corp.example").await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !during_start.is_finished(),
+        "real dns.listen query leaked to profile upstream before attempt 2 first digest"
+    );
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b2.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["corp.example"]}
+        })
+        .to_string(),
+    );
+
+    let ip = tokio::time::timeout(Duration::from_secs(2), during_start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ip, Ipv4Addr::new(100, 64, 64, 4));
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_upstream_leak() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 87)).await;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+
+    let starter: TestNodeStarter = {
+        let (att, b1, b2) = (attempt.clone(), bridge1_slot.clone(), bridge2_slot.clone());
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, b1, b2) = (att.clone(), b1.clone(), b2.clone());
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    bridge.emit_netmap(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    *lock(&b1) = Some(bridge);
+                    Ok(node)
+                } else {
+                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 65, 5)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !engine
+            .shared
+            .mesh
+            .snapshot()
+            .digest
+            .dns
+            .forward
+            .iter()
+            .any(|s| s == "corp.example")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ephemeral attempt 1 did not settle");
+
+    // Fail the node BEFORE staging a reload (no active stage lease -> slot 1 becomes Failed/Settled).
+    lock(&bridge1_slot)
+        .as_ref()
+        .unwrap()
+        .emit_failed("pre-stage ephemeral failure");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("pre-stage ephemeral failure did not publish Failed phase");
+    assert!(!engine.shared.mesh.running());
+    assert!(engine.shared.mesh.error().is_some());
+
+    // Same-config reload allocates a NEW slot in `Mesh::stage` because slot 1 is unhealthy.
+    // The new slot MUST inherit `corp.example` by config identity and wait before first digest.
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("same-config reload after pre-stage failure did not start attempt 2");
+
+    let rt2 = engine.runtime().unwrap();
+    let lookup = tokio::spawn({
+        let dns = rt2.dns.clone();
+        async move {
+            dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !lookup.is_finished(),
+        "ephemeral suffix leaked to profile upstream on fresh slot after pre-stage failure"
+    );
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b2.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["corp.example"]}
+        })
+        .to_string(),
+    );
+
+    let found = tokio::time::timeout(Duration::from_secs(2), lookup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 65, 5)]);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slot_rebuild_with_pending_suffix_write_keeps_profile_upstream_dns_at_zero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    struct RestorePerms(std::path::PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 88)).await;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+
+    let starter: TestNodeStarter = {
+        let (att, b1, b2) = (attempt.clone(), bridge1_slot.clone(), bridge2_slot.clone());
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, b1, b2) = (att.clone(), b1.clone(), b2.clone());
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    *lock(&b1) = Some(bridge);
+                    Ok(node)
+                } else {
+                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 66, 6)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("ts-rebuild-suf");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let suf_file = state_dir.join(concord_mesh::SUFFIXES_FILE);
+    std::fs::write(&suf_file, r#"["old-disk.example"]"#).unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-rebuild-suf\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge1_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let b1 = lock(&bridge1_slot).as_ref().unwrap().clone();
+
+    // Make `state_dir` read-only so real disk persistence of `fresh-priv.example` FAILS and
+    // observe the ACTUAL write-failure event (never estimating with a timer).
+    let (write_res_tx, write_res_rx) = std::sync::mpsc::channel::<bool>();
+    let write_res_tx = StdMutex::new(write_res_tx);
+    engine
+        .shared
+        .mesh
+        .set_on_suffix_write_result_hook(Some(Arc::new(move |ok| {
+            let _ = lock(&write_res_tx).send(ok);
+        })));
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _restore = RestorePerms(state_dir.clone());
+    b1.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b1.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["fresh-priv.example"]}
+        })
+        .to_string(),
+    );
+    assert!(
+        !write_res_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("real suffix write failure event never fired"),
+        "read-only state_dir must fail suffix persistence"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&suf_file).unwrap(),
+        r#"["old-disk.example"]"#,
+        "disk must still hold stale old-disk.example when write fails"
+    );
+
+    // Fail slot 1 (sealing it) and reload same config so Mesh constructs a fresh slot 2 on the
+    // same `state_dir`. Restore directory permissions so slot 2 can retry persistence later.
+    b1.emit_failed("slot 1 failed before disk write succeeded");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("slot 1 failure did not publish Failed phase");
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("rebuilt slot 2 did not start");
+
+    // Before slot 2 emits its first netmap, query `db.fresh-priv.example`: shared `SuffixStore`
+    // must keep it `Unsettled` so ZERO queries leak to the profile upstream!
+    let rt2 = engine.runtime().unwrap();
+    let lookup = tokio::spawn({
+        let dns = rt2.dns.clone();
+        async move {
+            dns.lookup("db.fresh-priv.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.shared.mesh.wait_for_settled_waiters(1),
+    )
+    .await
+    .expect("real resolver lookup did not enter mesh.settled() wait");
+    assert!(
+        !lookup.is_finished(),
+        "fresh-priv.example leaked to profile upstream after slot rebuild while disk still held old-disk.example"
+    );
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b2.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["fresh-priv.example"]}
+        })
+        .to_string(),
+    );
+
+    let found = tokio::time::timeout(Duration::from_secs(2), lookup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 66, 6)]);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    assert!(
+        write_res_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slot 2 retry suffix write event never fired"),
+        "slot 2 must succeed persisting fresh-priv.example once dir permissions are restored"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&suf_file).unwrap(),
+        r#"["fresh-priv.example"]"#
+    );
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upstream_dns_at_zero() {
+    use concord_common::{HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
+
+    struct BlockingDrop {
+        entered: std::sync::mpsc::Sender<()>,
+        release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl Drop for BlockingDrop {
+        fn drop(&mut self) {
+            let _ = self.entered.send(());
+            if let Some(rx) = lock(&self.release).take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    }
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 77)).await;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let (drop1_entered_tx, drop1_entered_rx) = std::sync::mpsc::channel();
+    let (drop1_release_tx, drop1_release_rx) = std::sync::mpsc::channel();
+    let drop1_tx_slot = Arc::new(StdMutex::new(Some(drop1_entered_tx)));
+    let drop1_rx_slot = Arc::new(StdMutex::new(Some(drop1_release_rx)));
+
+    let starter: TestNodeStarter = {
+        let (att, b1, b2, d_tx, d_rx) = (
+            attempt.clone(),
+            bridge1_slot.clone(),
+            bridge2_slot.clone(),
+            drop1_tx_slot,
+            drop1_rx_slot,
+        );
+        Arc::new(move |start, tasks, _cancel| {
+            let (att, b1, b2, d_tx, d_rx) = (
+                att.clone(),
+                b1.clone(),
+                b2.clone(),
+                d_tx.clone(),
+                d_rx.clone(),
+            );
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let guard = BlockingDrop {
+                        entered: lock(&d_tx).take().unwrap(),
+                        release: StdMutex::new(lock(&d_rx).take()),
+                    };
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
+                    *lock(&b1) = Some(bridge);
+                    Ok(node)
+                } else {
+                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 77, 7)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    Ok(node)
+                }
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    // Seed disk with a DIFFERENT suffix than A's live in-memory `fresh-a.example` so B's real
+    // resolver waiting on `svc.fresh-a.example` proves live handover claims (not stale disk).
+    let ts_dir = dir.path().join("ts-same-dir");
+    std::fs::create_dir_all(&ts_dir).unwrap();
+    std::fs::write(
+        ts_dir.join(concord_mesh::SUFFIXES_FILE),
+        r#"["old-disk.example"]"#,
+    )
+    .unwrap();
+    let cfg_for = |hostname: &str| {
+        format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    hostname: {hostname}\n    state-dir: ts-same-dir\n\
+             rules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a")).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge1_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let b1 = lock(&bridge1_slot).as_ref().unwrap().clone();
+    b1.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b1.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["fresh-a.example"]}
+        })
+        .to_string(),
+    );
+    // Wait until A's async persistence finishes flushing `fresh-a.example` to disk, then pin the
+    // on-disk file back to `old-disk.example` BEFORE staging B so disk and A's live memory are
+    // deterministically distinct when B stages.
+    let suffixes_path = ts_dir.join(concord_mesh::SUFFIXES_FILE);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while std::fs::read_to_string(&suffixes_path).ok().as_deref()
+            != Some(r#"["fresh-a.example"]"#)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node A did not flush fresh-a.example to disk before handover");
+    std::fs::write(&suffixes_path, r#"["old-disk.example"]"#).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&suffixes_path).unwrap(),
+        r#"["old-disk.example"]"#,
+        "on-disk suffixes must differ from A's live fresh-a.example before B stages"
+    );
+
+    // Reload with DIFFERENT hostname on the SAME canonical state-dir (§13.7 T1):
+    // `stage(B)` is side-effect-free; `setup(B)` succeeds immediately, retires A, installs `rt_B`
+    // with A's frozen claims adopted, and parks B's `run_start` in `DirReceipts::admit` until A's
+    // `BlockingDrop` completes!
+    let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+    let wait_tx = StdMutex::new(wait_tx);
+    engine
+        .shared
+        .mesh
+        .set_on_wait_draining_hook(Some(Arc::new(move |_| {
+            let _ = lock(&wait_tx).send(());
+        })));
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-b")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), engine.setup(setup_request()))
+        .await
+        .expect("T1: setup(B) must return promptly without blocking on A's stop")
+        .unwrap();
+    drop1_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("same-dir identity change commit(B) did not stop node A");
+    wait_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("B's run_start did not park in DirReceipts::admit waiting on node A's receipt");
+    assert_eq!(
+        attempt.load(Ordering::SeqCst),
+        1,
+        "node B must NOT start Go while node A's receipt is pending"
+    );
+
+    // While A is still stopping and B has not started, B's `rt_B` already holds A's frozen claims
+    // (`fresh-a.example`) and keeps profile upstream DNS count at ZERO.
+    let rt_b = engine.runtime().unwrap();
+    let lookup = tokio::spawn({
+        let dns = rt_b.dns.clone();
+        async move {
+            dns.lookup("svc.fresh-a.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.shared.mesh.wait_for_settled_waiters(1),
+    )
+    .await
+    .expect("real resolver lookup did not park in mesh.settled() before B's first digest");
+    assert!(!lookup.is_finished());
+    assert_eq!(
+        up_asked.load(Ordering::SeqCst),
+        0,
+        "profile upstream DNS must receive zero queries while B awaits A's receipt"
+    );
+
+    let _ = drop1_release_tx.send(());
+    engine.shared.mesh.set_on_wait_draining_hook(None);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node B did not start after node A stopped");
+
+    let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b2.emit_netmap(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["fresh-a.example"]}
+        })
+        .to_string(),
+    );
+    let found = tokio::time::timeout(Duration::from_secs(2), lookup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 77, 7)]);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+/// §13.7 ⑤.2 & ⑤.11:
+/// - `mesh.reconcile` executes before `tunnel.install(rt_B)` inside the synchronous install block:
+///   R1 holding `rt_A` in the window sees `Frozen`/`Refuse` (zero upstream leak), and R2 loading
+///   `rt_B` immediately after `install` sees `Guarded`/`Wait` with `adopt` already applied.
+/// - When unconfirmed B fails and enters `Sealed`, real `mesh_owner` routing (`RESPECT_RULES`)
+///   sends BOTH bare IP `10.99.0.42` and non-tailnet domain `app.public.test` (resolving into A's
+///   frozen subnet `10.99.0.0/24`) to `TAILSCALE` -> `AddrNotAvailable` with 0 `MATCH` hits.
+/// - Same-identity healthy reload reuses the slot without freezing or restarting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_2_v5_11() {
+    use concord_common::mesh::TAILSCALE;
+    use concord_common::{DialCx, HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, TestNodeStarter, spawn_stub};
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 55)).await;
+    let (fallback_port, fallback_hits) = closing().await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let bridge_b_slot: Arc<std::sync::Mutex<Option<StubBridge>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let bridge_c_slot: Arc<std::sync::Mutex<Option<StubBridge>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let starts_cb = starts.clone();
+    let b_slot_cb = bridge_b_slot.clone();
+    let c_slot_cb = bridge_c_slot.clone();
+    let starter: TestNodeStarter = Arc::new(move |start, tasks, _cancel| {
+        let n = starts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        let b_slot = b_slot_cb.clone();
+        let c_slot = c_slot_cb.clone();
+        Box::pin(async move {
+            let (launch, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+            if n == 1 {
+                bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                bridge.emit_netmap(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "a", "addrs": ["100.64.0.1"]},
+                        "peers": [{
+                            "id": "p",
+                            "name": "gw",
+                            "addrs": ["100.64.0.2"],
+                            "routes": ["10.99.0.0/24"]
+                        }],
+                        "dns": {
+                            "forward": ["a.example"],
+                            "extra": [{"name": "solo.a.test", "type": "A", "value": "100.64.0.9"}]
+                        }
+                    })
+                    .to_string(),
+                );
+            } else if n == 2 {
+                // Node B stays unconfirmed (no netmap yet) so R2 observes Guarded/Wait, then
+                // fails to enter Sealed.
+                *lock(&b_slot) = Some(bridge);
+            } else {
+                bridge.emit_addrs(r#"{"ipv4":"100.64.0.3"}"#);
+                bridge.emit_netmap(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "c", "addrs": ["100.64.0.3"]},
+                        "peers": [{"id": "pc", "name": "box", "addrs": ["100.64.0.4"]}]
+                    })
+                    .to_string(),
+                );
+                *lock(&c_slot) = Some(bridge);
+            }
+            Ok(launch)
+        })
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_for = |hostname: &str, state_dir: &str| {
+        format!(
+            "port: 0\nmode: rule\n\
+             proxies:\n  - {{name: fallback, type: socks5, server: 127.0.0.1, port: {fallback_port}}}\n\
+             hosts:\n  'app.public.test': '10.99.0.42'\n\
+             dns:\n  enable: true\n  use-hosts: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    hostname: {hostname}\n    state-dir: {state_dir}\n    ephemeral: true\n\
+             rules:\n  - MATCH,fallback\n"
+        )
+    };
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a", "ts-a")).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.snapshot().digest.state != "Running" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node A did not reach Running");
+
+    let rt_a = engine.runtime().unwrap();
+    let concord_group::Node::Leaf(leaf_a) = rt_a.outbounds.node(TAILSCALE).unwrap() else {
+        panic!("TAILSCALE must be a leaf outbound");
+    };
+    let ob_a = leaf_a.outbound().clone();
+    let env_a = rt_a.outbounds.env();
+    let dial_a = DialCx::new(&env_a, Initiator::Direct, None);
+
+    // Pause setup(B) strictly between `mesh.reconcile(B)` and `tunnel.install(rt_B)`.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *lock(&engine.before_install) = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    }));
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-b", "ts-b")).unwrap();
+    let reload_b = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.setup(setup_request()).await }
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("setup(B) must hit before_install hook right after mesh.reconcile");
+
+    // R1 holding rt_A in the window sees A Frozen/Refuse on peer, subnet, host record, and suffix.
+    let err_peer = ob_a
+        .connect(&dial_a, &Address::Socket("100.64.0.2:80".parse().unwrap()))
+        .await
+        .err()
+        .expect("R1 must refuse A's peer IP");
+    assert_eq!(err_peer.kind(), std::io::ErrorKind::AddrNotAvailable);
+    let err_subnet = ob_a
+        .connect(&dial_a, &Address::Socket("10.99.0.42:80".parse().unwrap()))
+        .await
+        .err()
+        .expect("R1 must refuse A's subnet IP");
+    assert_eq!(err_subnet.kind(), std::io::ErrorKind::AddrNotAvailable);
+    let err_host = rt_a
+        .dns
+        .lookup("solo.a.test", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .expect_err("R1 must refuse A's independent host record");
+    assert_eq!(err_host.kind(), std::io::ErrorKind::NotConnected);
+    let err_suf = rt_a
+        .dns
+        .lookup("db.a.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .expect_err("R1 must refuse A's suffix");
+    assert_eq!(err_suf.kind(), std::io::ErrorKind::NotConnected);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    // Release install: R2 immediately sees rt_B with A's frozen claims already adopted (Guarded).
+    release_tx.send(()).unwrap();
+    reload_b.await.unwrap().unwrap();
+    let rt_b = engine.runtime().unwrap();
+    let mesh_b = rt_b.mesh.as_ref().expect("rt_B must carry mesh claims");
+    assert_eq!(mesh_b.name("solo.a.test"), NameClaim::Guarded);
+    assert!(mesh_b.addr("100.64.0.2".parse().unwrap()).is_some());
+    assert!(mesh_b.has_subnets());
+
+    // Fail B before confirm -> B enters Sealed with empty B snapshot.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge_b_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node B did not spawn");
+    let b_bridge = lock(&bridge_b_slot).as_ref().unwrap().clone();
+    b_bridge.emit_failed("b startup failed");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node B did not publish Sealed error");
+
+    // §13.7 ⑤.11: through real `mesh_owner` (`RESPECT_RULES`), BOTH bare IP and non-tailnet
+    // domain resolving into A's frozen subnet route to TAILSCALE and fail with AddrNotAvailable
+    // (0 hits to MATCH fallback).
+    let (core, _own) = dialers(&engine);
+    let ip_err = core
+        .connect(
+            RESPECT_RULES,
+            &Address::Socket("10.99.0.42:80".parse().unwrap()),
+        )
+        .await
+        .err()
+        .expect("bare IP in frozen subnet must be refused");
+    assert_eq!(ip_err.kind(), std::io::ErrorKind::AddrNotAvailable);
+    let dom_err = core
+        .connect(
+            RESPECT_RULES,
+            &Address::Domain("app.public.test".into(), 80),
+        )
+        .await
+        .err()
+        .expect("domain resolving into frozen subnet must be refused");
+    assert_eq!(dom_err.kind(), std::io::ErrorKind::AddrNotAvailable);
+    assert_eq!(
+        fallback_hits.load(Ordering::SeqCst),
+        0,
+        "frozen subnet traffic must never fall through to MATCH/DIRECT"
+    );
+    let host_sealed = rt_b
+        .dns
+        .lookup("solo.a.test", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .expect_err("sealed B must refuse A's host record");
+    assert_eq!(host_sealed.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    // Same-identity healthy reload reuses the running slot without freezing or extra start.
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-c", "ts-c")).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.snapshot().digest.state != "Running" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node C did not reach Running");
+    let starts_before_reuse = starts.load(Ordering::SeqCst);
+    let rt_c1 = engine.runtime().unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    let rt_c2 = engine.runtime().unwrap();
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        starts_before_reuse,
+        "same-identity healthy reload must reuse slot without restarting"
+    );
+    assert!(
+        rt_c1
+            .mesh
+            .as_ref()
+            .unwrap()
+            .addr("100.64.0.4".parse().unwrap())
+            .is_some()
+    );
+    assert!(
+        rt_c2
+            .mesh
+            .as_ref()
+            .unwrap()
+            .addr("100.64.0.4".parse().unwrap())
+            .is_some()
+    );
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+/// §13.7 ⑤.7 (a)-(f) (T1, T2, T3):
+/// - Node A's `cts_stop` stalls past `STOP_TIMEOUT` (10 s) when same-dir Node B is applied:
+///   `setup(B)` returns `Ok(())` immediately without `built_or_default`.
+/// - (a) B's admission times out -> B enters `Sealed { StopTimedOut }` with 0 Go starts.
+/// - (b)(c) A's Go exits; `stop_listeners` is a no-op on `Sealed` and `drained()` returns.
+/// - (d) `start_listeners` (`StartCurrent`) is rejected by `Sealed` (0 starts); A's peer IP and
+///   independent host record remain refused with 0 profile upstream queries.
+/// - (e) Re-applying the SAME config B adopts the frozen set, passes admission, starts B, and
+///   confirms cleanly.
+/// - (f) An unrelated directory D is unaffected while another directory is stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_v5_7() {
+    use concord_common::mesh::TAILSCALE;
+    use concord_common::{DialCx, HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, TestNodeStarter, spawn_stub};
+
+    struct BlockingDrop {
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Drop for BlockingDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.entered.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.take() {
+                let _ = rx.recv_timeout(Duration::from_secs(20));
+            }
+        }
+    }
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 88)).await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let (drop_a_ent_tx, drop_a_ent_rx) = std::sync::mpsc::channel();
+    let (drop_a_rel_tx, drop_a_rel_rx) = std::sync::mpsc::channel();
+    let drop_a_slot = Arc::new(StdMutex::new(Some(BlockingDrop {
+        entered: Some(drop_a_ent_tx),
+        release: Some(drop_a_rel_rx),
+    })));
+    let bridge_b_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+
+    let starts_cb = starts.clone();
+    let drop_a_cb = drop_a_slot.clone();
+    let b_slot_cb = bridge_b_slot.clone();
+    let starter: TestNodeStarter = Arc::new(move |start, tasks, _cancel| {
+        let n = starts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        let drop_a = drop_a_cb.clone();
+        let b_slot = b_slot_cb.clone();
+        Box::pin(async move {
+            let guard: Box<dyn Send + 'static> = if n == 1 {
+                Box::new(lock(&drop_a).take().unwrap())
+            } else {
+                Box::new(())
+            };
+            let (launch, bridge) = spawn_stub(start, &tasks, None, None, guard);
+            if n == 1 {
+                bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                bridge.emit_netmap(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "a", "addrs": ["100.64.0.1"]},
+                        "peers": [{"id": "pa", "name": "box-a", "addrs": ["100.64.0.2"]}],
+                        "dns": {
+                            "extra": [{"name": "only-a.corp", "type": "A", "value": "100.64.0.9"}]
+                        }
+                    })
+                    .to_string(),
+                );
+            } else {
+                bridge.emit_addrs(r#"{"ipv4":"100.64.0.10"}"#);
+                bridge.emit_netmap(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "b", "addrs": ["100.64.0.10"]},
+                        "peers": [{"id": "pb", "name": "box-b", "addrs": ["100.64.0.11"]}]
+                    })
+                    .to_string(),
+                );
+                *lock(&b_slot) = Some(bridge);
+            }
+            Ok(launch)
+        })
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_for = |hostname: &str, state_dir: &str| {
+        format!(
+            "port: 0\nmode: rule\n\
+             dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    hostname: {hostname}\n    state-dir: {state_dir}\n    ephemeral: true\n\
+             rules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a", "ts-same")).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.snapshot().digest.state != "Running" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("node A did not reach Running");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    // Apply same-dir B while A's `BlockingDrop` stalls > 10 s: `setup(B)` returns Ok(()) promptly.
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-b", "ts-same")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), engine.setup(setup_request()))
+        .await
+        .expect("T3: setup(B) must return promptly without waiting on A's cts_stop")
+        .unwrap();
+    drop_a_ent_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("node A did not enter BlockingDrop");
+
+    // (a) Wait for B's admission to pass STOP_TIMEOUT (10 s) and publish Sealed{StopTimedOut}.
+    tokio::time::timeout(Duration::from_secs(13), async {
+        while engine.shared.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B did not publish StopTimedOut after STOP_TIMEOUT");
+    let err_msg = engine.shared.mesh.error().unwrap();
+    assert!(
+        err_msg.contains("timed out"),
+        "expected StopTimedOut reason, got: {err_msg}"
+    );
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "B must not start Go on timeout"
+    );
+
+    // (b)(c) Release A's Go stop; `stop_listeners` + `drained()` returns; B stays unstarted.
+    drop_a_rel_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), engine.stop_listeners())
+        .await
+        .expect("stop_listeners hung after A released");
+
+    // (d) `start_listeners` (`StartCurrent`) MUST NOT start Sealed B; A's claims stay refused.
+    engine.start_listeners().await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "Sealed slot must reject StartCurrent with zero Go starts"
+    );
+    let rt_sealed = engine.runtime().unwrap();
+    let concord_group::Node::Leaf(leaf_b) = rt_sealed.outbounds.node(TAILSCALE).unwrap() else {
+        panic!("TAILSCALE must be a leaf outbound");
+    };
+    let ob_b = leaf_b.outbound().clone();
+    let env_b = rt_sealed.outbounds.env();
+    let dial_b = DialCx::new(&env_b, Initiator::Direct, None);
+    let peer_err = ob_b
+        .connect(&dial_b, &Address::Socket("100.64.0.2:80".parse().unwrap()))
+        .await
+        .err()
+        .expect("A's peer must still be refused after StartCurrent on Sealed B");
+    assert_eq!(peer_err.kind(), std::io::ErrorKind::AddrNotAvailable);
+    let host_err = rt_sealed
+        .dns
+        .lookup("only-a.corp", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .expect_err("A's host record must still be refused after StartCurrent on Sealed B");
+    assert_eq!(host_err.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    // (e) Re-apply the SAME config B -> new slot adopts frozen claims, passes admission, starts
+    //     B, and confirms cleanly.
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.snapshot().digest.state != "Running" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("re-applying same config B did not start and confirm");
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert!(engine.shared.mesh.error().is_none());
+
+    // (f) Applying config D on a different state-dir succeeds cleanly.
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        cfg_for("node-d", "ts-other"),
+    )
+    .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while starts.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("different-dir D did not start");
+
+    engine.shutdown().await;
+    up_srv.abort();
+}
+
+/// §13.7 ⑤.2 (r16 #2): a request that waited on an inherited `Guarded` handover claim (`solo.a.test`)
+/// which B does not claim upon confirm MUST fail on BOTH real `Resolver` (zero upstream & fallback)
+/// and real `RESPECT_RULES` (zero MATCH/DIRECT), while subsequent new requests route normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_match_v5_2() {
+    use concord_common::{Address, HostResolver, Initiator, IpVersion};
+    use concord_mesh::test_support::{StubBridge, TestNodeStarter, spawn_stub};
+
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::LOCALHOST).await;
+    let (fb_port, fb_asked, fb_srv) = udp_dns_stub(Ipv4Addr::new(198, 51, 100, 22)).await;
+    let match_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let match_port = match_listener.local_addr().unwrap().port();
+    let match_hits = Arc::new(AtomicUsize::new(0));
+    let match_srv = tokio::spawn({
+        let hits = match_hits.clone();
+        async move {
+            while let Ok((_stream, _)) = match_listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let bridges: Arc<StdMutex<Vec<StubBridge>>> = Arc::new(StdMutex::new(Vec::new()));
+    let starter: TestNodeStarter = {
+        let bridges = bridges.clone();
+        Arc::new(move |start, tasks, _cancel| {
+            let bridges = bridges.clone();
+            Box::pin(async move {
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                lock(&bridges).push(bridge);
+                Ok(node)
+            })
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_for = |hostname: &str| {
+        format!(
+            "dns:\n  enable: true\n  ipv6: false\n  nameserver:\n    - 127.0.0.1:{up_port}\n  fallback:\n    - 127.0.0.1:{fb_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    hostname: {hostname}\n    state-dir: ts-v52\n\
+             rules:\n  - MATCH,DIRECT\n"
+        )
+    };
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a")).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+
+    // 1. Start and confirm A claiming `solo.a.test`.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridges).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let b_a = lock(&bridges)[0].clone();
+    b_a.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    b_a.emit_netmap(
+        r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"extra":[{"name":"solo.a.test","type":"A","value":"100.64.0.9"}]}}"#,
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.shared.mesh.snapshot().digest.state != "Running" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Handover to B (same state-dir, different hostname): `rt_B` guards `solo.a.test`.
+    std::fs::write(dir.path().join("config.yaml"), cfg_for("node-b")).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridges).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rt_b = engine.runtime().unwrap();
+    assert_eq!(
+        rt_b.mesh.as_ref().unwrap().name("solo.a.test"),
+        NameClaim::Guarded
+    );
+
+    // 3. Park THREE real callers on `solo.a.test` before B confirms:
+    //    (a) Resolver::lookup, (b) Resolver::handle_query, (c) RESPECT_RULES connect!
+    let lookup_task = tokio::spawn({
+        let dns = rt_b.dns.clone();
+        async move {
+            dns.lookup("solo.a.test", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    let mut query_bytes = vec![
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    for label in ["solo", "a", "test"] {
+        query_bytes.push(label.len() as u8);
+        query_bytes.extend_from_slice(label.as_bytes());
+    }
+    query_bytes.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+    let handle_query_task = tokio::spawn({
+        let dns = rt_b.dns.clone();
+        async move { dns.handle_query(&query_bytes, Initiator::App).await }
+    });
+    let (core, _own) = dialers(&engine);
+    let route_task = tokio::spawn({
+        let core = core.clone();
+        async move {
+            core.connect(
+                RESPECT_RULES,
+                &Address::Domain("solo.a.test".into(), match_port),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.shared.mesh.wait_for_settled_waiters(3),
+    )
+    .await
+    .expect("all 3 callers (lookup, handle_query, RESPECT_RULES) must park in settled()");
+
+    // 4. Confirm B WITHOUT `solo.a.test`.
+    let b_b = lock(&bridges)[1].clone();
+    b_b.emit_addrs(r#"{"ipv4":"100.64.0.2"}"#);
+    b_b.emit_netmap(
+        r#"{"state":"Running","self":{"id":"b","addrs":["100.64.0.2"]},"dns":{"extra":[{"name":"solo.b.test","type":"A","value":"100.64.0.10"}]}}"#,
+    );
+
+    // 5. All 3 original in-flight requests MUST FAIL with ZERO upstream, ZERO fallback, ZERO MATCH!
+    let lookup_err = tokio::time::timeout(Duration::from_secs(2), lookup_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("waited handover lookup must fail when B confirms without h");
+    assert_eq!(lookup_err.kind(), std::io::ErrorKind::NotConnected);
+
+    let reply_bytes = tokio::time::timeout(Duration::from_secs(2), handle_query_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("handle_query returns wire ServFail");
+    assert_eq!(reply_bytes[3] & 0x0f, 2, "expected DNS RCODE=ServFail (2)");
+
+    let route_err = tokio::time::timeout(Duration::from_secs(2), route_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .expect("waited RESPECT_RULES flow must fail instead of falling through to MATCH");
+    assert_eq!(route_err.kind(), std::io::ErrorKind::NotConnected);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+    assert_eq!(fb_asked.load(Ordering::SeqCst), 0);
+    assert_eq!(match_hits.load(Ordering::SeqCst), 0);
+
+    // 6. Brand-new requests AFTER B confirmed see `NameClaim::No` immediately and route via profile!
+    let fresh_dns = rt_b
+        .dns
+        .lookup("solo.a.test", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .expect("new lookup after B confirmed must use profile upstream");
+    assert_eq!(fresh_dns.v4, vec![Ipv4Addr::LOCALHOST]);
+    assert!(up_asked.load(Ordering::SeqCst) >= 1);
+
+    let fresh_conn = core
+        .connect(
+            RESPECT_RULES,
+            &Address::Domain("solo.a.test".into(), match_port),
+        )
+        .await
+        .expect(
+            "new RESPECT_RULES flow for withdrawn name after confirm must route via MATCH/DIRECT",
+        );
+    drop(fresh_conn);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while match_hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("new RESPECT_RULES flow must reach MATCH/DIRECT listener");
+
+    match_srv.abort();
+    engine.shutdown().await;
+    up_srv.abort();
+    fb_srv.abort();
 }

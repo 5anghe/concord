@@ -306,6 +306,10 @@ impl<'a> DialCx<'a> {
         self
     }
 
+    pub fn barred(&self) -> Option<&'a str> {
+        self.barred
+    }
+
     pub fn with_trace(mut self, trace: Option<&'a ConnTiming>) -> Self {
         self.trace = trace;
         self

@@ -398,14 +398,19 @@ impl H1Transport {
         }
     }
 
-    async fn connection(&self, allow_idle: bool) -> io::Result<(BoxStream, bool)> {
-        if allow_idle {
-            let reused = lock(&self.idle).pop();
-            if let Some(conn) = reused {
-                return Ok((conn, true));
-            }
+    async fn connection(
+        &self,
+        allow_idle: bool,
+        scope: &crate::DialScope,
+    ) -> io::Result<(BoxStream, bool)> {
+        if allow_idle
+            && !scope.is_barred()
+            && let Some(conn) = lock(&self.idle).pop()
+        {
+            return Ok((conn, true));
         }
-        Ok(((self.dial)().await?, false))
+        let conn = scope.scoped((self.dial)()).await?;
+        Ok((conn, false))
     }
 
     async fn exchange(
@@ -432,12 +437,19 @@ impl H1Transport {
         ))
     }
 
-    pub async fn fixed(&self, req: &Built, body: Vec<u8>) -> io::Result<u16> {
+    pub async fn fixed(
+        &self,
+        req: &Built,
+        body: Vec<u8>,
+        scope: &crate::DialScope,
+    ) -> io::Result<u16> {
         let mut attempts = 0;
         let (status, mut response, keep_alive) = loop {
-            let (conn, reused) = self.connection(true).await?;
+            let (conn, reused) = self.connection(true, scope).await?;
             match self.exchange(req, &body, conn).await {
-                Ok(done) => break done,
+                Ok((status, response, keep_alive)) => {
+                    break (status, response, keep_alive);
+                }
                 Err(err) if reused && attempts == 0 => {
                     attempts += 1;
                     tracing::debug!("retrying on a fresh connection after {err}");
@@ -447,7 +459,10 @@ impl H1Transport {
         };
         let mut sink = [0u8; 1024];
         while response.read(&mut sink).await? > 0 {}
-        if keep_alive && let Some(conn) = response.into_reusable() {
+        if !scope.is_barred()
+            && keep_alive
+            && let Some(conn) = response.into_reusable()
+        {
             lock(&self.idle).push(conn);
         }
         Ok(status)
@@ -456,8 +471,9 @@ impl H1Transport {
     pub async fn download(
         &self,
         req: &Built,
+        scope: &crate::DialScope,
     ) -> io::Result<BoxFuture<'static, io::Result<(u16, BoxRead)>>> {
-        let (mut conn, _) = self.connection(true).await?;
+        let (mut conn, _) = self.connection(true, scope).await?;
         conn.write_all(&write_head(req, Framing::None)).await?;
         conn.flush().await?;
         Ok(Box::pin(async move {
@@ -473,8 +489,9 @@ impl H1Transport {
     pub async fn stream(
         &self,
         req: &Built,
+        scope: &crate::DialScope,
     ) -> io::Result<(BoxWrite, BoxFuture<'static, io::Result<(u16, BoxRead)>>)> {
-        let (mut conn, _) = self.connection(false).await?;
+        let (mut conn, _) = self.connection(false, scope).await?;
         conn.write_all(&write_head(req, Framing::Chunked)).await?;
         conn.flush().await?;
         let (mut read, write) = conn.into_split();
@@ -616,14 +633,14 @@ mod tests {
         };
         assert_eq!(
             transport
-                .fixed(&factory_req, b"one".to_vec())
+                .fixed(&factory_req, b"one".to_vec(), &crate::DialScope::default())
                 .await
                 .unwrap(),
             200
         );
         assert_eq!(
             transport
-                .fixed(&factory_req, b"two!".to_vec())
+                .fixed(&factory_req, b"two!".to_vec(), &crate::DialScope::default())
                 .await
                 .unwrap(),
             200
@@ -674,7 +691,10 @@ mod tests {
             req.finish();
             req
         };
-        let (mut writer, response) = transport.stream(&req).await.unwrap();
+        let (mut writer, response) = transport
+            .stream(&req, &crate::DialScope::default())
+            .await
+            .unwrap();
         let mut server = server;
         writer.write_all(b"up-data").await.unwrap();
         writer.flush().await.unwrap();

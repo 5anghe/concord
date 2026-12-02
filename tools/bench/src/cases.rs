@@ -669,11 +669,28 @@ pub fn write_certs(dir: &Path, server: IpAddr) -> std::io::Result<()> {
     crate::openvpn::write_pki(dir)
 }
 
-/// Both clients get the same profile, including rematch's second rule walk.
-pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>) -> String {
-    let proxies = match &case.proxy {
-        Some(proxy) => format!("proxies:\n  - {proxy}\n"),
-        None => String::new(),
+/// Both clients get the same profile, including rematch's second rule walk; Concord takes
+/// Tailscale under `mesh.tailscale` with the built-in `TAILSCALE` policy while mihomo keeps it
+/// as a proxy entry.
+pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>, concord: bool) -> String {
+    let (mesh, proxies, target) = if concord && case.tailscale {
+        let mut ts = case.proxy.clone().unwrap_or_else(|| json!({}));
+        if let Some(map) = ts.as_object_mut() {
+            map.remove("name");
+            map.remove("type");
+            map.remove("udp");
+        }
+        (
+            format!("mesh:\n  tailscale: {ts}\n"),
+            String::new(),
+            "TAILSCALE",
+        )
+    } else {
+        let proxies = match &case.proxy {
+            Some(proxy) => format!("proxies:\n  - {proxy}\n"),
+            None => String::new(),
+        };
+        (String::new(), proxies, case.rule_target())
     };
     let tun = tun.map(|t| format!("tun: {t}\n")).unwrap_or_default();
     let sub_rules = if case.spec.name == "rematch" {
@@ -684,8 +701,7 @@ pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>) -> String {
     format!(
         "mixed-port: {mixed}\nallow-lan: false\nmode: rule\nlog-level: error\nipv6: false\n\
          find-process-mode: off\ngeo-auto-update: false\nunified-delay: false\n\
-         dns:\n  enable: false\n{tun}{proxies}rules:\n  - MATCH,{}\n{sub_rules}",
-        case.rule_target()
+         dns:\n  enable: false\n{tun}{mesh}{proxies}rules:\n  - MATCH,{target}\n{sub_rules}"
     )
 }
 

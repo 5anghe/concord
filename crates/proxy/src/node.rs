@@ -9,9 +9,7 @@ use concord_common::{
 use concord_config::proxy::{CommonOpts, IpVersionPref, ProxyDef};
 use concord_net::dial_stream;
 use concord_tls::{TlsConn, TlsConnector};
-use concord_transport::TransportStack;
-
-use crate::link::EnvSlot;
+use concord_transport::{DialScope, TransportStack};
 
 pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -99,6 +97,7 @@ impl Egress {
             return Ok(None);
         };
         let inner = cx.enter(&self.name)?;
+        inner.admits(via)?;
         let session = cx.env.nodes.associate_via(via, &inner, &peer).await?;
         Ok(Some(session))
     }
@@ -120,6 +119,7 @@ impl Egress {
     pub(crate) async fn dial(&self, cx: &DialCx<'_>, server: &Address) -> io::Result<BoxStream> {
         if let Some(via) = self.via_to(cx, server) {
             let inner = cx.enter(&self.name)?;
+            inner.admits(via)?;
             return cx.env.nodes.dial_via(via, &inner, server).await;
         }
         let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
@@ -190,7 +190,6 @@ pub(crate) struct Link {
     pub(crate) sni_fallback: String,
     pub(crate) stack: TransportStack,
     pub(crate) transport_host: String,
-    pub(crate) env_slot: Option<EnvSlot>,
 }
 
 impl Link {
@@ -203,7 +202,6 @@ impl Link {
             sni_fallback: server.to_string(),
             stack: TransportStack::new(Vec::new(), tasks.clone()),
             transport_host: server.to_string(),
-            env_slot: None,
         }
     }
 
@@ -212,27 +210,30 @@ impl Link {
     }
 
     pub(crate) async fn open(&self, cx: &DialCx<'_>) -> io::Result<BoxStream> {
-        if let Some(slot) = &self.env_slot {
-            slot.store(Some(Arc::new(cx.env.clone())));
-        }
+        let scope = DialScope::from_cx(cx);
         if self.stack.owns_dial() {
             if crate::link::pool_dialing(self.egress.name()) {
                 return Err(
                     concord_common::CoreError::DialerLoop(self.egress.name().to_string()).into(),
                 );
             }
-            return self.stack.apply_owned(&self.transport_host).await;
+            return self
+                .stack
+                .apply_owned_with(&self.transport_host, &scope)
+                .await;
         }
         let dial = || self.egress.dial(cx, &self.server);
         let secured: BoxStream = match &self.tls {
             Some(tls) => {
-                let secured = self.secure(tls, dial).await?;
+                let secured = scope.scoped(self.secure(tls, dial)).await?;
                 cx.mark(ConnStep::Tls);
                 Box::new(secured)
             }
             None => dial().await?,
         };
-        self.stack.apply(secured, &self.transport_host).await
+        scope
+            .scoped(self.stack.apply(secured, &self.transport_host))
+            .await
     }
 
     /// The link keeps this connection for good, so a rustls handshake goes on to the native record engine, whose
@@ -255,11 +256,9 @@ impl Link {
             .tls
             .as_ref()
             .ok_or_else(|| io::Error::other("this node has no TLS"))?;
-        if let Some(slot) = &self.env_slot {
-            slot.store(Some(Arc::new(cx.env.clone())));
-        }
-        let secured = tls
-            .connect_dialing(|| self.egress.dial(cx, &self.server), &self.sni_fallback)
+        let scope = DialScope::from_cx(cx);
+        let secured = scope
+            .scoped(tls.connect_dialing(|| self.egress.dial(cx, &self.server), &self.sni_fallback))
             .await?;
         cx.mark(ConnStep::Tls);
         Ok(secured)
@@ -272,11 +271,9 @@ impl Link {
             .tls
             .as_ref()
             .ok_or_else(|| io::Error::other("this node has no TLS"))?;
-        if let Some(slot) = &self.env_slot {
-            slot.store(Some(Arc::new(cx.env.clone())));
-        }
-        let secured = self
-            .secure(tls, || self.egress.dial(cx, &self.server))
+        let scope = DialScope::from_cx(cx);
+        let secured = scope
+            .scoped(self.secure(tls, || self.egress.dial(cx, &self.server)))
             .await?;
         cx.mark(ConnStep::Tls);
         Ok(secured)
@@ -320,7 +317,7 @@ mod tests {
             alpn: Vec::new(),
         };
         let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
-        let tls = connector(&options, spec, &ctx, None).unwrap();
+        let tls = connector(&options, spec, &ctx, false).unwrap();
         let link = Link {
             tls: Some(tls),
             sni_fallback: "localhost".to_string(),
@@ -383,7 +380,7 @@ mod tests {
                 alpn: Vec::new(),
             };
             let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
-            let tls = connector(&options, spec, &ctx, None).unwrap();
+            let tls = connector(&options, spec, &ctx, false).unwrap();
             let link = Link {
                 tls: Some(tls),
                 sni_fallback: "localhost".to_string(),

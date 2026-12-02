@@ -461,6 +461,7 @@ impl EngineFixture {
             trust: concord_tls::TrustStore::new(&[], Vec::new()),
             tasks: self.engine.own.clone(),
             factory: Arc::new(SpyFactory(resets.clone())),
+            extra_builtins: Vec::new(),
         };
         let spy_outbounds = Outbounds::build(&mut profile, deps).unwrap();
         let compile_env = concord_rules::CompileEnv::new(runtime.geo.clone(), Arc::default());

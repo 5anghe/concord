@@ -6,10 +6,10 @@ pub mod dns;
 mod egress;
 mod session;
 mod stream;
-pub(crate) use direct::{DirectRx, RxReturn};
+pub use direct::{DirectRx, RxReturn};
 use direct::{DirectSlot, RxSource};
 use egress::TxState;
-pub use egress::{OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCALE_MTU};
+pub use egress::{GSO_MAX_SEGMENTS, OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCALE_MTU};
 pub use session::{SessionTunnel, StackSession};
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::util::lock;
 
-pub use concord_netstack::Congestion;
+pub use concord_netstack::{Congestion, INLINE_RX_SUPPORTED};
 
 #[cfg(test)]
 mod serve;
@@ -293,6 +293,12 @@ impl StackDriver {
             .await
             .is_ok_and(|res| res.is_ok_and(|state| *state == DriverState::Stopped))
     }
+
+    /// Read-only wait until the driver reaches any terminal state (`Stopped` or `Lost`).
+    pub async fn wait_exited(&self) {
+        let mut done = self.done.clone();
+        let _ = done.wait_for(|state| state.is_terminal()).await;
+    }
 }
 
 /// The two halves gotatun talks to, and the handle the application side uses.
@@ -303,7 +309,7 @@ pub struct Wired {
     pub driver: StackDriver,
     /// Delivers the owned `DirectRx` back once `drive_loop` exits and closes it, guaranteeing no
     /// old consumer can still borrow ring slots when a replacement stack takes ownership.
-    pub(crate) rx_return: RxReturn,
+    pub rx_return: RxReturn,
 }
 
 pub struct StackSend {
@@ -358,7 +364,7 @@ impl Stack {
         Stack::start_with_rx(config, tasks, None)
     }
 
-    pub(crate) fn start_with_rx(
+    pub fn start_with_rx(
         config: &StackConfig,
         tasks: &Tasks,
         direct_rx: Option<Box<dyn DirectRx>>,
@@ -474,8 +480,8 @@ impl Stack {
         source.try_drain_single(&mut |pkt| tcp.try_inline_packet(pkt))
     }
 
-    #[cfg(test)]
-    pub(crate) fn inner_is_unlocked(&self) -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn inner_is_unlocked(&self) -> bool {
         self.inner.try_lock().is_ok()
     }
 

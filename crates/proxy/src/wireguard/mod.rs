@@ -42,6 +42,7 @@ struct WireGuard {
 }
 
 impl Shared {
+    #[cfg(test)]
     fn current(&self) -> Option<Arc<Tunnel>> {
         self.slot.get(Tunnel::usable).0
     }
@@ -51,7 +52,10 @@ impl Shared {
     }
 
     async fn tunnel(self: &Arc<Self>, cx: &DialCx<'_>) -> io::Result<Arc<Tunnel>> {
-        if let Some(tunnel) = self.current() {
+        if cx.barred().is_some() {
+            return Tunnel::build(cx, &self.egress, &self.config, &self.tasks).await;
+        }
+        if let (Some(tunnel), _) = self.slot.get(Tunnel::usable) {
             tunnel.touch();
             tunnel
                 .refresh_endpoints(cx, &self.egress, &self.config)
@@ -59,13 +63,18 @@ impl Shared {
             return Ok(tunnel);
         }
         let mut built = false;
-        let build = || {
-            built = true;
-            Tunnel::build(cx, &self.egress, &self.config, &self.tasks)
-        };
         let tunnel = self
             .slot
-            .offer(&self.init, Tunnel::usable, build, |_| {})
+            .offer(
+                cx,
+                &self.init,
+                Tunnel::usable,
+                async |cx| {
+                    built = true;
+                    Tunnel::build(cx, &self.egress, &self.config, &self.tasks).await
+                },
+                |_| {},
+            )
             .await?;
         if !built {
             tunnel.touch();

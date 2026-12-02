@@ -58,7 +58,7 @@ impl Realm {
                 alpn: vec!["http/1.1".to_string()],
             },
             ctx,
-            None,
+            false,
         )?;
         let connector = concord_tls::TlsConnector::new(options, ctx.trust.clone())?;
         Ok(Realm {

@@ -1,6 +1,7 @@
 mod bounded;
 pub mod framed;
 mod string_map;
+mod subdir;
 pub use string_map::StringMapFile;
 mod plain;
 #[cfg(unix)]
@@ -385,7 +386,10 @@ impl HomeDir {
         self.root.join(relative)
     }
 
-    fn strip_home_prefix<'a>(&self, normalized: &'a Path) -> io::Result<(PathBuf, &'a Path)> {
+    pub(super) fn strip_home_prefix<'a>(
+        &self,
+        normalized: &'a Path,
+    ) -> io::Result<(PathBuf, &'a Path)> {
         let lexical_root =
             normalize(&self.root).ok_or_else(|| invalid("invalid home directory"))?;
         let real_root = std::fs::canonicalize(&self.root).ok();
@@ -433,22 +437,6 @@ impl HomeDir {
             }
         }
         Ok(base.join(relative))
-    }
-
-    pub fn confine_profile_file(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
-        let confined = self.confine(path)?;
-        let (_, relative) = self.strip_home_prefix(&confined)?;
-        if let Some(first) = relative.components().next() {
-            let text = first.as_os_str().to_string_lossy();
-            let lower = text.to_ascii_lowercase();
-            if lower == "mitm"
-                || lower.starts_with("database.sqlite")
-                || lower == "shared_preferences.json"
-            {
-                return Err(invalid("profile cannot access protected host state"));
-            }
-        }
-        Ok(confined)
     }
 
     /// Removes a directory tree without following symlinks or junctions, using handle-relative

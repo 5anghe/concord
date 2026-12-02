@@ -7,9 +7,12 @@ use std::path::Path;
 use std::process::Command;
 
 const DIR: &str = "crates/tsnet/go";
+const FFI_EXIT_NODE_TEST: &str =
+    "engine::mesh_tests::exit_node_filtered_split_route_hands_back_to_concord_dns";
 
 pub fn check() -> Result<(), String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(DIR);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let dir = root.join(DIR);
     let version = match go(&dir).arg("version").output() {
         Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -30,7 +33,48 @@ pub fn check() -> Result<(), String> {
     }
     run(&dir, &["vet", "."])?;
     run(&dir, &["vet", "-tags", "ctstest", "."])?;
-    run(&dir, &["test", "-count=1", "-tags", "ctstest", "."])
+    run(&dir, &["test", "-count=1", "-tags", "ctstest", "."])?;
+    run_ffi_test(&root)
+}
+
+fn run_ffi_test(root: &Path) -> Result<(), String> {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args([
+            "test",
+            "-p",
+            "concord-engine",
+            "--lib",
+            FFI_EXIT_NODE_TEST,
+            "--",
+            "--ignored",
+            "--exact",
+        ])
+        .output()
+        .map_err(|err| format!("cargo test {FFI_EXIT_NODE_TEST}: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.is_empty() {
+        print!("{stdout}");
+    }
+    if !output.status.success() {
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        return Err(format!("FFI test {FFI_EXIT_NODE_TEST} failed"));
+    }
+    verify_ffi_test_output(FFI_EXIT_NODE_TEST, &stdout)
+}
+
+fn verify_ffi_test_output(test_name: &str, stdout: &str) -> Result<(), String> {
+    let expected = format!("test {test_name} ... ok");
+    if stdout.lines().any(|line| line.trim() == expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "FFI test {test_name} did not run (missing `{expected}` in cargo test output)"
+        ))
+    }
 }
 
 /// `go` as found on PATH: go.mod's `toolchain` line would otherwise have it download that
@@ -50,5 +94,29 @@ fn run(dir: &Path, args: &[&str]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("go {} failed in {DIR}", args.join(" ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_ffi_test_output_fails_on_zero_match_or_wrong_test() {
+        let zero_match = "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 186 filtered out; finished in 0.00s\n";
+        assert!(verify_ffi_test_output(FFI_EXIT_NODE_TEST, zero_match).is_err());
+
+        let wrong_name = "\nrunning 1 test\ntest engine::mesh_tests::other_test ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 185 filtered out\n";
+        assert!(verify_ffi_test_output(FFI_EXIT_NODE_TEST, wrong_name).is_err());
+
+        let ignored_not_run = format!(
+            "\nrunning 1 test\ntest {FFI_EXIT_NODE_TEST} ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored\n"
+        );
+        assert!(verify_ffi_test_output(FFI_EXIT_NODE_TEST, &ignored_not_run).is_err());
+
+        let matched = format!(
+            "\nrunning 1 test\ntest {FFI_EXIT_NODE_TEST} ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 185 filtered out; finished in 1.20s\n"
+        );
+        assert!(verify_ffi_test_output(FFI_EXIT_NODE_TEST, &matched).is_ok());
     }
 }

@@ -33,7 +33,7 @@ impl MeshClaims for Tailnet {
         true
     }
 
-    async fn exchange(&self, _query: &[u8]) -> std::io::Result<Vec<u8>> {
+    async fn answer(&self, _host: &str, _query: &[u8]) -> std::io::Result<Vec<u8>> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 

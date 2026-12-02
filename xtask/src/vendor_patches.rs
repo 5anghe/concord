@@ -132,11 +132,15 @@ fn sections(patches: &str) -> BTreeMap<String, Vec<String>> {
     out
 }
 
-/// A listed name covers a path when it is the path, a trailing part of it after a `/`, or a
-/// directory (ending in `/`) the path is under.
+/// A listed name covers a path when it is the path, a trailing part of it after a `/`, a
+/// suffix starting with `*` (such as `*_test.go`), or a directory (ending in `/`) the path is
+/// under.
 fn covers(listed: &str, path: &str) -> bool {
     if let Some(dir) = listed.strip_suffix('/') {
         return path.starts_with(&format!("{dir}/"));
+    }
+    if let Some(suffix) = listed.strip_prefix('*') {
+        return path.ends_with(suffix);
     }
     path == listed || path.ends_with(&format!("/{listed}"))
 }
@@ -222,5 +226,7 @@ mod tests {
         assert!(!covers("io.rs", "src/relay/crypto_io.rs"));
         assert!(covers("benches/", "benches/send.rs"));
         assert!(!covers("benches/", "src/benches.rs"));
+        assert!(covers("*_test.go", "net/dns/manager_test.go"));
+        assert!(!covers("*_test.go", "net/dns/manager.go"));
     }
 }

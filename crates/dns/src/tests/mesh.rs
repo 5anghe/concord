@@ -62,7 +62,7 @@ impl MeshClaims for Tailnet {
         false
     }
 
-    async fn exchange(&self, query: &[u8]) -> std::io::Result<Vec<u8>> {
+    async fn answer(&self, _host: &str, query: &[u8]) -> std::io::Result<Vec<u8>> {
         let req = parse(query);
         let question = req.queries[0].clone();
         lock(&self.asked).push((crate::msg::msg_domain(&req), question.query_type));
@@ -497,4 +497,332 @@ async fn the_tailnets_own_lookups_follow_the_ipv6_switch() {
     resolver.set_ipv6(true);
     let _ = v6_only().await;
     assert!(server.hits() > 0);
+}
+
+#[tokio::test]
+async fn unsettled_tailnet_past_dns_deadline_returns_timed_out_with_zero_upstream_queries() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 1)), Duration::ZERO).await;
+    let tailnet = Arc::new(Tailnet::default());
+    let resolver = joined(&config(&[server.udp_url()]), &tailnet);
+
+    let query = query_bytes("phone.tail.example", RecordType::A);
+    let (lookup_res, query_res, ech_res) = tokio::join!(
+        resolver.lookup("phone.tail.example", IpVersion::Ipv4, Initiator::Direct),
+        resolver.handle_query(&query, Initiator::App),
+        resolver.resolve_ech("ech.tail.example", Initiator::Proxy),
+    );
+
+    let lookup_err =
+        lookup_res.expect_err("unsettled tailnet name must fail with TimedOut past DNS deadline");
+    assert_eq!(lookup_err.kind(), std::io::ErrorKind::TimedOut);
+
+    let reply = query_res.expect("handle_query should return SERVFAIL reply on timeout");
+    assert_eq!(parse(&reply).metadata.response_code, ResponseCode::ServFail);
+
+    let ech_err =
+        ech_res.expect_err("unsettled ECH query must fail with TimedOut past DNS deadline");
+    assert_eq!(ech_err.kind(), std::io::ErrorKind::TimedOut);
+
+    assert_eq!(server.hits(), 0);
+    assert!(lock(&tailnet.asked).is_empty());
+}
+
+#[tokio::test]
+async fn post_deadline_empty_view_still_returns_timed_out_with_zero_upstream_queries() {
+    struct FlipsToNoAfterFirstCheck {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MeshClaims for FlipsToNoAfterFirstCheck {
+        fn name(&self, _host: &str) -> NameClaim {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < 3 {
+                NameClaim::Unsettled
+            } else {
+                NameClaim::No
+            }
+        }
+
+        fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn has_subnets(&self) -> bool {
+            false
+        }
+
+        async fn answer(&self, _host: &str, _query: &[u8]) -> std::io::Result<Vec<u8>> {
+            unreachable!("timed-out unsettled query must not call answer")
+        }
+
+        async fn settled(&self) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    let server = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 1)), Duration::ZERO).await;
+    let claims = Arc::new(FlipsToNoAfterFirstCheck {
+        calls: AtomicUsize::new(0),
+    });
+    let sink = Arc::new(Sink::default());
+    let deps = crate::ResolverDeps {
+        mesh: Some(claims.clone()),
+        ..deps(&sink)
+    };
+    let resolver =
+        crate::Resolver::new(&config(&[server.udp_url()]), &HostsConfig::default(), deps).unwrap();
+
+    let query = query_bytes("phone.tail.example", RecordType::A);
+    let (lookup_res, query_res, ech_res) = tokio::join!(
+        resolver.lookup("phone.tail.example", IpVersion::Ipv4, Initiator::Direct),
+        resolver.handle_query(&query, Initiator::App),
+        resolver.resolve_ech("ech.tail.example", Initiator::Proxy),
+    );
+    assert_eq!(lookup_res.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(
+        parse(&query_res.unwrap()).metadata.response_code,
+        ResponseCode::ServFail
+    );
+    assert_eq!(ech_res.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(server.hits(), 0);
+    assert_eq!(
+        claims.calls.load(Ordering::SeqCst),
+        3,
+        "holder must not re-read name() after deadline timeout"
+    );
+}
+
+#[tokio::test]
+async fn simultaneous_deadline_and_settled_returns_timed_out_with_zero_upstream_queries() {
+    struct SimultaneousSettled {
+        settled: AtomicBool,
+        parked: AtomicUsize,
+        calls: AtomicUsize,
+        notify: Notify,
+    }
+
+    #[async_trait]
+    impl MeshClaims for SimultaneousSettled {
+        fn name(&self, _host: &str) -> NameClaim {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.settled.load(Ordering::SeqCst) {
+                NameClaim::No
+            } else {
+                NameClaim::Unsettled
+            }
+        }
+
+        fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn has_subnets(&self) -> bool {
+            false
+        }
+
+        async fn answer(&self, _host: &str, _query: &[u8]) -> std::io::Result<Vec<u8>> {
+            unreachable!("timed-out unsettled query must not call answer")
+        }
+
+        async fn settled(&self) {
+            let fut = self.notify.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            if !self.settled.load(Ordering::SeqCst) {
+                fut.await;
+            }
+        }
+    }
+
+    let server = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 1)), Duration::ZERO).await;
+    let claims = Arc::new(SimultaneousSettled {
+        settled: AtomicBool::new(false),
+        parked: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+        notify: Notify::new(),
+    });
+    let sink = Arc::new(Sink::default());
+    let deps = crate::ResolverDeps {
+        mesh: Some(claims.clone()),
+        ..deps(&sink)
+    };
+    let resolver =
+        crate::Resolver::new(&config(&[server.udp_url()]), &HostsConfig::default(), deps).unwrap();
+
+    let query = query_bytes("phone.tail.example", RecordType::A);
+    let lookup_task = tokio::spawn({
+        let resolver = resolver.clone();
+        async move {
+            resolver
+                .lookup("phone.tail.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    let query_task = tokio::spawn({
+        let resolver = resolver.clone();
+        async move { resolver.handle_query(&query, Initiator::App).await }
+    });
+    let ech_task = tokio::spawn({
+        let resolver = resolver.clone();
+        async move {
+            resolver
+                .resolve_ech("ech.tail.example", Initiator::Proxy)
+                .await
+        }
+    });
+
+    while claims.parked.load(Ordering::SeqCst) < 3 {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+
+    // Block the current_thread runtime past DNS_TIMEOUT, then mark settled + notify before
+    // yielding so both `sleep_until(deadline)` and `mesh.settled()` are ready in the same poll.
+    std::thread::sleep(crate::resolver::DNS_TIMEOUT + Duration::from_millis(50));
+    claims.settled.store(true, Ordering::SeqCst);
+    claims.notify.notify_waiters();
+
+    let lookup_res = lookup_task.await.unwrap();
+    let query_res = query_task.await.unwrap();
+    let ech_res = ech_task.await.unwrap();
+
+    assert_eq!(lookup_res.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(
+        parse(&query_res.unwrap()).metadata.response_code,
+        ResponseCode::ServFail
+    );
+    assert_eq!(ech_res.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(server.hits(), 0);
+    assert_eq!(
+        claims.calls.load(Ordering::SeqCst),
+        3,
+        "deadline must take priority when settled() becomes ready in the same poll"
+    );
+}
+
+#[tokio::test]
+async fn waited_guarded_name_withdrawn_on_settle_fails_while_cold_start_unsettled_falls_through() {
+    struct ToggleClaim {
+        initial: NameClaim,
+        settled: AtomicBool,
+        parked: AtomicUsize,
+        notify: Notify,
+    }
+
+    #[async_trait]
+    impl MeshClaims for ToggleClaim {
+        fn name(&self, _host: &str) -> NameClaim {
+            if self.settled.load(Ordering::SeqCst) {
+                NameClaim::No
+            } else {
+                self.initial
+            }
+        }
+
+        fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn has_subnets(&self) -> bool {
+            false
+        }
+
+        async fn answer(&self, _host: &str, _query: &[u8]) -> std::io::Result<Vec<u8>> {
+            unreachable!("withdrawn claim must not call answer")
+        }
+
+        async fn settled(&self) {
+            let fut = self.notify.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            if !self.settled.load(Ordering::SeqCst) {
+                fut.await;
+            }
+        }
+    }
+
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 1)), Duration::ZERO).await;
+    let fallback = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 2)), Duration::ZERO).await;
+    let mut cfg = config(&[upstream.udp_url()]);
+    cfg.fallback = vec![up(&fallback.udp_url())];
+    cfg.ipv6 = false;
+
+    // 1. Guarded (inherited handover claim) -> withdrawn to No after waiting:
+    //    THIS request must fail with ZERO upstream & fallback queries, while a NEW request succeeds.
+    let guarded = Arc::new(ToggleClaim {
+        initial: NameClaim::Guarded,
+        settled: AtomicBool::new(false),
+        parked: AtomicUsize::new(0),
+        notify: Notify::new(),
+    });
+    let sink = Arc::new(Sink::default());
+    let mut deps_g = deps(&sink);
+    deps_g.mesh = Some(guarded.clone());
+    let resolver_g = crate::Resolver::new(&cfg, &HostsConfig::default(), deps_g).unwrap();
+    let q = query_bytes("solo.a.test", RecordType::A);
+    let lookup_task = tokio::spawn({
+        let r = resolver_g.clone();
+        async move {
+            r.lookup("solo.a.test", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    let query_task = tokio::spawn({
+        let r = resolver_g.clone();
+        async move { r.handle_query(&q, Initiator::App).await }
+    });
+    while guarded.parked.load(Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+    guarded.settled.store(true, Ordering::SeqCst);
+    guarded.notify.notify_waiters();
+
+    assert_eq!(
+        lookup_task.await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        parse(&query_task.await.unwrap().unwrap())
+            .metadata
+            .response_code,
+        ResponseCode::ServFail
+    );
+    assert_eq!(upstream.hits(), 0);
+    assert_eq!(fallback.hits(), 0);
+
+    // Subsequent new request sees No immediately on first check -> resolves via profile upstream.
+    let fresh = resolver_g
+        .lookup("solo.a.test", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(fresh.v4, vec![Ipv4Addr::new(10, 9, 0, 1)]);
+    assert_eq!(upstream.hits(), 1);
+
+    // 2. Ordinary cold-start Unsettled -> withdrawn to No after waiting: preserves cold-start
+    //    semantics and falls through to profile upstream cleanly.
+    let cold = Arc::new(ToggleClaim {
+        initial: NameClaim::Unsettled,
+        settled: AtomicBool::new(false),
+        parked: AtomicUsize::new(0),
+        notify: Notify::new(),
+    });
+    let mut deps_c = deps(&sink);
+    deps_c.mesh = Some(cold.clone());
+    let resolver_c = crate::Resolver::new(&cfg, &HostsConfig::default(), deps_c).unwrap();
+    let cold_task = tokio::spawn({
+        let r = resolver_c.clone();
+        async move {
+            r.lookup("old.cold.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    while cold.parked.load(Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    cold.settled.store(true, Ordering::SeqCst);
+    cold.notify.notify_waiters();
+    let cold_res = cold_task.await.unwrap().unwrap();
+    assert_eq!(cold_res.v4, vec![Ipv4Addr::new(10, 9, 0, 1)]);
 }

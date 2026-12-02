@@ -5,17 +5,17 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/metacubex/tailscale/net/dns"
 	"github.com/metacubex/tailscale/types/dnstype"
 	"github.com/metacubex/tailscale/types/key"
 	"github.com/metacubex/tailscale/types/views"
+	"github.com/metacubex/tailscale/util/dnsname"
 )
 
 func routes(prefixes ...string) *views.Slice[netip.Prefix] {
@@ -54,15 +54,19 @@ func tailnet() *ipnstate.Status {
 }
 
 func TestDigestListsPeersRoutesAndNamesInAStableOrder(t *testing.T) {
-	dns := &tailcfg.DNSConfig{
-		Domains: []string{"tail.example"},
-		Routes: map[string][]*dnstype.Resolver{
+	eff := &dns.Config{
+		AcceptDNS:     true,
+		SearchDomains: []dnsname.FQDN{"tail.example."},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
 			"tail.example.": nil,
-			"corp.example":  {{Addr: "10.1.0.53"}},
+			"corp.example.": {{Addr: "10.1.0.53"}},
 		},
-		ExtraRecords: []tailcfg.DNSRecord{{Name: "db.corp.example", Value: "10.1.0.9"}},
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"db.corp.example.":    {netip.MustParseAddr("10.1.0.9")},
+			"phone.tail.example.": {netip.MustParseAddr("100.64.0.2")},
+		},
 	}
-	got := buildDigest(tailnet(), dns, &ipn.Prefs{RouteAll: true, CorpDNS: true})
+	got := buildDigest(tailnet(), eff, &ipn.Prefs{RouteAll: true, CorpDNS: true})
 	if got.State != "Running" || got.Tailnet != "example.com" || got.MagicDNSSuffix != "tail.example" {
 		t.Fatalf("header: %+v", got)
 	}
@@ -93,36 +97,43 @@ func TestDigestListsPeersRoutesAndNamesInAStableOrder(t *testing.T) {
 	}
 }
 
-func TestDigestNamesOnlyTheSuffixesTheResolverHoldsNow(t *testing.T) {
-	dns := &tailcfg.DNSConfig{
-		Domains:      []string{"tail.example", "corp.example"},
-		Routes:       map[string][]*dnstype.Resolver{"corp.example": {{Addr: "10.1.0.53"}}},
-		ExtraRecords: []tailcfg.DNSRecord{{Name: "db.corp.example", Value: "10.1.0.9"}},
-	}
-	off := buildDigest(tailnet(), dns, &ipn.Prefs{CorpDNS: true})
+func TestDigestNamesOnlyTheSuffixesInEffectiveDNSConfig(t *testing.T) {
+	off := buildDigest(tailnet(), &dns.Config{
+		AcceptDNS:     true,
+		SearchDomains: []dnsname.FQDN{"tail.example.", "corp.example."},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"corp.example.": {{Addr: "10.1.0.53"}},
+		},
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"db.corp.example.": {netip.MustParseAddr("10.1.0.9")},
+		},
+	}, &ipn.Prefs{CorpDNS: true})
 	if len(off.DNS.Local) != 0 || len(off.DNS.Forward) != 1 || off.MagicDNSSuffix != "tail.example" {
 		t.Fatalf("with MagicDNS off its suffix is no local route: %+v", off.DNS)
 	}
-	own := namesOf(&off)
-	for name, held := range map[string]bool{
-		"phone.tail.example.": true, "DB.corp.example": true,
-		"other.tail.example": false, "www.corp.example": false, "example": false,
-	} {
-		if own.holds(name) != held {
-			t.Fatalf("%s held=%v, want %v", name, !held, held)
-		}
-	}
-	dns.Proxied = true
-	on := buildDigest(tailnet(), dns, &ipn.Prefs{CorpDNS: true})
-	if len(on.DNS.Local) != 1 || !namesOf(&on).holds("other.tail.example") {
+
+	on := buildDigest(tailnet(), &dns.Config{
+		AcceptDNS:     true,
+		SearchDomains: []dnsname.FQDN{"tail.example.", "corp.example."},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"tail.example.": nil,
+			"corp.example.": {{Addr: "10.1.0.53"}},
+		},
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"db.corp.example.": {netip.MustParseAddr("10.1.0.9")},
+		},
+	}, &ipn.Prefs{CorpDNS: true})
+	if len(on.DNS.Local) != 1 || on.DNS.Local[0] != "tail.example" {
 		t.Fatalf("with MagicDNS on: %+v", on.DNS)
 	}
-	declined := buildDigest(tailnet(), dns, &ipn.Prefs{})
+
+	declined := buildDigest(tailnet(), &dns.Config{
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"db.corp.example.": {netip.MustParseAddr("10.1.0.9")},
+		},
+	}, &ipn.Prefs{})
 	if len(declined.DNS.Local)+len(declined.DNS.Forward)+len(declined.DNS.Search) != 0 || len(declined.DNS.Extra) != 1 {
 		t.Fatalf("a node that does not take the tailnet's DNS: %+v", declined.DNS)
-	}
-	if (*ownNames)(nil).holds("phone.tail.example") {
-		t.Fatal("names held before any digest")
 	}
 }
 
@@ -176,12 +187,11 @@ func TestControlOnANodeWhoseStartFailedAnswersWithAnError(t *testing.T) {
 }
 
 func TestDigestKeepsTheLastOneWhenARunningTailnetsDNSCannotBeRead(t *testing.T) {
-	unread := errors.New("local API: timeout")
-	if read, err := checkedDigest(tailnet(), nil, unread, &ipn.Prefs{}); err == nil {
+	if read, err := checkedDigest(tailnet(), nil, &ipn.Prefs{}); err == nil {
 		t.Fatalf("a digest without the tailnet's DNS was sent: %+v", read)
 	}
 	starting := &ipnstate.Status{BackendState: "Starting"}
-	if _, err := checkedDigest(starting, nil, unread, &ipn.Prefs{}); err != nil {
+	if _, err := checkedDigest(starting, nil, &ipn.Prefs{}); err != nil {
 		t.Fatalf("a tailnet with no netmap yet has no DNS to read: %v", err)
 	}
 }

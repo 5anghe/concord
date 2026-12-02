@@ -1,5 +1,4 @@
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -45,18 +44,6 @@ impl BuildCtx {
     pub fn with_home(mut self, home: Arc<HomeDir>) -> Self {
         self.home = Some(home);
         self
-    }
-
-    /// mihomo's `C.Path.Resolve` and `IsSafePath`: a relative path joins the home
-    /// directory, and the file must lie inside it, so a profile cannot point a node at a
-    /// key or certificate of the user's elsewhere.
-    pub(crate) fn resolve_file(&self, path: &str) -> Result<PathBuf, BuildError> {
-        let Some(home) = &self.home else {
-            return Ok(PathBuf::from(path));
-        };
-        home.confine_profile_file(path).map_err(|_| {
-            BuildError::invalid(format!("path is not subpath of home directory: {path}"))
-        })
     }
 
     pub(crate) fn read_file(&self, path: &str) -> Result<Vec<u8>, BuildError> {

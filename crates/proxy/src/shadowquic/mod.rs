@@ -154,9 +154,10 @@ impl ShadowQuic {
     async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Arc<SqConn>> {
         self.current
             .offer(
+                cx,
                 &self.connecting,
                 SqConn::alive,
-                || self.establish(cx),
+                async |cx| self.establish(cx).await,
                 |conn| conn.shared.close(),
             )
             .await

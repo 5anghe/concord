@@ -4,9 +4,9 @@ use std::time::Duration;
 use concord_common::{Address, DialCx, Initiator};
 use concord_config::proxy::TlsOpts;
 use concord_quic::{ObfsSpec, transport_config};
-use concord_transport::QuicDialFn;
+use concord_transport::{QuicDialFn, current_dial_scope};
 
-use super::{EnvSlot, POOL_DIALS, pool_chain};
+use super::{POOL_DIALS, pool_chain};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, quic_crypto};
@@ -16,7 +16,6 @@ pub(super) fn dial(
     egress: &Egress,
     tls: &TlsOpts,
     (server, port): (&str, u16),
-    slot: &EnvSlot,
     ctx: &BuildCtx,
     period: i64,
 ) -> Result<QuicDialFn, BuildError> {
@@ -50,29 +49,33 @@ pub(super) fn dial(
             alpn: vec!["h3".into()],
         },
         ctx,
-        Some(slot),
+        true,
     )?;
     let link = Arc::new(QuicLink {
         egress: egress.clone(),
         server: Address::new(server, port),
         server_name: Some(sni),
-        crypto: quic_crypto(&options, ctx.trust.clone(), &["h3"], slot.clone())?,
+        crypto: quic_crypto(&options, ctx.trust.clone(), &["h3"])?,
         transport: LinkTransport::Fixed(Arc::new(h3_transport(period)?)),
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),
     });
-    let slot = slot.clone();
     Ok(Arc::new(move || {
-        let (link, slot) = (link.clone(), slot.clone());
+        let link = link.clone();
         Box::pin(async move {
             let chain = pool_chain(link.egress.name())?;
-            let env = slot
-                .load_full()
+            let scope = current_dial_scope();
+            let barred = scope.as_ref().and_then(|s| s.barred.clone());
+            let env = scope
+                .and_then(|s| s.env)
                 .ok_or_else(|| std::io::Error::other("xhttp QUIC dial without an environment"))?;
             POOL_DIALS
                 .scope(chain, async {
-                    let cx = DialCx::new(&env, Initiator::Proxy, None);
+                    let mut cx = DialCx::new(&env, Initiator::Proxy, None);
+                    if let Some(node) = barred.as_deref() {
+                        cx = cx.barring(node);
+                    }
                     let conn = Arc::new(link.connect_any(&cx).await?);
                     Ok((conn.conn.clone(), conn as Arc<dyn Send + Sync>))
                 })
@@ -199,9 +202,9 @@ mod tests {
         use futures_util::FutureExt;
         let (endpoint, port) = crate::testing::quic_server(b"h3", |socket| socket);
         let ctx = BuildCtx::new(concord_tls::TrustStore::new(b"", vec![]));
-        let slot = Arc::new(arc_swap::ArcSwapOption::new(Some(Arc::new(
-            crate::testing::test_env(),
-        ))));
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Proxy, None);
+        let scope = concord_transport::DialScope::from_cx(&cx);
         let dial = dial(
             &Egress::new("h3", &CommonOpts::default()),
             &TlsOpts {
@@ -211,12 +214,11 @@ mod tests {
                 ..Default::default()
             },
             ("127.0.0.1", port),
-            &slot,
             &ctx,
             0,
         )
         .unwrap();
-        let (client, server) = tokio::join!(dial(), async {
+        let (client, server) = tokio::join!(scope.scoped(dial()), async {
             endpoint.accept().await.unwrap().await.unwrap()
         });
         let (conn, _guard) = client.unwrap();

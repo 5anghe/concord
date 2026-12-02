@@ -245,6 +245,15 @@ impl Claims {
         !self.routes.is_empty()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.local.is_empty()
+            && self.forwarded.is_empty()
+            && self.hosts.is_empty()
+            && self.search.is_empty()
+            && self.peers.is_empty()
+            && self.routes.is_empty()
+    }
+
     pub fn suffixes(&self) -> &[String] {
         &self.suffixes
     }

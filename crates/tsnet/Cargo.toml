@@ -8,17 +8,18 @@ publish.workspace = true
 description = "Binding to the Tailscale node library Concord loads on demand"
 repository.workspace = true
 
-[features]
-test-support = []
-
 [lib]
 doctest = false
+
+[features]
+test-support = ["dep:tempfile"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 concord-platform = { workspace = true }
 libloading = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

@@ -502,6 +502,7 @@ impl Rig {
             home: home.clone(),
             trust: TrustStore::new(b"", Vec::new()),
             factory,
+            extra_builtins: Vec::new(),
             tasks,
         };
         let out = Outbounds::build(&mut profile.clone(), deps)?;

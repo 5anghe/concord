@@ -13,7 +13,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::process::Child;
 
 use crate::cases::{self, Case};
-use crate::core::{CoreSpec, Launch, Running};
+use crate::core::{CoreSpec, Kind, Launch, Running};
 use crate::fresh;
 use crate::isolate::{self, CpuPlan, Netns, Placement, Role};
 use crate::load::{self, Ctx, Metrics, Pids, Workload};
@@ -554,7 +554,7 @@ impl Rig {
             Entry::Socks(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mixed))
         };
         let profile = profile.unwrap_or_else(|| {
-            let base = cases::client_profile(case, mixed, tun);
+            let base = cases::client_profile(case, mixed, tun, spec.kind == Kind::Concord);
             mitm::profile(base, case.name(), far.ip, self.plan.mitm_rules)
         });
         if let Some(authority) = far.authority.as_ref().filter(|_| cases::is_mitm(case.spec)) {

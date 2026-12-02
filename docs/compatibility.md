@@ -86,6 +86,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | Inbound TLS `ech-key` session resumption | Issues TLS session tickets by default (Go `crypto/tls`) | Disables session tickets and session cache on BoringSSL ECH listeners so both ordinary and Vision handshakes hand off cleanly to Concord's native record engine; non-ECH rustls listeners keep session tickets |
 | HTTP proxy authentication on keep-alive connections | Marks the TCP connection trusted after the first authenticated request, returns `403` on wrong credentials, and accepts later requests on that connection with missing or wrong credentials | When authentication is required for the peer (open listeners and `skip-auth-prefixes` clients still accept unauthenticated requests), verifies `Proxy-Authorization` on every request, returns `407 Proxy Authentication Required` with `Proxy-Authenticate: Basic realm="concord", charset="UTF-8"` when credentials are missing or invalid, never routes an unauthenticated username, keeps the connection open for retry only on HTTP/1.1 `Proxy-Connection: keep-alive` requests with no body (absent body or `Content-Length: 0`, matching sing-box, RFC 7235 §3.2/§4.3, and RFC 7617 §2), and closes on HTTP/1.0, non-zero/chunked bodies, framing errors, standard `Connection: close` (RFC 9112 §9.6, beyond sing), or legacy `Proxy-Connection: close` (Concord compatibility handling; see RFC 9112 Appendix C.2.2) |
 | SOCKS5 `UDP ASSOCIATE` relay socket, endpoint policy, and lifetime | Serves all SOCKS5 UDP datagrams on the listener's shared UDP port without checking control connections or credentials, and replies success to `UDP ASSOCIATE` even when `udp: false` | Binds a dedicated ephemeral UDP relay socket per `UDP ASSOCIATE` (fixed-port firewalls and single-port container mappings such as `-p 7890:7890/udp` must allow the ephemeral UDP port range) and replies with its `BND.ADDR:BND.PORT`, which clients must send UDP datagrams to rather than assuming the listener port; enforces a 300 s inbound association timeout (refreshed on accepted uplink datagrams only, independent of the tunnel's 60 s default UDP idle sweep) and a concurrent association cap (`0x01`, though OS FD or ephemeral-port limits may bind earlier), rejects wire `ATYP_DOMAIN` (including numeric IP text), unknown `ATYP`, and incompatible cross-family declarations upfront (`0x08`), rejects multicast and IPv4 limited broadcast (`0x02`), and on global-auth listeners enforces LAN allow/deny plus handshake-auth cross-IP rules (`Host` handshakes may declare another IP only if loopback; unverified open/`skip-auth` handshakes may declare another IP only if that IP does not require auth; verified-user handshakes may declare any admitted same-family unicast IP; violations receive `0x02`) while latching the first valid datagram on port 0 without additional UDP authentication, isolates each association's user identity and NAT flow, revokes reply admission and closes the relay socket when the TCP control connection closes (known limitation: already-established tunnel UDP sessions retire via the tunnel's 60 s idle sweep or on the next downlink write-back `BrokenPipe`; already-established associations continue across named-listener reloads/removals until closed or timed out), and replies `0x07` when `udp: false` |
+| Tailscale (`mesh.tailscale` vs `proxies: type: tailscale`) | Configured as a `proxies` entry (`type: tailscale`), routed by rules, with `ts://` DNS upstreams | Configured as a device-level joined network under `mesh.tailscale` (`enable: true` required; default `false`, matching `tun`, `dns`, `sniffer`, and `ntp`); `proxies` entries of `type: tailscale` are set aside with a warning pointing to `mesh.tailscale`, and `ts://`/`tailscale://` DNS upstreams are skipped with a warning. When `mesh.tailscale.enable` is `true`, Concord reserves the built-in `TAILSCALE` outbound (excluded from `include-all`, included in `GLOBAL`, rejected as a duplicate proxy or group name) and claims tailnet names, split-DNS suffixes, tailnet IPs and accepted subnet routes ahead of mode (`rule`, `global`, `direct`) and rules |
 
 TCP JLS does not resume sessions. Its native Hello matches the AES-capable Go jls-tls default
 (the cipher order can differ from Go on CPUs without AES acceleration), including TLS 1.2 in the offer,
@@ -327,25 +328,37 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   carries and `dns` with `remote-dns-resolve` resolves through it; `ca`, `cert`, `key` and the static keys are
   inline PEM. The tunnel runs on the native IP stack with an MTU of 1500 unless `mtu` says otherwise, kept within
   1280–65495 as for WireGuard, and `ip-stack.mode` is ignored as it is there.
-- **Tailscale:** the node is tsnet from the same metacubex/tailscale module mihomo uses, built as a separate library
-  (`libconcord_tsnet.so`, `libconcord_tsnet.dylib` or `concord_tsnet.dll`) that Concord loads on the first dial of a
-  tailscale node, so a profile without one never loads it; without the library such a dial fails and says where the
-  library belongs. Its connections run on Concord's own IP stack, as WireGuard's do, which answers a peer's ping of
-  the node. A node with no `auth-key` and no saved login fails its dials
-  at once with the login URL, logs it at warning level and sends a `nodeLogin` event, where mihomo logs it at info
-  level and its dials fail without it; in an app, the URL shows as the failed connection's reason. When the device's network changes or the TUN comes up,
-  the node keeps its login and address, as in mihomo, and opens its UDP sockets again on the network now in use; its
-  control and DERP connections carry on until they fail. A node without `hostname` presents its own name, where
-  mihomo presents the program's name, which in an app is the app process and tells the tailnet nothing. Several nodes
-  need their own `state-dir` each, as in mihomo. A `dialer-proxy` carries all of the node's own traffic — control,
-  DERP and WireGuard's UDP, rebuilding a dropped UDP association with backoff — including through outbounds such as
-  SOCKS5, Shadowsocks, Trojan, VMess, VLESS, Hysteria2 and TUIC, where mihomo fails to open a UDP listener. A UDP
-  packet over 4096 bytes on that path is dropped. A build that pins the
-  library's SHA-256 refuses any other library, so a library swapped in beside a core started with privileges does
-  not run in it. Joining a tailnet via `mesh.tailscale` requires `enable: true` (default `false`, matching `tun`,
-  `dns`, `sniffer` and `ntp`): omitting `enable`, leaving `mesh.tailscale:` empty, or setting `enable: false`
-  leaves the tailnet off without claiming tailnet names or routes or touching `state-dir`, so profiles that
-  previously wrote `mesh.tailscale` without `enable` no longer join until `enable: true` is added.
+- **Tailscale:** configured under top-level `mesh.tailscale` (one joined tailnet per profile; `proxies` entries of
+  `type: tailscale` are set aside with a warning pointing to `mesh.tailscale`). Joining a tailnet via `mesh.tailscale`
+  requires `enable: true` (default `false`, matching `tun`, `dns`, `sniffer` and `ntp`): omitting `enable`, leaving
+  `mesh.tailscale:` empty, or setting `enable: false` leaves the tailnet off without claiming tailnet names or routes
+  or touching `state-dir`, so profiles that previously wrote `mesh.tailscale` without `enable` no longer join until
+  `enable: true` is added. When `mesh.tailscale.enable` is `true`, Concord reserves the built-in `TAILSCALE` outbound
+  (excluded from `include-all`, included in `GLOBAL`, and rejected as a user proxy or group name). The node is tsnet
+  from the same metacubex/tailscale module mihomo uses, built as a separate library (`libconcord_tsnet.so`,
+  `libconcord_tsnet.dylib` or `concord_tsnet.dll`) that Concord loads only when `mesh.tailscale` runs, so a profile
+  without one never loads it; without the library, startup records the failure and dials through `TAILSCALE` fail and
+  say why. Its connections run on Concord's own IP stack, as WireGuard's do, which answers a peer's ping of the node.
+  MagicDNS names, split-DNS suffixes, tailnet IPs and accepted subnet routes (excluding routes that overlap the
+  device's own local interface subnets; `accept-routes` defaults to `false`) are claimed ahead of routing mode
+  (`rule`, `global`, `direct`) and rules, and tailnet DNS queries are answered from the node's effective DNS snapshot
+  without falling back to the tailnet's default resolvers. A node without `hostname` uses the device's system hostname
+  (matching the official Tailscale client) rather than the executable name. A node with no `auth-key` and no saved
+  login fails its dials at once with the login URL and logs it at warning level. Reloading a profile with unchanged
+  `mesh.tailscale` settings keeps the running node without re-logging in; `ephemeral: true` keeps state in memory;
+  `state-dir` is confined to a subdirectory of the home directory outside protected host state. When the device's
+  network changes or the TUN comes up, the node keeps its login and address and opens its UDP sockets again on the
+  network now in use. A `dialer-proxy` carries all of the node's own traffic — control, DERP and WireGuard's UDP,
+  rebuilding a dropped UDP association with backoff — including through outbounds such as SOCKS5, Shadowsocks, Trojan,
+  VMess, VLESS, Hysteria2 and TUIC, while barring `TAILSCALE` (including warmed shared carriers) so the node never loops
+  through itself. A UDP packet over 4096 bytes on that path is dropped. A build that pins the library's SHA-256 refuses
+  any other library, so a library swapped in beside a core started with privileges does not run in it. Known limits: a
+  proxy whose `server` is a domain outside the tailnet that resolves into an accepted subnet route still dials from a
+  local socket, and a `DIRECT` UDP destination inside the tailnet does not go through the tailnet; in both cases, route
+  the target to `TAILSCALE` with a rule or set `dialer-proxy: TAILSCALE` on the node. A WireGuard outbound whose peers
+  mix tailnet and non-tailnet endpoints is rejected when built. Outbound ICMP ping and non-TCP/UDP protocols into the
+  tailnet, inbound tailnet connections, subnet or exit-node advertisement, ACL tags, SSH, Taildrop, `system_interface`,
+  relay/DERP serving and certificates are not supported.
 - **mieru:** both transports work against mihomo's mieru listener; the UDP transport with a `dialer-proxy` is
   rejected when the node is built, and padding statistics are approximated.
 - **Hysteria2 `realm-opts`:** works against mihomo's `hysteria2-realm` listener, including through two NATs; it speaks
@@ -382,11 +395,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   set are ignored, so the TUN captures other traffic than they say; the warning says so. An app that embeds Concord
   picks the apps that go through its TUN itself.
 - **DNS:** a `dhcp://<interface>` upstream runs as `system://` with a warning. An `et://`, `easytier://`, `ts://` or
-  `tailscale://` server is skipped with a warning: Concord has no DNS client that asks through such a node. A list,
-  such as `nameserver` or one `nameserver-policy` entry, left with no other server answers REFUSED, and a
-  `nameserver` left so drops `fallback` as well, so those names do not go to another resolver. A `type: tailscale`
-  node still carries connections; the names of its tailnet are not resolved through it, so reach its devices by
-  address.
+  `tailscale://` server is skipped with a warning: `ts://` and `tailscale://` are unnecessary because `mesh.tailscale`
+  resolves MagicDNS names and split-DNS suffixes automatically from the node's effective DNS snapshot, and Concord has
+  no `et://` DNS client. A list, such as `nameserver` or one `nameserver-policy` entry, left with no other server
+  answers REFUSED, and a `nameserver` left so drops `fallback` as well, so those names do not go to another resolver.
 - **Accepted without effect:** `inbound-tfo` (a non-empty value gets a warning).
 - **Deprecated fingerprint names:** `chrome_psk`, the other `chrome_*` variants and `randomized` are read as `chrome`
   and `random` with a warning.

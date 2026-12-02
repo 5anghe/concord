@@ -5,12 +5,12 @@ use gotatun::packet::Packet;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Receives the exclusive `DirectRx` back once `Stack`'s driver exits and closes it.
-pub(crate) type RxReturn = oneshot::Receiver<Option<Box<dyn DirectRx>>>;
+pub type RxReturn = oneshot::Receiver<Option<Box<dyn DirectRx>>>;
 pub(super) type RxReturnTx = oneshot::Sender<Option<Box<dyn DirectRx>>>;
 
 /// Exclusive pull-based batch packet source owned by one `Stack` driver (`Send + !Sync`),
 /// avoiding an intermediate relay task and enforcing single-consumer ownership across stack swaps.
-pub(crate) trait DirectRx: Send + 'static {
+pub trait DirectRx: Send + 'static {
     /// Discards stale batches and opens the source for this driver.
     fn open(&mut self);
     /// Stops accepting incoming batches and wakes any blocked producer.

@@ -50,22 +50,22 @@ impl H3Transport {
         }
     }
 
-    async fn session(&self) -> stdio::Result<Arc<Session>> {
-        let mut slot = self.session.lock().await;
-        if let Some(session) = slot.as_ref().filter(|s| s.conn.close_reason().is_none()) {
-            return Ok(session.clone());
-        }
-        let (conn, guard) = (self.dial)().await?;
+    async fn dial_session(
+        &self,
+        scope: &crate::DialScope,
+        shared: bool,
+    ) -> stdio::Result<Arc<Session>> {
+        let (conn, guard) = scope.scoped((self.dial)()).await?;
         let (mut driver, requests) = ::h3::client::builder()
             .send_grease(false)
             .build(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(error)?;
-        let weak = Arc::downgrade(&self.session);
+        let weak = shared.then(|| Arc::downgrade(&self.session));
         let id = conn.stable_id();
         let task = self.tasks.spawn(async move {
             let _ = driver.wait_idle().await;
-            if let Some(slot) = weak.upgrade() {
+            if let Some(slot) = weak.and_then(|w| w.upgrade()) {
                 let mut slot = slot.lock().await;
                 if slot.as_ref().is_some_and(|s| s.conn.stable_id() == id) {
                     slot.take();
@@ -73,16 +73,31 @@ impl H3Transport {
             }
             drop(guard);
         });
-        let session = Arc::new(Session {
+        Ok(Arc::new(Session {
             conn,
             requests,
             driver: task,
-        });
+        }))
+    }
+
+    async fn session(&self, scope: &crate::DialScope) -> stdio::Result<Arc<Session>> {
+        if scope.is_barred() {
+            return self.dial_session(scope, false).await;
+        }
+        let mut slot = self.session.lock().await;
+        if let Some(session) = slot.as_ref().filter(|s| s.conn.close_reason().is_none()) {
+            return Ok(session.clone());
+        }
+        let session = self.dial_session(scope, true).await?;
         *slot = Some(session.clone());
         Ok(session)
     }
 
-    async fn request(&self, req: &Built) -> stdio::Result<(RequestStream, Arc<Session>)> {
+    async fn request(
+        &self,
+        req: &Built,
+        scope: &crate::DialScope,
+    ) -> stdio::Result<(RequestStream, Arc<Session>)> {
         let mut request = http::Request::builder()
             .method(req.method.as_str())
             .version(http::Version::HTTP_3)
@@ -94,7 +109,7 @@ impl H3Transport {
         }
         let request = request.body(()).map_err(error)?;
         for retry in [true, false] {
-            let session = self.session().await?;
+            let session = self.session(scope).await?;
             let result = session.requests.clone().send_request(request.clone()).await;
             match result {
                 Ok(stream) => return Ok((stream, session)),
@@ -129,8 +144,13 @@ impl H3Transport {
         })
     }
 
-    pub(super) async fn fixed(&self, req: &Built, body: Vec<u8>) -> stdio::Result<u16> {
-        let (stream, session) = self.request(req).await?;
+    pub(super) async fn fixed(
+        &self,
+        req: &Built,
+        body: Vec<u8>,
+        scope: &crate::DialScope,
+    ) -> stdio::Result<u16> {
+        let (stream, session) = self.request(req, scope).await?;
         let (send, recv) = stream.split();
         let mut upload = H3Upload::new(send);
         if !body.is_empty() {
@@ -143,15 +163,23 @@ impl H3Transport {
         Ok(status)
     }
 
-    pub(super) async fn download(&self, req: &Built) -> stdio::Result<Pending> {
-        let (stream, session) = self.request(req).await?;
+    pub(super) async fn download(
+        &self,
+        req: &Built,
+        scope: &crate::DialScope,
+    ) -> stdio::Result<Pending> {
+        let (stream, session) = self.request(req, scope).await?;
         let (send, recv) = stream.split();
         H3Upload::new(send).finish().await?;
         Ok(Self::response(recv, session))
     }
 
-    pub(super) async fn stream(&self, req: &Built) -> stdio::Result<(super::BoxWrite, Pending)> {
-        let (stream, session) = self.request(req).await?;
+    pub(super) async fn stream(
+        &self,
+        req: &Built,
+        scope: &crate::DialScope,
+    ) -> stdio::Result<(super::BoxWrite, Pending)> {
+        let (stream, session) = self.request(req, scope).await?;
         let (send, recv) = stream.split();
         Ok((
             Box::new(H3Writer::new(send, session.clone())),

@@ -240,6 +240,7 @@ fn test_runtime_with_sniffer(
             home: Arc::new(HomeDir::new(std::env::temp_dir())),
             trust,
             factory: Arc::new(StaticFactory(outbound)),
+            extra_builtins: Vec::new(),
             tasks: Tasks::default(),
         },
     )

@@ -84,6 +84,8 @@ pub struct GroupDeps {
     pub home: Arc<HomeDir>,
     pub trust: Arc<TrustStore>,
     pub factory: Arc<dyn NodeFactory>,
+    /// Extra built-in leaves owned outside `proxies` (such as `TAILSCALE`), excluded from `include-all`.
+    pub extra_builtins: Vec<Arc<dyn Outbound>>,
     /// Where provider updates, health checks and their HTTP connections run.
     pub tasks: Tasks,
 }

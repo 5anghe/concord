@@ -161,7 +161,7 @@ impl Drop for Counted {
 }
 
 impl Slot {
-    fn new(udp: bool) -> Arc<Slot> {
+    pub(super) fn new(udp: bool) -> Arc<Slot> {
         Arc::new(Slot {
             udp,
             live: tokio::sync::Mutex::new(None),

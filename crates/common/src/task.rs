@@ -8,10 +8,19 @@ use tokio::runtime::{EnterGuard, Handle};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+
+/// Guarantees the parent tracker token drops strictly BEFORE the child scope token on completion,
+/// cancellation, panic, or pre-poll drop (Rust drops struct fields in declaration order).
+struct ScopedTokens {
+    _parent: TaskTrackerToken,
+    _scope: Option<TaskTrackerToken>,
+}
 
 #[derive(Clone, Default)]
 pub struct Tasks {
     tracker: TaskTracker,
+    scope: Option<TaskTracker>,
     stop: CancellationToken,
     handle: Option<Handle>,
 }
@@ -29,6 +38,7 @@ impl Tasks {
     pub fn new(tracker: TaskTracker, stop: CancellationToken, handle: Handle) -> Self {
         Tasks {
             tracker,
+            scope: None,
             stop,
             handle: Some(handle),
         }
@@ -43,8 +53,30 @@ impl Tasks {
     pub fn with_stop(&self, stop: CancellationToken) -> Self {
         Tasks {
             tracker: self.tracker.clone(),
+            scope: self.scope.clone(),
             stop,
             handle: self.handle.clone(),
+        }
+    }
+
+    /// Creates a child `Tasks` watching `stop` whose tasks are tracked by BOTH the parent
+    /// `TaskTracker` and the returned per-scope `TaskTracker`. Every spawned task releases its
+    /// parent tracker token strictly before releasing its child scope token.
+    pub fn child_scope(&self, stop: CancellationToken) -> (Self, TaskTracker) {
+        let scope = TaskTracker::new();
+        let child = Tasks {
+            tracker: self.tracker.clone(),
+            scope: Some(scope.clone()),
+            stop,
+            handle: self.handle.clone(),
+        };
+        (child, scope)
+    }
+
+    fn tokens(&self) -> ScopedTokens {
+        ScopedTokens {
+            _parent: self.tracker.token(),
+            _scope: self.scope.as_ref().map(TaskTracker::token),
         }
     }
 
@@ -62,7 +94,11 @@ impl Tasks {
         R: Send + 'static,
     {
         let handle = self.handle();
-        self.tracker.spawn_blocking_on(work, &handle)
+        let tokens = self.tokens();
+        handle.spawn_blocking(move || {
+            let _tokens = tokens;
+            work()
+        })
     }
 
     /// Runs `task` until it ends or the owner stops. Panics outside a runtime, like
@@ -72,7 +108,12 @@ impl Tasks {
         F: Future<Output = ()> + Send + 'static,
     {
         let handle = self.handle();
-        self.tracker.spawn_on(self.until_stopped(task), &handle)
+        let tokens = self.tokens();
+        let fut = self.until_stopped(task);
+        handle.spawn(async move {
+            let _tokens = tokens;
+            fut.await;
+        })
     }
 
     /// Like `spawn`, for a caller that awaits the output: `None` when the owner stopped first.
@@ -83,10 +124,11 @@ impl Tasks {
     {
         let handle = self.handle();
         let stop = self.stop.clone();
-        self.tracker.spawn_on(
-            async move { stop.run_until_cancelled_owned(task).await },
-            &handle,
-        )
+        let tokens = self.tokens();
+        handle.spawn(async move {
+            let _tokens = tokens;
+            stop.run_until_cancelled_owned(task).await
+        })
     }
 
     /// A teardown nothing waits for, started where there may be no runtime (a `Drop`); without
@@ -98,7 +140,12 @@ impl Tasks {
         let Some(handle) = self.runtime() else {
             return false;
         };
-        self.tracker.spawn_on(self.until_stopped(task), &handle);
+        let tokens = self.tokens();
+        let fut = self.until_stopped(task);
+        handle.spawn(async move {
+            let _tokens = tokens;
+            fut.await;
+        });
         true
     }
 
@@ -112,7 +159,11 @@ impl Tasks {
         let Some(handle) = self.runtime() else {
             return false;
         };
-        self.tracker.spawn_on(task, &handle);
+        let tokens = self.tokens();
+        handle.spawn(async move {
+            let _tokens = tokens;
+            task.await;
+        });
         true
     }
 

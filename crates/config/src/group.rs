@@ -301,8 +301,14 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
 }
 
 impl GroupDef {
-    pub(crate) fn global(proxies: &[ProxyDef], groups: &[GroupDef], url: &str) -> Self {
+    pub(crate) fn global(
+        proxies: &[ProxyDef],
+        groups: &[GroupDef],
+        extra_builtins: &[&str],
+        url: &str,
+    ) -> Self {
         let mut members = vec!["DIRECT".to_string(), "REJECT".to_string()];
+        members.extend(extra_builtins.iter().map(|name| (*name).to_string()));
         members.extend(proxies.iter().map(|p| p.name.clone()));
         members.extend(groups.iter().map(|g| g.name.clone()));
         GroupDef {

@@ -78,6 +78,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | shadowsocks | AEAD-2022 padding of 1 to 900 bytes under 900-byte payloads | None | PR citing sing-shadowsocks |
 | shadowsocks | `set_clock`; split halves; owned in-place writes | None | Last, as one design discussion: the largest and most Concord-specific |
 | shadowsocks | Cache a UDP cipher by key bytes, and only after its packet opens | None | Bug-fix PR: unauthenticated datagrams fill the cache |
+| tailscale | `Manager.SetConfigHook`, `Manager.QueryTailnet`, and `Resolver.QueryTailnet` / `SplitRouteFor` | None | Propose an effective-DNS observer hook and a no-default tailnet query path to metacubex/tailscale |
 | tokio | Notify peer workers only after `transition_from_parked` removes self from `idle.sleepers` | None | Bug-fix PR |
 | tokio | Check pending queues in `transition_worker_from_searching` before waking a parked worker | None | Bug-fix PR |
 | tokio | Notify peer workers on `yield_now` only when `should_notify_others()` is true | None | Bug-fix PR |
@@ -729,3 +730,25 @@ The package archive checksum is `10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662
 - `src/lib.rs`: `SendStream` and `BidiStream` implement `poll_acked` through `quinn::SendStream::poll_acked`, a
   peer's STOP_SENDING becoming `StreamTerminated` and a lost connection its connection error. Withdraw with the h3
   change.
+
+## tailscale v0.0.0-20260821153257-ff0ecd818181
+
+Go module `github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`, wired into `crates/tsnet/go/go.mod` via
+`replace` and audited by `xtask`'s `vendor_patches` test against `vendor/UPSTREAM.sha256` (regenerated from
+`$(go env GOMODCACHE)/github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`).
+
+- `*_test.go`: Go test sources, omitted.
+- `net/dns/manager.go`: `Manager.SetConfigHook` observes the latest `*dns.Config` successfully installed into
+  `m.resolver` (coalescing concurrent updates; tracked via `installedCfg`, never pending retry configs stored in
+  `m.config` when `compileConfig` fails; cloned and serialized outside `m.mu` under `hookMu`, with a non-reentrant
+  callback contract) so `crates/tsnet/go` builds its digest from the installed DNS config instead of re-deriving
+  `dnsConfigForNetmap` from `tailcfg.DNSConfig` (eventual consistency holds between Go resolver activation and FFI
+  digest arrival in Rust). `Manager.QueryTailnet` mirrors `Manager.Query` while delegating to `Resolver.QueryTailnet`.
+- `net/dns/resolver/tsdns.go`: `Resolver.SetConfig` publishes a single atomic `tailnetSnapshot` containing local
+  hosts, authoritative suffixes, subdomain hosts, and explicit split-DNS routes (excluding `"."` and
+  `cloudHostFallback`); `SetMagicDNSHosts` publishes `magicBox` atomically. `Resolver.QueryTailnet` reads one
+  snapshot per query, handles reverse and non-reverse `PTR` locally or via explicit split routes (guarding empty
+  `PTR` answers in `marshalResponse`), forwards split matches by passing explicit resolvers to
+  `forwarder.forwardWithDestChan` so default resolvers and `cloudHostFallback` are never consulted, and returns
+  `NXDOMAIN` locally for unheld names. `Resolver.SplitRouteFor` exposes the matched explicit split suffix, and
+  `Resolver.TestOnlySetCloudFallback` injects observable cloud fallback resolvers for tests.

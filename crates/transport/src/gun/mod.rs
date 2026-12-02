@@ -99,20 +99,35 @@ impl GunClient {
         (slot, guard)
     }
 
-    async fn sender(&self, slot: &ClientSlot) -> io::Result<(SendRequest<Bytes>, Arc<Activity>)> {
+    async fn sender(
+        &self,
+        slot: &ClientSlot,
+        scope: &crate::DialScope,
+    ) -> io::Result<(SendRequest<Bytes>, Arc<Activity>)> {
         let interval = Duration::from_secs(u64::from(self.opts.ping_interval));
-        slot.ready_sender(
+        slot.ready_sender_for(
             &self.dial,
             &crate::h2io::client_builder(),
             &self.tasks,
             Some(interval),
+            scope,
         )
         .await
     }
 
     pub async fn dial(&self) -> io::Result<BoxStream> {
-        let (slot, guard) = self.pick();
-        let (mut sender, activity) = self.sender(&slot).await?;
+        self.dial_with(&crate::DialScope::default()).await
+    }
+
+    pub async fn dial_with(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
+        let (slot, guard) = if scope.is_barred() {
+            let fresh = Arc::new(ClientSlot::new());
+            let guard = fresh.reserve();
+            (fresh, guard)
+        } else {
+            self.pick()
+        };
+        let (mut sender, activity) = self.sender(&slot, scope).await?;
         let user_agent = if self.opts.user_agent.is_empty() {
             DEFAULT_USER_AGENT
         } else {

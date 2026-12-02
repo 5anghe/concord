@@ -23,7 +23,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{BoxStream, Tasks};
+use concord_common::{BoxStream, DialCx, DialEnv, Tasks};
 use concord_tls::TlsConnector;
 use futures_util::future::BoxFuture;
 
@@ -60,6 +60,42 @@ pub mod fuzzing {
 pub const RESET_DRAIN: Duration = Duration::from_secs(10);
 
 pub type DialFn = Arc<dyn Fn() -> BoxFuture<'static, io::Result<BoxStream>> + Send + Sync>;
+
+tokio::task_local! {
+    static ACTIVE_DIAL_SCOPE: DialScope;
+}
+
+/// Per-flow dial environment and barred-node constraint carried into pooled transports (gRPC,
+/// XHTTP, sing-mux), spawned upload tasks (XHTTP `packet-up`), and dynamic TLS ECH lookups.
+#[derive(Clone, Default)]
+pub struct DialScope {
+    pub env: Option<Arc<DialEnv>>,
+    pub barred: Option<Arc<str>>,
+}
+
+impl DialScope {
+    pub fn from_cx(cx: &DialCx<'_>) -> Self {
+        Self {
+            env: Some(Arc::new(cx.env.clone())),
+            barred: cx.barred().map(Arc::from),
+        }
+    }
+
+    pub fn is_barred(&self) -> bool {
+        self.barred.is_some()
+    }
+
+    pub async fn scoped<F, T>(&self, work: F) -> T
+    where
+        F: Future<Output = T>,
+    {
+        ACTIVE_DIAL_SCOPE.scope(self.clone(), work).await
+    }
+}
+
+pub fn current_dial_scope() -> Option<DialScope> {
+    ACTIVE_DIAL_SCOPE.try_with(Clone::clone).ok()
+}
 
 /// For layers that dial for themselves (`Grpc`, `Xhttp`): each stream from
 /// `dial` goes through TLS, held whole by the layer's HTTP client, and
@@ -157,18 +193,31 @@ impl TransportStack {
     }
 
     pub async fn apply(&self, io: BoxStream, target_host: &str) -> io::Result<BoxStream> {
-        self.run(Some(io), target_host).await
+        self.run(Some(io), target_host, &DialScope::default()).await
     }
 
     pub async fn apply_owned(&self, target_host: &str) -> io::Result<BoxStream> {
-        self.run(None, target_host).await
+        self.run(None, target_host, &DialScope::default()).await
     }
 
-    async fn run(&self, mut io: Option<BoxStream>, target_host: &str) -> io::Result<BoxStream> {
+    pub async fn apply_owned_with(
+        &self,
+        target_host: &str,
+        scope: &DialScope,
+    ) -> io::Result<BoxStream> {
+        self.run(None, target_host, scope).await
+    }
+
+    async fn run(
+        &self,
+        mut io: Option<BoxStream>,
+        target_host: &str,
+        scope: &DialScope,
+    ) -> io::Result<BoxStream> {
         for layer in &self.layers {
             let stream = match (layer, io.take()) {
-                (Layer::Grpc(client), _) => client.dial().await?,
-                (Layer::Xhttp(client), _) => client.dial().await?,
+                (Layer::Grpc(client), _) => client.dial_with(scope).await?,
+                (Layer::Xhttp(client), _) => client.dial_with(scope).await?,
                 (_, None) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,

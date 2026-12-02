@@ -24,7 +24,6 @@ concord-tls = { workspace = true }
 concord-transport = { workspace = true }
 concord-quic = { workspace = true }
 concord-netstack = { workspace = true }
-concord-tsnet = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
@@ -78,7 +77,6 @@ hickory-proto = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-concord-tsnet = { workspace = true, features = ["test-support"] }
 h2 = { workspace = true }
 concord-test-support = { workspace = true, features = ["tls"] }
 tokio = { workspace = true, features = ["full", "test-util"] }

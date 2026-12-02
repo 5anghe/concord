@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use self::h2mux::H2MuxSession;
 use self::padding::{encode_request, padding_conn, protocol_conn};
 use self::smux::SmuxSession;
-use self::wire::{Kind, client_stream, mux_destination};
+use self::wire::{Kind, client_stream, client_stream_with_guard, mux_destination};
 use self::yamux::YamuxSession;
 use crate::h2io::StreamGuard;
 use crate::http1::invalid;
@@ -117,6 +117,14 @@ impl Default for SingMuxOptions {
     }
 }
 
+struct CloseSession(Arc<dyn MuxSession>);
+
+impl Drop for CloseSession {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 #[derive(Default)]
 struct SessionPool {
     epoch: u64,
@@ -164,24 +172,53 @@ impl SingMuxClient {
     }
 
     pub async fn connect_tcp(&self, destination: &Address) -> io::Result<BoxStream> {
-        let stream = self.open_stream().await?;
-        Ok(Box::new(client_stream(stream, Kind::Tcp, destination)?))
+        self.connect_tcp_with(destination, &crate::DialScope::default())
+            .await
+    }
+
+    pub async fn connect_tcp_with(
+        &self,
+        destination: &Address,
+        scope: &crate::DialScope,
+    ) -> io::Result<BoxStream> {
+        let (stream, keep) = self.open_stream(scope).await?;
+        Ok(Box::new(client_stream_with_guard(
+            stream,
+            Kind::Tcp,
+            destination,
+            keep,
+        )?))
     }
 
     /// A UDP flow to one fixed destination: each packet is a 2-byte length and its payload.
     pub async fn connect_udp(&self, destination: &Address) -> io::Result<BoxStream> {
-        let stream = self.open_stream().await?;
-        Ok(Box::new(client_stream(stream, Kind::Udp, destination)?))
+        let (stream, keep) = self.open_stream(&crate::DialScope::default()).await?;
+        Ok(Box::new(client_stream_with_guard(
+            stream,
+            Kind::Udp,
+            destination,
+            keep,
+        )?))
     }
 
     /// A UDP socket whose every packet is a SOCKS address, a 2-byte length and its payload.
     pub async fn listen_packet(&self, first: Option<&Address>) -> io::Result<BoxStream> {
-        let stream = self.open_stream().await?;
+        self.listen_packet_with(first, &crate::DialScope::default())
+            .await
+    }
+
+    pub async fn listen_packet_with(
+        &self,
+        first: Option<&Address>,
+        scope: &crate::DialScope,
+    ) -> io::Result<BoxStream> {
+        let (stream, keep) = self.open_stream(scope).await?;
         let destination = first.cloned().unwrap_or_else(mux_destination);
-        Ok(Box::new(client_stream(
+        Ok(Box::new(client_stream_with_guard(
             stream,
             Kind::UdpAddr,
             &destination,
+            keep,
         )?))
     }
 
@@ -204,18 +241,39 @@ impl SingMuxClient {
         }
     }
 
-    async fn open_stream(&self) -> io::Result<BoxStream> {
+    async fn open_stream(
+        &self,
+        scope: &crate::DialScope,
+    ) -> io::Result<(BoxStream, Option<Arc<dyn Send + Sync>>)> {
+        if scope.is_barred() {
+            let session = tokio::time::timeout(self.opts.tcp_timeout, self.new_session(scope))
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            let keep: Arc<dyn Send + Sync> = Arc::new(CloseSession(session.clone()));
+            let stream = match tokio::time::timeout(self.opts.tcp_timeout, session.open()).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+            };
+            return Ok((stream, Some(keep)));
+        }
         let mut last = io::Error::other("no attempt was made");
         for _ in 0..2 {
-            let (session, guard) = match self.offer().await {
+            let (session, guard) = match self.offer(scope).await {
                 Ok(picked) => picked,
                 Err(err) => {
+                    if matches!(
+                        concord_common::CoreError::of(&err),
+                        Some(concord_common::CoreError::BarredNode(_))
+                    ) {
+                        return Err(err);
+                    }
                     last = err;
                     continue;
                 }
             };
             match tokio::time::timeout(self.opts.tcp_timeout, session.open_reserved(guard)).await {
-                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Ok(stream)) => return Ok((stream, None)),
                 Ok(Err(err)) => last = err,
                 Err(_) => last = io::ErrorKind::TimedOut.into(),
             }
@@ -275,7 +333,10 @@ impl SingMuxClient {
         pick
     }
 
-    async fn offer(&self) -> io::Result<(Arc<dyn MuxSession>, Option<StreamGuard>)> {
+    async fn offer(
+        &self,
+        scope: &crate::DialScope,
+    ) -> io::Result<(Arc<dyn MuxSession>, Option<StreamGuard>)> {
         if let PoolPick::Reuse(session, guard) = self.try_pick_reusable() {
             return Ok((session, guard));
         }
@@ -287,7 +348,7 @@ impl SingMuxClient {
             PoolPick::Reuse(session, guard) => return Ok((session, guard)),
             PoolPick::NeedDial(epoch) => epoch,
         };
-        let session = tokio::time::timeout(self.opts.tcp_timeout, self.new_session())
+        let session = tokio::time::timeout(self.opts.tcp_timeout, self.new_session(scope))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         #[cfg(test)]
@@ -307,8 +368,8 @@ impl SingMuxClient {
         Ok((session, guard))
     }
 
-    async fn new_session(&self) -> io::Result<Arc<dyn MuxSession>> {
-        let conn = (self.dial)(mux_destination()).await?;
+    async fn new_session(&self, scope: &crate::DialScope) -> io::Result<Arc<dyn MuxSession>> {
+        let conn = scope.scoped((self.dial)(mux_destination())).await?;
         let version = u8::from(self.opts.padding);
         let request = encode_request(version, self.opts.protocol.id(), self.opts.padding);
         let mut conn: BoxStream = protocol_conn(conn, request);

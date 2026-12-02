@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
 use concord_common::{
     Address, ConnStep, DialCx, Initiator, PacketBuf, SockOpts, SocketFactory, Tasks,
 };
@@ -18,9 +17,9 @@ use concord_quic::{
     Transport, close_on_stop, io_error, wrap_socket,
 };
 use concord_tls::{QuicTls, TlsOptions, TrustStore};
+use concord_transport::DialScope;
 
 use crate::ctx::{BuildCtx, BuildError};
-use crate::link::EnvSlot;
 use crate::tlsmap::{TlsSpec, tls_options};
 use concord_net::dial_each;
 
@@ -89,8 +88,8 @@ fn client_endpoint_config() -> EndpointConfig {
 
 pub(crate) enum Crypto {
     Rustls(Arc<rustls::ClientConfig>),
-    /// The config follows the ECH record looked up through the environment the link was dialed with.
-    EchLookup(Arc<QuicTls>, EnvSlot),
+    /// The config follows the ECH record looked up through the active per-dial [`DialScope`].
+    EchLookup(Arc<QuicTls>),
     Custom(Arc<dyn quinn::crypto::ClientConfig>),
 }
 
@@ -139,13 +138,11 @@ pub(crate) fn quic_crypto(
     options: &TlsOptions,
     trust: Arc<TrustStore>,
     alpn: &[&str],
-    env: EnvSlot,
 ) -> Result<Crypto, BuildError> {
     if options.ech_lookup.is_some() && options.ech_config_list.is_none() {
-        return Ok(Crypto::EchLookup(
-            Arc::new(QuicTls::new(options, trust, alpn)?),
-            env,
-        ));
+        return Ok(Crypto::EchLookup(Arc::new(QuicTls::new(
+            options, trust, alpn,
+        )?)));
     }
     Ok(Crypto::Rustls(concord_tls::quic_client_config(
         options, trust, alpn,
@@ -170,7 +167,6 @@ pub(crate) fn node_crypto(
     } else {
         tls.alpn.clone()
     };
-    let env_slot: EnvSlot = Arc::new(ArcSwapOption::empty());
     let options = tls_options(
         tls,
         TlsSpec {
@@ -178,10 +174,10 @@ pub(crate) fn node_crypto(
             alpn: alpn.clone(),
         },
         ctx,
-        Some(&env_slot),
+        true,
     )?;
     let alpn: Vec<&str> = alpn.iter().map(String::as_str).collect();
-    let crypto = quic_crypto(&options, ctx.trust.clone(), &alpn, env_slot)?;
+    let crypto = quic_crypto(&options, ctx.trust.clone(), &alpn)?;
     Ok((server_name, crypto))
 }
 
@@ -332,9 +328,9 @@ impl QuicLink {
             .unwrap_or_else(|| remote.ip().to_string());
         let looked_up;
         let crypto = match &self.crypto {
-            Crypto::EchLookup(tls, env) => {
-                env.store(Some(Arc::new(cx.env.clone())));
-                looked_up = Crypto::Rustls(tls.config(&name).await?);
+            Crypto::EchLookup(tls) => {
+                let scope = DialScope::from_cx(cx);
+                looked_up = Crypto::Rustls(scope.scoped(tls.config(&name)).await?);
                 &looked_up
             }
             other => other,

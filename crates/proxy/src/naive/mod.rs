@@ -73,6 +73,9 @@ async fn bounded<T>(
 impl Naive {
     /// One of `insecure-concurrency` connections, taken in turn as cronet-go does.
     async fn session(&self, cx: &DialCx<'_>) -> io::Result<Arc<Conn>> {
+        if cx.barred().is_some() {
+            return bounded(cx.remaining(), self.dialer.connect(cx)).await;
+        }
         let turn = self.next.fetch_add(1, Ordering::Relaxed) % self.concurrency;
         let slot = {
             let mut slots = lock(&self.slots);
@@ -90,10 +93,16 @@ impl Naive {
             let retired = lock(&self.retired);
             (slot.session.get(|_| true).0, retired.resets.ticket())
         };
-        let connect = || bounded(cx.remaining(), self.dialer.connect(cx));
+        let limit = cx.remaining();
         let conn = slot
             .session
-            .offer(&slot.dialing, Conn::usable, connect, |conn| conn.close())
+            .offer(
+                cx,
+                &slot.dialing,
+                Conn::usable,
+                async |cx| bounded(limit, self.dialer.connect(cx)).await,
+                |conn| conn.close(),
+            )
             .await?;
         if let Some(held) = held.filter(|held| !Arc::ptr_eq(held, &conn)) {
             self.retire(&held, since);

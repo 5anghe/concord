@@ -24,6 +24,10 @@ pub trait SessionTunnel: Send + Sync + 'static {
     fn resolve(&self, host: String) -> impl Future<Output = io::Result<IpAddr>> + Send + 'static;
 
     fn usable(&self) -> bool;
+
+    fn admits_target(&self, _target: SocketAddr) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// UDP through the tunnel. A destination given by name is resolved once per name,
@@ -51,6 +55,10 @@ impl<T: SessionTunnel> StackSession<T> {
         let ip = self.tunnel.resolve(host.to_string()).await?;
         lock(&self.names).insert(host.to_string(), ip);
         Ok(())
+    }
+
+    pub fn seed_resolved(&self, host: &str, ip: IpAddr) {
+        lock(&self.names).insert(host.to_string(), ip);
     }
 
     fn poll_target(&self, cx: &mut Context<'_>, dst: &Address) -> Poll<io::Result<SocketAddr>> {
@@ -94,6 +102,7 @@ impl<T: SessionTunnel> PacketSession for StackSession<T> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let target = ready!(self.poll_target(cx, dst))?;
+        self.tunnel.admits_target(target)?;
         self.port.poll_send_to(cx, pkt.as_slice(), target)
     }
 

@@ -25,9 +25,34 @@ type testViaOps struct {
 }
 
 var (
-	testViaMu  sync.RWMutex
-	testViaCur *testViaOps
+	testViaMu    sync.RWMutex
+	testViaCur   *testViaOps
+	testNetmapMu sync.Mutex
+	testNetmaps  []string
 )
+
+//export cts_test_go_netmap
+func cts_test_go_netmap(t *C.char, l C.size_t) {
+	msg := C.GoStringN(t, C.int(l))
+	testNetmapMu.Lock()
+	testNetmaps = append(testNetmaps, msg)
+	testNetmapMu.Unlock()
+}
+
+func testResetNetmaps() {
+	testNetmapMu.Lock()
+	testNetmaps = nil
+	testNetmapMu.Unlock()
+}
+
+func testLastNetmap() string {
+	testNetmapMu.Lock()
+	defer testNetmapMu.Unlock()
+	if len(testNetmaps) == 0 {
+		return ""
+	}
+	return testNetmaps[len(testNetmaps)-1]
+}
 
 func setTestViaOps(ops *testViaOps) {
 	testViaMu.Lock()

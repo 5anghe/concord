@@ -15,9 +15,32 @@ use super::transport::Lease;
 #[derive(Default)]
 struct State {
     buf: Vec<u8>,
-    failure: Option<(io::ErrorKind, String)>,
+    failure: Option<Failure>,
     closed: bool,
     posting: bool,
+}
+
+enum Failure {
+    Barred(String),
+    Io(io::ErrorKind, String),
+}
+
+impl Failure {
+    fn from_io(err: io::Error) -> Self {
+        if let Some(concord_common::CoreError::BarredNode(node)) =
+            concord_common::CoreError::of(&err)
+        {
+            return Self::Barred(node.clone());
+        }
+        Self::Io(err.kind(), err.to_string())
+    }
+
+    fn to_io(&self) -> io::Error {
+        match self {
+            Self::Barred(node) => concord_common::CoreError::BarredNode(node.clone()).into(),
+            Self::Io(kind, msg) => io::Error::new(*kind, msg.clone()),
+        }
+    }
 }
 
 struct Shared {
@@ -31,6 +54,7 @@ struct Shared {
 struct Launcher {
     factory: Arc<RequestFactory>,
     transport: Lease,
+    scope: crate::DialScope,
     session: String,
     interval: Range,
     tasks: concord_common::Tasks,
@@ -56,6 +80,7 @@ impl PacketUp {
     pub fn start(
         factory: Arc<RequestFactory>,
         transport: Lease,
+        scope: crate::DialScope,
         session: String,
         max_bytes: usize,
         interval: Range,
@@ -73,6 +98,7 @@ impl PacketUp {
             launcher: Some(Launcher {
                 factory,
                 transport,
+                scope,
                 session,
                 interval,
                 tasks: tasks.clone(),
@@ -85,6 +111,7 @@ async fn upload_loop(
     shared: Arc<Shared>,
     factory: Arc<RequestFactory>,
     transport: Lease,
+    scope: crate::DialScope,
     session: String,
     interval: Range,
 ) {
@@ -133,15 +160,15 @@ async fn upload_loop(
         };
         shared.space.wake();
         let outcome = match factory.packet_request(&session, seq, &payload) {
-            Ok((request, body)) => match transport.fixed(&request, body).await {
+            Ok((request, body)) => match transport.fixed(&request, body, &scope).await {
                 Ok(200) => Ok(()),
-                Ok(status) => Err((
+                Ok(status) => Err(Failure::Io(
                     io::ErrorKind::Other,
                     format!("xhttp packet-up bad status: {status}"),
                 )),
-                Err(err) => Err((err.kind(), err.to_string())),
+                Err(err) => Err(Failure::from_io(err)),
             },
-            Err(err) => Err((err.kind(), err.to_string())),
+            Err(err) => Err(Failure::from_io(err)),
         };
         seq += 1;
         let mut state = lock(&shared);
@@ -167,8 +194,8 @@ impl AsyncWrite for PacketUp {
         let this = self.get_mut();
         let shared = &this.shared;
         let mut state = lock(shared);
-        if let Some((kind, message)) = &state.failure {
-            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+        if let Some(failure) = &state.failure {
+            return Poll::Ready(Err(failure.to_io()));
         }
         if state.closed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -189,6 +216,7 @@ impl AsyncWrite for PacketUp {
                 shared.clone(),
                 launcher.factory,
                 launcher.transport,
+                launcher.scope,
                 launcher.session,
                 launcher.interval,
             ));
@@ -199,6 +227,10 @@ impl AsyncWrite for PacketUp {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let state = lock(&self.shared);
+        if let Some(failure) = &state.failure {
+            return Poll::Ready(Err(failure.to_io()));
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -206,8 +238,8 @@ impl AsyncWrite for PacketUp {
         let this = self.get_mut();
         let shared = &this.shared;
         let mut state = lock(shared);
-        if let Some((kind, message)) = &state.failure {
-            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+        if let Some(failure) = &state.failure {
+            return Poll::Ready(Err(failure.to_io()));
         }
         state.closed = true;
         if state.buf.is_empty() && !state.posting {
@@ -256,6 +288,7 @@ mod tests {
         PacketUp::start(
             factory,
             transport,
+            crate::DialScope::default(),
             "session-1".into(),
             1024,
             Range {

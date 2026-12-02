@@ -37,7 +37,6 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "wireguard",
     "masque",
     "openvpn",
-    "tailscale",
     "hysteria",
     "ssr",
     "snell",
@@ -49,7 +48,7 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "gost-relay",
     "naive",
 ];
-pub const T2_PROXY_TYPES: &[&str] = &["easytier", "zerotier", "sudoku", "trusttunnel"];
+pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "easytier", "zerotier", "sudoku", "trusttunnel"];
 
 const T2_NETWORKS: &[&str] = &["mkcp", "kcp", "mekya"];
 const T2_TLS_KEYS: &[&str] = &["restls-opts", "tlsmirror-opts"];
@@ -150,9 +149,11 @@ fn parse_typed(
     caps: &Capabilities,
 ) -> R<(ProxyKind, CommonOpts, Option<SmuxOpts>)> {
     if T2_PROXY_TYPES.contains(&type_name) {
-        return quarantine(format!(
-            "proxy type '{type_name}' is not supported by this core"
-        ));
+        return quarantine(if type_name == "tailscale" {
+            "proxy type 'tailscale' is not supported; use 'mesh.tailscale' instead".into()
+        } else {
+            format!("proxy type '{type_name}' is not supported by this core")
+        });
     }
     if !T0_PROXY_TYPES.contains(&type_name) && !T1_PROXY_TYPES.contains(&type_name) {
         return quarantine(format!("unknown proxy type '{type_name}'"));
@@ -189,7 +190,6 @@ fn parse_typed(
         "wireguard" => ProxyKind::WireGuard(Box::new(parse_wireguard(f)?)),
         "masque" => ProxyKind::Masque(Box::new(masque::parse(f)?)),
         "openvpn" => ProxyKind::OpenVpn(Box::new(super::openvpn::parse(f)?)),
-        "tailscale" => ProxyKind::Tailscale(Box::new(super::tailscale::parse(f)?)),
         "hysteria" => ProxyKind::Hysteria(Box::new(parse_hysteria(f, caps)?)),
         "ssr" => ProxyKind::Ssr(parse_ssr(f)?),
         "snell" => ProxyKind::Snell(parse_snell(f)?),

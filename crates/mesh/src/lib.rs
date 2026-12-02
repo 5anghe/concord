@@ -1,11 +1,31 @@
 //! The networks a device joins. A network is not a proxy: its names and addresses are its own
 //! before any mode or rule is asked, and it runs for as long as the core does.
 
+mod attempt;
 mod claims;
 pub mod digest;
+mod inbox;
+#[cfg(test)]
+#[path = "tests/alloc.rs"]
+mod inline_alloc;
+mod launch;
+mod outbound;
+mod receipts;
 mod remembered;
+mod service;
+mod service_start;
+mod slot;
+mod slot_view;
 mod tailnet;
+#[cfg(feature = "test-support")]
+pub mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+mod testing;
+mod tunnel;
+mod via;
 
 pub use claims::{Claims, LeftOut};
 pub use remembered::{SUFFIXES_FILE, StateFile};
-pub use tailnet::{Snapshot, Tailnet};
+pub use service::{Mesh, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, TailscaleSpec};
+pub use slot::{StagedGuard, TailnetSlot};
+pub use tailnet::Snapshot;

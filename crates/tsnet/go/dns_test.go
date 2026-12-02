@@ -49,7 +49,7 @@ func TestAQuestionOfATypeWithoutANameReachesTheResolverAndIsAnswered(t *testing.
 		t.Fatal(err)
 	}
 	manager := &echoResolver{}
-	answer, err := askResolver(context.Background(), manager, raw, nil)
+	answer, err := askResolver(context.Background(), manager.Query, raw)
 	if err != nil {
 		t.Fatal(err)
 	}

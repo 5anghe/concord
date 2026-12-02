@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -16,7 +17,7 @@ import (
 
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/metacubex/tailscale/net/dns"
 )
 
 // digest is what Concord keeps of the tailnet: who is in it, which names and addresses are its
@@ -105,7 +106,7 @@ func ownAddress(route netip.Prefix, addrs []netip.Addr) bool {
 	return route.IsSingleIP() && slices.Contains(addrs, route.Addr())
 }
 
-func buildDigest(status *ipnstate.Status, dns *tailcfg.DNSConfig, prefs *ipn.Prefs) digest {
+func buildDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs) digest {
 	out := digest{
 		State:          status.BackendState,
 		AuthURL:        status.AuthURL,
@@ -116,90 +117,88 @@ func buildDigest(status *ipnstate.Status, dns *tailcfg.DNSConfig, prefs *ipn.Pre
 		out.Tailnet = status.CurrentTailnet.Name
 	}
 	acceptRoutes := prefs != nil && prefs.RouteAll
+	nodeNames := map[string]struct{}{}
 	if status.Self != nil && len(status.Self.TailscaleIPs) > 0 {
 		self := peerDigest(status.Self, false)
 		out.Self = &self
+		if self.DNSName != "" {
+			nodeNames[strings.ToLower(self.DNSName)] = struct{}{}
+		}
 	}
 	for _, peer := range status.Peer {
 		if peer.ExitNode {
 			out.ExitNode = string(peer.ID)
 		}
-		out.Peers = append(out.Peers, peerDigest(peer, acceptRoutes))
+		dp := peerDigest(peer, acceptRoutes)
+		if dp.DNSName != "" {
+			nodeNames[strings.ToLower(dp.DNSName)] = struct{}{}
+		}
+		out.Peers = append(out.Peers, dp)
 	}
 	slices.SortFunc(out.Peers, func(a, b digestPeer) int { return strings.Compare(a.ID, b.ID) })
-	for _, record := range dnsRecords(dns) {
-		out.DNS.Extra = append(out.DNS.Extra, digestRecord{
-			Name:  strings.TrimSuffix(record.Name, "."),
-			Type:  record.Type,
-			Value: record.Value,
-		})
-	}
-	if dns == nil || prefs == nil || !prefs.CorpDNS {
+	if effDNS == nil {
 		return out
 	}
-	for _, domain := range dns.Domains {
-		out.DNS.Search = append(out.DNS.Search, strings.TrimSuffix(domain, "."))
+	for _, domain := range effDNS.SearchDomains {
+		if name := domain.WithoutTrailingDot(); name != "" {
+			out.DNS.Search = append(out.DNS.Search, name)
+		}
 	}
-	if dns.Proxied && status.MagicDNSSuffix != "" {
-		out.DNS.Local = append(out.DNS.Local, status.MagicDNSSuffix)
-	}
-	for suffix, resolvers := range dns.Routes {
-		suffix = strings.TrimSuffix(suffix, ".")
+	for suffix, resolvers := range effDNS.Routes {
+		if suffix == "." {
+			continue
+		}
+		name := suffix.WithoutTrailingDot()
+		if name == "" {
+			continue
+		}
 		if len(resolvers) == 0 {
-			out.DNS.Local = append(out.DNS.Local, suffix)
+			out.DNS.Local = append(out.DNS.Local, name)
 		} else {
-			out.DNS.Forward = append(out.DNS.Forward, suffix)
+			out.DNS.Forward = append(out.DNS.Forward, name)
+		}
+	}
+	for fqdn, ips := range effDNS.Hosts {
+		name := fqdn.WithoutTrailingDot()
+		if name == "" {
+			continue
+		}
+		if _, isNode := nodeNames[strings.ToLower(name)]; isNode {
+			continue
+		}
+		for _, ip := range ips {
+			kind := "A"
+			if ip.Is6() {
+				kind = "AAAA"
+			}
+			out.DNS.Extra = append(out.DNS.Extra, digestRecord{
+				Name:  name,
+				Type:  kind,
+				Value: ip.String(),
+			})
 		}
 	}
 	slices.Sort(out.DNS.Local)
 	out.DNS.Local = slices.Compact(out.DNS.Local)
 	slices.Sort(out.DNS.Forward)
+	slices.SortFunc(out.DNS.Extra, func(a, b digestRecord) int {
+		if cmp := strings.Compare(a.Name, b.Name); cmp != 0 {
+			return cmp
+		}
+		if cmp := strings.Compare(a.Value, b.Value); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.Type, b.Type)
+	})
 	return out
 }
 
-func dnsRecords(dns *tailcfg.DNSConfig) []tailcfg.DNSRecord {
-	if dns == nil {
-		return nil
-	}
-	return dns.ExtraRecords
-}
-
-// ownNames are the names the node's resolver answers from its own records, never asking a
-// server: the ones under a suffix it is the authority for, and the hosts it has an address for.
-type ownNames struct {
-	suffixes []string
-	hosts    map[string]struct{}
-}
-
-func namesOf(d *digest) *ownNames {
-	own := &ownNames{suffixes: d.DNS.Local, hosts: map[string]struct{}{}}
-	add := func(name string) {
-		if name != "" {
-			own.hosts[strings.ToLower(name)] = struct{}{}
-		}
-	}
-	if d.Self != nil {
-		add(d.Self.DNSName)
-	}
-	for _, peer := range d.Peers {
-		add(peer.DNSName)
-	}
-	for _, record := range d.DNS.Extra {
-		add(record.Name)
-	}
-	return own
-}
-
-func (o *ownNames) holds(name string) bool {
-	if o == nil {
-		return false
-	}
-	name = strings.ToLower(strings.TrimSuffix(name, "."))
-	if _, ok := o.hosts[name]; ok {
-		return true
-	}
-	return slices.ContainsFunc(o.suffixes, func(suffix string) bool {
-		return name == suffix || strings.HasSuffix(name, "."+suffix)
+// attachDNSConfigHook records the effective DNS config installed on manager and schedules
+// a digest emission whenever it changes.
+func (n *node) attachDNSConfigHook(manager *dns.Manager) {
+	manager.SetConfigHook(func(cfg dns.Config) {
+		n.effectiveDNS.Store(&cfg)
+		n.digestChanged()
 	})
 }
 
@@ -215,36 +214,48 @@ func (n *node) digestChanged() {
 	}
 }
 
-func (n *node) readDigest(ctx context.Context) ([]byte, error) {
+func (n *node) readStatusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	if n.statusReader != nil {
+		return n.statusReader(ctx)
+	}
 	lc, err := n.server.LocalClient()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	status, err := lc.Status(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	prefs, err := lc.GetPrefs(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	dns, err := lc.DNSConfig(ctx)
-	read, err := checkedDigest(status, dns, err, prefs)
-	if err != nil {
-		return nil, err
-	}
-	n.own.Store(namesOf(&read))
-	return json.Marshal(read)
+	return status, prefs, nil
 }
 
-// checkedDigest refuses a running tailnet whose DNS configuration could not be read: sent
-// without it, the digest would give up the names the last one held, and they would go to other
-// resolvers. Before the first netmap there is none to read, which is not a failure.
-func checkedDigest(status *ipnstate.Status, dns *tailcfg.DNSConfig, dnsErr error, prefs *ipn.Prefs) (digest, error) {
-	if dnsErr != nil && status.BackendState == ipn.Running.String() {
-		return digest{}, dnsErr
+func (n *node) emitDigestIfChanged(last []byte, status *ipnstate.Status, prefs *ipn.Prefs) ([]byte, error) {
+	read, err := checkedDigest(status, n.effectiveDNS.Load(), prefs)
+	if err != nil {
+		return last, err
 	}
-	return buildDigest(status, dns, prefs), nil
+	text, err := json.Marshal(read)
+	if err != nil {
+		return last, err
+	}
+	if bytes.Equal(text, last) {
+		return last, nil
+	}
+	n.emit(C.CTS_EVENT_NETMAP, string(text))
+	return text, nil
+}
+
+// checkedDigest refuses a running tailnet whose effective DNS configuration has not been
+// installed yet, preventing an empty digest from dropping previously held names.
+func checkedDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs) (digest, error) {
+	if effDNS == nil && status.BackendState == ipn.Running.String() {
+		return digest{}, errors.New("DNS configuration not ready")
+	}
+	return buildDigest(status, effDNS, prefs), nil
 }
 
 func (n *node) digestLoop() {
@@ -256,17 +267,14 @@ func (n *node) digestLoop() {
 			return
 		case <-n.digestDue:
 		}
-		text, err := n.readDigest(n.ctx)
+		status, prefs, err := n.readStatusAndPrefs(n.ctx)
+		if err == nil {
+			last, err = n.emitDigestIfChanged(last, status, prefs)
+		}
 		if err != nil {
 			if n.ctx.Err() == nil {
 				n.emit(C.CTS_EVENT_DEBUG, "netmap: "+err.Error())
 			}
-			continue
 		}
-		if bytes.Equal(text, last) {
-			continue
-		}
-		last = text
-		n.emit(C.CTS_EVENT_NETMAP, string(text))
 	}
 }

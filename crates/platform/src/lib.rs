@@ -123,6 +123,11 @@ pub trait Platform: Send + Sync + 'static {
         false
     }
 
+    /// Address prefixes of the device's own non-excluded interfaces.
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
+    }
+
     /// Interfaces that never count as the default one, such as the TUN device.
     fn set_excluded_interfaces(&self, _names: Vec<String>) {}
 

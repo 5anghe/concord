@@ -832,3 +832,65 @@ async fn a_refreshed_address_that_needs_another_carrier_is_not_taken() {
     echo_in(&env, &*outbound, target(), 64).await;
     assert!(nodes.dialed.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_warmed_wireguard_tunnel_on_tailscale_refuses_barred_flows() {
+    use std::sync::atomic::Ordering;
+
+    use concord_common::CoreError;
+    use concord_common::mesh::TAILSCALE;
+
+    use crate::testing::TailscaleHop;
+
+    let server = server(PublicKey::from(&secret(2))).await;
+    let outbound = client(
+        server.port,
+        &server.public,
+        json!({"dialer-proxy": TAILSCALE, "persistent-keepalive": 0}),
+    );
+    let hop = Arc::new(TailscaleHop::default());
+    let env = test_env_with(hop.clone());
+    let tcp_target = Address::Socket((SERVER_TUNNEL_IP, 7).into());
+    let udp_target = Address::Socket((SERVER_TUNNEL_IP, 7001).into());
+
+    echo_in(&env, &*outbound, tcp_target.clone(), 64).await;
+    assert_eq!(hop.dials.load(Ordering::SeqCst), 1);
+    assert!(hop.datagrams.load(Ordering::SeqCst) > 0);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let dials_before = hop.dials.load(Ordering::SeqCst);
+    let packets_before = hop.datagrams.load(Ordering::SeqCst);
+
+    let barred = DialCx::new(&env, Initiator::Proxy, None).barring(TAILSCALE);
+    let tcp_err = outbound.connect(&barred, &tcp_target).await.err().unwrap();
+    assert!(
+        matches!(CoreError::of(&tcp_err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+        "{tcp_err}"
+    );
+    let udp_err = outbound
+        .associate(&barred, &udp_target)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(CoreError::of(&udp_err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+        "{udp_err}"
+    );
+    assert_eq!(hop.dials.load(Ordering::SeqCst), dials_before);
+    assert_eq!(hop.datagrams.load(Ordering::SeqCst), packets_before);
+
+    let direct_outbound = client(
+        server.port,
+        &server.public,
+        json!({"persistent-keepalive": 0}),
+    );
+    let direct_env = test_env();
+    echo_in(&direct_env, &*direct_outbound, tcp_target.clone(), 32).await;
+    let direct_barred = DialCx::new(&direct_env, Initiator::Proxy, None).barring(TAILSCALE);
+    assert!(
+        direct_outbound
+            .connect(&direct_barred, &tcp_target)
+            .await
+            .is_ok()
+    );
+}

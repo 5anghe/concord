@@ -16,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/store/mem"
 	"github.com/metacubex/tailscale/tsnet"
+	"github.com/metacubex/tailscale/util/dnsname"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -1274,5 +1276,22 @@ func TestAddrsTrackerTransitions(t *testing.T) {
 			t.Fatalf("%s: onAddrs = (%+v, %v), want (%q, %v)",
 				step.name, addrs, emit, step.wantIPv4, step.wantEmit)
 		}
+	}
+}
+
+func TestResolveHostnameUsesSystemHostnameWhenUnset(t *testing.T) {
+	if got := resolveHostname("laptop"); got != "laptop" {
+		t.Fatalf("explicit hostname = %q, want %q", got, "laptop")
+	}
+	host, err := hostinfo.Hostname()
+	if err != nil {
+		t.Skipf("hostinfo.Hostname unavailable: %v", err)
+	}
+	want := dnsname.FirstLabel(host)
+	if want == "" {
+		t.Skip("hostinfo.Hostname returned empty label")
+	}
+	if got := resolveHostname(""); got != want {
+		t.Fatalf("empty hostname = %q, want %q", got, want)
 	}
 }

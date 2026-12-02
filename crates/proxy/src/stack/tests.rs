@@ -369,9 +369,9 @@ async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
                 if frame.gso_size > 0 {
                     let segs = seg.payload.len().div_ceil(usize::from(frame.gso_size));
                     assert!(
-                        segs <= concord_tsnet::BATCH,
-                        "GSO frame carried {segs} segments (> BATCH {}), payload {} gso {}",
-                        concord_tsnet::BATCH,
+                        segs <= super::GSO_MAX_SEGMENTS,
+                        "GSO frame carried {segs} segments (> GSO_MAX_SEGMENTS {}), payload {} gso {}",
+                        super::GSO_MAX_SEGMENTS,
                         seg.payload.len(),
                         frame.gso_size
                     );
@@ -405,8 +405,8 @@ async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
     let _conn = writer.await.unwrap();
     assert!(gso_frames > 0, "expected segmented frames under MSS=100");
     assert!(
-        (64..=concord_tsnet::BATCH).contains(&max_segs),
-        "expected cwnd to reach multi-segment GSO capped at BATCH, got max_segs={max_segs}"
+        (64..=super::GSO_MAX_SEGMENTS).contains(&max_segs),
+        "expected cwnd to reach multi-segment GSO capped at GSO_MAX_SEGMENTS, got max_segs={max_segs}"
     );
     assert_eq!(received, expected);
 }

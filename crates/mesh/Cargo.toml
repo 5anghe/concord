@@ -11,16 +11,34 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+test-support = ["concord-tsnet/test-support"]
+
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
+concord-config = { workspace = true }
+concord-net = { workspace = true }
+concord-platform = { workspace = true }
+concord-proxy = { workspace = true }
+concord-tsnet = { workspace = true }
 arc-swap = { workspace = true }
+async-trait = { workspace = true }
+aws-lc-rs = { workspace = true }
+base64 = { workspace = true }
+gotatun = { workspace = true }
+hickory-proto = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }
+concord-netstack = { workspace = true }
+concord-proxy = { workspace = true, features = ["testing"] }
+concord-tsnet = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 
 [lints]
 workspace = true

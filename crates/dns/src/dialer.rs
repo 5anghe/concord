@@ -192,7 +192,7 @@ impl Connector {
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             return Ok(vec![concord_common::addr::unmap(ip)]);
         }
-        if let Some(mesh) = crate::mesh::holder(self.shared.mesh.as_deref(), host).await {
+        if let Some(mesh) = crate::mesh::holder(self.shared.mesh.as_deref(), host).await? {
             let found = crate::mesh::lookup(mesh, host, true, self.shared.ipv6).await?;
             return Ok(found.v4.into_iter().chain(found.v6).collect());
         }

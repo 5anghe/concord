@@ -163,13 +163,26 @@ impl Hysteria2 {
     }
 
     async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Arc<Hy2Conn>> {
+        if cx.barred().is_some() {
+            let limit = match (self.handshake_timeout, cx.remaining()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            return match limit {
+                Some(limit) => tokio::time::timeout(limit, self.establish(cx))
+                    .await
+                    .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut))),
+                None => self.establish(cx).await,
+            };
+        }
         match self.handshake_timeout {
             None => {
                 self.current
                     .offer(
+                        cx,
                         &self.connecting,
                         Hy2Conn::alive,
-                        || self.establish(cx),
+                        async |cx| self.establish(cx).await,
                         |conn| conn.close(),
                     )
                     .await
@@ -445,6 +458,8 @@ fn build_hy2(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     #[test]
@@ -1140,5 +1155,77 @@ mod tests {
                 "{expected_server} not in {server_debug}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_warmed_hysteria2_session_on_tailscale_refuses_barred_flows() {
+        use concord_common::CoreError;
+        use concord_common::mesh::TAILSCALE;
+
+        use crate::testing::TailscaleHop;
+
+        let dst = Address::new("example.com", 443);
+        for extra in [
+            serde_json::json!({"dialer-proxy": TAILSCALE}),
+            serde_json::json!({"dialer-proxy": TAILSCALE, "handshake-timeout": 5}),
+        ] {
+            let (port, accepted, _server) = accepting_server(|_| {});
+            let built = loopback_hy2(port, extra.clone());
+            let hop = Arc::new(TailscaleHop::default());
+            let env = crate::testing::test_env_with(hop.clone());
+            let open = DialCx::new(&env, Initiator::Other, None);
+
+            let _warm = built.connect(&open, &dst).await.unwrap();
+            assert_eq!(hop.dials.load(Ordering::SeqCst), 1, "{extra}");
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "{extra}");
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let dials_before = hop.dials.load(Ordering::SeqCst);
+            let packets_before = hop.datagrams.load(Ordering::SeqCst);
+            let accepted_before = accepted.load(Ordering::SeqCst);
+
+            let barred = DialCx::new(&env, Initiator::Proxy, None).barring(TAILSCALE);
+            let tcp_err = built.connect(&barred, &dst).await.err().unwrap();
+            assert!(
+                matches!(CoreError::of(&tcp_err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+                "{extra}: {tcp_err}"
+            );
+            let udp_err = built.associate(&barred, &dst).await.err().unwrap();
+            assert!(
+                matches!(CoreError::of(&udp_err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+                "{extra}: {udp_err}"
+            );
+            assert_eq!(hop.dials.load(Ordering::SeqCst), dials_before, "{extra}");
+            assert_eq!(
+                hop.datagrams.load(Ordering::SeqCst),
+                packets_before,
+                "{extra}"
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), accepted_before, "{extra}");
+        }
+
+        let (port, accepted, _server) = accepting_server(|_| {});
+        let cold = loopback_hy2(
+            port,
+            serde_json::json!({"dialer-proxy": TAILSCALE, "handshake-timeout": 5}),
+        );
+        let hop = Arc::new(TailscaleHop::default());
+        let env = crate::testing::test_env_with(hop.clone());
+        let barred = DialCx::new(&env, Initiator::Proxy, None).barring(TAILSCALE);
+        let err = cold.connect(&barred, &dst).await.err().unwrap();
+        assert!(
+            matches!(CoreError::of(&err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+            "detached cold start must preserve BarredNode: {err}"
+        );
+        assert_eq!(hop.dials.load(Ordering::SeqCst), 0);
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+        let (port, _accepted, _server) = accepting_server(|_| {});
+        let plain = loopback_hy2(port, serde_json::json!({"handshake-timeout": 5}));
+        let plain_env = crate::testing::test_env();
+        let open = DialCx::new(&plain_env, Initiator::Other, None);
+        let _warm = plain.connect(&open, &dst).await.unwrap();
+        let barred = DialCx::new(&plain_env, Initiator::Proxy, None).barring(TAILSCALE);
+        assert!(plain.connect(&barred, &dst).await.is_ok());
     }
 }

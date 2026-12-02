@@ -14,6 +14,7 @@ use crate::util::lock;
 /// The MTU tsnet gives its TUN device (`tstun.DefaultTUNMTU`), the one path that takes GSO frames.
 pub const TAILSCALE_MTU: usize = 1280;
 pub const OUTBOUND_QUEUE: usize = 1024;
+pub const GSO_MAX_SEGMENTS: usize = 128;
 pub(super) const MAX_TX_BACKLOG: usize = 256;
 pub(super) const GSO_SEGMENT_LIMIT: usize = 61_440;
 pub(super) const GSO_POOL_LIMIT: usize =
@@ -108,7 +109,7 @@ impl Egress for Out<'_> {
 
     fn max_segments(&self) -> usize {
         if self.gso {
-            concord_tsnet::BATCH
+            GSO_MAX_SEGMENTS
         } else {
             usize::MAX
         }

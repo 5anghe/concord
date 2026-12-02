@@ -37,9 +37,15 @@ pub(crate) struct H2Transport {
 }
 
 impl H2Transport {
-    async fn sender(&self) -> io::Result<SendRequest<Bytes>> {
+    async fn sender(&self, scope: &crate::DialScope) -> io::Result<SendRequest<Bytes>> {
         self.slot
-            .ready_sender(&self.dial, &client_builder(), &self.tasks, self.keep_alive)
+            .ready_sender_for(
+                &self.dial,
+                &client_builder(),
+                &self.tasks,
+                self.keep_alive,
+                scope,
+            )
             .await
             .map(|(sender, _)| sender)
     }
@@ -62,8 +68,8 @@ impl H2Transport {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 
-    async fn fixed(&self, req: &Built, body: Vec<u8>) -> io::Result<u16> {
-        let mut sender = self.sender().await?;
+    async fn fixed(&self, req: &Built, body: Vec<u8>, scope: &crate::DialScope) -> io::Result<u16> {
+        let mut sender = self.sender(scope).await?;
         let empty = body.is_empty();
         let (response, mut send) = sender
             .send_request(Self::request(req)?, empty)
@@ -80,8 +86,8 @@ impl H2Transport {
         Ok(status)
     }
 
-    async fn start_download(&self, req: &Built) -> io::Result<Pending> {
-        let mut sender = self.sender().await?;
+    async fn start_download(&self, req: &Built, scope: &crate::DialScope) -> io::Result<Pending> {
+        let mut sender = self.sender(scope).await?;
         let (response, _) = sender
             .send_request(Self::request(req)?, true)
             .map_err(h2_io_error)?;
@@ -93,8 +99,12 @@ impl H2Transport {
         }))
     }
 
-    async fn stream(&self, req: &Built) -> io::Result<(BoxWrite, Pending)> {
-        let mut sender = self.sender().await?;
+    async fn stream(
+        &self,
+        req: &Built,
+        scope: &crate::DialScope,
+    ) -> io::Result<(BoxWrite, Pending)> {
+        let mut sender = self.sender(scope).await?;
         let (response, send) = sender
             .send_request(Self::request(req)?, false)
             .map_err(h2_io_error)?;
@@ -136,27 +146,40 @@ impl Transport {
         }))
     }
 
-    pub async fn fixed(&self, req: &Built, body: Vec<u8>) -> io::Result<u16> {
+    pub async fn fixed(
+        &self,
+        req: &Built,
+        body: Vec<u8>,
+        scope: &crate::DialScope,
+    ) -> io::Result<u16> {
         match self {
-            Transport::H2(t) => t.fixed(req, body).await,
-            Transport::H1(t) => t.fixed(req, body).await,
-            Transport::H3(t) => t.fixed(req, body).await,
+            Transport::H2(t) => t.fixed(req, body, scope).await,
+            Transport::H1(t) => t.fixed(req, body, scope).await,
+            Transport::H3(t) => t.fixed(req, body, scope).await,
         }
     }
 
-    pub async fn start_download(&self, req: &Built) -> io::Result<Pending> {
+    pub async fn start_download(
+        &self,
+        req: &Built,
+        scope: &crate::DialScope,
+    ) -> io::Result<Pending> {
         match self {
-            Transport::H2(t) => t.start_download(req).await,
-            Transport::H1(t) => t.download(req).await,
-            Transport::H3(t) => t.download(req).await,
+            Transport::H2(t) => t.start_download(req, scope).await,
+            Transport::H1(t) => t.download(req, scope).await,
+            Transport::H3(t) => t.download(req, scope).await,
         }
     }
 
-    pub async fn stream(&self, req: &Built) -> io::Result<(BoxWrite, Pending)> {
+    pub async fn stream(
+        &self,
+        req: &Built,
+        scope: &crate::DialScope,
+    ) -> io::Result<(BoxWrite, Pending)> {
         match self {
-            Transport::H2(t) => t.stream(req).await,
-            Transport::H1(t) => t.stream(req).await,
-            Transport::H3(t) => t.stream(req).await,
+            Transport::H2(t) => t.stream(req, scope).await,
+            Transport::H1(t) => t.stream(req, scope).await,
+            Transport::H3(t) => t.stream(req, scope).await,
         }
     }
 
@@ -535,7 +558,10 @@ mod tests {
         for idx in 0..3u8 {
             let (lease, wr, rd) = tokio::time::timeout(Duration::from_secs(2), async {
                 let lease = manager.lease(1);
-                let (mut wr, pending) = lease.stream(&req).await.unwrap();
+                let (mut wr, pending) = lease
+                    .stream(&req, &crate::DialScope::default())
+                    .await
+                    .unwrap();
                 wr.write_all(&[idx]).await.unwrap();
                 let (status, mut rd) = pending.await.unwrap();
                 assert_eq!(status, 200);
@@ -616,7 +642,10 @@ mod tests {
         );
 
         let lease1 = manager.lease(2);
-        let download1 = lease1.start_download(&get).await.unwrap();
+        let download1 = lease1
+            .start_download(&get, &crate::DialScope::default())
+            .await
+            .unwrap();
         let (status, mut dl_rd1) = download1.await.unwrap();
         assert_eq!(status, 200);
         let mut mark = [0u8; 1];
@@ -624,7 +653,10 @@ mod tests {
         assert_eq!(&mark, b"d");
 
         let upload1 = Lease::owned(lease1.shared());
-        let (mut up_wr1, up_pending1) = upload1.stream(&post).await.unwrap();
+        let (mut up_wr1, up_pending1) = upload1
+            .stream(&post, &crate::DialScope::default())
+            .await
+            .unwrap();
         up_wr1.write_all(b"u").await.unwrap();
         let (up_status, mut up_rd1) = up_pending1.await.unwrap();
         assert_eq!(up_status, 200);
@@ -634,7 +666,10 @@ mod tests {
 
         let lease2 = manager.lease(2);
         let (up_wr2, up_pending2) = tokio::time::timeout(Duration::from_secs(2), async {
-            let (mut wr, pending) = lease2.stream(&post).await.unwrap();
+            let (mut wr, pending) = lease2
+                .stream(&post, &crate::DialScope::default())
+                .await
+                .unwrap();
             wr.write_all(b"2").await.unwrap();
             let (status, mut rd) = pending.await.unwrap();
             assert_eq!(status, 200);
@@ -723,7 +758,10 @@ mod tests {
         );
 
         let lease1 = manager.lease(2);
-        let download1 = lease1.start_download(&get).await.unwrap();
+        let download1 = lease1
+            .start_download(&get, &crate::DialScope::default())
+            .await
+            .unwrap();
         let (status, mut dl_rd1) = download1.await.unwrap();
         assert_eq!(status, 200);
         let mut mark = [0u8; 1];
@@ -731,7 +769,10 @@ mod tests {
         assert_eq!(&mark, b"d");
 
         let lease2 = manager.lease(2);
-        let download2 = lease2.start_download(&get).await.unwrap();
+        let download2 = lease2
+            .start_download(&get, &crate::DialScope::default())
+            .await
+            .unwrap();
         let (status, mut dl_rd2) = download2.await.unwrap();
         assert_eq!(status, 200);
         dl_rd2.read_exact(&mut mark).await.unwrap();
@@ -739,16 +780,21 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 2);
 
         let upload1 = Lease::owned(lease1.shared());
-        let post_status =
-            tokio::time::timeout(Duration::from_secs(2), upload1.fixed(&post, b"p".to_vec()))
-                .await
-                .expect("packet-up POST stalled behind another lease's GET")
-                .unwrap();
+        let post_status = tokio::time::timeout(
+            Duration::from_secs(2),
+            upload1.fixed(&post, b"p".to_vec(), &crate::DialScope::default()),
+        )
+        .await
+        .expect("packet-up POST stalled behind another lease's GET")
+        .unwrap();
         assert_eq!(post_status, 200);
 
         drop((upload1, dl_rd1, lease1));
         let lease3 = manager.lease(2);
-        let download3 = lease3.start_download(&get).await.unwrap();
+        let download3 = lease3
+            .start_download(&get, &crate::DialScope::default())
+            .await
+            .unwrap();
         let (status, mut dl_rd3) = download3.await.unwrap();
         assert_eq!(status, 200);
         dl_rd3.read_exact(&mut mark).await.unwrap();
@@ -822,7 +868,10 @@ mod tests {
             crate::http1::HeaderMap::default(),
         );
         let first_lease = manager.lease(1);
-        let (first_wr, mut first_pending) = first_lease.stream(&req).await.unwrap();
+        let (first_wr, mut first_pending) = first_lease
+            .stream(&req, &crate::DialScope::default())
+            .await
+            .unwrap();
         let waker = crate::h2io::tests::panic_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(first_pending.as_mut().poll(&mut cx).is_pending());
@@ -830,7 +879,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let second_lease = manager.lease(1);
-        let (mut wr, pending) = second_lease.stream(&req).await.unwrap();
+        let (mut wr, pending) = second_lease
+            .stream(&req, &crate::DialScope::default())
+            .await
+            .unwrap();
         wr.write_all(b"k").await.unwrap();
         let (status, mut rd) = pending.await.unwrap();
         assert_eq!(status, 200);

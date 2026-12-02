@@ -1,6 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use concord_common::layered::{Layered, ReadLayer, WriteLayer};
@@ -81,6 +82,7 @@ pub(super) fn server_stream(inner: BoxStream) -> BoxStream {
         HeadFirst {
             request: Some(vec![STATUS_SUCCESS]),
             out: Outgoing::new(),
+            _keep: None,
         },
     ))
 }
@@ -90,26 +92,39 @@ pub(super) fn client_stream(
     kind: Kind,
     destination: &Address,
 ) -> io::Result<ClientStream> {
+    client_stream_with_guard(inner, kind, destination, None)
+}
+
+pub(super) fn client_stream_with_guard(
+    inner: BoxStream,
+    kind: Kind,
+    destination: &Address,
+    keep: Option<Arc<dyn Send + Sync>>,
+) -> io::Result<ClientStream> {
     Ok(Layered::new(
         inner,
         ServerStatus {
             response: Response::Status,
+            _keep: keep.clone(),
         },
         HeadFirst {
             request: Some(encode_stream_request(kind, destination)?),
             out: Outgoing::new(),
+            _keep: keep,
         },
     ))
 }
 
 pub(super) struct ServerStatus {
     response: Response,
+    _keep: Option<Arc<dyn Send + Sync>>,
 }
 
 /// Sends `request` with the first write, or alone for a zero-length write or a shutdown.
 pub(super) struct HeadFirst {
     request: Option<Vec<u8>>,
     out: Outgoing,
+    _keep: Option<Arc<dyn Send + Sync>>,
 }
 
 impl ReadLayer for ServerStatus {

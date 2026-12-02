@@ -10,6 +10,8 @@ require (
 	golang.org/x/net v0.35.0
 )
 
+replace github.com/metacubex/tailscale => ../../../vendor/tailscale
+
 require (
 	github.com/akutz/memconn v0.1.0 // indirect
 	github.com/coder/websocket v1.8.12 // indirect

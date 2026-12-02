@@ -2,19 +2,19 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, DialEnv, Initiator, Outbound, OutboundInfo, PacketSession, Tasks,
+    Address, BoxStream, DialCx, Initiator, Outbound, OutboundInfo, PacketSession, Tasks,
 };
 use concord_config::proxy::SmuxOpts;
-use concord_transport::{Brutal, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
+use concord_transport::{
+    Brutal, DialScope, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions, current_dial_scope,
+};
 
 use crate::addr_codec::SOCKS;
 use crate::ctx::BuildError;
 use crate::dgram::StreamSession;
 use crate::lazy::Kick;
-use crate::link::EnvSlot;
 use crate::uot::AddrFrames;
 use crate::util::parse_bps;
 
@@ -24,15 +24,8 @@ struct Muxed {
     info: OutboundInfo,
     inner: Arc<dyn Outbound>,
     client: Arc<SingMuxClient>,
-    slot: EnvSlot,
     only_tcp: bool,
     tasks: Tasks,
-}
-
-impl Muxed {
-    fn remember(&self, cx: &DialCx<'_>) {
-        self.slot.store(Some(Arc::new(cx.env.clone())));
-    }
 }
 
 #[async_trait]
@@ -42,8 +35,9 @@ impl Outbound for Muxed {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        self.remember(cx);
-        Ok(Box::new(Kick::new(self.client.connect_tcp(dst).await?)))
+        let scope = DialScope::from_cx(cx);
+        let stream = self.client.connect_tcp_with(dst, &scope).await?;
+        Ok(Box::new(Kick::new(stream)))
     }
 
     async fn associate(
@@ -54,8 +48,8 @@ impl Outbound for Muxed {
         if self.only_tcp {
             return self.inner.associate(cx, hint).await;
         }
-        self.remember(cx);
-        let stream = self.client.listen_packet(Some(hint)).await?;
+        let scope = DialScope::from_cx(cx);
+        let stream = self.client.listen_packet_with(Some(hint), &scope).await?;
         Ok(Arc::new(StreamSession::new(
             stream,
             AddrFrames(SOCKS),
@@ -84,14 +78,19 @@ impl Outbound for Muxed {
     }
 }
 
-fn dial_through(inner: Arc<dyn Outbound>, slot: EnvSlot) -> MuxDialFn {
+fn dial_through(inner: Arc<dyn Outbound>) -> MuxDialFn {
     Arc::new(move |target: Address| {
-        let (inner, slot) = (inner.clone(), slot.clone());
+        let inner = inner.clone();
         Box::pin(async move {
-            let env: Arc<DialEnv> = slot
-                .load_full()
+            let scope = current_dial_scope();
+            let barred = scope.as_ref().and_then(|s| s.barred.clone());
+            let env = scope
+                .and_then(|s| s.env)
                 .ok_or_else(|| io::Error::other("smux dial without an environment"))?;
-            let cx = DialCx::new(&env, Initiator::Proxy, None);
+            let mut cx = DialCx::new(&env, Initiator::Proxy, None);
+            if let Some(node) = barred.as_deref() {
+                cx = cx.barring(node);
+            }
             inner.connect(&cx, &target).await
         })
     })
@@ -112,7 +111,6 @@ pub(crate) fn wrap(
         });
     let protocol =
         MuxProtocol::parse(&opts.protocol).map_err(|err| BuildError::invalid(err.to_string()))?;
-    let slot: EnvSlot = Arc::new(ArcSwapOption::empty());
     let client = SingMuxClient::new(
         SingMuxOptions {
             protocol,
@@ -123,7 +121,7 @@ pub(crate) fn wrap(
             tcp_timeout: TCP_TIMEOUT,
             brutal,
         },
-        dial_through(inner.clone(), slot.clone()),
+        dial_through(inner.clone()),
         tasks.clone(),
     );
     let mut info = inner.info().clone();
@@ -132,7 +130,6 @@ pub(crate) fn wrap(
         info,
         inner,
         client,
-        slot,
         only_tcp: opts.only_tcp,
         tasks: tasks.clone(),
     }))
@@ -185,5 +182,118 @@ mod tests {
         let muxed = wrap(inner.clone(), &SmuxOpts::default(), &tracked.tasks).unwrap();
         muxed.link_changed();
         assert_eq!(inner.links.load(Ordering::SeqCst), 1);
+    }
+
+    struct MeshInner {
+        info: OutboundInfo,
+        tasks: Tasks,
+        dials: Arc<AtomicUsize>,
+        streams_accepted: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Outbound for MeshInner {
+        fn info(&self) -> &OutboundInfo {
+            &self.info
+        }
+
+        async fn connect(&self, cx: &DialCx<'_>, _dst: &Address) -> io::Result<BoxStream> {
+            use concord_common::mesh::TAILSCALE;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            cx.admits(TAILSCALE)?;
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let tasks = self.tasks.clone();
+            let accepted = self.streams_accepted.clone();
+            self.tasks.spawn(async move {
+                let on_stream = move |mut s: BoxStream| {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let tasks2 = tasks.clone();
+                    tasks2.spawn(async move {
+                        let mut buf = [0u8; 64];
+                        let _ = s.read(&mut buf).await;
+                        let _ = s.write_all(b"ok").await;
+                        let _ = s.shutdown().await;
+                    });
+                };
+                let _ = concord_transport::serve_mux_session(
+                    Box::new(far),
+                    false,
+                    &Tasks::default(),
+                    &on_stream,
+                )
+                .await;
+            });
+            Ok(Box::new(near))
+        }
+
+        async fn associate(
+            &self,
+            _cx: &DialCx<'_>,
+            _hint: &Address,
+        ) -> io::Result<Arc<dyn PacketSession>> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_backed_smux_session_refuses_barred_flow_and_closes_reset_window() {
+        use concord_common::CoreError;
+        use concord_common::mesh::TAILSCALE;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tracked = crate::testing::Tracked::new();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let streams_accepted = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(MeshInner {
+            info: crate::node::info("mesh-inner", OutboundKind::Direct, "127.0.0.1", 443, false),
+            tasks: tracked.tasks.clone(),
+            dials: dials.clone(),
+            streams_accepted: streams_accepted.clone(),
+        });
+        let muxed = wrap(inner, &SmuxOpts::default(), &tracked.tasks).unwrap();
+        let env = crate::testing::test_env();
+        let dst = Address::new("10.0.0.1", 80);
+
+        let unbarred = DialCx::new(&env, Initiator::Proxy, None);
+        let mut s = muxed.connect(&unbarred, &dst).await.unwrap();
+        s.write_all(b"x").await.unwrap();
+        let mut back = [0u8; 2];
+        s.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"ok");
+        drop(s);
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        assert_eq!(streams_accepted.load(Ordering::SeqCst), 1);
+
+        let barred = DialCx::new(&env, Initiator::Proxy, None).barring(TAILSCALE);
+        let err = muxed.connect(&barred, &dst).await.err().unwrap();
+        assert!(
+            matches!(CoreError::of(&err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+            "{err}"
+        );
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        assert_eq!(streams_accepted.load(Ordering::SeqCst), 1);
+
+        for round in 0..8 {
+            if round > 0 {
+                let mut warm = muxed.connect(&unbarred, &dst).await.unwrap();
+                warm.write_all(b"y").await.unwrap();
+                warm.read_exact(&mut back).await.unwrap();
+                assert_eq!(&back, b"ok");
+                drop(warm);
+            }
+            let accepted_before = streams_accepted.load(Ordering::SeqCst);
+            let dials_before = dials.load(Ordering::SeqCst);
+            muxed.reset_sessions();
+            let err = muxed.connect(&barred, &dst).await.err().unwrap();
+            assert!(
+                matches!(CoreError::of(&err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+                "round {round}: {err}"
+            );
+            tokio::task::yield_now().await;
+            assert_eq!(streams_accepted.load(Ordering::SeqCst), accepted_before);
+            assert_eq!(dials.load(Ordering::SeqCst), dials_before);
+        }
     }
 }

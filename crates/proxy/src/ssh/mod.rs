@@ -88,9 +88,10 @@ impl Ssh {
     async fn handle(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
         self.session
             .offer(
+                cx,
                 &self.connecting,
                 |handle| !handle.is_closed(),
-                || self.establish(cx),
+                async |cx| self.establish(cx).await,
                 drop,
             )
             .await

@@ -71,11 +71,14 @@ struct Side {
 }
 
 impl Side {
-    fn lease(&self) -> Lease {
-        self.lease_streams(1)
+    fn lease(&self, scope: &crate::DialScope) -> Lease {
+        self.lease_streams(1, scope)
     }
 
-    fn lease_streams(&self, need: usize) -> Lease {
+    fn lease_streams(&self, need: usize, scope: &crate::DialScope) -> Lease {
+        if scope.is_barred() {
+            return Lease::owned((self.make)());
+        }
         match &self.manager {
             Some(manager) => manager.lease(need),
             None => Lease::owned((self.make)()),
@@ -187,10 +190,14 @@ impl XhttpClient {
     }
 
     pub async fn dial(&self) -> io::Result<BoxStream> {
+        self.dial_with(&crate::DialScope::default()).await
+    }
+
+    pub async fn dial_with(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         match self.mode {
-            Mode::StreamOne => self.dial_stream_one().await,
-            Mode::StreamUp => self.dial_stream_up().await,
-            Mode::PacketUp => self.dial_packet_up().await,
+            Mode::StreamOne => self.dial_stream_one(scope).await,
+            Mode::StreamUp => self.dial_stream_up(scope).await,
+            Mode::PacketUp => self.dial_packet_up(scope).await,
         }
     }
 
@@ -203,13 +210,13 @@ impl XhttpClient {
         }
     }
 
-    async fn dial_stream_one(&self) -> io::Result<BoxStream> {
-        let lease = self.up.lease();
+    async fn dial_stream_one(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
+        let lease = self.up.lease(scope);
         let req = self
             .up
             .factory
             .stream_request(self.up.factory.uplink_method(), "", true);
-        let (writer, pending) = lease.stream(&req).await?;
+        let (writer, pending) = lease.stream(&req, scope).await?;
         Ok(Box::new(XhttpConn::new(
             writer,
             checked(pending, "stream-one", |status| (200..300).contains(&status)),
@@ -217,24 +224,28 @@ impl XhttpClient {
         )))
     }
 
-    async fn start_download(&self, session: &str) -> io::Result<(Pending, Lease)> {
+    async fn start_download(
+        &self,
+        session: &str,
+        scope: &crate::DialScope,
+    ) -> io::Result<(Pending, Lease)> {
         let down = self.down.as_ref().unwrap_or(&self.up);
         let need = if self.down.is_none() { 2 } else { 1 };
-        let lease = down.lease_streams(need);
+        let lease = down.lease_streams(need, scope);
         let req = down.factory.stream_request("GET", session, false);
-        let pending = lease.start_download(&req).await?;
+        let pending = lease.start_download(&req, scope).await?;
         Ok((pending, lease))
     }
 
-    async fn dial_stream_up(&self) -> io::Result<BoxStream> {
+    async fn dial_stream_up(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         let session = self.ids.generate();
-        let (download, down_lease) = self.start_download(&session).await?;
-        let (up_lease, same) = self.upload_lease(&down_lease);
+        let (download, down_lease) = self.start_download(&session, scope).await?;
+        let (up_lease, same) = self.upload_lease(&down_lease, scope);
         let req = self
             .up
             .factory
             .stream_request(self.up.factory.uplink_method(), &session, true);
-        let (writer, response) = up_lease.stream(&req).await?;
+        let (writer, response) = up_lease.stream(&req, scope).await?;
         let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let watch = failure.clone();
         let task = self.tasks.spawn(async move {
@@ -270,21 +281,22 @@ impl XhttpClient {
         )))
     }
 
-    fn upload_lease(&self, download: &Lease) -> (Lease, bool) {
+    fn upload_lease(&self, download: &Lease, scope: &crate::DialScope) -> (Lease, bool) {
         if self.down.is_none() {
             (Lease::owned(download.shared()), true)
         } else {
-            (self.up.lease(), false)
+            (self.up.lease(scope), false)
         }
     }
 
-    async fn dial_packet_up(&self) -> io::Result<BoxStream> {
+    async fn dial_packet_up(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         let session = self.ids.generate();
-        let (download, down_lease) = self.start_download(&session).await?;
-        let (up_lease, _) = self.upload_lease(&down_lease);
+        let (download, down_lease) = self.start_download(&session, scope).await?;
+        let (up_lease, _) = self.upload_lease(&down_lease, scope);
         let writer = PacketUp::start(
             self.up.factory.clone(),
             up_lease,
+            scope.clone(),
             session,
             self.settings.sc_max_each_post_bytes.rand(),
             self.settings.sc_min_posts_interval_ms,

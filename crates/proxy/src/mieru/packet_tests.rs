@@ -145,7 +145,7 @@ async fn client(peer: &Peer, pattern: Arc<Pattern>, id: u32) -> (Arc<PacketUnder
         &Default::default(),
     );
     let events = underlay.open_session(id).unwrap();
-    let stream = MieruStream::new(id, underlay.clone(), events, meta::MAX_PDU);
+    let stream = MieruStream::new(id, underlay.clone(), false, events, meta::MAX_PDU);
     (underlay, stream)
 }
 
@@ -331,7 +331,7 @@ async fn a_dialer_proxy_session_carries_the_datagrams() {
         &Default::default(),
     );
     let events = underlay.open_session(5).unwrap();
-    let mut stream = MieruStream::new(5, underlay.clone(), events, meta::MAX_PDU);
+    let mut stream = MieruStream::new(5, underlay.clone(), false, events, meta::MAX_PDU);
     let client = tokio::spawn(async move {
         stream
             .handshake(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80])

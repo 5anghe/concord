@@ -1,24 +1,23 @@
 use std::io;
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
-use concord_common::{Address, DialCx, DialEnv, Initiator};
+use concord_common::{Address, DialCx, Initiator};
 use concord_config::proxy::{
     GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts, Transport,
-    WsOpts, XhttpOpts, XhttpReuse,
+    WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts, XhttpReuse,
 };
 use concord_tls::TlsConnector;
 use concord_transport::{
     DialFn, GrpcOptions, GunClient, H2Options, HttpOptions, Layer, ShadowTlsClient,
     ShadowTlsOptions, TransportStack, WS_ALPN, WsOptions, XhttpClient, XhttpDial, XhttpDownload,
-    XhttpOptions, shadow_tls_dial, tls_dial,
+    XhttpOptions, current_dial_scope, shadow_tls_dial, tls_dial,
 };
 
 mod xhttp_quic;
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, Link};
-use crate::tlsmap::{TlsSpec, connector, looks_up_ech, tls_options};
+use crate::tlsmap::{TlsSpec, connector, tls_options};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flavor {
@@ -51,10 +50,6 @@ pub(crate) fn pool_dialing(node: &str) -> bool {
         .try_with(|dialing| dialing.iter().any(|name| &**name == node))
         .unwrap_or(false)
 }
-
-/// A gRPC connection is dialed from inside the client's pool, which has no
-/// `DialCx` of its own, so each `open` leaves the environment here first.
-pub(crate) type EnvSlot = Arc<ArcSwapOption<DialEnv>>;
 
 fn http_obfs_options(opts: &HttpOpts) -> HttpOptions {
     HttpOptions {
@@ -171,7 +166,7 @@ fn shadow_tls_client(
         ShadowTlsOptions {
             password: layer.password.clone(),
             version: layer.version,
-            tls: tls_options(&decoy, spec, ctx, None)?,
+            tls: tls_options(&decoy, spec, ctx, false)?,
         },
         ctx.trust.clone(),
     )
@@ -186,15 +181,10 @@ enum Secure {
 }
 
 impl Secure {
-    fn new(
-        tls: &TlsOpts,
-        spec: TlsSpec,
-        ctx: &BuildCtx,
-        env: &EnvSlot,
-    ) -> Result<Secure, BuildError> {
+    fn new(tls: &TlsOpts, spec: TlsSpec, ctx: &BuildCtx) -> Result<Secure, BuildError> {
         match &tls.shadow_tls {
             Some(layer) => shadow_tls_client(layer, tls, spec, ctx).map(Secure::ShadowTls),
-            None => connector(tls, spec, ctx, Some(env)).map(|tls| Secure::Tls(Box::new(tls))),
+            None => connector(tls, spec, ctx, true).map(|tls| Secure::Tls(Box::new(tls))),
         }
     }
 
@@ -274,7 +264,50 @@ pub(crate) fn jls_layer(
         sni: opts.host.clone(),
         alpn: opts.alpn.clone(),
     };
-    Ok(Layer::Tls(Arc::new(connector(&tls, spec, ctx, None)?)))
+    Ok(Layer::Tls(Arc::new(connector(&tls, spec, ctx, false)?)))
+}
+
+fn transport_names(
+    transport: &Transport,
+    tls: &TlsOpts,
+    server: &str,
+    plain_sni: &str,
+    trojan: bool,
+) -> (String, Vec<String>, String) {
+    let alpn_given = tls.alpn_set || !tls.alpn.is_empty();
+    match transport {
+        Transport::Ws(ws) => {
+            let sni = if !tls.server_name.is_empty() || trojan {
+                plain_sni.to_string()
+            } else {
+                host_header(ws).map_or_else(|| server.to_string(), str::to_string)
+            };
+            let alpn = if trojan && alpn_given && tls.shadow_tls.is_none() {
+                tls.alpn.clone()
+            } else {
+                WS_ALPN.map(str::to_string).to_vec()
+            };
+            let host = if trojan {
+                plain_sni.to_string()
+            } else {
+                server.to_string()
+            };
+            (sni, alpn, host)
+        }
+        Transport::Grpc(_) | Transport::H2(_) => (
+            plain_sni.to_string(),
+            vec!["h2".to_string()],
+            server.to_string(),
+        ),
+        _ => {
+            let alpn = if (trojan || tls.jls.is_some()) && !alpn_given {
+                vec!["h2".to_string(), "http/1.1".to_string()]
+            } else {
+                user_alpn(tls)
+            };
+            (plain_sni.to_string(), alpn, server.to_string())
+        }
+    }
 }
 
 pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, BuildError> {
@@ -312,47 +345,13 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
         )));
     }
 
-    let alpn_given = tls.alpn_set || !tls.alpn.is_empty();
     let plain_sni = if tls.server_name.is_empty() {
         server.to_string()
     } else {
         tls.server_name.clone()
     };
-    let (sni, alpn, transport_host) = match transport {
-        Transport::Ws(ws) => {
-            let sni = if !tls.server_name.is_empty() || trojan {
-                plain_sni.clone()
-            } else {
-                host_header(ws).map_or_else(|| server.to_string(), str::to_string)
-            };
-            let alpn = if trojan && alpn_given && tls.shadow_tls.is_none() {
-                tls.alpn.clone()
-            } else {
-                WS_ALPN.map(str::to_string).to_vec()
-            };
-            let host = if trojan {
-                plain_sni.clone()
-            } else {
-                server.to_string()
-            };
-            (sni, alpn, host)
-        }
-        Transport::Grpc(_) | Transport::H2(_) => (
-            plain_sni.clone(),
-            vec!["h2".to_string()],
-            server.to_string(),
-        ),
-        _ => {
-            let alpn = if (trojan || tls.jls.is_some()) && !alpn_given {
-                vec!["h2".to_string(), "http/1.1".to_string()]
-            } else {
-                user_alpn(tls)
-            };
-            (plain_sni.clone(), alpn, server.to_string())
-        }
-    };
+    let (sni, alpn, transport_host) = transport_names(transport, tls, server, &plain_sni, trojan);
 
-    let env_slot: EnvSlot = Arc::new(ArcSwapOption::empty());
     let secure_for = |alpn: Vec<String>, sni: &str| -> Result<Option<Secure>, BuildError> {
         if !tls_on {
             return Ok(None);
@@ -363,10 +362,9 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
         };
         let mut tls = tls.clone();
         tls.enabled = true;
-        Secure::new(&tls, spec, ctx, &env_slot).map(Some)
+        Secure::new(&tls, spec, ctx).map(Some)
     };
 
-    let mut slot = None;
     let layer = match transport {
         Transport::Tcp => None,
         Transport::Ws(ws) => Some(Layer::Ws(WsOptions {
@@ -381,41 +379,30 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
             Some(Layer::H2(h2_options(h2)))
         }
         Transport::Grpc(grpc) => {
+            let secure = secure_for(alpn.clone(), &sni)?;
+            let target = (&egress, &server_addr, ctx);
             let authority = if tls.server_name.is_empty() && !trojan {
                 format!("{server}:{port}")
             } else {
                 plain_sni.clone()
             };
-            let dial = grpc_dial(
-                egress.clone(),
-                server_addr.clone(),
-                secure_for(alpn.clone(), &sni)?,
-                sni.clone(),
-                env_slot.clone(),
-                (!reality).then_some("h2"),
-            );
-            slot = Some(env_slot.clone());
-            let client = GunClient::new(grpc_options(grpc, authority), dial, ctx.tasks.clone());
-            Some(Layer::Grpc(client))
+            let alpn_req = (!reality).then_some("h2");
+            let layer = grpc_layer(grpc, authority, secure, &sni, alpn_req, target);
+            Some(layer)
         }
         Transport::Xhttp(xhttp) => {
-            let layer = xhttp_layer(xhttp, tls, &egress, (server, port), &env_slot, ctx)?;
-            slot = Some(env_slot.clone());
+            let layer = xhttp_layer(xhttp, tls, &egress, (server, port), ctx)?;
             Some(layer)
         }
     };
     let stack = TransportStack::new(layer.into_iter().collect(), ctx.tasks.clone());
 
-    let ech_lookup = tls_on && tls.shadow_tls.is_none() && looks_up_ech(tls);
     let secure = if matches!(transport, Transport::Grpc(_) | Transport::Xhttp(_)) {
         None
     } else {
         secure_for(alpn, &sni)?
     };
     let (tls, stack) = Secure::place(secure, stack);
-    if slot.is_none() && ech_lookup {
-        slot = Some(env_slot);
-    }
     let link = Link {
         egress,
         server: server_addr,
@@ -423,7 +410,6 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
         sni_fallback: sni,
         stack,
         transport_host,
-        env_slot: slot,
     };
     Ok(link)
 }
@@ -441,7 +427,6 @@ pub(crate) fn simple_link(
         tls.server_name.clone()
     };
     check_security(tls, tls.enabled, false)?;
-    let env_slot: EnvSlot = Arc::new(ArcSwapOption::empty());
     let secured = if tls.enabled {
         let spec = TlsSpec {
             sni: sni.clone(),
@@ -451,7 +436,7 @@ pub(crate) fn simple_link(
                 tls.alpn.clone()
             },
         };
-        Some(Secure::new(tls, spec, ctx, &env_slot)?)
+        Some(Secure::new(tls, spec, ctx)?)
     } else {
         None
     };
@@ -461,39 +446,47 @@ pub(crate) fn simple_link(
         tls: secured,
         sni_fallback: sni,
         stack,
-        env_slot: (tls.enabled && tls.shadow_tls.is_none() && looks_up_ech(tls))
-            .then_some(env_slot),
         ..Link::plain(def, server, port, &ctx.tasks)
     })
 }
 
-fn grpc_dial(
-    egress: Egress,
-    server: Address,
+fn grpc_layer(
+    grpc: &GrpcOpts,
+    authority: String,
     secure: Option<Secure>,
-    sni: String,
-    slot: EnvSlot,
+    sni: &str,
     required_alpn: Option<&'static str>,
-) -> DialFn {
-    let raw = dial_server(egress, server, slot);
-    match secure {
-        Some(secure) => secure.wrap(raw, sni, required_alpn),
+    (egress, server, ctx): (&Egress, &Address, &BuildCtx),
+) -> Layer {
+    let raw = dial_server(egress.clone(), server.clone());
+    let dial = match secure {
+        Some(secure) => secure.wrap(raw, sni.to_string(), required_alpn),
         None => raw,
-    }
+    };
+    Layer::Grpc(GunClient::new(
+        grpc_options(grpc, authority),
+        dial,
+        ctx.tasks.clone(),
+    ))
 }
 
 /// A fresh connection to `server` for a client that dials from inside its own pool.
-fn dial_server(egress: Egress, server: Address, slot: EnvSlot) -> DialFn {
+fn dial_server(egress: Egress, server: Address) -> DialFn {
     Arc::new(move || {
-        let (egress, server, slot) = (egress.clone(), server.clone(), slot.clone());
+        let (egress, server) = (egress.clone(), server.clone());
         Box::pin(async move {
             let dialing = pool_chain(egress.name())?;
-            let env = slot
-                .load_full()
+            let scope = current_dial_scope();
+            let barred = scope.as_ref().and_then(|s| s.barred.clone());
+            let env = scope
+                .and_then(|s| s.env)
                 .ok_or_else(|| io::Error::other("grpc dial without an environment"))?;
             POOL_DIALS
                 .scope(dialing, async {
-                    let cx = DialCx::new(&env, Initiator::Proxy, None);
+                    let mut cx = DialCx::new(&env, Initiator::Proxy, None);
+                    if let Some(node) = barred.as_deref() {
+                        cx = cx.barring(node);
+                    }
                     egress.dial(&cx, &server).await
                 })
                 .await
@@ -547,25 +540,17 @@ fn xhttp_dial(
     egress: &Egress,
     tls: &TlsOpts,
     (server, port): (&str, u16),
-    slot: &EnvSlot,
     ctx: &BuildCtx,
     period: i64,
 ) -> Result<(XhttpDial, bool), BuildError> {
     if tls.alpn.len() == 1 && tls.alpn.first().is_some_and(|alpn| alpn == "h3") {
         return Ok((
-            XhttpDial::Quic(xhttp_quic::dial(
-                egress,
-                tls,
-                (server, port),
-                slot,
-                ctx,
-                period,
-            )?),
+            XhttpDial::Quic(xhttp_quic::dial(egress, tls, (server, port), ctx, period)?),
             false,
         ));
     }
     let http1 = tls.alpn.len() == 1 && tls.alpn.first().is_some_and(|alpn| alpn == "http/1.1");
-    let raw = dial_server(egress.clone(), Address::new(server, port), slot.clone());
+    let raw = dial_server(egress.clone(), Address::new(server, port));
     if !tls.enabled {
         return Ok((XhttpDial::Tcp(raw), http1));
     }
@@ -583,7 +568,7 @@ fn xhttp_dial(
         let client = shadow_tls_client(layer, tls, spec, ctx)?;
         return Ok((XhttpDial::Tcp(shadow_tls_dial(raw, client, sni)), http1));
     }
-    let connector = Arc::new(connector(tls, spec, ctx, Some(slot))?);
+    let connector = Arc::new(connector(tls, spec, ctx, true)?);
     let reality = tls
         .reality
         .as_ref()
@@ -605,19 +590,61 @@ fn reuse_keep_alive(reuse: &Option<XhttpReuse>) -> i64 {
         .map_or(0, |reuse| i64::from(reuse.h_keep_alive_period))
 }
 
+fn xhttp_download_tls(tls: &TlsOpts, ds: &XhttpDownloadOpts) -> TlsOpts {
+    let mut side = tls.clone();
+    if let Some(enabled) = ds.tls {
+        side.enabled = enabled;
+    }
+    if let Some(alpn) = &ds.alpn {
+        side.alpn = alpn.clone();
+    }
+    if let Some(value) = ds.skip_cert_verify {
+        side.skip_cert_verify = value;
+    }
+    if let Some(value) = &ds.name_cert_verify {
+        side.name_cert_verify = value.clone();
+    }
+    if let Some(value) = &ds.fingerprint {
+        side.fingerprint = value.clone();
+    }
+    if let Some(value) = &ds.certificate {
+        side.certificate = value.clone();
+    }
+    if let Some(value) = &ds.private_key {
+        side.private_key = value.clone();
+    }
+    if let Some(value) = &ds.server_name {
+        side.server_name = value.clone();
+    }
+    if let Some(value) = &ds.client_fingerprint {
+        side.client_fingerprint = value.clone();
+    }
+    if let Some(reality) = &ds.reality {
+        side.reality = Some(reality.clone());
+    }
+    if let Some(jls) = &ds.jls {
+        side.jls = (!jls.username.is_empty()).then(|| jls.clone());
+    }
+    if let Some(ech) = &ds.ech {
+        side.ech = Some(ech.clone());
+    }
+    if let Some(shadow_tls) = &ds.shadow_tls {
+        side.shadow_tls = shadow_tls.clone();
+    }
+    side
+}
+
 fn xhttp_layer(
     opts: &XhttpOpts,
     tls: &TlsOpts,
     egress: &Egress,
     (server, port): (&str, u16),
-    slot: &EnvSlot,
     ctx: &BuildCtx,
 ) -> Result<Layer, BuildError> {
     let (dial, http1) = xhttp_dial(
         egress,
         tls,
         (server, port),
-        slot,
         ctx,
         reuse_keep_alive(&opts.reuse),
     )?;
@@ -629,46 +656,7 @@ fn xhttp_layer(
         .download
         .as_deref()
         .map(|ds| {
-            let mut side = tls.clone();
-            if let Some(enabled) = ds.tls {
-                side.enabled = enabled;
-            }
-            if let Some(alpn) = &ds.alpn {
-                side.alpn = alpn.clone();
-            }
-            if let Some(value) = ds.skip_cert_verify {
-                side.skip_cert_verify = value;
-            }
-            if let Some(value) = &ds.name_cert_verify {
-                side.name_cert_verify = value.clone();
-            }
-            if let Some(value) = &ds.fingerprint {
-                side.fingerprint = value.clone();
-            }
-            if let Some(value) = &ds.certificate {
-                side.certificate = value.clone();
-            }
-            if let Some(value) = &ds.private_key {
-                side.private_key = value.clone();
-            }
-            if let Some(value) = &ds.server_name {
-                side.server_name = value.clone();
-            }
-            if let Some(value) = &ds.client_fingerprint {
-                side.client_fingerprint = value.clone();
-            }
-            if let Some(reality) = &ds.reality {
-                side.reality = Some(reality.clone());
-            }
-            if let Some(jls) = &ds.jls {
-                side.jls = (!jls.username.is_empty()).then(|| jls.clone());
-            }
-            if let Some(ech) = &ds.ech {
-                side.ech = Some(ech.clone());
-            }
-            if let Some(shadow_tls) = &ds.shadow_tls {
-                side.shadow_tls = shadow_tls.clone();
-            }
+            let side = xhttp_download_tls(tls, ds);
             check_security(&side, side.enabled, true)?;
             let host = ds.server.as_deref().unwrap_or(server);
             let reuse = ds.reuse.clone().or_else(|| opts.reuse.clone());
@@ -676,7 +664,6 @@ fn xhttp_layer(
                 egress,
                 &side,
                 (host, ds.port.unwrap_or(port)),
-                slot,
                 ctx,
                 reuse_keep_alive(&reuse),
             )?;
@@ -998,6 +985,482 @@ mod tests {
                 matches!(CoreError::of(&err), Some(CoreError::DialerLoop(name)) if name == "pooled"),
                 "{network}: {err}"
             );
+        }
+    }
+
+    struct SplitHop {
+        upload_port: u16,
+        upload_on_mesh: Arc<std::sync::atomic::AtomicBool>,
+        mesh_dials: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl NodeDialer for SplitHop {
+        async fn dial_via(
+            &self,
+            _name: &str,
+            cx: &DialCx<'_>,
+            dst: &Address,
+        ) -> io::Result<BoxStream> {
+            use concord_common::mesh::TAILSCALE;
+            use std::sync::atomic::Ordering;
+
+            if dst.port() == self.upload_port && self.upload_on_mesh.load(Ordering::Acquire) {
+                cx.admits(TAILSCALE)?;
+                self.mesh_dials.fetch_add(1, Ordering::SeqCst);
+            }
+            let stream = cx
+                .env
+                .sockets
+                .connect_tcp(([127, 0, 0, 1], dst.port()).into(), &Default::default())
+                .await?;
+            Ok(Box::new(stream))
+        }
+
+        async fn associate_via(
+            &self,
+            name: &str,
+            _cx: &DialCx<'_>,
+            _hint: &Address,
+        ) -> io::Result<Arc<dyn PacketSession>> {
+            Err(CoreError::UnknownNode(name.to_string()).into())
+        }
+    }
+
+    async fn spawn_xhttp_peer(http1: bool) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use bytes::Bytes;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_srv = posts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut io, _)) = listener.accept().await {
+                let posts = posts_srv.clone();
+                tokio::spawn(async move {
+                    if http1 {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        loop {
+                            let head_end = loop {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos + 4;
+                                }
+                                match io.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            };
+                            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                            let is_post = head.starts_with("POST ");
+                            let content_len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            buf.drain(..head_end);
+                            while buf.len() < content_len {
+                                match io.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            buf.drain(..content_len);
+                            if is_post {
+                                posts.fetch_add(1, Ordering::SeqCst);
+                                if io
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            } else {
+                                let _ = io
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                    )
+                                    .await;
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } else {
+                        let Ok(mut conn) =
+                            h2::server::Builder::new().handshake::<_, Bytes>(io).await
+                        else {
+                            return;
+                        };
+                        while let Some(Ok((req, mut respond))) = conn.accept().await {
+                            let posts = posts.clone();
+                            tokio::spawn(async move {
+                                let is_post = req.method() == http::Method::POST;
+                                let mut body = req.into_body();
+                                if is_post {
+                                    while let Some(Ok(chunk)) = body.data().await {
+                                        let _ = body.flow_control().release_capacity(chunk.len());
+                                    }
+                                    posts.fetch_add(1, Ordering::SeqCst);
+                                    let _ = respond.send_response(
+                                        http::Response::builder().status(200).body(()).unwrap(),
+                                        true,
+                                    );
+                                } else {
+                                    let Ok(_send) = respond.send_response(
+                                        http::Response::builder().status(200).body(()).unwrap(),
+                                        false,
+                                    ) else {
+                                        return;
+                                    };
+                                    std::future::pending::<()>().await;
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        (port, posts)
+    }
+
+    fn packet_up_vless(up_port: u16, dl_port: u16, http1: bool, reuse: bool) -> Arc<dyn Outbound> {
+        let mut xhttp_opts = json!({
+            "path": "/x",
+            "mode": "packet-up",
+            "sc-min-posts-interval-ms": "1",
+            "download-settings": {
+                "server": "127.0.0.1",
+                "port": dl_port,
+                "path": "/x"
+            }
+        });
+        if reuse {
+            xhttp_opts["reuse-settings"] = json!({"max-concurrency": "4"});
+        }
+        let mut node = json!({
+            "name": "xhttp-pu",
+            "type": "vless",
+            "server": "127.0.0.1",
+            "port": up_port,
+            "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "tls": false,
+            "network": "xhttp",
+            "dialer-proxy": "hop",
+            "xhttp-opts": xhttp_opts
+        });
+        if http1 {
+            node["alpn"] = json!(["http/1.1"]);
+        }
+        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
+        else {
+            panic!("xhttp packet-up node did not parse");
+        };
+        build_outbound(&def, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn xhttp_packet_up_late_upload_to_tailscale_fails_for_barred_flow() {
+        use concord_common::mesh::TAILSCALE;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        for http1 in [true, false] {
+            let (dl_port, _dl_posts) = spawn_xhttp_peer(http1).await;
+            let (up_port, up_posts) = spawn_xhttp_peer(http1).await;
+            let upload_on_mesh = Arc::new(AtomicBool::new(false));
+            let mesh_dials = Arc::new(AtomicUsize::new(0));
+            let hop = Arc::new(SplitHop {
+                upload_port: up_port,
+                upload_on_mesh: upload_on_mesh.clone(),
+                mesh_dials: mesh_dials.clone(),
+            });
+            let env = test_env_with(hop);
+            let outbound = packet_up_vless(up_port, dl_port, http1, false);
+
+            let barred = DialCx::new(&env, Initiator::Direct, None).barring(TAILSCALE);
+            let mut stream = outbound
+                .connect(&barred, &Address::new("10.0.0.1", 80))
+                .await
+                .unwrap();
+
+            // Switch upload egress onto TAILSCALE only after connect() has returned.
+            upload_on_mesh.store(true, Ordering::Release);
+            stream.write_all(b"secret").await.unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(5), stream.shutdown())
+                .await
+                .expect("packet-up shutdown timed out")
+                .unwrap_err();
+            assert!(
+                matches!(CoreError::of(&err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+                "http1={http1}: expected BarredNode(TAILSCALE), got {err}"
+            );
+            assert_eq!(mesh_dials.load(Ordering::SeqCst), 0, "http1={http1}");
+            assert_eq!(up_posts.load(Ordering::SeqCst), 0, "http1={http1}");
+        }
+    }
+
+    #[tokio::test]
+    async fn xhttp_packet_up_barred_flow_refuses_warmed_mesh_upload_carrier() {
+        use concord_common::mesh::TAILSCALE;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        for http1 in [true, false] {
+            let (dl_port, _dl_posts) = spawn_xhttp_peer(http1).await;
+            let (up_port, up_posts) = spawn_xhttp_peer(http1).await;
+            let upload_on_mesh = Arc::new(AtomicBool::new(true));
+            let mesh_dials = Arc::new(AtomicUsize::new(0));
+            let hop = Arc::new(SplitHop {
+                upload_port: up_port,
+                upload_on_mesh: upload_on_mesh.clone(),
+                mesh_dials: mesh_dials.clone(),
+            });
+            let env = test_env_with(hop);
+            let outbound = packet_up_vless(up_port, dl_port, http1, true);
+
+            let unbarred = DialCx::new(&env, Initiator::Direct, None);
+            let mut warm = outbound
+                .connect(&unbarred, &Address::new("10.0.0.1", 80))
+                .await
+                .unwrap();
+            warm.write_all(b"warm").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), warm.shutdown())
+                .await
+                .expect("warm packet-up shutdown timed out")
+                .unwrap();
+            drop(warm);
+            let posts_after_warm = up_posts.load(Ordering::SeqCst);
+            let dials_after_warm = mesh_dials.load(Ordering::SeqCst);
+            assert!(posts_after_warm >= 1, "http1={http1}");
+            assert!(dials_after_warm >= 1, "http1={http1}");
+
+            let barred = DialCx::new(&env, Initiator::Direct, None).barring(TAILSCALE);
+            let mut stream = outbound
+                .connect(&barred, &Address::new("10.0.0.1", 80))
+                .await
+                .unwrap();
+            stream.write_all(b"blocked").await.unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(5), stream.shutdown())
+                .await
+                .expect("barred packet-up shutdown timed out")
+                .unwrap_err();
+            assert!(
+                matches!(CoreError::of(&err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+                "http1={http1}: expected BarredNode(TAILSCALE), got {err}"
+            );
+            assert_eq!(
+                up_posts.load(Ordering::SeqCst),
+                posts_after_warm,
+                "http1={http1}: barred flow sent POST on warmed mesh upload carrier"
+            );
+            assert_eq!(
+                mesh_dials.load(Ordering::SeqCst),
+                dials_after_warm,
+                "http1={http1}: barred flow dialed mesh upload"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn smux_over_xhttp_packet_up_barred_flow_bypasses_warmed_carrier_when_upload_switches_to_tailscale()
+     {
+        use concord_common::mesh::TAILSCALE;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct CountingHop {
+            upload_port: u16,
+            upload_on_mesh: Arc<AtomicBool>,
+            download_on_mesh: Arc<AtomicBool>,
+            dl_dials: Arc<AtomicUsize>,
+            mesh_dials: Arc<AtomicUsize>,
+            barred_rejects: Arc<AtomicUsize>,
+            rejected: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl NodeDialer for CountingHop {
+            async fn dial_via(
+                &self,
+                _name: &str,
+                cx: &DialCx<'_>,
+                dst: &Address,
+            ) -> io::Result<BoxStream> {
+                let is_upload = dst.port() == self.upload_port;
+                let on_mesh = if is_upload {
+                    self.upload_on_mesh.load(Ordering::Acquire)
+                } else {
+                    self.download_on_mesh.load(Ordering::Acquire)
+                };
+                if on_mesh {
+                    if let Err(err) = cx.admits(TAILSCALE) {
+                        self.barred_rejects.fetch_add(1, Ordering::SeqCst);
+                        self.rejected.notify_waiters();
+                        return Err(err);
+                    }
+                    self.mesh_dials.fetch_add(1, Ordering::SeqCst);
+                }
+                if !is_upload {
+                    self.dl_dials.fetch_add(1, Ordering::SeqCst);
+                }
+                let stream = cx
+                    .env
+                    .sockets
+                    .connect_tcp(([127, 0, 0, 1], dst.port()).into(), &Default::default())
+                    .await?;
+                Ok(Box::new(stream))
+            }
+
+            async fn associate_via(
+                &self,
+                name: &str,
+                _cx: &DialCx<'_>,
+                _hint: &Address,
+            ) -> io::Result<Arc<dyn PacketSession>> {
+                Err(CoreError::UnknownNode(name.to_string()).into())
+            }
+        }
+
+        for http1 in [true, false] {
+            let (dl_port, _dl_posts) = spawn_xhttp_peer(http1).await;
+            let (up_port, up_posts) = spawn_xhttp_peer(http1).await;
+            let upload_on_mesh = Arc::new(AtomicBool::new(false));
+            let download_on_mesh = Arc::new(AtomicBool::new(false));
+            let dl_dials = Arc::new(AtomicUsize::new(0));
+            let mesh_dials = Arc::new(AtomicUsize::new(0));
+            let barred_rejects = Arc::new(AtomicUsize::new(0));
+            let rejected = Arc::new(tokio::sync::Notify::new());
+            let hop = Arc::new(CountingHop {
+                upload_port: up_port,
+                upload_on_mesh: upload_on_mesh.clone(),
+                download_on_mesh: download_on_mesh.clone(),
+                dl_dials: dl_dials.clone(),
+                mesh_dials: mesh_dials.clone(),
+                barred_rejects: barred_rejects.clone(),
+                rejected: rejected.clone(),
+            });
+            let env = test_env_with(hop);
+
+            let mut node = json!({
+                "name": "smux-xhttp-pu",
+                "type": "vless",
+                "server": "127.0.0.1",
+                "port": up_port,
+                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "tls": false,
+                "network": "xhttp",
+                "dialer-proxy": "hop",
+                "smux": { "enabled": true, "protocol": "smux" },
+                "xhttp-opts": {
+                    "path": "/x",
+                    "mode": "packet-up",
+                    "sc-min-posts-interval-ms": "1",
+                    "reuse-settings": { "max-concurrency": "4" },
+                    "download-settings": {
+                        "server": "127.0.0.1",
+                        "port": dl_port,
+                        "path": "/x"
+                    }
+                }
+            });
+            if http1 {
+                node["alpn"] = json!(["http/1.1"]);
+            }
+            let Ok(ProxyParse::Ok(def)) =
+                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
+            else {
+                panic!("smux xhttp packet-up node did not parse");
+            };
+            let outbound =
+                build_outbound(&def, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap();
+
+            // Warm an ordinary flow through smux -> XHTTP packet-up while both sides are DIRECT.
+            let ordinary = DialCx::new(&env, Initiator::Direct, None);
+            let mut warm = outbound
+                .connect(&ordinary, &Address::new("10.0.0.1", 80))
+                .await
+                .unwrap();
+            warm.write_all(b"warm-ordinary").await.unwrap();
+            warm.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while up_posts.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("warm ordinary upload POST did not arrive");
+            let posts_after_warm = up_posts.load(Ordering::SeqCst);
+            assert_eq!(dl_dials.load(Ordering::SeqCst), 1, "http1={http1}");
+
+            // Switch lower upload egress onto TAILSCALE while the warmed smux session stays live.
+            upload_on_mesh.store(true, Ordering::Release);
+
+            // A barred flow must bypass the warmed smux + XHTTP pools, dial its own download,
+            // and fail before any upload POST reaches the TAILSCALE peer.
+            let barred = DialCx::new(&env, Initiator::Direct, None).barring(TAILSCALE);
+            let mut barred_stream = outbound
+                .connect(&barred, &Address::new("10.0.0.2", 80))
+                .await
+                .unwrap();
+            assert_eq!(
+                dl_dials.load(Ordering::SeqCst),
+                2,
+                "http1={http1}: barred flow reused warmed smux session instead of bypassing pool"
+            );
+            let wait_reject = rejected.notified();
+            let _ = barred_stream.write_all(b"barred-secret").await;
+            tokio::time::timeout(Duration::from_secs(5), wait_reject)
+                .await
+                .expect("barred packet-up upload did not hit TAILSCALE bar");
+            assert!(barred_rejects.load(Ordering::SeqCst) >= 1, "http1={http1}");
+            let _ = barred_stream.write_all(b"trigger-err").await;
+            let _ = barred_stream.shutdown().await;
+            let mut buf = [0u8; 8];
+            let read_res =
+                tokio::time::timeout(Duration::from_secs(5), barred_stream.read(&mut buf))
+                    .await
+                    .expect("barred smux stream did not terminate after upload BarredNode");
+            assert!(
+                read_res.is_err() || matches!(read_res, Ok(0)),
+                "http1={http1}: expected barred smux stream to fail/close, got {read_res:?}"
+            );
+            drop(barred_stream);
+            assert_eq!(
+                mesh_dials.load(Ordering::SeqCst),
+                0,
+                "http1={http1}: barred flow dialed TAILSCALE upload"
+            );
+            assert_eq!(
+                up_posts.load(Ordering::SeqCst),
+                posts_after_warm,
+                "http1={http1}: barred flow sent POST to TAILSCALE upload"
+            );
+
+            // Switching download onto TAILSCALE too fails connect() immediately with BarredNode.
+            download_on_mesh.store(true, Ordering::Release);
+            let err = outbound
+                .connect(&barred, &Address::new("10.0.0.3", 80))
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(CoreError::of(&err), Some(CoreError::BarredNode(n)) if n == TAILSCALE),
+                "http1={http1}: expected BarredNode(TAILSCALE), got {err}"
+            );
+            assert_eq!(mesh_dials.load(Ordering::SeqCst), 0, "http1={http1}");
+            assert_eq!(
+                up_posts.load(Ordering::SeqCst),
+                posts_after_warm,
+                "http1={http1}"
+            );
+            drop(warm);
         }
     }
 }

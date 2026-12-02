@@ -71,6 +71,7 @@ impl Response {
 struct Shared {
     id: u32,
     underlay: Arc<dyn Wire>,
+    close_on_drop: bool,
     opened: AtomicBool,
     head: Mutex<Vec<u8>>,
     closed: AtomicBool,
@@ -101,6 +102,9 @@ impl Drop for Shared {
             self.send_close();
         }
         self.underlay.forget(self.id);
+        if self.close_on_drop {
+            self.underlay.close();
+        }
     }
 }
 
@@ -133,6 +137,7 @@ impl MieruStream {
     pub(super) fn new(
         id: u32,
         underlay: Arc<dyn Wire>,
+        close_on_drop: bool,
         events: mpsc::Receiver<Event>,
         fragment: usize,
     ) -> Self {
@@ -140,6 +145,7 @@ impl MieruStream {
         let shared = Arc::new(Shared {
             id,
             underlay,
+            close_on_drop,
             opened: AtomicBool::new(false),
             head: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),

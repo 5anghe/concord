@@ -305,6 +305,7 @@ pub(crate) struct Applied {
     pub sniffing: bool,
     pub fell_back: bool,
     pub inbounds: Vec<concord_inbound::NamedListener>,
+    pub mesh: Option<concord_mesh::TailscaleSpec>,
     pub stop: CancellationToken,
 }
 
@@ -363,7 +364,8 @@ pub(crate) struct Shared {
     pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
     pub scripts: Arc<concord_common::scripts::ScriptSlot>,
     pub carried: Arc<crate::inbounds::Carried>,
-    pub mesh: Option<Arc<dyn MeshClaims>>,
+    pub mesh: Arc<concord_mesh::Mesh>,
+    pub test_mesh: Option<Arc<dyn MeshClaims>>,
 }
 
 /// Why a config could not be applied. Only the text reaches the host, as the failure message.
@@ -537,6 +539,7 @@ pub(crate) async fn build(
     let trust = shared
         .trust
         .for_custom(profile.tls.custom_certificates.clone());
+    let (staged_mesh, mesh_claims) = stage_mesh(shared, home, &profile, &trust).await?;
     let globals = Globals {
         geo_urls: Arc::new(GeoUrls::from_config(&profile.geo)),
         identity: Arc::new(Identity {
@@ -545,7 +548,7 @@ pub(crate) async fn build(
         }),
         ip4p: profile.dialer_ip4p_convert,
         unified_delay: profile.general.unified_delay,
-        mesh: joined(shared, &profile),
+        mesh: mesh_claims,
     };
 
     let store = Arc::new(RuleSetStore::new());
@@ -574,8 +577,19 @@ pub(crate) async fn build(
 
     let sniffer = Arc::new(sniffer_of(&profile.sniffer, rules.as_ref())?);
     let env = dial_env(shared, &globals, &profile, &dns, &opts);
-    let (profile, outbounds) =
-        build_outbounds(shared, home, profile, selections, env, &trust).await?;
+    let mesh_outbound = staged_mesh.as_ref().map(|staged| staged.outbound.clone());
+    let (profile, outbounds) = build_outbounds(
+        shared,
+        home,
+        profile,
+        selections,
+        env,
+        &trust,
+        mesh_outbound,
+    )
+    .await?;
+    let nodes = outbounds.env().nodes.clone();
+    let mesh_spec = tailscale_spec(shared, home, &profile, staged_mesh, &dns, nodes)?;
 
     let warnings = warning_views(&profile, shared.android);
     log_warnings(&warnings);
@@ -597,20 +611,9 @@ pub(crate) async fn build(
             ..LiveOptions::default()
         },
     });
-    let resolver: Arc<dyn concord_common::HostResolver> = dns;
-    let proxy_tasks = shared.proxy_tasks.tasks();
+    let inbounds = build_inbounds(shared, home, &trust, dns, &profile.inbounds);
     let applied = Applied {
-        inbounds: crate::inbounds::build(
-            &profile.inbounds,
-            &crate::inbounds::BuildEnv {
-                home,
-                carried: &shared.carried,
-                clock: &shared.clock,
-                tasks: &proxy_tasks,
-                resolver: &resolver,
-                trust: &trust,
-            },
-        ),
+        inbounds,
         tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
         dns_listen: if profile.dns.enable {
             profile.dns.listen.clone()
@@ -625,6 +628,7 @@ pub(crate) async fn build(
         tun: profile.tun,
         ntp: profile.ntp,
         general: profile.general,
+        mesh: mesh_spec,
         stop: CancellationToken::new(),
     };
     Ok(Built {
@@ -639,6 +643,28 @@ pub(crate) async fn build(
         trust,
         globals,
     })
+}
+
+fn build_inbounds(
+    shared: &Shared,
+    home: &Arc<HomeDir>,
+    trust: &Arc<TrustStore>,
+    dns: Arc<Resolver>,
+    inbounds: &concord_config::listener::InboundDefs,
+) -> Vec<concord_inbound::NamedListener> {
+    let resolver: Arc<dyn concord_common::HostResolver> = dns;
+    let proxy_tasks = shared.proxy_tasks.tasks();
+    crate::inbounds::build(
+        inbounds,
+        &crate::inbounds::BuildEnv {
+            home,
+            carried: &shared.carried,
+            clock: &shared.clock,
+            tasks: &proxy_tasks,
+            resolver: &resolver,
+            trust,
+        },
+    )
 }
 
 async fn build_dns(
@@ -714,12 +740,14 @@ async fn build_outbounds(
     selections: Arc<SelectionStore>,
     env_factory: EnvFactory,
     trust: &Arc<TrustStore>,
+    mesh_outbound: Option<Arc<dyn concord_common::Outbound>>,
 ) -> Result<(Profile, Arc<Outbounds>), ApplyError> {
     let clock = shared.clock.clone();
     let mut ctx = BuildCtx::new(trust.clone())
         .with_home(home.clone())
         .with_clock(Arc::new(move || clock.now()));
     (ctx.loopback, ctx.tasks) = (shared.loopback.clone(), shared.proxy_tasks.tasks());
+    let extra_builtins: Vec<_> = mesh_outbound.into_iter().collect();
     let deps = GroupDeps {
         selections,
         env: env_factory,
@@ -731,6 +759,7 @@ async fn build_outbounds(
         trust: trust.clone(),
         tasks: ctx.tasks.clone(),
         factory: Arc::new(ProxyFactory::new(ctx, capabilities())),
+        extra_builtins,
     };
     tokio::task::spawn_blocking(move || {
         let outbounds = Outbounds::build(&mut profile, deps)?;
@@ -749,7 +778,7 @@ fn user_agent(general: &General) -> String {
 }
 
 mod env;
-use env::{dial_env, joined};
+use env::{dial_env, stage_mesh, tailscale_spec};
 
 #[cfg(test)]
 mod tests {
