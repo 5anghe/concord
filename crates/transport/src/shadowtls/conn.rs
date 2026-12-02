@@ -177,15 +177,15 @@ struct V3Read {
     frames: FrameReader,
     pending: Vec<u8>,
     pos: usize,
-    alert: Arc<AtomicBool>,
+    alert: Option<Arc<AtomicBool>>,
 }
 
-/// The read half cannot write, so a protocol violation raises `alert` and the write half
-/// queues the ALERT record on its next call.
+/// The read half cannot write, so a read failure raises `alert` and the write half queues at
+/// most one ALERT record before inner shutdown begins.
 struct V3Write {
     add: HmacSha1,
     out: Outgoing,
-    alert: Arc<AtomicBool>,
+    alert: Option<Arc<AtomicBool>>,
 }
 
 pub(super) fn v3_conn(
@@ -201,20 +201,27 @@ pub(super) fn v3_conn(
         frames: FrameReader::new(),
         pending: Vec::new(),
         pos: 0,
-        alert: Arc::clone(&alert),
+        alert: Some(Arc::clone(&alert)),
     };
     let write = V3Write {
         add,
         out: Outgoing::new(),
-        alert,
+        alert: Some(alert),
     };
     Box::new(Layered::new(inner, read, write))
 }
 
 impl V3Write {
-    fn queue_alert_if_raised(&mut self) {
-        if !self.alert.swap(false, Ordering::Acquire) {
-            return;
+    fn queue_alert_if_raised(&mut self) -> bool {
+        let Some(flag) = &self.alert else {
+            return false;
+        };
+        if !flag.load(Ordering::Acquire) {
+            return false;
+        }
+        self.alert = None;
+        if !self.out.is_active() {
+            return false;
         }
         let mut record = [0u8; ALERT_RECORD];
         rand::RngExt::fill(&mut rand::rng(), &mut record);
@@ -223,6 +230,7 @@ impl V3Write {
             .to_be_bytes();
         record[..HEADER].copy_from_slice(&[ALERT, 3, 3, hi, lo]);
         self.out.queue_raw(&record);
+        true
     }
 }
 
@@ -249,7 +257,10 @@ impl ReadLayer for V3Read {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        loop {
+        let Some(alert) = self.alert.as_ref() else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        let (notify, err) = loop {
             if let Some(rest) = self.pending.get(self.pos..).filter(|rest| !rest.is_empty()) {
                 let take = rest.len().min(buf.remaining());
                 if let Some(chunk) = rest.get(..take) {
@@ -260,15 +271,26 @@ impl ReadLayer for V3Read {
             }
             let frame = match ready!(self.frames.poll_frame(io, cx)) {
                 Ok(Some(frame)) => frame,
-                Ok(None) => return Poll::Ready(Ok(())),
-                Err(err) => return Poll::Ready(Err(err)),
+                Ok(None) => {
+                    alert.store(true, Ordering::Release);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::TimedOut {
+                        alert.store(true, Ordering::Release);
+                    }
+                    return Poll::Ready(Err(err));
+                }
             };
             match frame.first().copied() {
                 Some(ALERT) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "shadow-tls: remote alert",
-                    )));
+                    break (
+                        false,
+                        io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "shadow-tls: remote alert",
+                        ),
+                    );
                 }
                 Some(APPLICATION_DATA) => {
                     if let Some(ignore) = self.ignore.as_mut() {
@@ -278,23 +300,30 @@ impl ReadLayer for V3Read {
                         self.ignore = None;
                     }
                     if !verify_record(&frame, &mut self.verify, true) {
-                        self.alert.store(true, Ordering::Release);
-                        return Poll::Ready(Err(invalid(
-                            "shadow-tls: application data verification failed",
-                        )));
+                        break (
+                            true,
+                            invalid("shadow-tls: application data verification failed"),
+                        );
                     }
                     self.pending = frame;
                     self.pos = HMAC_HEADER;
                 }
                 other => {
-                    self.alert.store(true, Ordering::Release);
-                    return Poll::Ready(Err(invalid(format!(
-                        "shadow-tls: unexpected TLS record type: {}",
-                        other.unwrap_or_default()
-                    ))));
+                    break (
+                        true,
+                        invalid(format!(
+                            "shadow-tls: unexpected TLS record type: {}",
+                            other.unwrap_or_default()
+                        )),
+                    );
                 }
             }
+        };
+        if notify {
+            alert.store(true, Ordering::Release);
         }
+        self.alert = None;
+        Poll::Ready(Err(err))
     }
 }
 
@@ -335,6 +364,10 @@ impl WriteLayer for V3Write {
     ) -> Poll<io::Result<()>> {
         self.queue_alert_if_raised();
         ready!(self.out.poll_drain(io, cx))?;
+        if self.queue_alert_if_raised() {
+            ready!(self.out.poll_drain(io, cx))?;
+        }
+        self.alert = None;
         Pin::new(io).poll_shutdown(cx)
     }
 }
@@ -404,16 +437,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v3_halves_move_data_both_ways_and_shutdown_keeps_reading() {
+    async fn v3_halves_move_data_both_ways() {
+        let (left, right) = pair();
+        let (mut left_read, mut left_write) = left.into_split();
+        let (mut right_read, mut right_write) = right.into_split();
+        let left_task = tokio::spawn(async move {
+            left_write.write_all(b"ping").await.unwrap();
+            left_write.flush().await.unwrap();
+            let mut got = [0u8; 4];
+            left_read.read_exact(&mut got).await.unwrap();
+            got
+        });
+        let right_task = tokio::spawn(async move {
+            let mut got = [0u8; 4];
+            right_read.read_exact(&mut got).await.unwrap();
+            right_write.write_all(b"pong").await.unwrap();
+            right_write.flush().await.unwrap();
+            got
+        });
+        assert_eq!(&right_task.await.unwrap(), b"ping");
+        assert_eq!(&left_task.await.unwrap(), b"pong");
+    }
+
+    #[tokio::test]
+    async fn v3_clean_eof_raises_alert_to_peer() {
         let (left, right) = pair();
         let (mut left_read, mut left_write) = left.into_split();
         let (mut right_read, mut right_write) = right.into_split();
         let left_task = tokio::spawn(async move {
             left_write.write_all(b"ping").await.unwrap();
             left_write.shutdown().await.unwrap();
-            let mut got = Vec::new();
-            left_read.read_to_end(&mut got).await.unwrap();
-            got
+            let mut buf = [0u8; 8];
+            left_read.read(&mut buf).await
         });
         let right_task = tokio::spawn(async move {
             let mut got = Vec::new();
@@ -423,7 +478,8 @@ mod tests {
             got
         });
         assert_eq!(right_task.await.unwrap(), b"ping");
-        assert_eq!(left_task.await.unwrap(), b"pong");
+        let err = left_task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[tokio::test]
@@ -481,7 +537,7 @@ mod tests {
         let mut v3 = V3Write {
             add: new_hmac(b"k"),
             out: Outgoing::new(),
-            alert: Arc::new(AtomicBool::new(false)),
+            alert: Some(Arc::new(AtomicBool::new(false))),
         };
         assert!(matches!(
             v3.poll_write(&mut io3, &mut cx, b"FIRST-LONG"),
@@ -503,5 +559,362 @@ mod tests {
         assert_eq!(&io3.written[HMAC_HEADER..rec1_len], b"FIRST-LONG");
         assert!(verify_record(&io3.written[rec1_len..], &mut mac, true));
         assert_eq!(&io3.written[rec1_len + HMAC_HEADER..], b"HI");
+    }
+
+    fn v3_read_pair() -> (V3Read, Arc<AtomicBool>) {
+        let alert = Arc::new(AtomicBool::new(false));
+        let read = V3Read {
+            verify: new_hmac(b"k"),
+            ignore: None,
+            frames: FrameReader::new(),
+            pending: Vec::new(),
+            pos: 0,
+            alert: Some(Arc::clone(&alert)),
+        };
+        (read, alert)
+    }
+
+    fn v3_write_pair() -> (V3Write, Arc<AtomicBool>) {
+        let alert = Arc::new(AtomicBool::new(false));
+        let write = V3Write {
+            add: new_hmac(b"k"),
+            out: Outgoing::new(),
+            alert: Some(Arc::clone(&alert)),
+        };
+        (write, alert)
+    }
+
+    fn make_v3_frame(key: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut mac = new_hmac(key);
+        mac.update(payload);
+        let tag = mac.tag();
+        let mut frame = Vec::with_capacity(HMAC_HEADER + payload.len());
+        frame.extend_from_slice(&record_header(HMAC_SIZE + payload.len()));
+        frame.extend_from_slice(&tag);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn v3_read_latches_protocol_error_and_raises_alert_once() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut storage = [0u8; 8];
+
+        let bad_record = [APPLICATION_DATA, 3, 3, 0, 5, 0, 0, 0, 0, b'x'];
+        let mut reader = io::Cursor::new([bad_record, bad_record].concat());
+        let (mut v3, alert) = v3_read_pair();
+        assert!(matches!(
+            v3.poll_read(&mut reader, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(alert.swap(false, Ordering::AcqRel));
+        let consumed = reader.position();
+        assert!(matches!(
+            v3.poll_read(&mut reader, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert!(!alert.load(Ordering::Acquire));
+        assert_eq!(reader.position(), consumed);
+
+        let unknown_record = [super::super::frames::HANDSHAKE, 3, 3, 0, 1, 0];
+        let mut unknown_reader = io::Cursor::new([unknown_record, unknown_record].concat());
+        let (mut v3_unknown, alert_unknown) = v3_read_pair();
+        assert!(matches!(
+            v3_unknown.poll_read(&mut unknown_reader, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(alert_unknown.swap(false, Ordering::AcqRel));
+        let unknown_consumed = unknown_reader.position();
+        assert!(matches!(
+            v3_unknown.poll_read(&mut unknown_reader, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert!(!alert_unknown.load(Ordering::Acquire));
+        assert_eq!(unknown_reader.position(), unknown_consumed);
+
+        let remote_alert = [ALERT, 3, 3, 0, 2, 2, 20];
+        let mut alert_reader = io::Cursor::new([remote_alert, remote_alert].concat());
+        let (mut v3_remote, alert_remote) = v3_read_pair();
+        assert!(matches!(
+            v3_remote.poll_read(&mut alert_reader, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionAborted
+        ));
+        assert!(!alert_remote.load(Ordering::Acquire));
+        let alert_consumed = alert_reader.position();
+        assert!(matches!(
+            v3_remote.poll_read(&mut alert_reader, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(alert_reader.position(), alert_consumed);
+    }
+
+    #[test]
+    fn v3_read_alerts_on_eof_and_non_timeout_io_errors_but_not_timeout() {
+        struct ScriptReader(std::collections::VecDeque<io::Result<Vec<u8>>>);
+
+        impl AsyncRead for ScriptReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                match self.0.pop_front() {
+                    Some(Ok(mut chunk)) => {
+                        let take = chunk.len().min(buf.remaining());
+                        buf.put_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            self.0.push_front(Ok(chunk.split_off(take)));
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                    Some(Err(err)) => Poll::Ready(Err(err)),
+                    None => Poll::Ready(Ok(())),
+                }
+            }
+        }
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut storage = [0u8; 8];
+
+        let (mut v3, alert) = v3_read_pair();
+        let mut eof = ScriptReader(std::collections::VecDeque::new());
+        let mut buf = ReadBuf::new(&mut storage);
+        assert!(matches!(
+            v3.poll_read(&mut eof, &mut cx, &mut buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(buf.filled().is_empty());
+        assert!(alert.swap(false, Ordering::AcqRel));
+        assert!(matches!(
+            v3.poll_read(&mut eof, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Ok(()))
+        ));
+
+        let (mut v3_trunc, alert_trunc) = v3_read_pair();
+        let mut trunc = ScriptReader(
+            [Ok(vec![APPLICATION_DATA, 3, 3]), Ok(Vec::new())]
+                .into_iter()
+                .collect(),
+        );
+        assert!(matches!(
+            v3_trunc.poll_read(&mut trunc, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(alert_trunc.swap(false, Ordering::AcqRel));
+
+        let (mut v3_io, alert_io) = v3_read_pair();
+        let mut reset = ScriptReader(
+            [Err(io::Error::from(io::ErrorKind::ConnectionReset))]
+                .into_iter()
+                .collect(),
+        );
+        assert!(matches!(
+            v3_io.poll_read(&mut reset, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionReset
+        ));
+        assert!(alert_io.swap(false, Ordering::AcqRel));
+
+        let frame = make_v3_frame(b"k", b"ok");
+        let (mut v3_to, alert_to) = v3_read_pair();
+        let mut timed_out = ScriptReader(
+            [
+                Ok(frame[..4].to_vec()),
+                Err(io::Error::from(io::ErrorKind::TimedOut)),
+                Ok(frame[4..].to_vec()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert!(matches!(
+            v3_to.poll_read(&mut timed_out, &mut cx, &mut ReadBuf::new(&mut storage)),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(!alert_to.load(Ordering::Acquire));
+        let mut resumed = ReadBuf::new(&mut storage);
+        assert!(matches!(
+            v3_to.poll_read(&mut timed_out, &mut cx, &mut resumed),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(resumed.filled(), b"ok");
+        assert!(!alert_to.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn v3_write_queues_at_most_one_alert_under_backpressure_even_if_flag_re_raised() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut io = crate::outgoing::GateWriter::new(4);
+        let (mut v3, alert) = v3_write_pair();
+
+        assert!(matches!(
+            v3.poll_write(&mut io, &mut cx, b"DATA"),
+            Poll::Ready(Ok(4))
+        ));
+        let data_rec_len = HMAC_HEADER + 4;
+
+        alert.store(true, Ordering::Release);
+        assert!(v3.poll_write(&mut io, &mut cx, b"NEXT").is_pending());
+        assert_eq!(v3.out.buffered_len(), (data_rec_len - 4) + ALERT_RECORD);
+
+        // Fault injection: isolate V3Write's own one-shot guard by re-raising the shared flag.
+        alert.store(true, Ordering::Release);
+        assert!(v3.poll_flush(&mut io, &mut cx).is_pending());
+        assert!(v3.poll_write(&mut io, &mut cx, b"NEXT").is_pending());
+        assert_eq!(v3.out.buffered_len(), (data_rec_len - 4) + ALERT_RECORD);
+
+        io.budget = usize::MAX;
+        assert!(matches!(
+            v3.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(io.written.len(), data_rec_len + ALERT_RECORD);
+        let mut mac = new_hmac(b"k");
+        assert!(verify_record(&io.written[..data_rec_len], &mut mac, true));
+        assert_eq!(&io.written[HMAC_HEADER..data_rec_len], b"DATA");
+        assert_eq!(io.written[data_rec_len], ALERT);
+
+        let mut failed_io = crate::outgoing::GateWriter::new(0);
+        failed_io.write_err = Some(io::ErrorKind::BrokenPipe);
+        let (mut v3_failed, alert_failed) = v3_write_pair();
+        assert!(matches!(
+            v3_failed.poll_write(&mut failed_io, &mut cx, b"DATA"),
+            Poll::Ready(Ok(4))
+        ));
+        alert_failed.store(true, Ordering::Release);
+        assert!(matches!(
+            v3_failed.poll_flush(&mut failed_io, &mut cx),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(v3_failed.out.buffered_len(), 0);
+        assert!(failed_io.written.is_empty());
+    }
+
+    struct ShutdownSpy {
+        budget: usize,
+        writes: usize,
+        written: Vec<u8>,
+        raise_on_write: Option<Arc<AtomicBool>>,
+        shutdown_pending: bool,
+        shutdowns: usize,
+    }
+
+    impl ShutdownSpy {
+        fn new(shutdown_pending: bool) -> Self {
+            Self {
+                budget: usize::MAX,
+                writes: 0,
+                written: Vec::new(),
+                raise_on_write: None,
+                shutdown_pending,
+                shutdowns: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for ShutdownSpy {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.budget == 0 {
+                return Poll::Pending;
+            }
+            let take = buf.len().min(self.budget);
+            self.budget -= take;
+            self.writes += 1;
+            self.written.extend_from_slice(&buf[..take]);
+            if let Some(flag) = self.raise_on_write.take() {
+                flag.store(true, Ordering::Release);
+            }
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdowns += 1;
+            if self.shutdown_pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    #[test]
+    fn v3_write_revokes_alert_once_inner_shutdown_starts() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        let (mut prior, prior_alert) = v3_write_pair();
+        let mut prior_io = ShutdownSpy::new(false);
+        prior_alert.store(true, Ordering::Release);
+        assert!(matches!(
+            prior.poll_shutdown(&mut prior_io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(prior_io.written.len(), ALERT_RECORD);
+        assert_eq!(prior_io.written[0], ALERT);
+        assert_eq!(prior_io.shutdowns, 1);
+
+        let (mut mid, mid_alert) = v3_write_pair();
+        let mut mid_io = ShutdownSpy::new(false);
+        mid_io.budget = 4;
+        assert!(matches!(
+            mid.poll_write(&mut mid_io, &mut cx, b"DATA"),
+            Poll::Ready(Ok(4))
+        ));
+        mid_io.budget = usize::MAX;
+        mid_io.raise_on_write = Some(Arc::clone(&mid_alert));
+        assert!(matches!(
+            mid.poll_shutdown(&mut mid_io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let data_rec_len = HMAC_HEADER + 4;
+        assert_eq!(mid_io.written.len(), data_rec_len + ALERT_RECORD);
+        assert_eq!(&mid_io.written[HMAC_HEADER..data_rec_len], b"DATA");
+        assert_eq!(mid_io.written[data_rec_len], ALERT);
+        assert_eq!(mid_io.shutdowns, 1);
+
+        let (mut late, late_alert) = v3_write_pair();
+        let mut late_io = ShutdownSpy::new(true);
+        assert!(late.poll_shutdown(&mut late_io, &mut cx).is_pending());
+        assert_eq!(late_io.shutdowns, 1);
+        assert_eq!(late_io.writes, 0);
+
+        late_alert.store(true, Ordering::Release);
+        assert!(late.poll_shutdown(&mut late_io, &mut cx).is_pending());
+        assert_eq!(late_io.writes, 0);
+        assert_eq!(late.out.buffered_len(), 0);
+
+        late_io.shutdown_pending = false;
+        assert!(matches!(
+            late.poll_shutdown(&mut late_io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            late.poll_flush(&mut late_io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            late.poll_shutdown(&mut late_io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(late_io.writes, 0);
+
+        let mut deferred_io = crate::outgoing::GateWriter::new(0);
+        deferred_io.write_err = Some(io::ErrorKind::BrokenPipe);
+        let (mut deferred, deferred_alert) = v3_write_pair();
+        assert!(matches!(
+            deferred.poll_write(&mut deferred_io, &mut cx, b"X"),
+            Poll::Ready(Ok(1))
+        ));
+        deferred_alert.store(true, Ordering::Release);
+        assert!(matches!(
+            deferred.poll_shutdown(&mut deferred_io, &mut cx),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert!(deferred_io.written.is_empty());
     }
 }
