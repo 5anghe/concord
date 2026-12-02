@@ -1,12 +1,13 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use concord_common::addr::unmap;
-use concord_common::sync::{lock, read, write};
+use concord_common::sync::lock;
+use concord_common::task::until_cancelled;
 use concord_common::{
     Address, FlowHandler, InboundInfo, InboundKind, PacketBuf, UdpAssoc, UdpFlow, UdpPayload,
     UdpReply, next_conn,
@@ -110,15 +111,20 @@ fn open_assoc(handler: Arc<dyn FlowHandler>) -> Arc<dyn UdpAssoc> {
         .unwrap_or_else(|| Arc::new(BoundHandler(handler)))
 }
 
+struct OpenRelay<S> {
+    socket: Weak<S>,
+    deadline: Instant,
+}
+
 enum RelayState<S> {
-    Open(Weak<S>),
+    Open(OpenRelay<S>),
     Closed,
 }
 
-/// Write-back gate and stop boundary for one SOCKS5 UDP association.
+/// Write-back gate, idle deadline owner, and stop boundary for one SOCKS5 UDP association.
 /// Holds only a `Weak` socket handle so `DedicatedRelay` owns the sole strong socket reference.
 struct RelayOut<S = UdpSocket> {
-    state: RwLock<RelayState<S>>,
+    state: Mutex<RelayState<S>>,
     waiters: Mutex<Vec<Waker>>,
     want_write: Notify,
     done: CancellationToken,
@@ -126,9 +132,12 @@ struct RelayOut<S = UdpSocket> {
 }
 
 impl<S: DatagramSend> RelayOut<S> {
-    fn new(socket: &Arc<S>, tunnel_assoc: Arc<dyn UdpAssoc>) -> Arc<Self> {
+    fn new(socket: &Arc<S>, tunnel_assoc: Arc<dyn UdpAssoc>, start: Instant) -> Arc<Self> {
         Arc::new(RelayOut {
-            state: RwLock::new(RelayState::Open(Arc::downgrade(socket))),
+            state: Mutex::new(RelayState::Open(OpenRelay {
+                socket: Arc::downgrade(socket),
+                deadline: start + ASSOC_IDLE_TIMEOUT,
+            })),
             waiters: Mutex::new(Vec::new()),
             want_write: Notify::new(),
             done: CancellationToken::new(),
@@ -136,19 +145,46 @@ impl<S: DatagramSend> RelayOut<S> {
         })
     }
 
-    /// Revokes write-back admission and tunnel association admission before cancellation is
-    /// observable externally; tunnel teardown, cancellation and wakes run outside locks.
-    fn stop(&self) {
-        {
-            let mut state = write(&self.state);
-            if matches!(*state, RelayState::Closed) {
-                return;
-            }
-            *state = RelayState::Closed;
+    fn deadline(&self) -> Option<Instant> {
+        match &*lock(&self.state) {
+            RelayState::Open(open) => Some(open.deadline),
+            RelayState::Closed => None,
         }
+    }
+
+    fn close_if(&self, should_close: impl FnOnce(&OpenRelay<S>) -> bool) -> bool {
+        let mut state = lock(&self.state);
+        match &*state {
+            RelayState::Closed => return true,
+            RelayState::Open(open) if !should_close(open) => return false,
+            RelayState::Open(_) => *state = RelayState::Closed,
+        }
+        drop(state);
         self.tunnel_assoc.close();
         self.done.cancel();
         wake_all(&self.waiters);
+        true
+    }
+
+    /// Revokes write-back admission and tunnel association admission before cancellation is
+    /// observable externally; tunnel teardown, cancellation and wakes run outside locks.
+    fn stop(&self) {
+        self.close_if(|_| true);
+    }
+
+    fn try_expire(&self, now: Instant) -> bool {
+        self.close_if(|open| now >= open.deadline)
+    }
+
+    fn try_admit(&self, now: Instant) -> bool {
+        let mut state = lock(&self.state);
+        match &mut *state {
+            RelayState::Open(open) if now < open.deadline => {
+                open.deadline = open.deadline.max(now + ASSOC_IDLE_TIMEOUT);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn poll_send(
@@ -159,16 +195,22 @@ impl<S: DatagramSend> RelayOut<S> {
     ) -> Poll<io::Result<()>> {
         let mut notify_writer = false;
         let poll = {
-            let guard = read(&self.state);
-            let Some(socket) = (match &*guard {
-                RelayState::Open(weak) => weak.upgrade(),
-                RelayState::Closed => None,
+            let mut state = lock(&self.state);
+            let Some((open, socket)) = (match &mut *state {
+                RelayState::Open(open) if Instant::now() < open.deadline => {
+                    open.socket.upgrade().map(|socket| (open, socket))
+                }
+                _ => None,
             }) else {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             };
-            poll_try_send(socket.try_send_to(data, target), || {
+            let poll = poll_try_send(socket.try_send_to(data, target), || {
                 notify_writer = queue_waker(&mut lock(&self.waiters), cx.waker());
-            })
+            });
+            if matches!(poll, Poll::Ready(Ok(()))) {
+                open.deadline = open.deadline.max(Instant::now() + ASSOC_IDLE_TIMEOUT);
+            }
+            poll
         };
         if notify_writer {
             self.want_write.notify_one();
@@ -315,47 +357,29 @@ fn resolve_declared_endpoint(
     })
 }
 
-struct IdleDeadline<C> {
-    at: Instant,
-    clock: C,
-}
-
-impl<C: Fn() -> Instant> IdleDeadline<C> {
-    fn start(clock: C) -> Self {
-        let at = clock() + ASSOC_IDLE_TIMEOUT;
-        Self { at, clock }
-    }
-
-    fn now(&self) -> Instant {
-        (self.clock)()
-    }
-
-    fn expired_err() -> StopReason {
-        StopReason::IdleExpired
-    }
-
-    fn active_now(&self) -> Result<Instant, StopReason> {
-        let now = (self.clock)();
-        if now < self.at {
-            Ok(now)
-        } else {
-            Err(Self::expired_err())
+async fn wait_recv_or_idle<S: RelaySocket>(
+    out: &RelayOut<S>,
+    socket: &S,
+    read_wait: ReadWait,
+    mut check_at: Option<Instant>,
+) -> Option<RecvWaitOutcome> {
+    let wait_fut = read_wait.wait(socket);
+    tokio::pin!(wait_fut);
+    loop {
+        if let Some(now) = check_at.take()
+            && out.try_expire(now)
+        {
+            return None;
         }
-    }
-
-    fn renew(&mut self, now: Instant) {
-        self.at = now + ASSOC_IDLE_TIMEOUT;
-    }
-
-    async fn wait_or<S: RelaySocket>(
-        &self,
-        socket: &S,
-        read_wait: ReadWait,
-    ) -> Result<RecvWaitOutcome, StopReason> {
+        let target = out.deadline()?;
         tokio::select! {
             biased;
-            () = tokio::time::sleep_until(self.at) => Err(Self::expired_err()),
-            outcome = read_wait.wait(socket) => Ok(outcome),
+            () = tokio::time::sleep_until(target) => {
+                if out.try_expire(target) {
+                    return None;
+                }
+            }
+            outcome = &mut wait_fut => return Some(outcome),
         }
     }
 }
@@ -373,23 +397,24 @@ impl<S: DatagramSend + 'static> SocksAssoc<S> {
         &mut self,
         mut packet: PacketBuf,
         from: SocketAddr,
-        deadline: &mut IdleDeadline<impl Fn() -> Instant>,
+        clock: &impl Fn() -> Instant,
         out: &Arc<RelayOut<S>>,
-    ) -> Result<(), StopReason> {
+    ) -> Option<Instant> {
         let src = unmap_addr(from);
         if !self.lan.allows(&self.ctx.shared.policy(), src.ip()) {
-            return Ok(());
+            return None;
         }
         let reply = match &self.state {
             AssocState::Pending(exp) if exp.matches(src.ip(), src.port()) => None,
             AssocState::Bound(reply) if from == reply.client => Some(reply.clone()),
-            _ => return Ok(()),
+            _ => return None,
         };
-        let Some((dst, header)) = decode_udp(packet.as_slice()) else {
-            return Ok(());
-        };
+        let (dst, header) = decode_udp(packet.as_slice())?;
         packet.consume(header);
-        let now = deadline.active_now()?;
+        let now = clock();
+        if !out.try_admit(now) {
+            return Some(now);
+        }
         let reply = reply.unwrap_or_else(|| {
             let reply = Arc::new(SocksUdpReply {
                 out: Arc::downgrade(out),
@@ -408,8 +433,7 @@ impl<S: DatagramSend + 'static> SocksAssoc<S> {
         };
         out.tunnel_assoc
             .handle(flow, UdpPayload::Owned(packet), &reply);
-        deadline.renew(now);
-        Ok(())
+        None
     }
 }
 
@@ -462,28 +486,11 @@ impl ReadWait {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum StopReason {
-    ControlClosed,
-    IdleExpired,
-}
-
-async fn run_until_stop<S: DatagramSend, F: std::future::Future<Output = StopReason>>(
-    out: &RelayOut<S>,
-    driver: F,
-) {
-    if let Some(reason) = concord_common::task::until_cancelled(&out.done, driver).await {
-        match reason {
-            StopReason::ControlClosed | StopReason::IdleExpired => out.stop(),
-        }
-    }
-}
-
-async fn watch_control_until_closed<R: AsyncRead + Unpin>(control: &mut R) -> StopReason {
+async fn watch_control_until_closed<R: AsyncRead + Unpin>(control: &mut R) {
     let mut sink = [0u8; 512];
     loop {
         match control.read(&mut sink).await {
-            Ok(0) | Err(_) => return StopReason::ControlClosed,
+            Ok(0) | Err(_) => return,
             Ok(_) => consume_budget().await,
         }
     }
@@ -502,17 +509,22 @@ async fn drive_recv_loop<S: RelaySocket>(
     assoc: &mut SocksAssoc<S>,
     out: &Arc<RelayOut<S>>,
     socket: &S,
-    deadline: &mut IdleDeadline<impl Fn() -> Instant>,
-) -> Result<Infallible, StopReason> {
+    clock: &impl Fn() -> Instant,
+) {
     let mut read_wait = ReadWait::Ready(ReadyWait::initial());
+    let mut check_expiry = None;
     loop {
-        let mut ready = match deadline.wait_or(socket, read_wait).await? {
+        let Some(outcome) = wait_recv_or_idle(out, socket, read_wait, check_expiry.take()).await
+        else {
+            return;
+        };
+        let mut ready = match outcome {
             RecvWaitOutcome::BackoffElapsed(ready) => {
                 read_wait = ReadWait::Ready(ready);
                 continue;
             }
             RecvWaitOutcome::ReadError(ready) => {
-                read_wait = ready.into_backoff(deadline.now());
+                read_wait = ready.into_backoff(clock());
                 continue;
             }
             RecvWaitOutcome::Readable(ready) => ready,
@@ -520,16 +532,23 @@ async fn drive_recv_loop<S: RelaySocket>(
         read_wait = 'batch: {
             for _ in 0..DRAIN_BATCH {
                 consume_budget().await;
-                deadline.active_now()?;
+                let now = clock();
+                if out.deadline().is_none_or(|d| now >= d) {
+                    check_expiry = Some(now);
+                    break;
+                }
                 let mut packet = PacketBuf::take();
                 match socket.try_recv_from(packet.spare_mut()) {
                     Ok((len, from)) => {
                         packet.advance(len);
-                        assoc.admit(packet, from, deadline, out)?;
+                        if let Some(expired_at) = assoc.admit(packet, from, clock, out) {
+                            check_expiry = Some(expired_at);
+                            break;
+                        }
                         ready.on_recv();
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => break 'batch ready.into_backoff(deadline.now()),
+                    Err(_) => break 'batch ready.into_backoff(clock()),
                 }
             }
             ReadWait::Ready(ready)
@@ -537,11 +556,18 @@ async fn drive_recv_loop<S: RelaySocket>(
     }
 }
 
+struct StopOnDrop<S: DatagramSend>(Arc<RelayOut<S>>);
+
+impl<S: DatagramSend> Drop for StopOnDrop<S> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 /// Dedicated ephemeral-port relay owner for one SOCKS5 UDP association; holds the sole strong
 /// socket handle and association permit.
 pub(crate) struct DedicatedRelay<S: DatagramSend = UdpSocket> {
     assoc: SocksAssoc<S>,
-    out: Arc<RelayOut<S>>,
     socket: Arc<S>,
     pub(crate) relay_local: SocketAddr,
     _permit: OwnedSemaphorePermit,
@@ -577,9 +603,6 @@ impl DedicatedRelay {
             .ok_or(OpenAssocError::CapacityReached)?;
         let (socket, relay_local) =
             bind_udp_ephemeral(relay_target, live.mark).map_err(OpenAssocError::Bind)?;
-        let socket = Arc::new(socket);
-        let tunnel_assoc = open_assoc(live.udp.snapshot.handler.clone());
-        let out = RelayOut::new(&socket, tunnel_assoc);
         Ok(DedicatedRelay {
             assoc: SocksAssoc {
                 conn: next_conn(),
@@ -592,8 +615,7 @@ impl DedicatedRelay {
                 lan,
                 state: AssocState::Pending(expected),
             },
-            out,
-            socket,
+            socket: Arc::new(socket),
             relay_local,
             _permit: permit,
         })
@@ -606,30 +628,28 @@ impl DedicatedRelay {
 
 impl<S: RelaySocket> DedicatedRelay<S> {
     async fn run_with<R: AsyncRead + Unpin>(mut self, mut control: R, clock: impl Fn() -> Instant) {
+        let tunnel_assoc = open_assoc(self.assoc.ctx.snapshot.handler.clone());
+        let guard = StopOnDrop(RelayOut::new(&self.socket, tunnel_assoc, clock()));
         {
-            let (out, socket, assoc) = (&self.out, &*self.socket, &mut self.assoc);
-            let mut deadline = IdleDeadline::start(clock);
-            let watch_control = run_until_stop(out, watch_control_until_closed(&mut control));
-            let drive_writable = concord_common::task::until_cancelled(
-                &out.done,
-                drive_writable_forever(out, socket),
-            );
-            let drive_recv = run_until_stop(out, async {
-                let Err(reason) = drive_recv_loop(assoc, out, socket, &mut deadline).await;
-                reason
-            });
+            let (out, socket, assoc) = (&guard.0, &*self.socket, &mut self.assoc);
+            let watch_control = async {
+                if until_cancelled(&out.done, watch_control_until_closed(&mut control))
+                    .await
+                    .is_some()
+                {
+                    out.stop();
+                }
+            };
+            let drive_writable = until_cancelled(&out.done, drive_writable_forever(out, socket));
+            let drive_recv =
+                until_cancelled(&out.done, drive_recv_loop(assoc, out, socket, &clock));
             // Tokio's `join!` deterministically rotates the first-polled branch across polls so
             // all three loops share one task without random-start starvation.
             tokio::join!(watch_control, drive_writable, drive_recv);
         }
+        drop(guard);
         drop(self);
         drop(control);
-    }
-}
-
-impl<S: DatagramSend> Drop for DedicatedRelay<S> {
-    fn drop(&mut self) {
-        self.out.stop();
     }
 }
 
@@ -692,13 +712,7 @@ mod tests {
     }
 
     fn test_relay_out<S: DatagramSend>(socket: &Arc<S>) -> Arc<RelayOut<S>> {
-        RelayOut::new(socket, Arc::new(NoopAssoc))
-    }
-
-    async fn relay_out_pair() -> (Arc<UdpSocket>, Arc<RelayOut>) {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let out = test_relay_out(&socket);
-        (socket, out)
+        RelayOut::new(socket, Arc::new(NoopAssoc), Instant::now())
     }
 
     #[derive(Default)]
@@ -985,22 +999,17 @@ mod tests {
         }
     }
 
-    /// Waker asserting that send admission is already revoked (`RelayState::Closed` and
-    /// `BrokenPipe` from `poll_write_back`) the instant any wake occurs.
-    struct AssertRevokedOnWake<S: DatagramSend + 'static> {
+    /// Waker asserting that send admission is already revoked (`BrokenPipe` from `poll_write_back`)
+    /// the instant any wake occurs.
+    struct AssertRevokedOnWake {
         reply: Arc<dyn UdpReply>,
-        out: Arc<RelayOut<S>>,
         wakes: AtomicUsize,
-        saw_open_on_wake: AtomicBool,
         saw_non_broken_pipe: AtomicBool,
     }
 
-    impl<S: DatagramSend + 'static> Wake for AssertRevokedOnWake<S> {
+    impl Wake for AssertRevokedOnWake {
         fn wake(self: Arc<Self>) {
             self.wakes.fetch_add(1, Ordering::SeqCst);
-            if !matches!(*read(&self.out.state), RelayState::Closed) {
-                self.saw_open_on_wake.store(true, Ordering::SeqCst);
-            }
             let mut cx = Context::from_waker(Waker::noop());
             let from = Address::new("8.8.8.8", 53);
             let revoked = matches!(
@@ -1384,7 +1393,7 @@ mod tests {
             .expect("poll_send did not enter try_send_to");
         assert_eq!(Arc::strong_count(&socket), 2);
         assert!(
-            out.state.try_write().is_err(),
+            out.state.try_lock().is_err(),
             "poll_send must hold state read lock while try_send_to is in flight"
         );
 
@@ -1438,7 +1447,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("WouldBlock poll_send did not enter try_send_to");
         assert!(
-            out.state.try_write().is_err(),
+            out.state.try_lock().is_err(),
             "WouldBlock poll_send must hold state read lock while try_send_to is in flight"
         );
 
@@ -1547,7 +1556,6 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = ControlledRelaySocket::new(raw_udp);
-        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1561,7 +1569,6 @@ mod tests {
                 lan: LanCheck::Global,
                 state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
             },
-            out,
             socket: socket.clone(),
             relay_local: relay_addr,
             _permit: permit,
@@ -1643,7 +1650,6 @@ mod tests {
         raw_socket.writable().await.unwrap();
         let relay_addr = raw_socket.local_addr().unwrap();
         let socket = ControlledRelaySocket::new(raw_socket);
-        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1657,7 +1663,6 @@ mod tests {
                 lan: LanCheck::Global,
                 state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
             },
-            out: out.clone(),
             socket: socket.clone(),
             relay_local: relay_addr,
             _permit: permit,
@@ -1681,9 +1686,7 @@ mod tests {
 
         let probe = Arc::new(AssertRevokedOnWake {
             reply: reply.clone(),
-            out: out.clone(),
             wakes: AtomicUsize::new(0),
-            saw_open_on_wake: AtomicBool::new(false),
             saw_non_broken_pipe: AtomicBool::new(false),
         });
         let waker = Waker::from(probe.clone());
@@ -1722,10 +1725,6 @@ mod tests {
             "teardown must wake parked sender once"
         );
         assert!(
-            !probe.saw_open_on_wake.load(Ordering::SeqCst),
-            "writable driver woke parked sender while RelayState was still Open"
-        );
-        assert!(
             !probe.saw_non_broken_pipe.load(Ordering::SeqCst),
             "send admission was not yet revoked (BrokenPipe) when parked sender woke"
         );
@@ -1742,7 +1741,6 @@ mod tests {
             local: "127.0.0.1:7890".parse().unwrap(),
         };
         let socket = ControlledRecvSocket::new("127.0.0.1:45000".parse().unwrap());
-        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1756,7 +1754,6 @@ mod tests {
                 lan: LanCheck::Global,
                 state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
             },
-            out: out.clone(),
             socket: socket.clone(),
             relay_local: "127.0.0.1:19998".parse().unwrap(),
             _permit: permit,
@@ -1793,22 +1790,64 @@ mod tests {
             0,
             "recv driver must not deliver ready datagram after EOF cancellation"
         );
-        assert!(matches!(*read(&out.state), RelayState::Closed));
         assert!(live.assoc_gate.try_acquire().is_some());
     }
 
     #[tokio::test]
     async fn stop_revokes_write_back_admission_before_relay_drop() {
-        let count = Arc::new(Count::default());
+        struct CloseProbe {
+            last_reply: Mutex<Option<Arc<dyn UdpReply>>>,
+            close_calls: AtomicUsize,
+            saw_non_broken_pipe_on_close: AtomicBool,
+        }
+        struct CloseProbeAssoc(Arc<CloseProbe>);
+        impl UdpAssoc for CloseProbeAssoc {
+            fn handle(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+                *lock(&self.0.last_reply) = Some(reply.clone());
+            }
+            fn close(&self) {
+                self.0.close_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(reply) = lock(&self.0.last_reply).clone() {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let from = Address::new("8.8.8.8", 53);
+                    let revoked = matches!(
+                        reply.poll_write_back(&mut cx, b"during-close", &from),
+                        Poll::Ready(Err(ref err)) if err.kind() == io::ErrorKind::BrokenPipe
+                    );
+                    if !revoked {
+                        self.0
+                            .saw_non_broken_pipe_on_close
+                            .store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        struct CloseProbeHandler(Arc<CloseProbe>);
+        impl FlowHandler for CloseProbeHandler {
+            fn handle_tcp(&self, _: concord_common::FlowMeta, _: concord_common::BoxStream) {}
+            fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {}
+            fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
+                Some(Arc::new(CloseProbeAssoc(self.0.clone())))
+            }
+        }
+
+        let probe = Arc::new(CloseProbe {
+            last_reply: Mutex::new(None),
+            close_calls: AtomicUsize::new(0),
+            saw_non_broken_pipe_on_close: AtomicBool::new(false),
+        });
         let gate = AssocGate::new(1);
-        let live = live_with_gate(&ListenSpec::default(), count.clone(), gate);
+        let live = live_with_gate(
+            &ListenSpec::default(),
+            Arc::new(CloseProbeHandler(probe.clone())),
+            gate,
+        );
         let peer = Peer {
             src: "127.0.0.1:40000".parse().unwrap(),
             local: "127.0.0.1:7890".parse().unwrap(),
         };
         let socket = ControlledRecvSocket::new("127.0.0.1:45000".parse().unwrap());
         socket.open_readable();
-        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1822,7 +1861,6 @@ mod tests {
                 lan: LanCheck::Global,
                 state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
             },
-            out: out.clone(),
             socket: socket.clone(),
             relay_local: "127.0.0.1:19997".parse().unwrap(),
             _permit: permit,
@@ -1834,7 +1872,7 @@ mod tests {
         // initial datagram and captures the production reply handle.
         let p0 = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
         assert!(p0.is_pending());
-        let reply = lock(&count.last_reply).clone().expect("reply captured");
+        let reply = lock(&probe.last_reply).clone().expect("reply captured");
         let mut cx = Context::from_waker(Waker::noop());
         let from = Address::new("8.8.8.8", 53);
         assert!(matches!(
@@ -1842,56 +1880,24 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
 
-        // Register a waiter directly on `out.done.cancelled()` so we observe the exact instant
-        // `done.cancel()` wakes listeners (catches reversing `cancel()` before setting `Closed`).
-        let cancel_probe = Arc::new(AssertRevokedOnWake {
-            reply: reply.clone(),
-            out: out.clone(),
-            wakes: AtomicUsize::new(0),
-            saw_open_on_wake: AtomicBool::new(false),
-            saw_non_broken_pipe: AtomicBool::new(false),
-        });
-        let cancel_wait = out.done.cancelled();
-        tokio::pin!(cancel_wait);
-        let cancel_waker = Waker::from(cancel_probe.clone());
-        let mut cancel_cx = Context::from_waker(&cancel_waker);
-        assert!(cancel_wait.as_mut().poll(&mut cancel_cx).is_pending());
-        assert_eq!(cancel_probe.wakes.load(Ordering::SeqCst), 0);
-
         // Poll 1 (Rotator=1): drive_writable polls first (Pending), then drive_recv (Pending),
         // then watch_control observes EOF and publishes stop via out.stop(). Because drive_writable
-        // already returned Pending in this poll, join! stays Pending so DedicatedRelay::drop has
-        // NOT executed yet — while cancellation IS already published.
+        // already returned Pending in this poll, join! stays Pending so DedicatedRelay drop has
+        // NOT executed yet — while tunnel_assoc.close() and write-back revocation already ran.
         eof.store(true, Ordering::SeqCst);
         let p1 = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
         assert!(
             p1.is_pending(),
-            "join! must stay pending on Poll 1 so DedicatedRelay::drop has not executed yet"
+            "join! must stay pending on Poll 1 so DedicatedRelay has not dropped yet"
         );
-        assert_eq!(
-            cancel_probe.wakes.load(Ordering::SeqCst),
-            1,
-            "cancel waiter must be woken at the exact moment stop publishes cancellation"
-        );
+        assert_eq!(probe.close_calls.load(Ordering::SeqCst), 1);
         assert!(
-            !cancel_probe.saw_open_on_wake.load(Ordering::SeqCst),
-            "RelayState was still Open when cancellation woke listener"
-        );
-        assert!(
-            !cancel_probe.saw_non_broken_pipe.load(Ordering::SeqCst),
-            "write-back was not rejected with BrokenPipe at cancellation wake boundary"
+            !probe.saw_non_broken_pipe_on_close.load(Ordering::SeqCst),
+            "write-back must already be revoked (BrokenPipe) before tunnel_assoc.close() runs"
         );
         assert!(
             live.assoc_gate.try_acquire().is_none(),
             "DedicatedRelay must still own its association permit before Drop"
-        );
-        assert!(
-            out.done.is_cancelled(),
-            "control EOF must have published cancellation on Poll 1"
-        );
-        assert!(
-            matches!(*read(&out.state), RelayState::Closed),
-            "stop must set RelayState::Closed in the same transition before Drop"
         );
         let err = match reply.poll_write_back(&mut cx, b"after-stop-before-drop", &from) {
             Poll::Ready(Err(err)) => err,
@@ -1901,7 +1907,7 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
 
-        // Poll 2 completes join! and runs DedicatedRelay::drop to reclaim the permit.
+        // Poll 2 completes join! and drops DedicatedRelay to reclaim the permit.
         let p2 = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
         assert!(p2.is_ready());
         assert!(live.assoc_gate.try_acquire().is_some());
@@ -1924,7 +1930,6 @@ mod tests {
             send_attempts: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
         });
-        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1938,7 +1943,6 @@ mod tests {
                 lan: LanCheck::Global,
                 state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
             },
-            out: out.clone(),
             socket: socket.clone(),
             relay_local: "127.0.0.1:19999".parse().unwrap(),
             _permit: permit,
@@ -2022,7 +2026,6 @@ mod tests {
             .expect("spawned relay did not exit within 2s after EOF under continuous UDP and writable contention")
             .unwrap();
 
-        assert!(matches!(*read(&out.state), RelayState::Closed));
         assert!(
             downlink.broken_pipe.load(Ordering::SeqCst) >= 1,
             "parked downlink sender did not observe BrokenPipe after EOF teardown"
@@ -2035,6 +2038,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_running_relay_future_revokes_reply_wakes_parked_and_releases_resources() {
+        // 1. Production outer handoff (`DedicatedRelay::open` -> `relay.run`): cancelling via Tasks
+        //    revokes reply admission, frees the UDP port, and returns the association permit.
         let count = Arc::new(Count::default());
         let gate = AssocGate::new(1);
         let live = live_with_gate(&ListenSpec::default(), count.clone(), gate);
@@ -2053,7 +2058,6 @@ mod tests {
         )
         .unwrap();
         let relay_addr = relay.relay_local;
-        let out = relay.out.clone();
         let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
         let stop = tokio_util::sync::CancellationToken::new();
@@ -2072,25 +2076,9 @@ mod tests {
         .expect("relay did not deliver initial datagram");
 
         let reply = lock(&count.last_reply).clone().expect("reply captured");
-        let parked = Arc::new(Counter::default());
-        // Queue a parked sender without triggering the loopback socket's immediate writable wakeup
-        // so only relay teardown can wake it on cancellation.
-        lock(&out.waiters).push(Waker::from(parked.clone()));
-        assert_eq!(parked.0.load(Ordering::SeqCst), 0);
-
-        // Cancel the running relay future through Tasks (production shutdown path).
         stop.cancel();
         handle.await.unwrap();
 
-        assert!(
-            matches!(*read(&out.state), RelayState::Closed),
-            "dropping running relay future must close RelayOut state"
-        );
-        assert_eq!(
-            parked.0.load(Ordering::SeqCst),
-            1,
-            "dropping running relay future must wake parked reply wakers"
-        );
         let mut cx = Context::from_waker(Waker::noop());
         let from = Address::new("8.8.8.8", 53);
         let err = match reply.poll_write_back(&mut cx, b"late", &from) {
@@ -2108,6 +2096,70 @@ mod tests {
         )
         .expect("cancelled relay did not return its association permit");
         drop(reopened);
+
+        // 2. Parked reply waker through outer `run_with` handoff: a real WouldBlock parks the
+        //    sender waker, and task cancellation wakes it with BrokenPipe already visible.
+        let count2 = Arc::new(Count::default());
+        let live2 = live_with_gate(&ListenSpec::default(), count2.clone(), AssocGate::new(1));
+        let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr2 = raw_udp.local_addr().unwrap();
+        let socket2 = ControlledRelaySocket::new(raw_udp);
+        let permit2 = live2.assoc_gate.try_acquire().unwrap();
+        let relay2 = DedicatedRelay {
+            assoc: SocksAssoc {
+                conn: next_conn(),
+                ctx: live2.udp.clone(),
+                inbound: live2.udp.inbound_for(
+                    InboundKind::Socks5,
+                    Some(peer.local),
+                    &Authenticated::Unverified(None).into_client(),
+                ),
+                lan: LanCheck::Global,
+                state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
+            },
+            socket: socket2.clone(),
+            relay_local: relay_addr2,
+            _permit: permit2,
+        };
+        let (_ctrl_c2, ctrl_s2) = concord_test_support::tcp_pair().await;
+        let stop2 = tokio_util::sync::CancellationToken::new();
+        let tasks2 =
+            Tasks::current(Default::default(), Default::default()).with_stop(stop2.clone());
+        let handle2 = tasks2.spawn(relay2.run_with(ctrl_s2, Instant::now));
+        client_udp
+            .send_to(&[0, 0, 0, 1, 8, 8, 8, 8, 0, 53, b'b'], relay_addr2)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count2.packets.load(Ordering::SeqCst) == 0 {
+                count2.received.notified().await;
+            }
+        })
+        .await
+        .expect("relay2 did not deliver initial datagram");
+        let reply2 = lock(&count2.last_reply).clone().expect("reply2 captured");
+        let probe = Arc::new(AssertRevokedOnWake {
+            reply: reply2.clone(),
+            wakes: AtomicUsize::new(0),
+            saw_non_broken_pipe: AtomicBool::new(false),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut p_cx = Context::from_waker(&waker);
+        assert!(
+            reply2
+                .poll_write_back(&mut p_cx, b"park", &from)
+                .is_pending()
+        );
+        tokio::time::timeout(Duration::from_secs(1), socket2.wait_writable_entered())
+            .await
+            .expect("writable driver did not park on writable()");
+        assert_eq!(probe.wakes.load(Ordering::SeqCst), 0);
+
+        stop2.cancel();
+        handle2.await.unwrap();
+        assert_eq!(probe.wakes.load(Ordering::SeqCst), 1);
+        assert!(!probe.saw_non_broken_pipe.load(Ordering::SeqCst));
+        assert!(live2.assoc_gate.try_acquire().is_some());
     }
 
     #[derive(Clone, Copy)]
@@ -2214,7 +2266,11 @@ mod tests {
                 BackoffStep::Packet,
             ],
         );
-        let recv_out = RelayOut::new(&scripted, open_assoc(live.udp.snapshot.handler.clone()));
+        let recv_out = RelayOut::new(
+            &scripted,
+            open_assoc(live.udp.snapshot.handler.clone()),
+            Instant::now(),
+        );
         let mut assoc = SocksAssoc {
             conn: next_conn(),
             ctx: live.udp.clone(),
@@ -2226,9 +2282,8 @@ mod tests {
             lan: LanCheck::Global,
             state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
         };
-        let mut deadline = IdleDeadline::start(Instant::now);
-        let Err(reason) = drive_recv_loop(&mut assoc, &recv_out, &*scripted, &mut deadline).await;
-        assert_eq!(reason, StopReason::IdleExpired);
+        drive_recv_loop(&mut assoc, &recv_out, &*scripted, &Instant::now).await;
+        assert!(recv_out.deadline().is_none());
         assert_eq!(count.packets.load(Ordering::SeqCst), 2);
 
         let calls = lock(&scripted.calls).clone();
@@ -2249,17 +2304,16 @@ mod tests {
             "successful packet delivery before batch exit must reset backoff to 5ms"
         );
 
+        let expire_out = test_relay_out(&socket);
+        tokio::time::advance(ASSOC_IDLE_TIMEOUT - Duration::from_millis(200)).await;
         let t_now = Instant::now();
         let backoff = ReadWait::Backoff {
             delay: Duration::from_secs(1),
             until: t_now + Duration::from_secs(1),
         };
-        let deadline = IdleDeadline {
-            at: t_now + Duration::from_millis(200),
-            clock: Instant::now,
-        };
-        let event = deadline.wait_or(&*socket, backoff).await;
-        assert_eq!(event, Err(StopReason::IdleExpired));
+        let event = wait_recv_or_idle(&expire_out, &*socket, backoff, None).await;
+        assert_eq!(event, None);
+        assert!(expire_out.deadline().is_none());
         assert_eq!(Instant::now() - t_now, Duration::from_millis(200));
     }
 
@@ -2326,8 +2380,10 @@ mod tests {
         assert_eq!(ctrl_client.read(&mut buf).await.unwrap(), 0);
         std::net::UdpSocket::bind(relay_addr).expect("expired relay still holds UDP port");
 
-        // Direct commit-point check: Pending state and deadline stay untouched.
-        let (_sock, out) = relay_out_pair().await;
+        // Direct commit-point check: expired admit refuses the packet without binding, renewing,
+        // or writing Closed; only wait_recv_or_idle's timer try_expire closes RelayOut.
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let out = RelayOut::new(&sock, Arc::new(NoopAssoc), start);
         let mut assoc = SocksAssoc {
             conn: 1,
             ctx: live.udp.clone(),
@@ -2335,24 +2391,36 @@ mod tests {
             lan: LanCheck::Bypass,
             state: AssocState::Pending(ExpectedClient::AnyPort("127.0.0.1".parse().unwrap())),
         };
-        let initial_deadline = start + ASSOC_IDLE_TIMEOUT;
         let expired = start + ASSOC_IDLE_TIMEOUT;
-        let mut deadline = IdleDeadline {
-            at: initial_deadline,
-            clock: || expired,
-        };
         let mut packet = PacketBuf::take();
         packet.extend_from_slice(&datagram);
-        let outcome = assoc.admit(
-            packet,
-            "127.0.0.1:41234".parse().unwrap(),
-            &mut deadline,
-            &out,
+        assert_eq!(
+            assoc.admit(
+                packet,
+                "127.0.0.1:41234".parse().unwrap(),
+                &|| expired,
+                &out
+            ),
+            Some(expired)
         );
-        assert_eq!(outcome, Err(StopReason::IdleExpired));
         assert!(matches!(assoc.state, AssocState::Pending(_)));
-        assert_eq!(deadline.at, initial_deadline);
+        assert_eq!(
+            out.deadline(),
+            Some(expired),
+            "receive-side admit must not write Closed or close tunnel; timer owns expiry"
+        );
         assert_eq!(count.packets.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            wait_recv_or_idle(
+                &out,
+                &*sock,
+                ReadWait::Ready(ReadyWait::initial()),
+                Some(expired)
+            )
+            .await,
+            None
+        );
+        assert_eq!(out.deadline(), None);
     }
 
     #[tokio::test]
@@ -2507,7 +2575,6 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = CountingRecvSocket::new(raw_udp);
-        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -2521,7 +2588,6 @@ mod tests {
                 lan: LanCheck::Global,
                 state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
             },
-            out,
             socket: socket.clone(),
             relay_local: relay_addr,
             _permit: permit,
@@ -2582,7 +2648,6 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = CountingRecvSocket::new(raw_udp);
-        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -2596,7 +2661,6 @@ mod tests {
                 lan: LanCheck::Global,
                 state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
             },
-            out,
             socket: socket.clone(),
             relay_local: relay_addr,
             _permit: permit,
@@ -2909,7 +2973,7 @@ mod tests {
             done: Mutex::new(None),
         });
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let out = RelayOut::new(&socket, probe.clone());
+        let out = RelayOut::new(&socket, probe.clone(), Instant::now());
         *lock(&probe.done) = Some(out.done.clone());
 
         let seen_closed_at_done = Arc::new(AtomicBool::new(false));
@@ -2938,5 +3002,435 @@ mod tests {
             seen_closed_at_done.load(Ordering::SeqCst),
             "external done wakeup must observe tunnel_assoc already closed"
         );
+    }
+
+    #[tokio::test]
+    async fn downlink_replies_renew_idle_timeout_while_errors_and_pending_do_not() {
+        struct CaptureReply {
+            reply: Mutex<Option<Arc<dyn UdpReply>>>,
+            got_reply: Notify,
+            closed: AtomicBool,
+        }
+
+        struct CaptureAssoc(Arc<CaptureReply>);
+
+        impl UdpAssoc for CaptureAssoc {
+            fn handle(
+                &self,
+                _flow: UdpFlow<'_>,
+                _payload: UdpPayload<'_>,
+                reply: &Arc<dyn UdpReply>,
+            ) {
+                *lock(&self.0.reply) = Some(reply.clone());
+                self.0.got_reply.notify_waiters();
+            }
+
+            fn close(&self) {
+                self.0.closed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct CaptureHandler(Arc<CaptureReply>);
+
+        impl FlowHandler for CaptureHandler {
+            fn handle_tcp(&self, _: concord_common::FlowMeta, _: concord_common::BoxStream) {}
+            fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {}
+            fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
+                Some(Arc::new(CaptureAssoc(self.0.clone())))
+            }
+        }
+
+        let captured = Arc::new(CaptureReply {
+            reply: Mutex::new(None),
+            got_reply: Notify::new(),
+            closed: AtomicBool::new(false),
+        });
+        let gate = AssocGate::new(4);
+        let live = live_with_gate(
+            &ListenSpec::default(),
+            Arc::new(CaptureHandler(captured.clone())),
+            gate,
+        );
+        let peer = Peer {
+            src: "127.0.0.1:40000".parse().unwrap(),
+            local: "127.0.0.1:7890".parse().unwrap(),
+        };
+        let zero = UdpBindTarget::Socket("0.0.0.0:0".parse().unwrap());
+        let (mut ctrl_client, ctrl_server) = concord_test_support::tcp_pair().await;
+        let relay = DedicatedRelay::open(
+            &live,
+            &peer,
+            peer.local,
+            &zero,
+            Authenticated::Unverified(None),
+        )
+        .unwrap();
+        let relay_addr = relay.relay_local;
+        let client_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_udp
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        // 1. Deliver ONE uplink packet before pausing Tokio's clock so kernel delivery never
+        //    parks the runtime and triggers paused-clock auto-advance; send no further uplinks.
+        let uplink = [0, 0, 0, 1, 8, 8, 8, 8, 0, 53, b'q'];
+        client_udp.send_to(&uplink, relay_addr).unwrap();
+        relay.socket.readable().await.unwrap();
+
+        tokio::time::pause();
+        let t0 = Instant::now();
+        let got_reply = captured.got_reply.notified();
+        tokio::pin!(got_reply);
+        let mut task = tokio::spawn(relay.run_with(ctrl_server, Instant::now));
+        while lock(&captured.reply).is_none() {
+            got_reply.as_mut().await;
+            got_reply.set(captured.got_reply.notified());
+        }
+        let reply = lock(&captured.reply).clone().unwrap();
+        let src = Address::Socket("8.8.8.8:53".parse().unwrap());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 2. At t = 200 s (no further uplinks), a successful downlink reply must extend expiry to 500 s.
+        tokio::time::advance(Duration::from_secs(200)).await;
+        assert_eq!(Instant::now(), t0 + Duration::from_secs(200));
+        assert!(matches!(
+            reply.poll_write_back(&mut cx, b"r1", &src),
+            Poll::Ready(Ok(()))
+        ));
+        let mut buf = [0u8; 64];
+        let (n, _) = client_udp.recv_from(&mut buf).unwrap();
+        assert!(buf[..n].ends_with(b"r1"));
+
+        // 3. Advance to t = 350 s (past the original 300 s uplink deadline): relay must still be
+        //    alive and a second downlink reply must extend expiry to 650 s.
+        tokio::time::advance(Duration::from_secs(150)).await;
+        assert_eq!(Instant::now(), t0 + Duration::from_secs(350));
+        assert!(
+            !task.is_finished(),
+            "downlink-only session must stay alive past 300 s after t = 200 s reply"
+        );
+        assert!(matches!(
+            reply.poll_write_back(&mut cx, b"r2", &src),
+            Poll::Ready(Ok(()))
+        ));
+        let (n, _) = client_udp.recv_from(&mut buf).unwrap();
+        assert!(buf[..n].ends_with(b"r2"));
+
+        // 4. Stay alive 1 ms before 650 s, then expire cleanly at 650 s + 1 ms and close tunnel_assoc.
+        tokio::time::advance(ASSOC_IDLE_TIMEOUT - Duration::from_millis(1)).await;
+        assert_eq!(
+            Instant::now(),
+            t0 + Duration::from_secs(350) + ASSOC_IDLE_TIMEOUT - Duration::from_millis(1)
+        );
+        assert!(
+            !task.is_finished(),
+            "association must stay alive until 300 s after last downlink reply"
+        );
+        tokio::time::advance(Duration::from_millis(2)).await;
+        (&mut task).await.unwrap();
+        assert_eq!(
+            Instant::now(),
+            t0 + Duration::from_secs(350) + ASSOC_IDLE_TIMEOUT + Duration::from_millis(1)
+        );
+        assert!(captured.closed.load(Ordering::SeqCst));
+        let mut eof = [0u8; 1];
+        tokio::time::resume();
+        assert_eq!(ctrl_client.read(&mut eof).await.unwrap(), 0);
+        tokio::time::pause();
+        let err = match reply.poll_write_back(&mut cx, b"late", &src) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected BrokenPipe after expiry, got {other:?}"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        // 5. Pending (WouldBlock) and Err downlink sends must NOT renew the deadline, and a late
+        //    send at or after the deadline must be rejected with BrokenPipe without touching socket.
+        struct ScriptedSend {
+            results: Mutex<std::collections::VecDeque<io::Result<usize>>>,
+        }
+        impl DatagramSend for ScriptedSend {
+            fn try_send_to(&self, _data: &[u8], _target: SocketAddr) -> io::Result<usize> {
+                lock(&self.results).pop_front().expect("scripted result")
+            }
+        }
+        let scripted = Arc::new(ScriptedSend {
+            results: Mutex::new(std::collections::VecDeque::from([
+                Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Err(io::Error::from(io::ErrorKind::NetworkUnreachable)),
+                Ok(16),
+            ])),
+        });
+        let start = Instant::now();
+        let out = RelayOut::new(&scripted, Arc::new(NoopAssoc), start);
+        let scripted_reply = SocksUdpReply {
+            out: Arc::downgrade(&out),
+            client: "127.0.0.1:41234".parse().unwrap(),
+        };
+
+        tokio::time::advance(Duration::from_secs(200)).await;
+        assert!(matches!(
+            scripted_reply.poll_write_back(&mut cx, b"p", &src),
+            Poll::Pending
+        ));
+        assert_eq!(
+            out.deadline(),
+            Some(start + ASSOC_IDLE_TIMEOUT),
+            "WouldBlock/Pending must not renew idle deadline"
+        );
+
+        tokio::time::advance(Duration::from_secs(50)).await;
+        assert!(matches!(
+            scripted_reply.poll_write_back(&mut cx, b"e", &src),
+            Poll::Ready(Err(_))
+        ));
+        assert_eq!(
+            out.deadline(),
+            Some(start + ASSOC_IDLE_TIMEOUT),
+            "send error must not renew idle deadline"
+        );
+
+        // At exact expiry (start + 300 s), send admission is refused with BrokenPipe before try_send_to.
+        tokio::time::advance(Duration::from_secs(50)).await;
+        let late_err = match scripted_reply.poll_write_back(&mut cx, b"late", &src) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected BrokenPipe at exact expiry, got {other:?}"),
+        };
+        assert_eq!(late_err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            lock(&scripted.results).len(),
+            1,
+            "expired poll_send must not invoke socket.try_send_to"
+        );
+
+        // 6a. Post-send timestamp test: Sender 1 enters poll_send at t = 200 s and pauses inside
+        //     try_send_to while paused time advances to t = 280 s; with no second sender, the
+        //     committed deadline must reflect post-send t = 280 s (580 s), not pre-send 200 s (500 s).
+        struct BarrierSend {
+            entered: std::sync::Barrier,
+            release: std::sync::Barrier,
+            first_blocked: AtomicBool,
+        }
+        impl DatagramSend for BarrierSend {
+            fn try_send_to(&self, data: &[u8], _target: SocketAddr) -> io::Result<usize> {
+                if !self.first_blocked.swap(true, Ordering::SeqCst) {
+                    self.entered.wait();
+                    self.release.wait();
+                }
+                Ok(data.len())
+            }
+        }
+        let handle = tokio::runtime::Handle::current();
+        let ts_sock = Arc::new(BarrierSend {
+            entered: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+            first_blocked: AtomicBool::new(false),
+        });
+        let ts_start = Instant::now();
+        let ts_out = RelayOut::new(&ts_sock, Arc::new(NoopAssoc), ts_start);
+        tokio::time::advance(Duration::from_secs(200)).await;
+        let ts_send_out = ts_out.clone();
+        let h0 = handle.clone();
+        let ts_sender = std::thread::spawn(move || {
+            let _guard = h0.enter();
+            let w = Waker::noop();
+            let mut cx = Context::from_waker(w);
+            ts_send_out.poll_send(&mut cx, b"ts", "127.0.0.1:41234".parse().unwrap())
+        });
+        ts_sock.entered.wait();
+        tokio::time::advance(Duration::from_secs(80)).await;
+        let ts_after_send = Instant::now();
+        ts_sock.release.wait();
+        assert!(matches!(ts_sender.join().unwrap(), Poll::Ready(Ok(()))));
+        assert_eq!(
+            ts_out.deadline(),
+            Some(ts_after_send + ASSOC_IDLE_TIMEOUT),
+            "downlink renewal must use post-send timestamp (580 s), not pre-send timestamp (500 s)"
+        );
+
+        // 6b. Causal concurrency test (paused clock):
+        //     Sender 1 enters poll_send at t = 200 s and pauses inside try_send_to while paused
+        //     time advances to t = 300 s (old_deadline). While Sender 1 holds lock(state), BOTH
+        //     try_expire(300 s) and Sender 2 (poll_send at 300 s) block on the same lock; once
+        //     Sender 1 completes, try_expire returns false and Sender 2 succeeds without BrokenPipe.
+        let barrier_sock = Arc::new(BarrierSend {
+            entered: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+            first_blocked: AtomicBool::new(false),
+        });
+        let race_start = Instant::now();
+        let old_deadline = race_start + ASSOC_IDLE_TIMEOUT;
+        let race_out = RelayOut::new(&barrier_sock, Arc::new(NoopAssoc), race_start);
+        tokio::time::advance(Duration::from_secs(200)).await;
+
+        let send1_out = race_out.clone();
+        let h1 = handle.clone();
+        let sender1 = std::thread::spawn(move || {
+            let _guard = h1.enter();
+            let w = Waker::noop();
+            let mut cx = Context::from_waker(w);
+            send1_out.poll_send(&mut cx, b"s1", "127.0.0.1:41234".parse().unwrap())
+        });
+        barrier_sock.entered.wait();
+        // Advance paused clock to exact old_deadline (t = 300 s) while Sender 1 is inside try_send_to.
+        tokio::time::advance(Duration::from_secs(100)).await;
+        assert_eq!(Instant::now(), old_deadline);
+        assert!(race_out.state.try_lock().is_err());
+
+        let exp_out = race_out.clone();
+        let exp_thread = std::thread::spawn(move || exp_out.try_expire(old_deadline));
+        let send2_out = race_out.clone();
+        let h2 = handle.clone();
+        let sender2 = std::thread::spawn(move || {
+            let _guard = h2.enter();
+            let w = Waker::noop();
+            let mut cx = Context::from_waker(w);
+            send2_out.poll_send(&mut cx, b"s2", "127.0.0.1:41234".parse().unwrap())
+        });
+
+        barrier_sock.release.wait();
+        assert!(matches!(sender1.join().unwrap(), Poll::Ready(Ok(()))));
+        assert!(
+            !exp_thread.join().unwrap(),
+            "try_expire must observe in-flight poll_send renewal and leave association open"
+        );
+        assert!(
+            matches!(sender2.join().unwrap(), Poll::Ready(Ok(()))),
+            "concurrent poll_send arriving at old_deadline must observe Sender 1's renewal, never BrokenPipe"
+        );
+        assert_eq!(race_out.deadline(), Some(old_deadline + ASSOC_IDLE_TIMEOUT),);
+
+        // 7. Recv-loop exit path causal test: while poll_send is in flight inside try_send_to
+        //    and paused time reaches old_deadline, drive_recv_loop runs its batch expiry check
+        //    (try_expire), waits on lock(state), observes the renewed deadline once poll_send
+        //    commits, stays alive, and delivers the ready uplink datagram instead of exiting.
+        struct RecvRaceSocket {
+            readable_entered: AtomicBool,
+            allow_readable: Notify,
+            entered_send: std::sync::Barrier,
+            release_send: std::sync::Barrier,
+            delivered_once: AtomicBool,
+            client: SocketAddr,
+        }
+        impl DatagramSend for RecvRaceSocket {
+            fn try_send_to(&self, data: &[u8], _target: SocketAddr) -> io::Result<usize> {
+                self.entered_send.wait();
+                self.release_send.wait();
+                Ok(data.len())
+            }
+        }
+        impl RelaySocket for RecvRaceSocket {
+            async fn readable(&self) -> io::Result<()> {
+                if self.delivered_once.load(Ordering::SeqCst) {
+                    return std::future::pending().await;
+                }
+                let notified = self.allow_readable.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                self.readable_entered.store(true, Ordering::SeqCst);
+                notified.await;
+                Ok(())
+            }
+            async fn writable(&self) -> io::Result<()> {
+                std::future::pending().await
+            }
+            fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                if self.delivered_once.swap(true, Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                let dgram = [0, 0, 0, 1, 8, 8, 8, 8, 0, 53, b'u'];
+                buf[..dgram.len()].copy_from_slice(&dgram);
+                Ok((dgram.len(), self.client))
+            }
+        }
+        let recv_count = Arc::new(Count::default());
+        let recv_live = live_with_gate(
+            &ListenSpec::default(),
+            recv_count.clone(),
+            AssocGate::new(4),
+        );
+        let recv_sock = Arc::new(RecvRaceSocket {
+            readable_entered: AtomicBool::new(false),
+            allow_readable: Notify::new(),
+            entered_send: std::sync::Barrier::new(2),
+            release_send: std::sync::Barrier::new(2),
+            delivered_once: AtomicBool::new(false),
+            client: "127.0.0.1:41234".parse().unwrap(),
+        });
+        let recv_start = Instant::now();
+        let recv_old_deadline = recv_start + ASSOC_IDLE_TIMEOUT;
+        let recv_out = RelayOut::new(
+            &recv_sock,
+            open_assoc(recv_live.udp.snapshot.handler.clone()),
+            recv_start,
+        );
+
+        let clock_entered = Arc::new(AtomicBool::new(false));
+        let clock_entered_flag = clock_entered.clone();
+        let recv_out_task = recv_out.clone();
+        let recv_sock_task = recv_sock.clone();
+        let mut recv_assoc = SocksAssoc {
+            conn: next_conn(),
+            ctx: recv_live.udp.clone(),
+            inbound: InboundInfo::new(InboundKind::Socks5),
+            lan: LanCheck::Bypass,
+            state: AssocState::Pending(ExpectedClient::AnyPort(peer.src.ip())),
+        };
+        let recv_task = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(until_cancelled(
+                &recv_out_task.done,
+                drive_recv_loop(&mut recv_assoc, &recv_out_task, &*recv_sock_task, &|| {
+                    clock_entered_flag.store(true, Ordering::SeqCst);
+                    recv_old_deadline
+                }),
+            ));
+        });
+        while !recv_sock.readable_entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+
+        tokio::time::advance(Duration::from_secs(200)).await;
+        let recv_sender_out = recv_out.clone();
+        let h3 = handle.clone();
+        let recv_sender = std::thread::spawn(move || {
+            let _guard = h3.enter();
+            let w = Waker::noop();
+            let mut cx = Context::from_waker(w);
+            recv_sender_out.poll_send(&mut cx, b"dn", "127.0.0.1:41234".parse().unwrap())
+        });
+        recv_sock.entered_send.wait();
+        tokio::time::advance(Duration::from_secs(100)).await;
+        assert_eq!(Instant::now(), recv_old_deadline);
+
+        recv_sock.allow_readable.notify_one();
+        while !clock_entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        recv_sock.release_send.wait();
+        assert!(matches!(recv_sender.join().unwrap(), Poll::Ready(Ok(()))));
+
+        tokio::select! {
+            () = async {
+                let notified = recv_count.received.notified();
+                tokio::pin!(notified);
+                while recv_count.packets.load(Ordering::SeqCst) == 0 {
+                    notified.as_mut().await;
+                    notified.set(recv_count.received.notified());
+                }
+            } => {}
+            () = recv_out.done.cancelled() => {
+                panic!("drive_recv_loop closed association on stale deadline instead of observing in-flight renewal");
+            }
+        }
+        assert_eq!(
+            recv_out.deadline(),
+            Some(recv_old_deadline + ASSOC_IDLE_TIMEOUT)
+        );
+        recv_out.stop();
+        recv_task.join().unwrap();
     }
 }

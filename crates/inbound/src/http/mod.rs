@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::alphabet::STANDARD as BASE64_ALPHABET;
+use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use bytes::BytesMut;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::{InboundKind, PeekedStream, Stream};
@@ -16,21 +17,30 @@ use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::{Instant, timeout_at};
 
 use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer, dst_address};
-use crate::spec::{Authenticated, CredentialPolicy};
+use crate::spec::{AuthMode, Authenticated, CredentialPolicy};
 use forward::Upstreams;
 use head::{Headers, RequestHead, read_request_head};
 use target::parse_authority;
 
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(4);
+const ANONYMOUS: Client = Client {
+    user: None,
+    host: false,
+};
+const BASIC_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &BASE64_ALPHABET,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
 
 pub(crate) struct Session<'a, S> {
     rd: ReadHalf<S>,
     wr: WriteHalf<S>,
     rbuf: BytesMut,
     upstreams: &'a Upstreams,
-    client: Client,
+    auth: ConnAuth,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Next {
     Continue,
     Close,
@@ -70,43 +80,85 @@ impl ConnHeader {
     }
 }
 
-fn status_response(minor: u8, status: u16, keep_alive: bool) -> Vec<u8> {
+fn status_response(minor: u8, status: u16, next: Next) -> Vec<u8> {
     let mut out = format!("HTTP/1.{minor} {status} {}\r\n", status_text(status)).into_bytes();
     if status == 407 {
-        out.extend_from_slice(
-            b"Proxy-Authenticate: Basic realm=\"concord\", charset=\"UTF-8\"\r\n",
-        );
+        out.extend_from_slice(b"Proxy-Authenticate: Basic\r\n");
     }
     out.extend_from_slice(b"Content-Length: 0\r\n");
-    if keep_alive {
-        ConnHeader::KeepAlive
-    } else {
-        ConnHeader::Close
+    match next {
+        Next::Continue => ConnHeader::KeepAlive,
+        Next::Close => ConnHeader::Close,
     }
     .write_into(&mut out);
     out.extend_from_slice(b"\r\n");
     out
 }
 
-fn split_basic(plain: &[u8]) -> Option<(&[u8], &[u8])> {
-    let sep = plain.iter().position(|&byte| byte == b':')?;
-    Some((plain.get(..sep)?, plain.get(sep + 1..)?))
+pub(super) enum ConnAuth {
+    Open(Client),
+    Pending,
+    Trusted(Client),
 }
 
-/// Decodes a `Basic` `Proxy-Authorization` value as raw bytes so credentials with
-/// non-UTF-8 bytes never match a lossy replacement string.
-fn authenticate(headers: &Headers, creds: CredentialPolicy<'_>) -> Option<Client> {
-    let plain = headers
-        .get("Proxy-Authorization")
-        .and_then(|value| {
-            let (scheme, rest) = value.split_at_checked(6)?;
-            scheme.eq_ignore_ascii_case(b"Basic ").then_some(rest)
-        })
-        .filter(|credential| !credential.is_empty())
-        .and_then(|credential| STANDARD.decode(credential).ok());
-    creds
-        .authenticate(plain.as_deref().and_then(split_basic))
-        .map(Authenticated::into_client)
+impl ConnAuth {
+    fn initial(creds: CredentialPolicy<'_>) -> Self {
+        match creds.mode() {
+            AuthMode::Open => Self::Open(Client::default()),
+            AuthMode::Required(_) => Self::Pending,
+        }
+    }
+
+    pub(super) fn client(&self) -> &Client {
+        match self {
+            Self::Open(client) | Self::Trusted(client) => client,
+            Self::Pending => &ANONYMOUS,
+        }
+    }
+
+    fn authenticate(
+        &mut self,
+        headers: &Headers,
+        creds: CredentialPolicy<'_>,
+    ) -> Result<bool, u16> {
+        let next = match (headers.get("Proxy-Authorization"), &*self) {
+            (None, Self::Trusted(_)) => return Ok(false),
+            (None, Self::Open(_)) => Self::Open(Client::default()),
+            (None, Self::Pending) => return Err(407),
+            (Some(value), state) => match value
+                .split_at_checked(6)
+                .and_then(|(s, rest)| s.eq_ignore_ascii_case(b"Basic ").then_some(rest))
+                .filter(|cred| !cred.is_empty())
+            {
+                Some(encoded) => {
+                    let decoded = BASIC_BASE64.decode(encoded).ok();
+                    let pair = decoded.as_deref().and_then(|plain| {
+                        let mut parts = plain.splitn(2, |&b| b == b':');
+                        parts.next().zip(parts.next())
+                    });
+                    match (pair.and_then(|p| creds.authenticate(Some(p))), state) {
+                        (
+                            Some(auth @ (Authenticated::Host | Authenticated::VerifiedUser(_))),
+                            _,
+                        ) => Self::Trusted(auth.into_client()),
+                        (Some(auth @ Authenticated::Unverified(_)), Self::Open(_)) => {
+                            Self::Open(auth.into_client())
+                        }
+                        (None, Self::Open(_)) => Self::Open(Client::default()),
+                        _ => return Err(403),
+                    }
+                }
+                None => match state {
+                    Self::Open(_) => Self::Open(Client::default()),
+                    Self::Pending => return Err(407),
+                    Self::Trusted(_) => return Err(403),
+                },
+            },
+        };
+        let changed = self.client() != next.client();
+        *self = next;
+        Ok(changed)
+    }
 }
 
 enum ConnPhase {
@@ -247,7 +299,7 @@ async fn serve_session<S: Stream>(
         wr,
         rbuf: BytesMut::new(),
         upstreams,
-        client: Client::default(),
+        auth: ConnAuth::initial(creds),
     };
     let mut phase = ConnPhase::Initial {
         permit,
@@ -264,28 +316,35 @@ async fn serve_session<S: Stream>(
             .get("Proxy-Connection")
             .is_some_and(|value| value.trim_ascii().eq_ignore_ascii_case(b"keep-alive"));
 
-        let Some(client) = authenticate(&head.headers, creds) else {
-            let client_close = head.headers.has_token("Connection", "close")
-                || head.headers.has_token("Proxy-Connection", "close");
-            // Unread request body bytes would desync the next keep-alive request head.
-            let no_body = body::request_framing(head.minor, &head.method, &head.headers)
-                .is_ok_and(|f| !f.has_body());
-            let keep = keep_alive && !client_close && head.minor >= 1 && no_body;
-            let reply = status_response(head.minor, 407, keep);
-            let now = Instant::now();
-            phase = phase.into_challenged(now);
-            if write_bounded_until(&mut session.wr, &reply, phase.head_deadline(now))
-                .await
-                .is_err()
-                || !keep
-            {
-                return;
+        match session.auth.authenticate(&head.headers, creds) {
+            Ok(changed) => {
+                if changed {
+                    session.upstreams.clear();
+                }
             }
-            continue;
-        };
-        if client != session.client {
-            session.upstreams.clear();
-            session.client = client;
+            Err(status) => {
+                let client_close = head.headers.has_token("Connection", "close")
+                    || head.headers.has_token("Proxy-Connection", "close");
+                // Unread request body bytes would desync the next keep-alive request head.
+                let no_body = body::request_framing(head.minor, &head.method, &head.headers)
+                    .is_ok_and(|f| !f.has_body());
+                let next = if keep_alive && !client_close && head.minor >= 1 && no_body {
+                    Next::Continue
+                } else {
+                    Next::Close
+                };
+                let reply = status_response(head.minor, status, next);
+                let now = Instant::now();
+                phase = phase.into_challenged(now);
+                if write_bounded_until(&mut session.wr, &reply, phase.head_deadline(now))
+                    .await
+                    .is_err()
+                    || next == Next::Close
+                {
+                    return;
+                }
+                continue;
+            }
         }
         if head.method == "CONNECT" {
             if body::request_framing(head.minor, &head.method, &head.headers).is_err() {
@@ -329,18 +388,14 @@ async fn connect<S: Stream>(
     }
     drop(permit);
     let Session {
-        rd,
-        wr,
-        rbuf,
-        client,
-        ..
+        rd, wr, rbuf, auth, ..
     } = session;
     let stream = rd.unsplit(wr);
     let mut meta = ctx.tcp_meta(
         InboundKind::Https,
         &peer,
         dst_address(&authority.host, authority.dial_port(false)),
-        client,
+        auth.client().clone(),
     );
     meta.inbound.user_agent = head
         .headers
@@ -367,15 +422,21 @@ mod tests {
     }
 
     fn basic(user: &str, pass: &str) -> String {
-        format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")))
+        format!("Basic {}", BASIC_BASE64.encode(format!("{user}:{pass}")))
+    }
+
+    fn auth_once(headers: &Headers, creds: CredentialPolicy<'_>) -> Result<Client, u16> {
+        let mut auth = ConnAuth::initial(creds);
+        auth.authenticate(headers, creds)?;
+        Ok(auth.client().clone())
     }
 
     #[test]
     fn credentials_are_decoded_even_without_an_authenticator() {
         let open = CredentialPolicy::from_parts(None, None);
         let h = headers(&[("Proxy-Authorization", &basic("alice", "pw"))]);
-        assert_eq!(authenticate(&h, open), Some(Client::named("alice")));
-        assert_eq!(authenticate(&headers(&[]), open), Some(Client::default()));
+        assert_eq!(auth_once(&h, open), Ok(Client::named("alice")));
+        assert_eq!(auth_once(&headers(&[]), open), Ok(Client::default()));
     }
 
     #[test]
@@ -389,18 +450,37 @@ mod tests {
             policy.authenticator(std::net::Ipv4Addr::LOCALHOST.into()),
             None,
         );
-        assert_eq!(authenticate(&headers(&[]), creds), None);
+        assert_eq!(auth_once(&headers(&[]), creds), Err(407));
+        assert_eq!(
+            auth_once(&headers(&[("Proxy-Authorization", "Basic ")]), creds),
+            Err(407)
+        );
+        assert_eq!(
+            auth_once(&headers(&[("Proxy-Authorization", "Bearer tok")]), creds),
+            Err(407)
+        );
         let h = headers(&[("Proxy-Authorization", &basic("alice", "bad"))]);
-        assert_eq!(authenticate(&h, creds), None);
+        assert_eq!(auth_once(&h, creds), Err(403));
         let h = headers(&[("Proxy-Authorization", "Basic !!!")]);
-        assert_eq!(authenticate(&h, creds), None);
+        assert_eq!(auth_once(&h, creds), Err(403));
+        let h = headers(&[(
+            "Proxy-Authorization",
+            &format!("Basic {}", BASIC_BASE64.encode("nocolon")),
+        )]);
+        assert_eq!(auth_once(&h, creds), Err(403));
         let h = headers(&[("proxy-authorization", &basic("alice", "pw").to_lowercase())]);
-        assert_eq!(authenticate(&h, creds), None);
+        assert_eq!(auth_once(&h, creds), Err(403));
         let h = headers(&[(
             "Proxy-Authorization",
             &basic("alice", "pw").replace("Basic", "bAsIc"),
         )]);
-        assert_eq!(authenticate(&h, creds), Some(Client::named("alice")));
+        assert_eq!(auth_once(&h, creds), Ok(Client::named("alice")));
+
+        // Base64 with non-zero trailing bits before canonical `=` padding.
+        // "alice:pw" is 8 bytes -> "YWxpY2U6cHc="; canonical 11th char 'c' (0b011100) with
+        // low 2 unused bits set becomes 'f' (0b011111) -> "YWxpY2U6cHf=".
+        let trailing_bits = headers(&[("Proxy-Authorization", "Basic YWxpY2U6cHf=")]);
+        assert_eq!(auth_once(&trailing_bits, creds), Ok(Client::named("alice")));
     }
 
     fn host_policy(users: &[(&str, &str)]) -> crate::spec::Policy {
@@ -421,7 +501,26 @@ mod tests {
         for policy in [host_policy(&[]), host_policy(&[("alice", "pw")])] {
             let creds =
                 CredentialPolicy::from_parts(policy.authenticator(loopback), policy.host(loopback));
-            assert_eq!(authenticate(&h, creds), Some(Client::host()));
+            let mut state = ConnAuth::initial(creds);
+            assert!(state.authenticate(&h, creds).is_ok());
+            assert_eq!(state.client(), &Client::host());
+            // Subsequent omitted header preserves Host without marking identity changed.
+            assert_eq!(state.authenticate(&headers(&[]), creds), Ok(false));
+            assert_eq!(state.client(), &Client::host());
+            // Subsequent explicit wrong Basic, malformed Basic, or non-Basic on trusted Host -> 403.
+            for bad in [
+                basic("host", "wrong"),
+                basic("alice", "wrong"),
+                "Basic !!!".into(),
+                "Bearer bad".into(),
+            ] {
+                assert_eq!(
+                    state.authenticate(&headers(&[("Proxy-Authorization", &bad)]), creds),
+                    Err(403),
+                    "{bad}"
+                );
+                assert_eq!(state.client(), &Client::host());
+            }
         }
     }
 
@@ -434,24 +533,24 @@ mod tests {
 
         let open = host_policy(&[]);
         assert_eq!(
-            authenticate(
+            auth_once(
                 &wrong,
                 CredentialPolicy::from_parts(None, open.host(loopback))
             ),
-            Some(Client::named("host"))
+            Ok(Client::named("host"))
         );
         assert_eq!(
-            authenticate(&right, CredentialPolicy::from_parts(None, open.host(lan))),
-            Some(Client::named("host"))
+            auth_once(&right, CredentialPolicy::from_parts(None, open.host(lan))),
+            Ok(Client::named("host"))
         );
 
         let closed = host_policy(&[("alice", "pw")]);
         let loopback_creds =
             CredentialPolicy::from_parts(closed.authenticator(loopback), closed.host(loopback));
         let lan_creds = CredentialPolicy::from_parts(closed.authenticator(lan), closed.host(lan));
-        assert_eq!(authenticate(&wrong, loopback_creds), None);
-        assert_eq!(authenticate(&right, lan_creds), None);
-        assert_eq!(authenticate(&headers(&[]), loopback_creds), None);
+        assert_eq!(auth_once(&wrong, loopback_creds), Err(403));
+        assert_eq!(auth_once(&right, lan_creds), Err(403));
+        assert_eq!(auth_once(&headers(&[]), loopback_creds), Err(407));
     }
 
     #[test]
@@ -467,13 +566,13 @@ mod tests {
         let raw_header = |plain: &[u8]| {
             headers(&[(
                 "Proxy-Authorization",
-                &format!("Basic {}", STANDARD.encode(plain)),
+                &format!("Basic {}", BASIC_BASE64.encode(plain)),
             )])
         };
 
         assert_eq!(
-            authenticate(&raw_header("u\u{FFFD}:p\u{FFFD}".as_bytes()), creds),
-            Some(Client::named("u\u{FFFD}"))
+            auth_once(&raw_header("u\u{FFFD}:p\u{FFFD}".as_bytes()), creds),
+            Ok(Client::named("u\u{FFFD}"))
         );
 
         for forged in [
@@ -482,12 +581,16 @@ mod tests {
             &b"u\xfe:p\xef\xbf\xbd"[..],
             &b"h\xff:s\xff"[..],
         ] {
-            assert_eq!(authenticate(&raw_header(forged), creds), None, "{forged:?}");
+            assert_eq!(
+                auth_once(&raw_header(forged), creds),
+                Err(403),
+                "{forged:?}"
+            );
         }
 
         assert_eq!(
-            authenticate(&raw_header("h\u{FFFD}:s\u{FFFD}".as_bytes()), creds),
-            Some(Client::host())
+            auth_once(&raw_header("h\u{FFFD}:s\u{FFFD}".as_bytes()), creds),
+            Ok(Client::host())
         );
     }
 
@@ -658,7 +761,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_407_after_keep_alive_shares_single_15s_deadline() {
+    async fn repeated_403_after_keep_alive_shares_single_15s_deadline() {
         use std::net::SocketAddr;
         use tokio::io::AsyncReadExt;
 
@@ -726,7 +829,7 @@ mod tests {
             }
         });
 
-        // 1. Authenticated request enters KeepAlive.
+        // 1. Authenticated request enters KeepAlive (trusted).
         let authed = format!(
             "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nProxy-Authorization: {}\r\nProxy-Connection: keep-alive\r\n\r\n",
             basic("alice", "secret")
@@ -736,24 +839,27 @@ mod tests {
         let n = client.read(&mut buf).await.unwrap();
         assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("200 OK"));
 
-        // 2. Repeated 407 challenges after KeepAlive must share ONE 15s deadline (not reset per 407).
+        // 2. Repeated 403 rejections on explicit wrong credentials after KeepAlive must share
+        //    ONE 15 s deadline (not reset per 403).
         tokio::time::pause();
-        let bad =
-            b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nProxy-Connection: keep-alive\r\n\r\n";
+        let bad = format!(
+            "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nProxy-Authorization: {}\r\nProxy-Connection: keep-alive\r\n\r\n",
+            basic("alice", "wrong")
+        );
         for round in 0..5 {
             if round > 0 {
                 tokio::time::advance(Duration::from_secs(3)).await;
             }
-            client.write_all(bad).await.unwrap();
+            client.write_all(bad.as_bytes()).await.unwrap();
             let n = client.read(&mut buf).await.unwrap();
             assert!(
-                std::str::from_utf8(&buf[..n]).unwrap().contains("407"),
-                "round {round} expected 407"
+                std::str::from_utf8(&buf[..n]).unwrap().contains("403"),
+                "round {round} expected 403"
             );
         }
         // 12 s elapsed across 4 intervals; advancing 3.5 s crosses the single 15 s deadline
-        // while still < 4 s since the last 407. Assert closure WITHOUT resuming the clock so a
-        // regression resetting the 15 s deadline per 407 cannot pass via the 4 s idle timer!
+        // while still < 4 s since the last 403. Assert closure WITHOUT resuming the clock so a
+        // regression resetting the 15 s deadline per rejection cannot pass via the 4 s idle timer!
         tokio::time::advance(Duration::from_millis(3500)).await;
         for _ in 0..16 {
             if task.is_finished() {
@@ -763,7 +869,7 @@ mod tests {
         }
         assert!(
             task.is_finished(),
-            "repeated 407 after KeepAlive must close at single 15 s deadline before 4 s idle"
+            "repeated 403 after KeepAlive must close at single 15 s deadline before 4 s idle"
         );
         task.await.unwrap();
     }
@@ -782,20 +888,20 @@ mod tests {
             policy.authenticator("127.0.0.1".parse().unwrap()),
             policy.host("127.0.0.1".parse().unwrap()),
         );
-        let encoded = STANDARD.encode("alice:secret");
-        assert!(
-            authenticate(
+        let encoded = BASIC_BASE64.encode("alice:secret");
+        assert_eq!(
+            auth_once(
                 &headers(&[("Proxy-Authorization", &format!("Basic {encoded}"))]),
                 creds
-            )
-            .is_some()
+            ),
+            Ok(Client::named("alice"))
         );
-        assert!(
-            authenticate(
+        assert_eq!(
+            auth_once(
                 &headers(&[("Proxy-Authorization", &format!("Basic  {encoded}"))]),
                 creds
-            )
-            .is_none(),
+            ),
+            Err(403),
             "extra space after Basic prefix must not be trimmed"
         );
 
@@ -826,7 +932,7 @@ mod tests {
             wr,
             rbuf: rbuf.split(),
             upstreams: &upstreams,
-            client: Client::default(),
+            auth: ConnAuth::Open(Client::default()),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         let phase = ConnPhase::KeepAliveChallenged { deadline };

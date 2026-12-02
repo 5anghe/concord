@@ -1962,18 +1962,19 @@ async fn http_keep_alive_routes_by_authenticated_user_and_rejects_spoofed_creden
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(body, b"ok");
 
-    // Wrong password for bob -> 407, never enters router
+    // Wrong password for bob -> 403, never enters router
     stream
         .write_all(req("/2", Some("Ym9iOndyb25n")).as_bytes())
         .await
         .unwrap();
     let (head, _) = read_http_head_and_body(&mut stream).await;
-    assert!(head.starts_with("HTTP/1.1 407"), "{head}");
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
 
-    // Missing credentials -> 407, never enters router
+    // Omitted credentials on trusted connection -> preserves IN-USER,alice,DIRECT (200 OK)
     stream.write_all(req("/3", None).as_bytes()).await.unwrap();
-    let (head, _) = read_http_head_and_body(&mut stream).await;
-    assert!(head.starts_with("HTTP/1.1 407"), "{head}");
+    let (head, body) = read_http_head_and_body(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, b"ok");
 
     // Valid bob -> clears alice's idle upstream and hits IN-USER,bob,REJECT (502)
     stream

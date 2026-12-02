@@ -496,19 +496,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
     ) -> io::Result<Next> {
         let req_framing = request_framing(head.minor, &head.method, &head.headers)?;
         let has_body = req_framing.has_body();
-        let error_conn = if keep_alive && !has_body {
-            ConnHeader::KeepAlive
+        let error_next = if keep_alive && !has_body {
+            Next::Continue
         } else {
-            ConnHeader::Close
+            Next::Close
         };
         let Some(target) = parse_absolute(&head.target) else {
-            return self.reply_error(head.minor, 400, error_conn).await;
+            return self.reply_error(head.minor, 400, error_next).await;
         };
         if !matches!(target.scheme.as_str(), "http" | "https") {
-            return self.reply_error(head.minor, 502, error_conn).await;
+            return self.reply_error(head.minor, 502, error_next).await;
         }
         let Ok(authority) = resolve_http_authority(target.authority.clone(), &head.headers) else {
-            return self.reply_error(head.minor, 400, error_conn).await;
+            return self.reply_error(head.minor, 400, error_next).await;
         };
         let scheme = if target.is_tls() {
             Scheme::Tls
@@ -535,9 +535,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         loop {
             let (mut upstream, reused) = match self.upstreams.take(&key) {
                 Some(upstream) => (upstream, true),
-                None => match self.upstreams.dial(&dial_target, &self.client).await {
+                None => match self.upstreams.dial(&dial_target, self.auth.client()).await {
                     Ok(upstream) => (upstream, false),
-                    Err(_) => return self.reply_error(head.minor, 502, error_conn).await,
+                    Err(_) => return self.reply_error(head.minor, 502, error_next).await,
                 },
             };
             match exchange(
@@ -567,7 +567,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     retry = false;
                 }
                 Err(Failure::Broken) => return Err(io::ErrorKind::BrokenPipe.into()),
-                Err(_) => return self.reply_error(head.minor, 502, error_conn).await,
+                Err(_) => return self.reply_error(head.minor, 502, error_next).await,
             }
         }
     }
@@ -578,7 +578,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
             mut wr,
             mut rbuf,
             upstreams,
-            client,
+            auth,
         } = self;
         let (authority, path, scheme) = match parse_absolute(&head.target) {
             Some(target) => {
@@ -616,7 +616,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
             &req_framing,
         );
         let dial_target = DialTarget::from_authority(&authority, scheme);
-        let mut upstream = upstreams.dial(&dial_target, &client).await?;
+        let mut upstream = upstreams.dial(&dial_target, auth.client()).await?;
         upstream.wr.write_all(&request).await?;
         copy_body(req_framing, &mut rd, &mut rbuf, &mut upstream.wr).await?;
         upstream.wr.flush().await?;
@@ -656,11 +656,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         Ok(())
     }
 
-    async fn reply_error(&mut self, minor: u8, status: u16, conn: ConnHeader) -> io::Result<Next> {
-        let keep = matches!(conn, ConnHeader::KeepAlive);
-        let reply = super::status_response(minor, status, keep);
+    async fn reply_error(&mut self, minor: u8, status: u16, next: Next) -> io::Result<Next> {
+        let reply = super::status_response(minor, status, next);
         write_bounded_until(&mut self.wr, &reply, Instant::now() + HANDSHAKE_TIMEOUT).await?;
-        Ok(if keep { Next::Continue } else { Next::Close })
+        Ok(next)
     }
 }
 

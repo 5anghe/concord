@@ -453,11 +453,12 @@ fn with_auth(mut spec: ListenSpec) -> ListenSpec {
 }
 
 #[tokio::test]
-async fn proxy_authorization_gates_requests_with_407() {
+async fn missing_vs_wrong_credentials_return_407_and_403() {
     let (fake, _) = origin(|_, _| ok("fine"));
     let run = start(with_auth(http_only()), fake).await;
     let mut stream = connect(run.addr(ListenerKind::Http).await).await;
 
+    // Missing Proxy-Authorization -> 407 with bare Proxy-Authenticate: Basic.
     stream
         .write_all(request("http://a.test/", "a.test", KEEP).as_bytes())
         .await
@@ -467,12 +468,14 @@ async fn proxy_authorization_gates_requests_with_407() {
         head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
         "{head}"
     );
-    assert!(head.contains("Proxy-Authenticate: Basic realm=\"concord\", charset=\"UTF-8\"\r\n"));
+    assert!(head.contains("Proxy-Authenticate: Basic\r\n"), "{head}");
+    assert!(!head.contains("realm="), "{head}");
     assert!(head.contains("Content-Length: 0\r\n"));
 
-    let bad = format!("{KEEP}Proxy-Authorization: Basic YWxpY2U6bm9wZQ==\r\n");
+    // Non-Basic scheme on untrusted connection -> 407.
+    let bearer = format!("{KEEP}Proxy-Authorization: Bearer tok\r\n");
     stream
-        .write_all(request("http://a.test/", "a.test", &bad).as_bytes())
+        .write_all(request("http://a.test/", "a.test", &bearer).as_bytes())
         .await
         .unwrap();
     let (head, _) = read_response(&mut stream).await;
@@ -480,9 +483,28 @@ async fn proxy_authorization_gates_requests_with_407() {
         head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
         "{head}"
     );
-    assert!(head.contains("Proxy-Authenticate: Basic realm=\"concord\", charset=\"UTF-8\"\r\n"));
+    assert!(head.contains("Proxy-Authenticate: Basic\r\n"), "{head}");
+
+    // Wrong password and malformed Basic credentials -> 403 Forbidden without Proxy-Authenticate.
+    for bad_hdr in [
+        "Proxy-Authorization: Basic YWxpY2U6bm9wZQ==\r\n",
+        "Proxy-Authorization: Basic !!!\r\n",
+    ] {
+        let bad = format!("{KEEP}{bad_hdr}");
+        stream
+            .write_all(request("http://a.test/", "a.test", &bad).as_bytes())
+            .await
+            .unwrap();
+        let (head, _) = read_response(&mut stream).await;
+        assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("proxy-authenticate:"),
+            "403 must not emit Proxy-Authenticate: {head}"
+        );
+    }
     assert_eq!(run.fake.flow_count(), 0);
 
+    // Valid Basic (case-insensitive scheme) -> 200 OK.
     let good = format!("{KEEP}Proxy-Authorization: bAsIc YWxpY2U6c2VjcmV0\r\n");
     stream
         .write_all(request("http://a.test/", "a.test", &good).as_bytes())
@@ -523,27 +545,167 @@ async fn connect_requires_credentials_and_records_the_user() {
 }
 
 #[tokio::test]
-async fn a_keep_alive_connection_requires_credentials_on_each_request() {
+async fn trusted_keep_alive_preserves_client_and_pool_when_auth_omitted() {
     let (fake, _) = origin(|_, _| ok("ok"));
-    let run = start(with_auth(http_only()), fake).await;
-    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+    let run = start(with_host(with_auth(http_only())), fake).await;
+    let addr = run.addr(ListenerKind::Http).await;
+
+    // 1. User credential: req 1 authenticates as alice; req 2 omits auth and reuses the idle
+    //    upstream to a.test; req 3 omits auth to b.test and preserves alice on the new flow.
+    let mut stream = connect(addr).await;
     let good = format!("{KEEP}Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n");
     stream
-        .write_all(request("http://a.test/", "a.test", &good).as_bytes())
+        .write_all(request("http://a.test/1", "a.test", &good).as_bytes())
         .await
         .unwrap();
     assert_eq!(read_response(&mut stream).await.1, b"ok");
+    assert_eq!(run.fake.flow_count(), 1);
+    assert_eq!(run.fake.flow(0).inbound.user.as_deref(), Some("alice"));
+
     stream
-        .write_all(request("http://a.test/", "a.test", KEEP).as_bytes())
+        .write_all(request("http://a.test/2", "a.test", KEEP).as_bytes())
         .await
         .unwrap();
-    let (head, body) = read_response(&mut stream).await;
-    assert!(
-        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
-        "{head}"
+    assert_eq!(read_response(&mut stream).await.1, b"ok");
+    assert_eq!(
+        run.fake.flow_count(),
+        1,
+        "omitting Proxy-Authorization on a trusted connection must keep the upstream pool"
     );
-    assert!(body.is_empty());
+
+    stream
+        .write_all(request("http://b.test/3", "b.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await.1, b"ok");
+    assert_eq!(run.fake.flow_count(), 2);
+    assert_eq!(run.fake.flow(1).inbound.user.as_deref(), Some("alice"));
+    assert!(!run.fake.flow(1).inbound.host);
+
+    // 2. Host credential on BOTH auth-required and open/skip-auth listeners: req 1 authenticates
+    //    as Host, req 2 omitting auth keeps Host & upstream pool, req 3 with explicit non-Basic -> 403.
+    let mut skip_spec = with_host(with_auth(http_only()));
+    skip_spec.skip_auth = vec!["127.0.0.0/8".parse().unwrap()];
+    for spec in [
+        with_host(with_auth(http_only())),
+        with_host(http_only()),
+        skip_spec,
+    ] {
+        let (fake, _) = origin(|_, _| ok("ok"));
+        let run = start(spec, fake).await;
+        let mut host_stream = connect(run.addr(ListenerKind::Http).await).await;
+        host_stream
+            .write_all(
+                request("http://a.test/h1", "a.test", &format!("{KEEP}{HOST_AUTH}")).as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut host_stream).await.1, b"ok");
+        assert!(run.fake.flow(0).inbound.host);
+
+        host_stream
+            .write_all(request("http://a.test/h2", "a.test", KEEP).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut host_stream).await.1, b"ok");
+        assert_eq!(
+            run.fake.flow_count(),
+            1,
+            "omitting Proxy-Authorization after Host auth must keep upstream pool"
+        );
+
+        host_stream
+            .write_all(request("http://b.test/h3", "b.test", KEEP).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut host_stream).await.1, b"ok");
+        assert!(run.fake.flow(1).inbound.host);
+        assert_eq!(run.fake.flow(1).inbound.user, None);
+
+        for bad in [
+            WRONG_HOST_AUTH,
+            "Proxy-Authorization: Basic YWxpY2U6bm9wZQ==\r\n",
+            "Proxy-Authorization: Basic !!!\r\n",
+            "Proxy-Authorization: Bearer bogus\r\n",
+        ] {
+            let bad_hdr = format!("{KEEP}{bad}");
+            host_stream
+                .write_all(request("http://b.test/h4", "b.test", &bad_hdr).as_bytes())
+                .await
+                .unwrap();
+            let (head, _) = read_response(&mut host_stream).await;
+            assert!(
+                head.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "{bad}: {head}"
+            );
+            assert_eq!(run.fake.flow_count(), 2, "{bad} must not route");
+        }
+
+        // Rejected headers must neither clear the idle pool nor downgrade Trusted(Host).
+        host_stream
+            .write_all(request("http://a.test/h5", "a.test", KEEP).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut host_stream).await.1, b"ok");
+        assert_eq!(run.fake.flow_count(), 2);
+
+        host_stream
+            .write_all(request("http://c.test/h6", "c.test", KEEP).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut host_stream).await.1, b"ok");
+        assert_eq!(run.fake.flow_count(), 3);
+        assert!(run.fake.flow(2).inbound.host);
+        assert_eq!(run.fake.flow(2).inbound.user, None);
+    }
+
+    // 3. Reloading listener credentials applies to new connections without dropping an already
+    //    established keep-alive HTTP session (accept-time credential snapshot matching mihomo).
+    let (fake, _) = origin(|_, _| ok("ok"));
+    let initial = with_auth(http_only());
+    let run = start(initial.clone(), fake).await;
+    let addr = run.addr(ListenerKind::Http).await;
+    let mut existing = connect(addr).await;
+    let good = format!("{KEEP}Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n");
+    existing
+        .write_all(request("http://a.test/pre", "a.test", &good).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut existing).await.1, b"ok");
     assert_eq!(run.fake.flow_count(), 1);
+
+    let reloaded = ListenSpec {
+        authentication: vec![("bob".into(), "bobpw".into())],
+        ..initial
+    };
+    assert!(reconcile(&run, &reloaded).await.is_empty());
+
+    // Existing open session keeps its accept-time identity and idle pool without disconnecting.
+    existing
+        .write_all(request("http://a.test/post", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut existing).await.1, b"ok");
+    assert_eq!(run.fake.flow_count(), 1);
+
+    // New connection sees the reloaded policy immediately: old alice -> 403, new bob -> 200.
+    let mut fresh = connect(addr).await;
+    fresh
+        .write_all(request("http://a.test/old", "a.test", &good).as_bytes())
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut fresh).await;
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+    assert_eq!(run.fake.flow_count(), 1);
+
+    let bob_good = format!("{KEEP}{BOB_AUTH}");
+    fresh
+        .write_all(request("http://b.test/new", "b.test", &bob_good).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut fresh).await.1, b"ok");
+    assert_eq!(run.fake.flow_count(), 2);
+    assert_eq!(run.fake.flow(1).inbound.user.as_deref(), Some("bob"));
 }
 
 fn with_host(spec: ListenSpec) -> ListenSpec {
@@ -614,10 +776,7 @@ async fn a_wrong_host_credential_is_an_ordinary_credential() {
         .await
         .unwrap();
     let (head, _) = read_response(&mut stream).await;
-    assert!(
-        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
-        "{head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
     assert_eq!(run.fake.flow_count(), 0);
 }
 
@@ -863,7 +1022,7 @@ const BOB_AUTH: &str = "Proxy-Authorization: Basic Ym9iOmJvYnB3\r\n";
 const BOB_BAD: &str = "Proxy-Authorization: Basic Ym9iOndyb25n\r\n";
 
 #[tokio::test]
-async fn keep_alive_authenticates_every_request_and_never_routes_bad_credentials() {
+async fn trusted_keep_alive_rejects_explicit_wrong_credentials_and_allows_omitted_connect() {
     let (fake, seen) = origin(|_, _| ok("ok"));
     let run = start(with_two_users(http_only()), fake).await;
     let mut stream = connect(run.addr(ListenerKind::Http).await).await;
@@ -879,35 +1038,41 @@ async fn keep_alive_authenticates_every_request_and_never_routes_bad_credentials
     assert_eq!(run.fake.flow_count(), 1);
     assert_eq!(run.fake.flow(0).inbound.user.as_deref(), Some("alice"));
 
+    // Explicit wrong credentials on a trusted connection must still return 403 and never route.
     let bad_bob = format!("{KEEP}{BOB_BAD}");
     stream
         .write_all(request("http://a.test/2", "a.test", &bad_bob).as_bytes())
         .await
         .unwrap();
     let (head, _) = read_response(&mut stream).await;
-    assert!(
-        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
-        "{head}"
-    );
-    assert!(
-        head.contains("Proxy-Authenticate: Basic realm=\"concord\", charset=\"UTF-8\"\r\n"),
-        "{head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+    assert!(!head.to_ascii_lowercase().contains("proxy-authenticate:"));
     assert_eq!(run.fake.flow_count(), 1);
     assert_eq!(lock(&seen).len(), 1);
 
+    // Explicit non-Basic scheme on a trusted connection must also return 403 and never route.
+    let non_basic = format!("{KEEP}Proxy-Authorization: Bearer bogus\r\n");
+    stream
+        .write_all(request("http://a.test/2b", "a.test", &non_basic).as_bytes())
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+    assert_eq!(run.fake.flow_count(), 1);
+    assert_eq!(lock(&seen).len(), 1);
+
+    // Omitting Proxy-Authorization on a trusted connection is allowed and reuses alice's pool.
     stream
         .write_all(request("http://a.test/3", "a.test", KEEP).as_bytes())
         .await
         .unwrap();
-    let (head, _) = read_response(&mut stream).await;
-    assert!(
-        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
-        "{head}"
-    );
+    let (head, body) = read_response(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, b"ok");
     assert_eq!(run.fake.flow_count(), 1);
-    assert_eq!(lock(&seen).len(), 1);
+    assert_eq!(lock(&seen).len(), 2);
 
+    // Valid user switch clears the upstream pool and dials under bob.
     let bob_req = format!("{KEEP}{BOB_AUTH}");
     stream
         .write_all(request("http://a.test/4", "a.test", &bob_req).as_bytes())
@@ -919,15 +1084,13 @@ async fn keep_alive_authenticates_every_request_and_never_routes_bad_credentials
     assert_eq!(run.fake.flow_count(), 2);
     assert_eq!(run.fake.flow(1).inbound.user.as_deref(), Some("bob"));
 
+    // CONNECT and Upgrade with explicit bad credentials on trusted connection return 403.
     stream
         .write_all(format!("CONNECT c.test:443 HTTP/1.1\r\n{KEEP}{ALICE_BAD}\r\n").as_bytes())
         .await
         .unwrap();
     let (head, _) = read_response(&mut stream).await;
-    assert!(
-        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
-        "{head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
     assert_eq!(run.fake.flow_count(), 2);
 
     stream
@@ -940,14 +1103,12 @@ async fn keep_alive_authenticates_every_request_and_never_routes_bad_credentials
         .await
         .unwrap();
     let (head, _) = read_response(&mut stream).await;
-    assert!(
-        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
-        "{head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
     assert_eq!(run.fake.flow_count(), 2);
 
+    // CONNECT omitting Proxy-Authorization on trusted connection succeeds under preserved bob.
     stream
-        .write_all(format!("CONNECT c.test:443 HTTP/1.1\r\n{ALICE_AUTH}\r\n").as_bytes())
+        .write_all(b"CONNECT c.test:443 HTTP/1.1\r\n\r\n")
         .await
         .unwrap();
     let head = String::from_utf8(read_until(&mut stream, b"\r\n\r\n").await).unwrap();
@@ -956,11 +1117,11 @@ async fn keep_alive_authenticates_every_request_and_never_routes_bad_credentials
         "{head}"
     );
     wait_for(|| run.fake.flow_count() == 3).await;
-    assert_eq!(run.fake.flow(2).inbound.user.as_deref(), Some("alice"));
+    assert_eq!(run.fake.flow(2).inbound.user.as_deref(), Some("bob"));
 }
 
 #[tokio::test]
-async fn keep_alive_upgrade_authenticates_independently() {
+async fn trusted_keep_alive_upgrade_allows_omitted_auth_and_rejects_bad_auth() {
     let fake = Fake::new(|meta, stream| {
         tokio::spawn(async move {
             let (mut rd, mut wr) = tokio::io::split(stream);
@@ -996,26 +1157,25 @@ async fn keep_alive_upgrade_authenticates_independently() {
     assert_eq!(read_response(&mut stream).await.1, b"one");
     assert_eq!(run.fake.flow(0).inbound.user.as_deref(), Some("alice"));
 
+    // Explicit wrong credentials on Upgrade must be rejected with 403.
     stream
         .write_all(
             format!(
-                "GET http://ws.test/chat HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{KEEP}\r\n"
+                "GET http://ws.test/chat HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{KEEP}{BOB_BAD}\r\n"
             )
             .as_bytes(),
         )
         .await
         .unwrap();
     let (head, _) = read_response(&mut stream).await;
-    assert!(
-        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
-        "{head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
     assert_eq!(run.fake.flow_count(), 1);
 
+    // Omitting Proxy-Authorization on Upgrade over a trusted connection succeeds as alice.
     stream
         .write_all(
             format!(
-                "GET http://ws.test/chat HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{KEEP}{BOB_AUTH}\r\n"
+                "GET http://ws.test/chat HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{KEEP}\r\n"
             )
             .as_bytes(),
         )
@@ -1027,15 +1187,17 @@ async fn keep_alive_upgrade_authenticates_independently() {
         "{head}"
     );
     assert_eq!(run.fake.flow_count(), 2);
-    assert_eq!(run.fake.flow(1).inbound.user.as_deref(), Some("bob"));
+    assert_eq!(run.fake.flow(1).inbound.user.as_deref(), Some("alice"));
 }
 
 #[tokio::test]
 async fn rejected_request_with_body_closes_keep_alive_connection() {
     let (fake, _) = origin(|_, _| ok("ok"));
     let run = start(with_two_users(http_only()), fake).await;
-    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+    let addr = run.addr(ListenerKind::Http).await;
 
+    // 1. 403 with body on a trusted connection closes.
+    let mut stream = connect(addr).await;
     stream
         .write_all(request("http://a.test/1", "a.test", &format!("{KEEP}{ALICE_AUTH}")).as_bytes())
         .await
@@ -1052,6 +1214,27 @@ async fn rejected_request_with_body_closes_keep_alive_connection() {
         .await
         .unwrap();
     let rest = String::from_utf8(read_to_close(&mut stream).await).unwrap();
+    assert!(rest.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{rest}");
+    assert!(rest.contains("Connection: close\r\n"), "{rest}");
+    assert_eq!(run.fake.flow_count(), 1);
+
+    // 2. 407 with body on an untrusted connection also closes.
+    let mut s407 = connect(addr).await;
+    s407.write_all(
+        format!(
+            "POST http://a.test/3 HTTP/1.1\r\nHost: a.test\r\n{KEEP}Content-Length: 5\r\n\r\nhello\
+             GET http://a.test/smuggled HTTP/1.1\r\nHost: a.test\r\n{KEEP}{ALICE_AUTH}\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let rest = String::from_utf8(
+        tokio::time::timeout(std::time::Duration::from_secs(1), read_to_close(&mut s407))
+            .await
+            .expect("407 with unread body must close immediately, not wait for 4s idle"),
+    )
+    .unwrap();
     assert!(
         rest.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
         "{rest}"
@@ -1066,8 +1249,24 @@ async fn rejected_zero_length_request_allows_keep_alive_retry_while_http10_and_c
     let run = start(with_two_users(http_only()), fake).await;
     let addr = run.addr(ListenerKind::Http).await;
 
-    // HTTP/1.1 POST with explicit Content-Length: 0 has no body, so 407 keeps the connection open.
+    // HTTP/1.1 POST with explicit Content-Length: 0 has no body, so 407 (missing) and 403 (wrong)
+    // both keep the connection open for retry.
     let mut stream = connect(addr).await;
+    stream
+        .write_all(
+            format!("POST http://a.test/zero HTTP/1.1\r\nHost: a.test\r\n{KEEP}Content-Length: 0\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(
+        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("Proxy-Authenticate: Basic\r\n"), "{head}");
+    assert!(head.contains("Connection: keep-alive\r\n"), "{head}");
+
     stream
         .write_all(
             format!(
@@ -1078,14 +1277,7 @@ async fn rejected_zero_length_request_allows_keep_alive_retry_while_http10_and_c
         .await
         .unwrap();
     let (head, _) = read_response(&mut stream).await;
-    assert!(
-        head.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
-        "{head}"
-    );
-    assert!(
-        head.contains("Proxy-Authenticate: Basic realm=\"concord\", charset=\"UTF-8\"\r\n"),
-        "{head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
     assert!(head.contains("Connection: keep-alive\r\n"), "{head}");
     assert_eq!(run.fake.flow_count(), 0);
 
@@ -1104,7 +1296,7 @@ async fn rejected_zero_length_request_allows_keep_alive_retry_while_http10_and_c
     assert_eq!(run.fake.flow_count(), 1);
 
     // Chunked, malformed framing, HTTP/1.0, standard Connection: close, and legacy Proxy-Connection: close
-    // (even after an earlier Proxy-Connection: keep-alive with Content-Length: 0) close after 407.
+    // (even after an earlier Proxy-Connection: keep-alive with Content-Length: 0) close after 403.
     for req in [
         format!(
             "POST http://a.test/zero-close HTTP/1.1\r\nHost: a.test\r\n{KEEP}Connection: close\r\n{BOB_BAD}Content-Length: 0\r\n\r\n"
@@ -1121,12 +1313,17 @@ async fn rejected_zero_length_request_allows_keep_alive_retry_while_http10_and_c
         format!("GET http://a.test/10 HTTP/1.0\r\nHost: a.test\r\n{KEEP}{BOB_BAD}\r\n"),
     ] {
         let mut s = connect(addr).await;
-        s.write_all(req.as_bytes()).await.unwrap();
-        let rest = String::from_utf8(read_to_close(&mut s).await).unwrap();
-        assert!(
-            rest.contains("407 Proxy Authentication Required\r\n"),
-            "{rest}"
+        let pipelined = format!(
+            "{req}GET http://a.test/after HTTP/1.1\r\nHost: a.test\r\n{KEEP}{ALICE_AUTH}\r\n"
         );
+        s.write_all(pipelined.as_bytes()).await.unwrap();
+        let rest = String::from_utf8(
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_to_close(&mut s))
+                .await
+                .expect("rejected close response must reach EOF immediately, well before 4s idle"),
+        )
+        .unwrap();
+        assert!(rest.contains("403 Forbidden\r\n"), "{rest}");
         assert!(rest.contains("Connection: close\r\n"), "{rest}");
     }
     assert_eq!(run.fake.flow_count(), 1);
