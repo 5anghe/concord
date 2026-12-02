@@ -34,7 +34,7 @@ pub(super) async fn scan(inner: Arc<Inner>) {
             .slots
             .iter()
             .filter_map(|slot| {
-                let session = slot.value().get()?;
+                let session = slot.value().ready()?;
                 idle(session.last_active.load(Ordering::Relaxed)).then(|| session.clone())
             })
             .collect();

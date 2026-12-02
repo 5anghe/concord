@@ -95,12 +95,20 @@ impl RateCursor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotifyState {
+    Pending,
+    Announcing,
+    Listed,
+    Done,
+}
+
 /// Reporting state of one connection, kept beside the record so the data path
 /// touches two atomics and never a map.
 pub struct Tracked {
     pub record: Arc<ConnRecord>,
     listed: AtomicBool,
-    closed_announced: AtomicBool,
+    notify: Mutex<NotifyState>,
     dirty: AtomicBool,
     table: Arc<ConnTable>,
 }
@@ -152,11 +160,12 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.tracked.record.settle_end();
         self.tracked.record.close();
-        self.tracked.table.remove_open(&self.tracked.record);
-        self.tracked.table.remember_closed(&self.tracked.record);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.tracked.listed.load(Ordering::Acquire) {
-            self.tracked.table.emit_closed_once(&self.tracked);
+        self.tracked.table.retire_open(&self.tracked.record);
+        let mut state = lock(&self.tracked.notify);
+        if *state == NotifyState::Listed {
+            *state = NotifyState::Done;
+            drop(state);
+            self.tracked.table.emit_closed(&self.tracked);
         }
     }
 }
@@ -268,7 +277,7 @@ impl ConnTable {
             tracked: Arc::new(Tracked {
                 record,
                 listed: AtomicBool::new(false),
-                closed_announced: AtomicBool::new(false),
+                notify: Mutex::new(NotifyState::Pending),
                 dirty: AtomicBool::new(false),
                 table: self.clone(),
             }),
@@ -282,32 +291,67 @@ impl ConnTable {
             .insert(tracked.record.id.clone(), tracked.record.clone());
     }
 
-    fn emit_closed_once(&self, tracked: &Tracked) {
-        if !tracked.closed_announced.swap(true, Ordering::AcqRel) && self.events.enabled() {
+    fn emit_closed(&self, tracked: &Tracked) {
+        if self.events.enabled() {
             let _announcing = lock(&self.announcing);
             self.events.closed(&tracked.record);
         }
     }
 
-    pub fn announce_listed(&self, tracked: &Arc<Tracked>) {
+    fn retire_open(&self, record: &ConnRecord) {
+        self.remove_open(record);
+        self.remember_closed(record);
+    }
+
+    fn claim_announce(tracked: &Tracked) -> bool {
+        let mut state = lock(&tracked.notify);
+        (*state == NotifyState::Pending)
+            .then(|| *state = NotifyState::Announcing)
+            .is_some()
+    }
+
+    /// Revokes a deferred announcement that has not started yet, so a connection closed
+    /// before `announce_listed` never emits a post-close `Request`.
+    pub fn revoke_unannounced(&self, tracked: &Tracked) {
+        let mut state = lock(&tracked.notify);
+        if *state != NotifyState::Pending {
+            return;
+        }
+        *state = NotifyState::Done;
+        drop(state);
+        self.retire_open(&tracked.record);
+    }
+
+    fn finish_announce(&self, tracked: &Arc<Tracked>) {
         let record = &tracked.record;
         if self.events.enabled() {
             self.events.publish(CoreEvent::Request(record.clone()));
         }
-        tracked.listed.store(true, Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
+        let mut state = lock(&tracked.notify);
         if record.is_closed() {
-            self.remove_open(record);
-            self.remember_closed(record);
-            self.emit_closed_once(tracked);
+            *state = NotifyState::Done;
+            drop(state);
+            self.retire_open(record);
+            self.emit_closed(tracked);
         } else {
+            *state = NotifyState::Listed;
+            tracked.listed.store(true, Ordering::Release);
+            drop(state);
             tracked.mark_dirty();
         }
     }
 
+    pub fn announce_listed(&self, tracked: &Arc<Tracked>) {
+        if Self::claim_announce(tracked) {
+            self.finish_announce(tracked);
+        }
+    }
+
     pub fn list(&self, tracked: &Arc<Tracked>) {
-        self.insert_open(tracked);
-        self.announce_listed(tracked);
+        if Self::claim_announce(tracked) {
+            self.insert_open(tracked);
+            self.finish_announce(tracked);
+        }
     }
 
     fn remove_open(&self, record: &ConnRecord) {
@@ -1297,5 +1341,109 @@ mod tests {
         }
         assert!(table.open.is_empty());
         assert!(table.by_seq.is_empty());
+    }
+
+    #[tokio::test]
+    async fn notify_state_revokes_pending_and_deduplicates_announce() {
+        let sink = Arc::new(Sink::default());
+        let table = ConnTable::new(sink.clone(), Default::default());
+
+        // 1. Revoking a deferred record before announce suppresses Request and closed.
+        let reg = table
+            .register_since_deferred(record(false), table.closes())
+            .expect("registered");
+        let tracked = reg.tracked().clone();
+        table.revoke_unannounced(&tracked);
+        assert!(table.open.is_empty());
+        assert!(table.by_seq.is_empty());
+        table.announce_listed(&tracked);
+        drop(reg);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 0);
+        assert!(lock(&sink.closed).is_empty());
+
+        // 2. Duplicate list/announce_listed calls are idempotent and never re-open a closed entry.
+        let reg2 = table.prepare(record(false), 0);
+        let tracked2 = reg2.tracked().clone();
+        table.list(&tracked2);
+        table.list(&tracked2);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
+        drop(reg2);
+        table.list(&tracked2);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(lock(&sink.closed).len(), 1);
+        assert!(table.open.is_empty());
+
+        // 3. Revoking while Request callback is already in flight still pairs one closed on return.
+        let reg3 = table
+            .register_since_deferred(record(false), table.closes())
+            .expect("registered");
+        let tracked3 = reg3.tracked().clone();
+        let cb_table = table.clone();
+        let cb_tracked = tracked3.clone();
+        *lock(&sink.during_request) = Some(Box::new(move || {
+            cb_tracked.record.close();
+            cb_table.revoke_unannounced(&cb_tracked);
+        }));
+        table.announce_listed(&tracked3);
+        drop(reg3);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 2);
+        assert_eq!(lock(&sink.closed).len(), 2);
+        assert!(table.open.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_announce_and_drop_orders_request_before_single_closed() {
+        struct OrderSink {
+            events: StdMutex<HashMap<u64, Vec<&'static str>>>,
+        }
+        impl EventSink for OrderSink {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn publish(&self, event: CoreEvent) {
+                if let CoreEvent::Request(r) = event {
+                    lock(&self.events).entry(r.seq).or_default().push("request");
+                }
+            }
+            fn closed(&self, record: &ConnRecord) {
+                lock(&self.events)
+                    .entry(record.seq)
+                    .or_default()
+                    .push("closed");
+            }
+        }
+
+        let sink = Arc::new(OrderSink {
+            events: StdMutex::new(HashMap::new()),
+        });
+        let table = ConnTable::new(sink.clone(), Default::default());
+        let mut handles = Vec::new();
+        for _ in 0..64 {
+            let table = table.clone();
+            handles.push(tokio::spawn(async move {
+                let reg = table
+                    .register_since_deferred(record(false), table.closes())
+                    .expect("registered");
+                let tracked = reg.tracked().clone();
+                let t2 = table.clone();
+                let ann = tokio::spawn(async move {
+                    t2.announce_listed(&tracked);
+                });
+                drop(reg);
+                ann.await.unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        let events = lock(&sink.events);
+        assert_eq!(events.len(), 64);
+        for (&seq, log) in events.iter() {
+            assert_eq!(
+                log.as_slice(),
+                &["request", "closed"],
+                "seq {seq} must observe Request followed by exactly one closed"
+            );
+        }
     }
 }

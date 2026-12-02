@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::{RwLockReadGuard, TryLockError};
+use std::sync::{Condvar, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::ThreadId;
 
 use concord_common::{UdpAssoc, UdpFlow, UdpPayload, UdpReply};
 
@@ -9,14 +10,15 @@ use super::nat::{
     pop_eviction_victim, prepare_flow_state, ready_or_queue, spawn_established,
 };
 use super::session::{
-    SessionSpec, aborted, associate, create_and_start_deferred, send_assoc, session_key,
+    AssociateError, SessionSpec, aborted, associate, create_and_start_deferred, report_dial_failed,
+    send_assoc, session_key,
 };
 use super::sweep::finish_expired;
 use super::*;
 
 #[cfg(debug_assertions)]
 thread_local! {
-    static IN_ADMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IN_ADMIT: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -26,8 +28,20 @@ pub(super) type Hook = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 pub(super) struct AssocHooks {
     pub(super) close_contended: Option<Hook>,
+    pub(super) close_wait_entered: Option<Hook>,
+    pub(super) emit_wait_entered: Option<Hook>,
     pub(super) first_miss: Option<Hook>,
     pub(super) before_publish: Option<Hook>,
+    pub(super) before_spawn: Option<Hook>,
+    pub(super) before_announce: Option<Hook>,
+}
+
+#[cfg(test)]
+fn run_hook(hooks: &Mutex<AssocHooks>, get: impl FnOnce(&mut AssocHooks) -> Option<Hook>) {
+    let hook = get(&mut lock(hooks));
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[derive(Clone)]
@@ -37,6 +51,10 @@ pub(super) struct AssocFlow(Arc<TunnelAssoc>, Arc<Flow>);
 impl AssocFlow {
     pub(super) fn raw(&self) -> &Arc<Flow> {
         &self.1
+    }
+
+    pub(super) fn fire_before_spawn(&self) {
+        run_hook(&self.0.hooks, |h| h.before_spawn.take());
     }
 }
 
@@ -60,7 +78,7 @@ impl AssocFlow {
         if let Some((session, target)) = ready_or_queue(&self.0.inner, &self.1, payload.as_slice())
         {
             session.update_reply(reply);
-            send_assoc(&self.0.inner, &session, payload, &target, admit);
+            send_assoc(&session, payload, &target, admit);
         }
     }
 
@@ -83,7 +101,26 @@ impl AssocFlow {
         let session = self
             .0
             .session_for_with(spec, || {
-                associate(&self.0.inner, runtime, spec.state, spec.decision, target)
+                let assoc = &self.0;
+                async move {
+                    match associate(&assoc.inner, runtime, spec.state, spec.decision, target).await
+                    {
+                        Ok(s) => Ok(s),
+                        Err(AssociateError::PreDial(err)) => Err(err),
+                        Err(AssociateError::Dial(err)) => {
+                            if let Some(_emit) = assoc.begin_emit(None) {
+                                report_dial_failed(
+                                    &assoc.inner,
+                                    runtime,
+                                    spec.state,
+                                    spec.decision,
+                                    &err,
+                                );
+                            }
+                            Err(err)
+                        }
+                    }
+                }
             })
             .await?;
         let Some(bound) = bind_flow_to_session(
@@ -107,16 +144,11 @@ pub(super) enum AssocFlowSlot {
     Created(AssocFlow, Option<(Arc<Flow>, Option<FlowBinding>)>),
 }
 
-enum AssocSlot {
-    Connecting(Arc<CancellationToken>),
-    Ready(Arc<Session>),
-}
-
 #[derive(Default)]
 struct OpenAssoc {
     flows: HashMap<FlowId, Arc<Flow>>,
     recency: VecDeque<Recent>,
-    slots: HashMap<SessionKey, AssocSlot>,
+    slots: HashMap<SessionKey, SessionSlot>,
 }
 
 enum AssocState {
@@ -135,19 +167,35 @@ pub(super) struct AssocAdmit<'a> {
     assoc: &'a Arc<TunnelAssoc>,
     _guard: RwLockReadGuard<'a, bool>,
     #[cfg(debug_assertions)]
-    prev_ptr: usize,
+    gate_ptr: usize,
 }
 
 #[cfg(debug_assertions)]
 impl Drop for AssocAdmit<'_> {
     fn drop(&mut self) {
-        IN_ADMIT.with(|c| c.set(self.prev_ptr));
+        IN_ADMIT.with(|v| {
+            let mut stack = v.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&p| p == self.gate_ptr) {
+                stack.swap_remove(pos);
+            }
+        });
     }
 }
 
-impl AssocAdmit<'_> {
+impl<'a> AssocAdmit<'a> {
+    pub(super) fn inner(&self) -> &'a Arc<Inner> {
+        &self.assoc.inner
+    }
+
     pub(super) fn gate(&self) -> &Arc<AssocGate> {
         &self.assoc.gate
+    }
+
+    pub(super) fn owns(&self, session: &Session) -> bool {
+        matches!(
+            &session.owner,
+            SessionOwner::Assoc(weak) if std::ptr::eq(weak.as_ptr(), Arc::as_ptr(self.assoc))
+        )
     }
 
     pub(super) fn get_or_create_flow(
@@ -212,10 +260,94 @@ impl AssocGate {
     }
 }
 
+#[derive(Default)]
+enum ClosePhase {
+    #[default]
+    Open,
+    Closing(ThreadId),
+    Closed,
+}
+
+#[derive(Default)]
+struct CloseSync {
+    phase: ClosePhase,
+    emitting: Vec<ThreadId>,
+    unannounced: Vec<Arc<Tracked>>,
+}
+
+struct EmitGuard<'a>(&'a TunnelAssoc, ThreadId);
+
+impl Drop for EmitGuard<'_> {
+    fn drop(&mut self) {
+        let (mu, cv) = &self.0.close_sync;
+        let mut sync = lock(mu);
+        if let Some(pos) = sync.emitting.iter().rposition(|&t| t == self.1) {
+            sync.emitting.swap_remove(pos);
+        }
+        cv.notify_all();
+    }
+}
+
+struct FinishClose<'a> {
+    assoc: &'a TunnelAssoc,
+    unannounced: Vec<Arc<Tracked>>,
+    flows: Vec<Arc<Flow>>,
+    slots: Vec<SessionSlot>,
+}
+
+fn run_step(catch: bool, f: impl FnOnce()) {
+    if catch {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    } else {
+        f();
+    }
+}
+
+impl FinishClose<'_> {
+    fn drain_all(&mut self, catch: bool) {
+        while let Some(tracked) = self.unannounced.pop() {
+            self.assoc.inner.table.revoke_unannounced(&tracked);
+        }
+        while let Some(flow) = self.flows.pop() {
+            run_step(catch, || flow.finish_retire(flow.take_for_retire()));
+        }
+        while let Some(slot) = self.slots.pop() {
+            match slot {
+                SessionSlot::Connecting(done) => done.cancel(),
+                SessionSlot::Ready(s) => {
+                    s.end(ConnEnd::new(EndReason::Local));
+                    self.assoc
+                        .inner
+                        .table
+                        .revoke_unannounced(s.registration.tracked());
+                    run_step(catch, || s.close());
+                    run_step(catch, || end_session(&self.assoc.inner, &s));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FinishClose<'_> {
+    fn drop(&mut self) {
+        self.drain_all(true);
+        self.assoc.gate.cancel.cancel();
+        let (mu, cv) = &self.assoc.close_sync;
+        lock(mu).phase = ClosePhase::Closed;
+        cv.notify_all();
+    }
+}
+
+/// Per-inbound UDP association table whose flows and sessions are revoked together on close.
+///
+/// Callback contract: external callbacks invoked during send, receive, close, or event
+/// reporting (`UdpReply`, `PacketSession`, `EventSink`) must not synchronously wait on
+/// another thread that calls `close()` on the same association.
 pub(crate) struct TunnelAssoc {
     inner: Arc<Inner>,
     pub(super) gate: Arc<AssocGate>,
     state: Mutex<AssocState>,
+    close_sync: (Mutex<CloseSync>, Condvar),
     #[cfg(test)]
     pub(super) hooks: Mutex<AssocHooks>,
 }
@@ -259,28 +391,34 @@ pub(super) fn drop_assoc_session(
     }
 }
 
+enum PublishOutcome {
+    Published(Arc<Session>, Arc<CancellationToken>),
+    Ended(Arc<CancellationToken>),
+}
+
 struct ConnectingGuard(Option<(Arc<TunnelAssoc>, SessionKey, Arc<CancellationToken>)>);
 
 impl ConnectingGuard {
-    fn publish_once(
-        mut self,
-        admit: &AssocAdmit<'_>,
-        session: Arc<Session>,
-    ) -> (Arc<CancellationToken>, bool) {
+    fn publish_once(mut self, admit: &AssocAdmit<'_>, session: Arc<Session>) -> PublishOutcome {
         let (assoc, key, done) = self.0.take().expect("ConnectingGuard consumed once");
         debug_assert!(Arc::ptr_eq(&assoc, admit.assoc));
+        debug_assert!(admit.owns(&session));
+        debug_assert_eq!(session.key, key);
         let AssocState::Open(open) = &mut *lock(&assoc.state) else {
             unreachable!("AssocAdmit guarantees Open state");
         };
         let ended = session.ended.load(Ordering::Acquire);
-        let prev = if ended {
+        let (prev, outcome) = if ended {
             assoc.inner.nat.assoc_slots.fetch_sub(1, Ordering::AcqRel);
-            open.slots.remove(&key)
+            (open.slots.remove(&key), PublishOutcome::Ended(done.clone()))
         } else {
-            open.slots.insert(key, AssocSlot::Ready(session))
+            (
+                open.slots.insert(key, SessionSlot::Ready(session.clone())),
+                PublishOutcome::Published(session, done.clone()),
+            )
         };
-        debug_assert!(matches!(prev, Some(AssocSlot::Connecting(c)) if Arc::ptr_eq(&c, &done)));
-        (done, !ended)
+        debug_assert!(matches!(prev, Some(SessionSlot::Connecting(c)) if Arc::ptr_eq(&c, &done)));
+        outcome
     }
 }
 
@@ -290,7 +428,7 @@ impl Drop for ConnectingGuard {
             return;
         };
         if let AssocState::Open(open) = &mut *lock(&assoc.state)
-            && matches!(open.slots.get(&key), Some(AssocSlot::Connecting(c)) if Arc::ptr_eq(c, &done))
+            && matches!(open.slots.get(&key), Some(SessionSlot::Connecting(c)) if Arc::ptr_eq(c, &done))
         {
             open.slots.remove(&key);
             assoc.inner.nat.assoc_slots.fetch_sub(1, Ordering::AcqRel);
@@ -309,6 +447,7 @@ impl TunnelAssoc {
             inner: inner.clone(),
             gate,
             state: Mutex::new(AssocState::Open(OpenAssoc::default())),
+            close_sync: (Mutex::new(CloseSync::default()), Condvar::new()),
             #[cfg(test)]
             hooks: Mutex::new(AssocHooks::default()),
         });
@@ -322,12 +461,16 @@ impl TunnelAssoc {
             return None;
         }
         #[cfg(debug_assertions)]
-        let prev_ptr = IN_ADMIT.with(|c| c.replace(Arc::as_ptr(&self.gate) as usize));
+        let gate_ptr = {
+            let ptr = Arc::as_ptr(&self.gate) as usize;
+            IN_ADMIT.with(|v| v.borrow_mut().push(ptr));
+            ptr
+        };
         Some(AssocAdmit {
             assoc: self,
             _guard,
             #[cfg(debug_assertions)]
-            prev_ptr,
+            gate_ptr,
         })
     }
 
@@ -356,12 +499,7 @@ impl TunnelAssoc {
             return known.deliver(payload, reply);
         }
         #[cfg(test)]
-        {
-            let hook = lock(&self.hooks).first_miss.clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        run_hook(&self.hooks, |h| h.first_miss.clone());
         let Some((runtime, state, plan)) =
             self.inner.runtime_for(flow.inbound.kind).and_then(|rt| {
                 let (state, plan) = prepare_flow_state(&self.inner, &rt, flow.meta())?;
@@ -421,14 +559,49 @@ impl TunnelAssoc {
 
     pub(super) fn remove_slot_instance(&self, session: &Session) {
         if let AssocState::Open(open) = &mut *lock(&self.state)
-            && matches!(open.slots.get(&session.key), Some(AssocSlot::Ready(c)) if std::ptr::eq(Arc::as_ptr(c), session))
+            && matches!(open.slots.get(&session.key), Some(SessionSlot::Ready(c)) if std::ptr::eq(Arc::as_ptr(c), session))
         {
             open.slots.remove(&session.key);
             self.inner.nat.assoc_slots.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
-    pub(super) async fn session_for_with<F, Fut>(
+    fn begin_emit(&self, unannounced: Option<&Arc<Tracked>>) -> Option<EmitGuard<'_>> {
+        let mut sync = lock(&self.close_sync.0);
+        if let Some(tracked) = unannounced
+            && let Some(pos) = sync
+                .unannounced
+                .iter()
+                .position(|t| Arc::ptr_eq(t, tracked))
+        {
+            sync.unannounced.swap_remove(pos);
+        }
+        if !matches!(sync.phase, ClosePhase::Open) {
+            drop(sync);
+            if let Some(tracked) = unannounced {
+                self.inner.table.revoke_unannounced(tracked);
+            }
+            return None;
+        }
+        let tid = std::thread::current().id();
+        sync.emitting.push(tid);
+        Some(EmitGuard(self, tid))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn session_for_with_test<F, Fut>(
+        self: &Arc<Self>,
+        spec: &SessionSpec<'_>,
+        dial: F,
+    ) -> io::Result<Arc<Session>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = io::Result<Arc<dyn PacketSession>>>,
+    {
+        self.session_for_with(spec, dial).await
+    }
+
+    async fn session_for_with<F, Fut>(
         self: &Arc<Self>,
         spec: &SessionSpec<'_>,
         dial: F,
@@ -444,12 +617,12 @@ impl TunnelAssoc {
                     return Err(aborted());
                 };
                 match open.slots.get(&key) {
-                    Some(AssocSlot::Ready(s)) => return Ok(s.clone()),
-                    Some(AssocSlot::Connecting(done)) => done.clone(),
+                    Some(SessionSlot::Ready(s)) => return Ok(s.clone()),
+                    Some(SessionSlot::Connecting(done)) => done.clone(),
                     None => {
                         let done = Arc::new(CancellationToken::new());
                         open.slots
-                            .insert(key.clone(), AssocSlot::Connecting(done.clone()));
+                            .insert(key.clone(), SessionSlot::Connecting(done.clone()));
                         nat.assoc_slots.fetch_add(1, Ordering::AcqRel);
                         break ConnectingGuard(Some((self.clone(), key.clone(), done)));
                     }
@@ -468,58 +641,89 @@ impl TunnelAssoc {
                 let owner = SessionOwner::Assoc(Arc::downgrade(self));
                 create_and_start_deferred(&self.inner, spec, key, associated, owner).map(|s| {
                     #[cfg(test)]
-                    {
-                        let hook = lock(&self.hooks).before_publish.take();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
+                    run_hook(&self.hooks, |h| h.before_publish.take());
+                    let outcome = guard.publish_once(&admit, s);
+                    if let PublishOutcome::Published(ref session, _) = outcome {
+                        lock(&self.close_sync.0)
+                            .unannounced
+                            .push(session.registration.tracked().clone());
                     }
-                    let (done, published) = guard.publish_once(&admit, s.clone());
-                    (s, done, published)
+                    outcome
                 })
             }
         };
-        let (session, done, published) = match committed {
-            Ok(v) => v,
+        let session = match committed {
+            Ok(PublishOutcome::Published(session, done)) => {
+                done.cancel();
+                session
+            }
+            Ok(PublishOutcome::Ended(done)) => {
+                done.cancel();
+                return Err(aborted());
+            }
             Err(socket) => {
                 socket.close();
                 return Err(aborted());
             }
         };
-        done.cancel();
-        if !published {
-            return Err(aborted());
+        #[cfg(test)]
+        run_hook(&self.hooks, |h| h.before_announce.take());
+        let tracked = session.registration.tracked();
+        if let Some(_emit) = self.begin_emit(Some(tracked)) {
+            self.inner.table.announce_listed(tracked);
         }
-        let table = &self.inner.table;
-        table.announce_listed(session.registration.tracked());
         Ok(session)
+    }
+
+    #[cfg(not(test))]
+    fn lock_admit_write(&self) -> RwLockWriteGuard<'_, bool> {
+        write(&self.gate.admit)
+    }
+
+    #[cfg(test)]
+    fn lock_admit_write(&self) -> RwLockWriteGuard<'_, bool> {
+        match self.gate.admit.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                run_hook(&self.hooks, |h| h.close_contended.take());
+                write(&self.gate.admit)
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        }
     }
 
     pub(super) fn close(&self) {
         #[cfg(debug_assertions)]
         debug_assert!(
-            IN_ADMIT.with(|c| c.get() != Arc::as_ptr(&self.gate) as usize),
+            !IN_ADMIT.with(|v| v.borrow().contains(&(Arc::as_ptr(&self.gate) as usize))),
             "re-entrant TunnelAssoc::close() while holding its AssocAdmit read gate"
         );
-        let nat = &self.inner.nat;
-        let taken = {
-            let mut open = match self.gate.admit.try_write() {
-                Ok(guard) => guard,
-                Err(TryLockError::WouldBlock) => {
-                    #[cfg(test)]
-                    {
-                        let hook = lock(&self.hooks).close_contended.take();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
-                    }
-                    write(&self.gate.admit)
-                }
-                Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            };
-            if !*open {
+        let (mu, cv) = &self.close_sync;
+        let me = std::thread::current().id();
+        let mut sync = lock(mu);
+        while let ClosePhase::Closing(owner) = sync.phase {
+            if owner == me || sync.emitting.contains(&me) {
                 return;
             }
+            #[cfg(test)]
+            run_hook(&self.hooks, |h| h.close_wait_entered.take());
+            sync = cv.wait(sync).unwrap_or_else(|e| e.into_inner());
+        }
+        if matches!(sync.phase, ClosePhase::Closed) {
+            return;
+        }
+        sync.phase = ClosePhase::Closing(me);
+        drop(sync);
+        let mut finish = FinishClose {
+            assoc: self,
+            unannounced: Vec::new(),
+            flows: Vec::new(),
+            slots: Vec::new(),
+        };
+        let nat = &self.inner.nat;
+        let taken = {
+            let mut open = self.lock_admit_write();
+            debug_assert!(*open, "sole closer flips admit from true to false");
             *open = false;
             let AssocState::Open(taken) =
                 std::mem::replace(&mut *lock(&self.state), AssocState::Closed)
@@ -532,23 +736,20 @@ impl TunnelAssoc {
                 .fetch_sub(taken.slots.len(), Ordering::AcqRel);
             taken
         };
+        finish.flows = taken.flows.into_values().collect();
+        finish.slots = taken.slots.into_values().collect();
+        let mut sync = lock(mu);
+        while sync.emitting.iter().any(|&tid| tid != me) {
+            #[cfg(test)]
+            run_hook(&self.hooks, |h| h.emit_wait_entered.take());
+            sync = cv.wait(sync).unwrap_or_else(|e| e.into_inner());
+        }
+        finish.unannounced = std::mem::take(&mut sync.unannounced);
+        drop(sync);
         lock(&nat.assocs).retain(|w| {
             w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), std::ptr::from_ref(self))
         });
-        for flow in taken.flows.into_values() {
-            flow.finish_retire(flow.take_for_retire());
-        }
-        for slot in taken.slots.into_values() {
-            match slot {
-                AssocSlot::Connecting(done) => done.cancel(),
-                AssocSlot::Ready(s) => {
-                    s.end(ConnEnd::new(EndReason::Local));
-                    s.close();
-                    end_session(&self.inner, &s);
-                }
-            }
-        }
-        self.gate.cancel.cancel();
+        finish.drain_all(false);
     }
 
     pub(super) fn sweep_idle(&self, idle: impl Fn(u32) -> bool) {
@@ -570,11 +771,9 @@ impl TunnelAssoc {
             let sessions = open
                 .slots
                 .values()
-                .filter_map(|s| match s {
-                    AssocSlot::Ready(s) if idle(s.last_active.load(Ordering::Relaxed)) => {
-                        Some(s.clone())
-                    }
-                    _ => None,
+                .filter_map(|s| {
+                    let s = s.ready()?;
+                    idle(s.last_active.load(Ordering::Relaxed)).then(|| s.clone())
                 })
                 .collect();
             (flows, sessions)

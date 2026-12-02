@@ -16,12 +16,12 @@ use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet, se
 use concord_common::sync::{lock, read, write};
 use concord_common::task::until_cancelled;
 use concord_common::{
-    Address, ConnEnd, ConnStep, EndReason, FlowMeta, Initiator, Outbound, PacketBuf, UdpFlow,
-    UdpPayload, UdpReply,
+    Address, ConnEnd, ConnStep, EndReason, FlowMeta, Initiator, PacketBuf, UdpFlow, UdpPayload,
+    UdpReply,
 };
 use concord_group::Touch;
 use dashmap::DashMap;
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::Notify;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -133,41 +133,44 @@ enum SniffState {
 }
 
 impl SniffState {
-    fn feed(&mut self, payload: &[u8]) -> bool {
+    /// Returns the discarded `SniffState` when sniffing ends so any `Arc<Policy>` drops outside
+    /// `flow.pending` and the caller wakes `flow.sniffed`.
+    fn feed(&mut self, payload: &[u8]) -> Option<SniffState> {
         let SniffState::Waiting { sniffer, deadline } = self else {
-            return false;
+            return None;
         };
         if Instant::now() >= *deadline {
-            *self = SniffState::Idle;
-            return true;
+            return Some(std::mem::replace(self, SniffState::Idle));
         }
         sniffer.feed(payload);
         if !sniffer.finished() {
-            return false;
+            return None;
         }
-        if let SniffState::Waiting { sniffer, deadline } = std::mem::replace(self, SniffState::Idle)
-            && Instant::now() < deadline
-            && let Some(outcome) = sniffer.into_outcome()
+        let mut prev = std::mem::replace(self, SniffState::Idle);
+        if let SniffState::Waiting { sniffer, deadline } = &mut prev
+            && Instant::now() < *deadline
+            && let Some(outcome) = sniffer.take_outcome()
         {
             *self = SniffState::Done(outcome);
         }
-        true
-    }
-
-    fn finish(&mut self) -> Option<SniffOutcome> {
-        match std::mem::replace(self, SniffState::Idle) {
-            SniffState::Done(outcome) => Some(outcome),
-            SniffState::Waiting { .. } | SniffState::Idle => None,
-        }
+        Some(prev)
     }
 }
 
-struct FlowBinding(Arc<Session>, FlowId);
+struct FlowBinding {
+    session: Arc<Session>,
+    id: FlowId,
+    restore: Option<(IpAddr, IpAddr)>,
+}
+
+enum ActiveState {
+    Bound(CancellationToken),
+    Ready(Address),
+}
 
 enum FlowPhase {
     Setting,
-    Bound(FlowBinding, CancellationToken),
-    Ready(Address, FlowBinding),
+    Active(FlowBinding, ActiveState),
     Retired,
 }
 
@@ -184,6 +187,12 @@ struct Flow {
     last_active: AtomicU32,
 }
 
+enum FlowSnapshot {
+    Ready(Arc<Session>, Address),
+    Pending,
+    Retired,
+}
+
 impl Flow {
     fn new(now: u32, sniff: SniffState) -> Arc<Self> {
         Arc::new(Flow {
@@ -197,38 +206,64 @@ impl Flow {
         })
     }
 
-    fn snapshot(&self) -> Option<Option<(Arc<Session>, Address)>> {
+    fn snapshot(&self) -> FlowSnapshot {
         match &*read(&self.phase) {
-            FlowPhase::Ready(target, binding) => Some(Some((binding.0.clone(), target.clone()))),
-            FlowPhase::Retired => None,
-            FlowPhase::Setting | FlowPhase::Bound(..) => Some(None),
+            FlowPhase::Active(binding, ActiveState::Ready(target)) => {
+                FlowSnapshot::Ready(binding.session.clone(), target.clone())
+            }
+            FlowPhase::Retired => FlowSnapshot::Retired,
+            FlowPhase::Setting | FlowPhase::Active(_, ActiveState::Bound(_)) => {
+                FlowSnapshot::Pending
+            }
         }
     }
 
     fn take_for_retire(&self) -> Option<FlowBinding> {
         match std::mem::replace(&mut *write(&self.phase), FlowPhase::Retired) {
-            FlowPhase::Bound(binding, cancel) => {
-                cancel.cancel();
+            FlowPhase::Active(binding, active) => {
+                if let ActiveState::Bound(cancel) = active {
+                    cancel.cancel();
+                }
                 Some(binding)
             }
-            FlowPhase::Ready(_, binding) => Some(binding),
             FlowPhase::Setting | FlowPhase::Retired => None,
         }
     }
 
     fn finish_retire(&self, binding: Option<FlowBinding>) {
-        let mut pending = lock(&self.pending);
-        pending.queue.clear();
-        pending.sniff = SniffState::Idle;
-        drop(pending);
+        let prev = std::mem::take(&mut *lock(&self.pending));
+        drop(prev);
         self.sniffed.notify_waiters();
-        if let Some(FlowBinding(session, id)) = binding
-            && let Some(flows) = lock(&session.flows).as_mut()
-            && flows
-                .get(&id)
-                .is_some_and(|cur| std::ptr::eq(cur.as_ptr(), self))
+        if let Some(FlowBinding {
+            session,
+            id,
+            restore,
+        }) = binding
         {
-            flows.remove(&id);
+            if let Some(flows) = lock(&session.flows).as_mut()
+                && flows
+                    .get(&id)
+                    .is_some_and(|cur| std::ptr::eq(cur.as_ptr(), self))
+            {
+                flows.remove(&id);
+            }
+            if let Some((target, origin)) = restore {
+                session.unmap_target(target, origin);
+            }
+        }
+    }
+}
+
+enum SessionSlot {
+    Connecting(Arc<CancellationToken>),
+    Ready(Arc<Session>),
+}
+
+impl SessionSlot {
+    fn ready(&self) -> Option<&Arc<Session>> {
+        match self {
+            SessionSlot::Ready(s) => Some(s),
+            SessionSlot::Connecting(_) => None,
         }
     }
 }
@@ -245,7 +280,7 @@ struct Session {
     registration: Registration,
     reply: ArcSwap<Arc<dyn UdpReply>>,
     first_target: SocketAddr,
-    restore: RwLock<HashMap<IpAddr, IpAddr>>,
+    restore: RwLock<HashMap<IpAddr, Vec<(IpAddr, usize)>>>,
     has_restore: AtomicBool,
     /// `None` once the session has retired in `drop_session`, rejecting late bindings.
     flows: Mutex<Option<HashMap<FlowId, Weak<Flow>>>>,
@@ -265,12 +300,39 @@ impl Session {
         }
     }
 
-    fn map_target(&self, target: IpAddr, origin: IpAddr) {
+    fn map_target(&self, target: IpAddr, origin: IpAddr) -> bool {
         if target == origin {
-            return;
+            return false;
         }
-        write(&self.restore).entry(target).or_insert(origin);
+        let mut restore = write(&self.restore);
+        let list = restore.entry(target).or_default();
+        if let Some((_, count)) = list.iter_mut().find(|(ip, _)| *ip == origin) {
+            *count += 1;
+        } else {
+            list.push((origin, 1));
+        }
         self.has_restore.store(true, Ordering::Release);
+        true
+    }
+
+    fn unmap_target(&self, target: IpAddr, origin: IpAddr) {
+        let mut restore = write(&self.restore);
+        if let Some(list) = restore.get_mut(&target)
+            && let Some(pos) = list.iter().position(|(ip, _)| *ip == origin)
+        {
+            if list[pos].1 == 1 {
+                list.remove(pos);
+            } else {
+                list[pos].1 -= 1;
+            }
+            if list.is_empty() {
+                restore.remove(&target);
+            }
+        }
+        if restore.is_empty() {
+            *restore = HashMap::new();
+            self.has_restore.store(false, Ordering::Release);
+        }
     }
 
     fn restored(&self, from: &Address) -> Address {
@@ -280,7 +342,10 @@ impl Session {
         };
         let ip = unmap(addr.ip());
         let ip = if self.has_restore.load(Ordering::Acquire) {
-            read(&self.restore).get(&ip).copied().unwrap_or(ip)
+            read(&self.restore)
+                .get(&ip)
+                .and_then(|list| list.first())
+                .map_or(ip, |(origin, _)| *origin)
         } else {
             ip
         };
@@ -309,7 +374,8 @@ mod tests {
     use std::task::Poll;
 
     use concord_common::{
-        ConnRecord, InboundInfo, InboundKind, Network, NullSink, Replies, ReplyOut, ReplySource,
+        ConnRecord, InboundInfo, InboundKind, Network, NullSink, Outbound, Replies, ReplyOut,
+        ReplySource,
     };
     use concord_net::LoopbackGuard;
     use tokio::time::sleep;
@@ -646,7 +712,7 @@ mod tests {
         inner
             .nat
             .slots
-            .insert(key, Arc::new(OnceCell::new_with(Some(session.clone()))));
+            .insert(key, SessionSlot::Ready(session.clone()));
         let id = FlowId {
             src: source(),
             conn: 0,
@@ -696,7 +762,14 @@ mod tests {
             dst: target(),
         };
         Arc::new(Flow {
-            phase: RwLock::new(FlowPhase::Ready(target(), FlowBinding(session.clone(), id))),
+            phase: RwLock::new(FlowPhase::Active(
+                FlowBinding {
+                    session: session.clone(),
+                    id,
+                    restore: None,
+                },
+                ActiveState::Ready(target()),
+            )),
             pending: Mutex::new(Pending {
                 queue: VecDeque::new(),
                 sniff: SniffState::Idle,
@@ -718,7 +791,7 @@ mod tests {
     }
 
     async fn drain_overflow(inner: Arc<Inner>, session: Arc<Session>) {
-        session::drain_overflow_mode(inner, session, session::SendMode::Plain).await;
+        session::drain_plain_overflow(inner, session).await;
     }
 
     #[tokio::test]
@@ -815,7 +888,7 @@ mod tests {
         inner.nat.drop_session(&old);
 
         let slot = inner.nat.slots.get(&new.key).unwrap();
-        assert!(Arc::ptr_eq(slot.get().unwrap(), &new));
+        assert!(Arc::ptr_eq(slot.ready().unwrap(), &new));
     }
 
     async fn run_replies(failure: io::ErrorKind) -> (Arc<Client>, bool, Arc<Inner>) {

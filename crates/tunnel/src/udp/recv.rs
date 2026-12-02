@@ -18,6 +18,7 @@ pub(super) async fn receive_loop(inner: Arc<Inner>, session: Arc<Session>) {
     } else {
         loop {
             let (packet, from) = tokio::select! {
+                biased;
                 () = cancel.cancelled() => break,
                 received = recv_packet(&*session.inner) => match received {
                     Ok(received) => received,
@@ -59,6 +60,7 @@ pub(super) async fn receive_batches(
 ) {
     loop {
         let took = tokio::select! {
+            biased;
             () = cancel.cancelled() => return,
             took = poll_fn(|cx| take_batch(cx, inner, session, tracked, answered)) => took,
         };
@@ -84,6 +86,9 @@ pub(super) fn take_batch(
     tracked: &Arc<Tracked>,
     answered: &mut Answered,
 ) -> Poll<Option<Vec<(PacketBuf, Address)>>> {
+    if tracked.record.is_closed() {
+        return Poll::Ready(None);
+    }
     RECEIVED.with_borrow_mut(|batch| {
         match session.inner.poll_recv_batch(cx, batch) {
             Poll::Pending => return Poll::Pending,
@@ -96,6 +101,9 @@ pub(super) fn take_batch(
         let reply = session.reply.load_full();
         let mut backlog = Vec::new();
         for (payload, from) in batch.iter() {
+            if tracked.record.is_closed() {
+                return Poll::Ready(None);
+            }
             let from = arrived(
                 inner,
                 session,
@@ -165,6 +173,7 @@ pub(super) async fn write_back(
     let reply = session.reply.load_full();
     let written = poll_fn(|cx| reply.poll_write_back(cx, packet.as_slice(), from));
     tokio::select! {
+        biased;
         () = cancel.cancelled() => false,
         result = written => delivered(result),
     }

@@ -141,16 +141,20 @@ impl QuicSniffer {
         self.state = QuicState::Closed;
     }
 
-    pub fn into_outcome(self) -> Option<SniffOutcome> {
-        let QuicState::Found(host) = self.state else {
+    pub(crate) fn take_outcome(&mut self) -> Option<SniffOutcome> {
+        let QuicState::Found(host) = std::mem::replace(&mut self.state, QuicState::Closed) else {
             return None;
         };
         let host = ValidatedHost::parse(host)?;
         Some(SniffOutcome {
             host,
-            policy: self.policy,
+            policy: self.policy.clone(),
             override_dest: self.override_dest,
         })
+    }
+
+    pub fn into_outcome(mut self) -> Option<SniffOutcome> {
+        self.take_outcome()
     }
 }
 

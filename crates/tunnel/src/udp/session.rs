@@ -1,11 +1,12 @@
 use std::pin::pin;
 
 use concord_net::LoopbackGuard;
+use dashmap::mapref::entry::Entry;
 
 use super::assoc::{AssocAdmit, AssocGate};
 use super::*;
 
-pub(super) enum SendMode {
+enum SendMode {
     Plain,
     Assoc(Arc<AssocGate>),
 }
@@ -46,36 +47,79 @@ pub(super) async fn session_for(
     spec: &SessionSpec<'_>,
 ) -> io::Result<Arc<Session>> {
     let key = session_key(spec);
-    let slot = inner
-        .nat
-        .slots
-        .entry(key.clone())
-        .or_insert_with(|| Arc::new(OnceCell::new()))
-        .clone();
-    let _unfilled = Unfilled {
-        slots: &inner.nat.slots,
-        key: &key,
-        slot: &slot,
+    let guard = loop {
+        let wait = match inner.nat.slots.entry(key.clone()) {
+            Entry::Occupied(entry) => match entry.get() {
+                SessionSlot::Ready(s) => return Ok(s.clone()),
+                SessionSlot::Connecting(done) => done.clone(),
+            },
+            Entry::Vacant(entry) => {
+                let done = Arc::new(CancellationToken::new());
+                entry.insert(SessionSlot::Connecting(done.clone()));
+                break PlainSlotGuard(Some((inner.clone(), key.clone(), done)));
+            }
+        };
+        wait.cancelled().await;
     };
-    slot.get_or_try_init(|| new_session(inner, runtime, spec, key.clone()))
-        .await
-        .cloned()
-}
-
-/// Takes the slot back out when its session failed or its setup was dropped, so a later flow
-/// starts a new one and the scanner sees the table empty.
-struct Unfilled<'a> {
-    slots: &'a DashMap<SessionKey, Arc<OnceCell<Arc<Session>>>>,
-    key: &'a SessionKey,
-    slot: &'a Arc<OnceCell<Arc<Session>>>,
-}
-
-impl Drop for Unfilled<'_> {
-    fn drop(&mut self) {
-        if !self.slot.initialized() {
-            self.slots
-                .remove_if(self.key, |_, current| Arc::ptr_eq(current, self.slot));
+    let associated = match associate(inner, runtime, spec.state, spec.decision, spec.target).await {
+        Ok(session) => session,
+        Err(AssociateError::PreDial(err)) => return Err(err),
+        Err(AssociateError::Dial(err)) => {
+            report_dial_failed(inner, runtime, spec.state, spec.decision, &err);
+            return Err(err);
         }
+    };
+    let session = match create_and_start_deferred(inner, spec, key, associated, SessionOwner::Plain)
+    {
+        Ok(session) => session,
+        Err(socket) => {
+            socket.close();
+            return Err(aborted());
+        }
+    };
+    #[cfg(test)]
+    if let Some(hook) = lock(&inner.nat.before_plain_publish).take() {
+        hook();
+    }
+    let published = guard.publish_once(session.clone());
+    inner.table.announce_listed(session.registration.tracked());
+    if !published {
+        return Err(aborted());
+    }
+    Ok(session)
+}
+
+/// Owned exclusively by the single initializer that inserted `SessionSlot::Connecting`.
+struct PlainSlotGuard(Option<(Arc<Inner>, SessionKey, Arc<CancellationToken>)>);
+
+impl PlainSlotGuard {
+    fn publish_once(mut self, session: Arc<Session>) -> bool {
+        let (inner, key, done) = self.0.take().expect("PlainSlotGuard consumed once");
+        let (prev, published) = match inner.nat.slots.entry(key) {
+            Entry::Occupied(entry) if session.ended.load(Ordering::Acquire) => {
+                (entry.remove(), false)
+            }
+            Entry::Occupied(mut entry) => (entry.insert(SessionSlot::Ready(session)), true),
+            Entry::Vacant(_) => {
+                unreachable!("sole Connecting owner holds slot until publish or drop")
+            }
+        };
+        debug_assert!(matches!(prev, SessionSlot::Connecting(c) if Arc::ptr_eq(&c, &done)));
+        done.cancel();
+        published
+    }
+}
+
+impl Drop for PlainSlotGuard {
+    fn drop(&mut self) {
+        let Some((inner, key, done)) = self.0.take() else {
+            return;
+        };
+        inner.nat.slots.remove_if(
+            &key,
+            |_, slot| matches!(slot, SessionSlot::Connecting(c) if Arc::ptr_eq(c, &done)),
+        );
+        done.cancel();
     }
 }
 
@@ -127,25 +171,6 @@ pub(super) fn create_and_start_deferred(
     Ok(session)
 }
 
-pub(super) async fn new_session(
-    inner: &Arc<Inner>,
-    runtime: &Arc<Runtime>,
-    spec: &SessionSpec<'_>,
-    key: SessionKey,
-) -> io::Result<Arc<Session>> {
-    let associated = associate(inner, runtime, spec.state, spec.decision, spec.target).await?;
-    let session = match create_and_start_deferred(inner, spec, key, associated, SessionOwner::Plain)
-    {
-        Ok(session) => session,
-        Err(socket) => {
-            socket.close();
-            return Err(aborted());
-        }
-    };
-    inner.table.announce_listed(session.registration.tracked());
-    Ok(session)
-}
-
 pub(super) fn check_loopback(
     loopback: &LoopbackGuard,
     is_local_ip: impl FnOnce(IpAddr) -> bool,
@@ -158,57 +183,63 @@ pub(super) fn check_loopback(
     }
 }
 
+pub(super) enum AssociateError {
+    PreDial(io::Error),
+    Dial(io::Error),
+}
+
 pub(super) async fn associate(
     inner: &Arc<Inner>,
     runtime: &Runtime,
     state: &FlowState,
     decision: &Decision,
     hint: &Address,
-) -> io::Result<Arc<dyn PacketSession>> {
-    let leaf: &Arc<dyn Outbound> = &decision.leaf;
-    let kind = leaf.info().kind;
+) -> Result<Arc<dyn PacketSession>, AssociateError> {
+    let leaf = &decision.leaf;
     let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
-    if kind.is_direct()
-        && let Err(err) = check_loopback(
+    if leaf.info().kind.is_direct() {
+        check_loopback(
             &inner.loopback,
             |ip| runtime.platform.is_local_ip(ip),
             &state.meta,
         )
-    {
-        return Err(err);
+        .map_err(AssociateError::PreDial)?;
     }
     let env = runtime.env_for(state);
     let cx = state
-        .dial_cx(&env, leaf.as_ref(), deadline)?
+        .dial_cx(&env, leaf.as_ref(), deadline)
+        .map_err(AssociateError::PreDial)?
         .with_source(state.meta.src)
         .with_trace(Some(&state.timing));
     state.timing.mark(ConnStep::DialStart);
-    let outcome = match timeout_at(deadline, leaf.associate(&cx, hint)).await {
-        Ok(result) => result,
-        Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
-    };
-    match outcome {
-        Ok(session) => {
-            state.timing.mark(ConnStep::DialEnd);
-            Ok(session)
-        }
-        Err(err) => {
-            runtime.outbounds.note_dial_failed(
-                &decision.chain,
-                kind,
-                concord_common::Network::Udp,
-                &err,
-            );
-            tracing::warn!(
-                "[UDP] dial {} {} --> {} error: {err}",
-                decision.dial_label(),
-                state.source_detail(),
-                state.remote_text()
-            );
-            inner.table.failed(|| failed_record(state, decision, &err));
-            Err(err)
-        }
-    }
+    let session = timeout_at(deadline, leaf.associate(&cx, hint))
+        .await
+        .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))
+        .map_err(AssociateError::Dial)?;
+    state.timing.mark(ConnStep::DialEnd);
+    Ok(session)
+}
+
+pub(super) fn report_dial_failed(
+    inner: &Inner,
+    runtime: &Runtime,
+    state: &FlowState,
+    decision: &Decision,
+    err: &io::Error,
+) {
+    runtime.outbounds.note_dial_failed(
+        &decision.chain,
+        decision.leaf.info().kind,
+        concord_common::Network::Udp,
+        err,
+    );
+    tracing::warn!(
+        "[UDP] dial {} {} --> {} error: {err}",
+        decision.dial_label(),
+        state.source_detail(),
+        state.remote_text()
+    );
+    inner.table.failed(|| failed_record(state, decision, err));
 }
 
 enum SendTicket<'a> {
@@ -242,13 +273,13 @@ pub(super) fn send_plain(
 }
 
 pub(super) fn send_assoc(
-    inner: &Arc<Inner>,
     session: &Arc<Session>,
     payload: UdpPayload<'_>,
     target: &Address,
     admit: AssocAdmit<'_>,
 ) {
-    debug_assert!(matches!(session.owner, SessionOwner::Assoc(_)));
+    debug_assert!(admit.owns(session));
+    let inner = admit.inner();
     session
         .last_active
         .store(inner.nat.now(), Ordering::Relaxed);
@@ -340,7 +371,12 @@ fn enqueue_mode(
     }
 }
 
-pub(super) async fn drain_overflow_mode(inner: Arc<Inner>, session: Arc<Session>, mode: SendMode) {
+#[cfg(test)]
+pub(super) async fn drain_plain_overflow(inner: Arc<Inner>, session: Arc<Session>) {
+    drain_overflow_mode(inner, session, SendMode::Plain).await;
+}
+
+async fn drain_overflow_mode(inner: Arc<Inner>, session: Arc<Session>, mode: SendMode) {
     loop {
         if let SendMode::Assoc(gate) = &mode
             && !gate.is_open()

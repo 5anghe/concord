@@ -22,7 +22,7 @@ use super::nat::{
     finish_sniffing, flush_bound,
 };
 use super::recv::answered_flow;
-use super::session::{SendMode, SessionSpec, drain_overflow_mode};
+use super::session::SessionSpec;
 use super::*;
 use crate::dns_upstream::DnsUpstreams;
 use crate::runtime::{LiveOptions, Parts, TunnelStatus};
@@ -190,13 +190,28 @@ fn test_runtime_with_sniffer(
     outbound: Arc<dyn Outbound>,
     sniffer: Dispatcher,
 ) -> Arc<Runtime> {
+    test_runtime_with_profile(
+        tunnel,
+        inner,
+        outbound,
+        sniffer,
+        concord_config::Profile::rejected_empty(),
+    )
+}
+
+fn test_runtime_with_profile(
+    tunnel: &Tunnel,
+    inner: &Arc<Inner>,
+    outbound: Arc<dyn Outbound>,
+    sniffer: Dispatcher,
+    mut profile: concord_config::Profile,
+) -> Arc<Runtime> {
     let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
     let sockets: Arc<dyn concord_common::SocketFactory> =
         Arc::new(concord_net::Sockets::new(platform.clone()));
     let trust = concord_tls::TrustStore::new(&[], Vec::new());
     let scripts: Arc<dyn concord_common::scripts::ScriptHooks> = Arc::new(ScriptSlot::default());
     let upstreams = DnsUpstreams::new(inner);
-    let mut profile = concord_config::Profile::rejected_empty();
     let dns = concord_dns::Resolver::new(
         &profile.dns,
         &profile.hosts,
@@ -555,7 +570,10 @@ async fn evicted_bound_flow_during_pending_flush_detaches_and_lets_replacement_b
         &reply,
     )
     .expect("A binds to S");
-    assert!(matches!(*read(&flow_a.raw().phase), FlowPhase::Bound(..)));
+    assert!(matches!(
+        *read(&flow_a.raw().phase),
+        FlowPhase::Active(_, ActiveState::Bound(_))
+    ));
 
     let entered = wire.entered.notified();
     tokio::pin!(entered);
@@ -609,7 +627,10 @@ async fn evicted_bound_flow_during_pending_flush_detaches_and_lets_replacement_b
         .unwrap();
     assert!(!flushed_a);
     assert!(matches!(*read(&flow_a.raw().phase), FlowPhase::Retired));
-    assert!(matches!(*read(&flow_b.raw().phase), FlowPhase::Ready(..)));
+    assert!(matches!(
+        *read(&flow_b.raw().phase),
+        FlowPhase::Active(_, ActiveState::Ready(_))
+    ));
     assert_eq!(*lock(&wire.sent), vec![b"from-b".to_vec()]);
 
     // Part 2: Deterministic mid-handoff window — A's phase was retired inside the NAT lock
@@ -740,7 +761,7 @@ async fn retired_bound_flow_cannot_send_or_clobber_reply_after_replacement_binds
     // pausing BEFORE `finish_retire` runs its lock-free detach.
     let (taken_a, binding_a) = inner
         .nat
-        .take_flow(&id, Arc::as_ptr(flow_a.raw()))
+        .take_flow_for_test(&id, Arc::as_ptr(flow_a.raw()))
         .expect("A is in NAT table");
     assert!(Arc::ptr_eq(&taken_a, flow_a.raw()));
     assert!(inner.nat.flows.get(&id).is_none());
@@ -985,7 +1006,7 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
         .slots
         .get(&replacement_session.key)
         .expect("replacement slot must remain");
-    assert!(Arc::ptr_eq(slot.get().unwrap(), &replacement_session));
+    assert!(Arc::ptr_eq(slot.ready().unwrap(), &replacement_session));
     replacement_session.close();
 }
 
@@ -1242,7 +1263,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
     assert_eq!(inner.table.snapshot().len(), 1);
     assert!(matches!(
         *read(&live_flow.raw().phase),
-        FlowPhase::Ready(..)
+        FlowPhase::Active(_, ActiveState::Ready(_))
     ));
     inner.table.close_all();
 }
@@ -1267,7 +1288,7 @@ async fn make_assoc_session(
         closes: inner.table.closes(),
     };
     assoc
-        .session_for_with(&spec, || async move { Ok(wire) })
+        .session_for_with_test(&spec, || async move { Ok(wire) })
         .await
         .expect("assoc session creation")
 }
@@ -1284,8 +1305,11 @@ async fn concurrent_get_or_create_flow_merges_complementary_quic_fragments_assoc
         .upgrade()
         .expect("opened TunnelAssoc registered");
     let miss_barrier = Arc::new(Barrier::new(2));
+    let miss_hits = Arc::new(AtomicUsize::new(0));
     let miss_tx = miss_barrier.clone();
+    let miss_hits_tx = miss_hits.clone();
     lock(&assoc.hooks).first_miss = Some(Arc::new(move || {
+        miss_hits_tx.fetch_add(1, Ordering::SeqCst);
         miss_tx.wait();
     }));
     let dst: Address = Address::Socket("192.0.2.1:443".parse().unwrap());
@@ -1333,6 +1357,11 @@ async fn concurrent_get_or_create_flow_merges_complementary_quic_fragments_assoc
     assert_eq!(snap[0].meta.sniff_host.as_str(), "quic.nginx.org");
     assert_eq!(snap[0].meta.host.as_str(), "quic.nginx.org");
     assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        miss_hits.load(Ordering::SeqCst),
+        2,
+        "both racing threads must hit the first_miss hook before entering create"
+    );
     assert_eq!(inner.nat.assoc_flows.load(Ordering::Acquire), 1);
     assert_eq!(inner.nat.assoc_slots.load(Ordering::Acquire), 1);
 
@@ -1408,6 +1437,7 @@ async fn full_assoc_table_enforces_hard_cap_and_evicts_own_oldest() {
 #[tokio::test]
 async fn assoc_close_cancels_parked_drain_overflow_and_clears_zero_traffic_registry() {
     struct ParkedWire {
+        polls: AtomicUsize,
         entered: Notify,
         sent_after_close: AtomicUsize,
         closed: AtomicBool,
@@ -1424,7 +1454,11 @@ async fn assoc_close_cancels_parked_drain_overflow_and_clears_zero_traffic_regis
             if self.revoked.load(Ordering::SeqCst) {
                 self.sent_after_close.fetch_add(1, Ordering::SeqCst);
             }
-            self.entered.notify_waiters();
+            // Poll 1 is the inline fast-send (which hands off to overflow); poll 2 is inside
+            // the spawned drain_overflow_mode task.
+            if self.polls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                self.entered.notify_waiters();
+            }
             Poll::Pending
         }
 
@@ -1452,6 +1486,7 @@ async fn assoc_close_cancels_parked_drain_overflow_and_clears_zero_traffic_regis
 
     let revoked = Arc::new(AtomicBool::new(false));
     let wire = Arc::new(ParkedWire {
+        polls: AtomicUsize::new(0),
         entered: Notify::new(),
         sent_after_close: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
@@ -1459,24 +1494,48 @@ async fn assoc_close_cancels_parked_drain_overflow_and_clears_zero_traffic_regis
     });
     let assoc = TunnelAssoc::new(inner.clone());
     let session = make_assoc_session(&inner, &assoc, wire.clone(), 99).await;
+    let id = FlowId {
+        src: nat_src(source(), 99),
+        conn: 99,
+        dst: target(),
+    };
+    let flow = ready_flow(&session);
+    assert!(matches!(
+        assoc
+            .admit()
+            .unwrap()
+            .get_or_create_flow(&id, || flow.clone()),
+        Some(AssocFlowSlot::Created(_, None))
+    ));
 
     let entered = wire.entered.notified();
     tokio::pin!(entered);
-    {
-        let mut overflow = lock(&session.overflow);
-        overflow.push_back((Queued::unsent(b"p1"), target()));
-        overflow.push_back((Queued::unsent(b"p2"), target()));
-        session.overflow_len.store(2, Ordering::Release);
-        session.sender_running.store(true, Ordering::Release);
-    }
-    let drain = tokio::spawn(drain_overflow_mode(
-        inner.clone(),
-        session.clone(),
-        SendMode::Assoc(assoc.gate.clone()),
-    ));
+    entered.as_mut().enable();
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let udp_flow = UdpFlow {
+        inbound: &inbound,
+        src: source(),
+        conn: 99,
+        dst: target(),
+        dscp: 0,
+    };
+    // Drive overflow enqueue + drain task creation via production AssocFlow::deliver.
+    assoc.handle_packet(udp_flow, UdpPayload::Borrowed(b"p1"), &reply);
+    assoc.handle_packet(
+        UdpFlow {
+            inbound: &inbound,
+            src: source(),
+            conn: 99,
+            dst: target(),
+            dscp: 0,
+        },
+        UdpPayload::Borrowed(b"p2"),
+        &reply,
+    );
     timeout(Duration::from_secs(2), entered)
         .await
-        .expect("drain_overflow_assoc must enter poll_send");
+        .expect("drain_overflow_mode must enter poll_send");
 
     revoked.store(true, Ordering::SeqCst);
     assoc.close();
@@ -1484,10 +1543,13 @@ async fn assoc_close_cancels_parked_drain_overflow_and_clears_zero_traffic_regis
     assert!(assoc.gate.cancel.is_cancelled());
     assert!(lock(&inner.nat.assocs).is_empty());
     assert_eq!(inner.nat.assoc_slots.load(Ordering::Acquire), 0);
-    timeout(Duration::from_secs(2), drain)
-        .await
-        .expect("drain_overflow_assoc must exit on assoc.close()")
-        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while session.sender_running.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("drain_overflow_mode must exit on assoc.close()");
     assert!(!session.sender_running.load(Ordering::Acquire));
     assert!(lock(&session.overflow).is_empty());
     assert_eq!(wire.sent_after_close.load(Ordering::SeqCst), 0);
@@ -1546,13 +1608,13 @@ async fn connecting_waiter_wakes_on_guard_drop_and_publish_consumes_guard_once()
 
     // Pin both production `session_for_with` futures and poll each to Pending deterministically.
     let a_dialed_tx = a_dialed.clone();
-    let mut racer_a = Box::pin(assoc.session_for_with(&spec_a, || async move {
+    let mut racer_a = Box::pin(assoc.session_for_with_test(&spec_a, || async move {
         a_dialed_tx.store(true, Ordering::SeqCst);
         std::future::pending::<io::Result<Arc<dyn PacketSession>>>().await
     }));
     let b_dialed_tx = b_dialed.clone();
     let wire_b_tx = wire_b.clone();
-    let mut racer_b = Box::pin(assoc.session_for_with(&spec_b, || async move {
+    let mut racer_b = Box::pin(assoc.session_for_with_test(&spec_b, || async move {
         b_dialed_tx.store(true, Ordering::SeqCst);
         Ok(wire_b_tx as Arc<dyn PacketSession>)
     }));
@@ -1589,7 +1651,7 @@ async fn connecting_waiter_wakes_on_guard_drop_and_publish_consumes_guard_once()
         closes,
     };
     let session_c = assoc
-        .session_for_with(&spec_c, || async {
+        .session_for_with_test(&spec_c, || async {
             panic!("Ready slot published by B must be reused without dialing")
         })
         .await
@@ -1661,7 +1723,7 @@ async fn assoc_close_after_dial_before_publish_closes_socket_and_leaves_no_recor
     let assoc_in_dial = assoc.clone();
     let wire_tx = wire.clone();
     let result = assoc
-        .session_for_with(&spec, || async move {
+        .session_for_with_test(&spec, || async move {
             assoc_in_dial.close();
             Ok(wire_tx as Arc<dyn PacketSession>)
         })
@@ -1765,7 +1827,7 @@ async fn assoc_close_waits_for_in_gate_receive_start_and_tears_down_before_retur
             closes,
         };
         assoc_dial
-            .session_for_with(
+            .session_for_with_test(
                 &spec,
                 || async move { Ok(wire_tx as Arc<dyn PacketSession>) },
             )
@@ -1855,7 +1917,7 @@ async fn sync_close_from_event_sink_does_not_deadlock_and_orders_events() {
     let wire_tx = wire.clone();
     let session = timeout(
         Duration::from_secs(2),
-        assoc.session_for_with(
+        assoc.session_for_with_test(
             &spec,
             || async move { Ok(wire_tx as Arc<dyn PacketSession>) },
         ),
@@ -2131,7 +2193,7 @@ async fn publish_after_receive_exit_removes_connecting_slot_and_allows_redial() 
     };
     let failing_tx = failing.clone();
     let first = assoc
-        .session_for_with(&spec1, || async move {
+        .session_for_with_test(&spec1, || async move {
             Ok(failing_tx as Arc<dyn PacketSession>)
         })
         .await;
@@ -2155,7 +2217,7 @@ async fn publish_after_receive_exit_removes_connecting_slot_and_allows_redial() 
     let healthy = Arc::new(Wire::default());
     let healthy_tx = healthy.clone();
     let second = assoc
-        .session_for_with(&spec2, || async move {
+        .session_for_with_test(&spec2, || async move {
             Ok(healthy_tx as Arc<dyn PacketSession>)
         })
         .await
@@ -2234,4 +2296,1415 @@ async fn sync_close_from_wants_connection_counters_during_fast_send_does_not_dea
     assert!(wire.closed.load(Ordering::Relaxed));
     assert_eq!(inner.nat.assoc_flows.load(Ordering::Acquire), 0);
     assert_eq!(inner.nat.assoc_slots.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn plain_session_waiter_cancel_keeps_active_dial_slot() {
+    let (tunnel, inner) = inner();
+    let wire1: Arc<dyn PacketSession> = Arc::new(Wire::default());
+    let wire2: Arc<dyn PacketSession> = Arc::new(Wire::default());
+    let gate = GateOutbound::arc(true, [wire1, wire2]);
+    let runtime = test_runtime(&tunnel, &inner, gate.clone());
+    let decision = direct_decision(gate.clone());
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let dst = target();
+    let closes = inner.table.closes();
+
+    let state1 = udp_state(dst.clone());
+    let state2 = udp_state(dst.clone());
+    let state3 = udp_state(dst.clone());
+    let make_spec = |state| SessionSpec {
+        state,
+        conn: 0,
+        decision: &decision,
+        reply: &reply,
+        target: &dst,
+        closes,
+    };
+    let spec1 = make_spec(&state1);
+    let spec2 = make_spec(&state2);
+    let spec3 = make_spec(&state3);
+
+    let mut f1 = Box::pin(session_for(&inner, &runtime, &spec1));
+    let mut f2 = Box::pin(session_for(&inner, &runtime, &spec2));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    assert!(f1.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
+    assert!(f2.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.nat.slots.len(), 1);
+
+    // Cancelling the waiter must not evict the active initializer's Connecting slot.
+    drop(f2);
+    assert_eq!(inner.nat.slots.len(), 1);
+
+    let mut f3 = Box::pin(session_for(&inner, &runtime, &spec3));
+    assert!(f3.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        gate.dials.load(Ordering::SeqCst),
+        1,
+        "a third caller after waiter cancellation must join the existing dial, not redial"
+    );
+    assert_eq!(inner.nat.slots.len(), 1);
+
+    gate.paused.store(false, Ordering::Release);
+    gate.release.notify_waiters();
+
+    let s1 = f1.await.expect("initializer succeeds");
+    let s3 = f3.await.expect("third caller shares initializer's session");
+    assert!(Arc::ptr_eq(&s1, &s3));
+    assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
+    retire(&inner, &s1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
+    struct EarlyErrWire {
+        closed: AtomicBool,
+        closed_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    }
+    impl PacketSession for EarlyErrWire {
+        fn poll_send(
+            &self,
+            _cx: &mut Context<'_>,
+            _pkt: &mut PacketBuf,
+            _dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _buf: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+            if let Some(tx) = lock(&self.closed_tx).take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct CountingSink {
+        requests: AtomicUsize,
+        closed: AtomicUsize,
+    }
+    impl concord_common::EventSink for CountingSink {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, event: concord_common::CoreEvent) {
+            if matches!(event, concord_common::CoreEvent::Request(_)) {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn closed(&self, _record: &ConnRecord) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let sink = Arc::new(CountingSink {
+        requests: AtomicUsize::new(0),
+        closed: AtomicUsize::new(0),
+    });
+    let table = ConnTable::new(sink.clone(), Default::default());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let inner = tunnel.inner().clone();
+    let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
+    let failing = Arc::new(EarlyErrWire {
+        closed: AtomicBool::new(false),
+        closed_tx: Mutex::new(Some(closed_tx)),
+    });
+    let healthy = Arc::new(Wire::default());
+    let gate = GateOutbound::arc(
+        false,
+        [
+            failing.clone() as Arc<dyn PacketSession>,
+            healthy.clone() as Arc<dyn PacketSession>,
+        ],
+    );
+    let runtime = test_runtime(&tunnel, &inner, gate.clone());
+    let decision = direct_decision(gate.clone());
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let dst = target();
+    let closes = inner.table.closes();
+
+    let closed_rx = Mutex::new(closed_rx);
+    *lock(&inner.nat.before_plain_publish) = Some(Arc::new(move || {
+        lock(&closed_rx)
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive_loop must exit and close wire before publish_once");
+    }));
+
+    let state1 = udp_state(dst.clone());
+    let spec1 = SessionSpec {
+        state: &state1,
+        conn: 0,
+        decision: &decision,
+        reply: &reply,
+        target: &dst,
+        closes,
+    };
+    let first = session_for(&inner, &runtime, &spec1).await;
+    assert!(
+        first.is_err(),
+        "session that ended before publish_once must fail instead of publishing a dead slot"
+    );
+    assert!(failing.closed.load(Ordering::SeqCst));
+    assert!(inner.nat.slots.is_empty());
+    assert_eq!(
+        sink.requests.load(Ordering::SeqCst),
+        1,
+        "short-lived plain session that ended before publish still announces Request"
+    );
+    assert_eq!(sink.closed.load(Ordering::SeqCst), 1);
+
+    let state2 = udp_state(dst.clone());
+    let spec2 = SessionSpec {
+        state: &state2,
+        conn: 0,
+        decision: &decision,
+        reply: &reply,
+        target: &dst,
+        closes,
+    };
+    let second = session_for(&inner, &runtime, &spec2)
+        .await
+        .expect("redial must succeed after dead Connecting slot is cleared");
+    assert_eq!(gate.dials.load(Ordering::SeqCst), 2);
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
+    assert!(!healthy.closed.load(Ordering::SeqCst));
+    let id = FlowId {
+        src: source(),
+        conn: 0,
+        dst: dst.clone(),
+    };
+    let flow = Flow::new(0, SniffState::Idle);
+    assert!(bind_default(&flow, &id, &second).is_some());
+    retire(&inner, &second);
+}
+
+#[test]
+fn start_scanner_resets_flag_when_spawn_fails_outside_runtime() {
+    let (_tunnel, inner) = inner();
+    start_scanner(&inner);
+    assert!(
+        !inner.nat.scanning.load(Ordering::Acquire),
+        "failed spawn_to_end outside a runtime must reset scanning so a later call can start"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let id = FlowId {
+            src: source(),
+            conn: 0,
+            dst: target(),
+        };
+        inner.nat.flows.insert(id, Flow::new(0, SniffState::Idle));
+        start_scanner(&inner);
+        assert!(
+            inner.nat.scanning.load(Ordering::Acquire),
+            "scanner must start once a runtime is entered"
+        );
+        inner.nat.flows.clear();
+    });
+    rt.shutdown_background();
+}
+
+#[tokio::test]
+async fn session_restore_entries_reclaim_on_flow_retire_and_promote_collisions() {
+    let (_tunnel, inner) = inner();
+    let shared = session(&inner, Arc::default(), Arc::default(), 1);
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+
+    // Sequential historical destinations over one long-lived session must not accumulate.
+    for i in 1u8..=64 {
+        let origin = Address::Socket(SocketAddr::from(([198, 18, 0, i], 443)));
+        let real = Address::Socket(SocketAddr::from(([93, 184, 216, i], 443)));
+        let id = FlowId {
+            src: source(),
+            conn: 0,
+            dst: origin.clone(),
+        };
+        let flow = match inner
+            .nat
+            .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        {
+            FlowSlot::Created(f) => f,
+            FlowSlot::Existing(_) => panic!("expected fresh flow {i}"),
+        };
+        let bound = bind_flow_to_session(
+            FlowTarget::Plain(flow.clone()),
+            &id,
+            shared.clone(),
+            real.clone(),
+            &reply,
+        )
+        .expect("bind");
+        assert!(flush_bound(&inner, &bound).await);
+        assert_eq!(shared.restored(&real), origin);
+        inner.nat.retire_flow_instance(&id, flow.raw());
+    }
+    assert!(
+        read(&shared.restore).is_empty(),
+        "retired flows must reclaim all restore entries"
+    );
+    assert!(!shared.has_restore.load(Ordering::Acquire));
+
+    // Multiple live flows sharing one real IP: same-origin refcount and cross-origin promotion.
+    let real_ip = [203, 0, 113, 10];
+    let fake_a = [198, 18, 1, 1];
+    let fake_b = [198, 18, 1, 2];
+    let bind_one = |origin_ip: [u8; 4], port: u16| {
+        let id = FlowId {
+            src: source(),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from((origin_ip, port))),
+        };
+        let flow = match inner
+            .nat
+            .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        {
+            FlowSlot::Created(f) => f,
+            FlowSlot::Existing(_) => panic!("expected fresh flow"),
+        };
+        let bound = bind_flow_to_session(
+            FlowTarget::Plain(flow.clone()),
+            &id,
+            shared.clone(),
+            Address::Socket(SocketAddr::from((real_ip, port))),
+            &reply,
+        )
+        .expect("bind");
+        (id, flow, bound)
+    };
+    let (id_a1, flow_a1, _b_a1) = bind_one(fake_a, 443);
+    let (id_a2, flow_a2, _b_a2) = bind_one(fake_a, 8443);
+    let (id_b, flow_b, _b_b) = bind_one(fake_b, 9443);
+    let probe = Address::Socket(SocketAddr::from((real_ip, 443)));
+
+    assert_eq!(
+        shared.restored(&probe),
+        Address::Socket(SocketAddr::from((fake_a, 443)))
+    );
+    inner.nat.retire_flow_instance(&id_a1, flow_a1.raw());
+    assert_eq!(
+        shared.restored(&probe),
+        Address::Socket(SocketAddr::from((fake_a, 443))),
+        "second live flow for fake_a must keep fake_a mapped"
+    );
+    inner.nat.retire_flow_instance(&id_a2, flow_a2.raw());
+    assert_eq!(
+        shared.restored(&probe),
+        Address::Socket(SocketAddr::from((fake_b, 443))),
+        "retiring last fake_a flow must promote still-live fake_b"
+    );
+    inner.nat.retire_flow_instance(&id_b, flow_b.raw());
+    assert!(read(&shared.restore).is_empty());
+    assert!(!shared.has_restore.load(Ordering::Acquire));
+    assert_eq!(shared.restored(&probe), probe);
+    retire(&inner, &shared);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retire_and_sniff_finish_drop_domain_matcher_outside_pending_lock() {
+    struct DropProbingMatcher {
+        flow: Mutex<Option<Weak<Flow>>>,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+    impl DomainMatch for DropProbingMatcher {
+        fn matches(&self, _domain: &str) -> bool {
+            false
+        }
+    }
+    impl Drop for DropProbingMatcher {
+        fn drop(&mut self) {
+            let flow = lock(&self.flow)
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("flow still alive during matcher drop");
+            let _guard = flow
+                .pending
+                .try_lock()
+                .expect("flow.pending lock must be released before DomainMatch drops");
+            self.dropped_unlocked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let make_flow = || {
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let matcher = Arc::new(DropProbingMatcher {
+            flow: Mutex::new(None),
+            dropped_unlocked: dropped_unlocked.clone(),
+        });
+        let dispatcher = Dispatcher::new(DispatcherConfig {
+            enable: true,
+            sniffers: vec![SnifferEntry {
+                kind: SnifferKind::Quic,
+                ports: vec![(443, 443)],
+                override_dest: true,
+            }],
+            skip_domain: vec![matcher.clone()],
+            parse_pure_ip: true,
+            ..DispatcherConfig::default()
+        });
+        let mut state = quic_state();
+        let sniffer = dispatcher
+            .plan_udp(&state.sniff_target())
+            .expect("port 443 plans QUIC sniffer")
+            .into_sniffer();
+        let flow = Flow::new(
+            0,
+            SniffState::Waiting {
+                sniffer,
+                deadline: Instant::now() + QUIC_WAIT,
+            },
+        );
+        *lock(&matcher.flow) = Some(Arc::downgrade(&flow));
+        // Drop dispatcher and local matcher Arc so the flow's SniffState owns the last reference.
+        drop(dispatcher);
+        drop(matcher);
+        (flow, dropped_unlocked)
+    };
+
+    let (_tunnel, inner) = inner();
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let first = hex::decode(QUIC_NGINX[0]).unwrap();
+    let second = hex::decode(QUIC_NGINX[1]).unwrap();
+
+    // 1. finish_retire on Waiting drops matcher outside pending lock.
+    let (flow_w, dropped_w) = make_flow();
+    flow_w.finish_retire(flow_w.take_for_retire());
+    assert!(dropped_w.load(Ordering::SeqCst));
+
+    // 2. finish_retire on Done drops matcher outside pending lock.
+    let (flow_d, dropped_d) = make_flow();
+    let plain_d = PlainFlow::from_test(flow_d.clone());
+    deliver(&inner, &plain_d, UdpPayload::Borrowed(&first), &reply);
+    deliver(&inner, &plain_d, UdpPayload::Borrowed(&second), &reply);
+    assert!(matches!(lock(&flow_d.pending).sniff, SniffState::Done(_)));
+    flow_d.finish_retire(flow_d.take_for_retire());
+    assert!(dropped_d.load(Ordering::SeqCst));
+
+    // 3. ready_or_queue finishing with non-QUIC drops matcher outside pending lock.
+    let (flow_bad, dropped_bad) = make_flow();
+    let plain_bad = PlainFlow::from_test(flow_bad);
+    deliver(
+        &inner,
+        &plain_bad,
+        UdpPayload::Borrowed(b"not-quic"),
+        &reply,
+    );
+    assert!(dropped_bad.load(Ordering::SeqCst));
+
+    // 4. finish_sniffing on expired Waiting drops matcher outside pending lock.
+    let (flow_exp, dropped_exp) = make_flow();
+    tokio::time::advance(QUIC_WAIT + Duration::from_millis(1)).await;
+    let mut state = quic_state();
+    finish_sniffing(&flow_exp, &mut state).await;
+    assert!(dropped_exp.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_second_assoc_close_waits_for_cleanup_and_cancel_runs_last() {
+    struct BlockingCloseWire {
+        assoc: Mutex<Option<Arc<TunnelAssoc>>>,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        cancel_seen_during_close: AtomicBool,
+        closed: AtomicBool,
+    }
+    impl PacketSession for BlockingCloseWire {
+        fn poll_send(
+            &self,
+            _cx: &mut Context<'_>,
+            _pkt: &mut PacketBuf,
+            _dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _buf: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+        fn close(&self) {
+            let assoc = lock(&self.assoc).clone().expect("assoc set");
+            // Cancel must not fire before cleanup runs.
+            self.cancel_seen_during_close
+                .store(assoc.gate.cancel.is_cancelled(), Ordering::SeqCst);
+            // Same-thread re-entrant close inside cleanup callback must not deadlock.
+            assoc.close();
+            let _ = self.entered.send(());
+            if let Some(rx) = lock(&self.release).take() {
+                rx.recv_timeout(Duration::from_secs(2))
+                    .expect("release close barrier");
+            }
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (_tunnel, inner) = inner();
+    let assoc = TunnelAssoc::new(inner.clone());
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let wire = Arc::new(BlockingCloseWire {
+        assoc: Mutex::new(Some(assoc.clone())),
+        entered: entered_tx,
+        release: Mutex::new(Some(release_rx)),
+        cancel_seen_during_close: AtomicBool::new(true),
+        closed: AtomicBool::new(false),
+    });
+    let _session = make_assoc_session(&inner, &assoc, wire.clone(), 91).await;
+
+    let a1 = assoc.clone();
+    let t1 = std::thread::spawn(move || a1.close());
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first close must reach wire.close()");
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let wait_tx = ev_tx.clone();
+    lock(&assoc.hooks).close_wait_entered = Some(Arc::new(move || {
+        let _ = wait_tx.send(("waiting", false, false));
+    }));
+    let a2 = assoc.clone();
+    let wire2 = wire.clone();
+    let t2 = std::thread::spawn(move || {
+        a2.close();
+        let _ = ev_tx.send((
+            "done",
+            wire2.closed.load(Ordering::SeqCst),
+            a2.gate.cancel.is_cancelled(),
+        ));
+    });
+
+    assert_eq!(
+        ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("concurrent second close must reach close wait"),
+        ("waiting", false, false),
+        "concurrent second close must wait instead of returning early"
+    );
+
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second close must unblock once first close finishes"),
+        ("done", true, true),
+        "wire cleanup and cancel must both be complete when second close returns"
+    );
+    assert!(
+        !wire.cancel_seen_during_close.load(Ordering::SeqCst),
+        "gate.cancel must not be cancelled before session cleanup finishes"
+    );
+    t1.join().unwrap();
+    t2.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assoc_close_unwind_still_cancels_gate_and_closes_remaining_sessions() {
+    struct PanicFirstCloseWire {
+        panicked_once: Arc<AtomicBool>,
+        closed: AtomicBool,
+    }
+    impl PacketSession for PanicFirstCloseWire {
+        fn poll_send(
+            &self,
+            _cx: &mut Context<'_>,
+            _packet: &mut PacketBuf,
+            _target: &Address,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _packet: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+            if !self.panicked_once.swap(true, Ordering::SeqCst) {
+                panic!("simulated panic in first wire.close()");
+            }
+        }
+    }
+
+    let (_tunnel, inner) = inner();
+    let assoc = TunnelAssoc::new(inner.clone());
+    let panicked_once = Arc::new(AtomicBool::new(false));
+    let wire1 = Arc::new(PanicFirstCloseWire {
+        panicked_once: panicked_once.clone(),
+        closed: AtomicBool::new(false),
+    });
+    let wire2 = Arc::new(PanicFirstCloseWire {
+        panicked_once,
+        closed: AtomicBool::new(false),
+    });
+    let _s1 = make_assoc_session(&inner, &assoc, wire1.clone(), 95).await;
+    let _s2 = make_assoc_session(&inner, &assoc, wire2.clone(), 96).await;
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assoc.close()));
+    assert!(res.is_err(), "panic in first wire.close() must propagate");
+    assert!(wire1.closed.load(Ordering::SeqCst));
+    assert!(
+        wire2.closed.load(Ordering::SeqCst),
+        "FinishClose unwind must still close remaining sessions"
+    );
+    assert!(
+        assoc.gate.cancel.is_cancelled(),
+        "FinishClose unwind must still cancel assoc gate"
+    );
+    assoc.close();
+}
+
+#[tokio::test]
+async fn late_assoc_dial_error_after_close_emits_no_failed_event() {
+    struct CountingFailedSink {
+        failed: AtomicUsize,
+    }
+    impl concord_common::EventSink for CountingFailedSink {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, _event: concord_common::CoreEvent) {}
+        fn failed(&self, _record: Arc<ConnRecord>) {
+            self.failed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    struct CloseThenFailOutbound {
+        info: OutboundInfo,
+        assoc: Mutex<Option<Arc<TunnelAssoc>>>,
+        connect_calls: AtomicUsize,
+        connect_hit: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl Outbound for CloseThenFailOutbound {
+        fn info(&self) -> &OutboundInfo {
+            &self.info
+        }
+        async fn connect(&self, _cx: &DialCx<'_>, _dst: &Address) -> io::Result<BoxStream> {
+            self.connect_calls.fetch_add(1, Ordering::SeqCst);
+            self.connect_hit.notify_waiters();
+            Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+        }
+        async fn associate(
+            &self,
+            _cx: &DialCx<'_>,
+            _dst: &Address,
+        ) -> io::Result<Arc<dyn PacketSession>> {
+            if let Some(assoc) = lock(&self.assoc).take() {
+                assoc.close();
+            }
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            ))
+        }
+    }
+
+    let sink = Arc::new(CountingFailedSink {
+        failed: AtomicUsize::new(0),
+    });
+    let table = ConnTable::new(sink.clone(), Default::default());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let inner = tunnel.inner().clone();
+    let assoc = TunnelAssoc::new(inner.clone());
+    let outbound = Arc::new(CloseThenFailOutbound {
+        info: OutboundInfo {
+            name: Arc::from("LEAF"),
+            kind: OutboundKind::Socks5,
+            addr: Arc::from("127.0.0.1:1080"),
+            udp: true,
+            provider: None,
+            ip_version: IpVersion::Dual,
+        },
+        assoc: Mutex::new(Some(assoc.clone())),
+        connect_calls: AtomicUsize::new(0),
+        connect_hit: tokio::sync::Notify::new(),
+    });
+    let profile = concord_config::load_str(
+        "proxies:\n  - name: LEAF\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\nproxy-groups:\n  - name: AUTO\n    type: url-test\n    proxies: [LEAF]\n    url: http://1.1.1.1/generate_204\n    interval: 300\n",
+        &concord_config::LoadOptions::default(),
+    )
+    .expect("valid url-test profile");
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        outbound.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+    );
+    let mut decision = direct_decision(outbound.clone());
+    decision.chain = [Arc::from("LEAF"), Arc::from("AUTO")].into();
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let dst = target();
+    let state = udp_state(dst.clone());
+    let spec = SessionSpec {
+        state: &state,
+        conn: 92,
+        decision: &decision,
+        reply: &reply,
+        target: &dst,
+        closes: inner.table.closes(),
+    };
+    let id = FlowId {
+        src: source(),
+        conn: 92,
+        dst: dst.clone(),
+    };
+    let flow = {
+        let admit = assoc.admit().expect("assoc open");
+        let Some(AssocFlowSlot::Created(flow, _)) =
+            admit.get_or_create_flow(&id, || Flow::new(0, SniffState::Idle))
+        else {
+            panic!("expected fresh assoc flow");
+        };
+        flow
+    };
+    let err = flow.connect_and_flush(&runtime, &id, &spec).await;
+    assert!(err.is_err());
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        sink.failed.load(Ordering::SeqCst),
+        0,
+        "late dial Err after assoc.close() must not emit a failed event"
+    );
+    assert_eq!(
+        outbound.connect_calls.load(Ordering::SeqCst),
+        0,
+        "late dial Err after assoc.close() must not call note_dial_failed"
+    );
+
+    let assoc_open = TunnelAssoc::new(inner.clone());
+    let flow_open = {
+        let admit = assoc_open.admit().expect("open assoc");
+        let Some(AssocFlowSlot::Created(flow, _)) =
+            admit.get_or_create_flow(&id, || Flow::new(0, SniffState::Idle))
+        else {
+            panic!("expected fresh open assoc flow");
+        };
+        flow
+    };
+    let notified = outbound.connect_hit.notified();
+    tokio::pin!(notified);
+    let err2 = flow_open.connect_and_flush(&runtime, &id, &spec).await;
+    assert!(err2.is_err());
+    assert_eq!(sink.failed.load(Ordering::SeqCst), 1);
+    if outbound.connect_calls.load(Ordering::SeqCst) == 0 {
+        timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("open assoc dial error must trigger note_dial_failed health check");
+    }
+    assert!(outbound.connect_calls.load(Ordering::SeqCst) >= 1);
+    assoc_open.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assoc_close_waits_for_in_flight_dial_failed_before_returning() {
+    struct BlockingFailedSink {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        finished: AtomicBool,
+    }
+    impl concord_common::EventSink for BlockingFailedSink {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, _event: concord_common::CoreEvent) {}
+        fn failed(&self, _record: Arc<ConnRecord>) {
+            let _ = self.entered.send(());
+            if let Some(rx) = lock(&self.release).take() {
+                rx.recv_timeout(Duration::from_secs(2))
+                    .expect("release failed sink");
+            }
+            self.finished.store(true, Ordering::SeqCst);
+        }
+    }
+    struct FailOutbound(OutboundInfo);
+    #[async_trait]
+    impl Outbound for FailOutbound {
+        fn info(&self) -> &OutboundInfo {
+            &self.0
+        }
+        async fn connect(&self, _cx: &DialCx<'_>, _dst: &Address) -> io::Result<BoxStream> {
+            Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+        }
+        async fn associate(
+            &self,
+            _cx: &DialCx<'_>,
+            _dst: &Address,
+        ) -> io::Result<Arc<dyn PacketSession>> {
+            Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let sink = Arc::new(BlockingFailedSink {
+        entered: entered_tx,
+        release: Mutex::new(Some(release_rx)),
+        finished: AtomicBool::new(false),
+    });
+    let table = ConnTable::new(sink.clone(), Default::default());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let inner = tunnel.inner().clone();
+    let assoc = TunnelAssoc::new(inner.clone());
+    let outbound: Arc<dyn Outbound> = Arc::new(FailOutbound(OutboundInfo {
+        name: Arc::from("DIRECT"),
+        kind: OutboundKind::Socks5,
+        addr: Arc::from(""),
+        udp: true,
+        provider: None,
+        ip_version: IpVersion::Dual,
+    }));
+    let runtime = test_runtime(&tunnel, &inner, outbound.clone());
+    let decision = direct_decision(outbound);
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let dst = target();
+    let id = FlowId {
+        src: source(),
+        conn: 97,
+        dst: dst.clone(),
+    };
+    let flow = {
+        let admit = assoc.admit().expect("open");
+        let Some(AssocFlowSlot::Created(flow, _)) =
+            admit.get_or_create_flow(&id, || Flow::new(0, SniffState::Idle))
+        else {
+            panic!("expected flow");
+        };
+        flow
+    };
+    let dial_task = tokio::spawn({
+        let inner = inner.clone();
+        let runtime = runtime.clone();
+        let id = id.clone();
+        let dst = dst.clone();
+        async move {
+            let state = udp_state(dst.clone());
+            let spec = SessionSpec {
+                state: &state,
+                conn: 97,
+                decision: &decision,
+                reply: &reply,
+                target: &dst,
+                closes: inner.table.closes(),
+            };
+            let _ = flow.connect_and_flush(&runtime, &id, &spec).await;
+        }
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("connect_and_flush must reach failed sink");
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let wait_tx = ev_tx.clone();
+    lock(&assoc.hooks).emit_wait_entered = Some(Arc::new(move || {
+        let _ = wait_tx.send(("waiting", false));
+    }));
+    let assoc_close = assoc.clone();
+    let sink_check = sink.clone();
+    let t_close = std::thread::spawn(move || {
+        assoc_close.close();
+        let _ = ev_tx.send(("done", sink_check.finished.load(Ordering::SeqCst)));
+    });
+
+    assert_eq!(
+        ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("close must wait for in-flight dial_failed"),
+        ("waiting", false)
+    );
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("close must finish once failed sink returns"),
+        ("done", true)
+    );
+    t_close.join().unwrap();
+    dial_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_receive_loop_and_write_back_emit_zero_packets_when_both_ready() {
+    let (_tunnel, inner) = inner();
+    for _ in 0..32 {
+        // Scalar receive_loop: cancel and incoming packet both immediately Ready.
+        let wire = Arc::new(Wire::default());
+        lock(&wire.incoming).push_back(target());
+        let client = Arc::new(Client::default());
+        let sess = session(&inner, wire, client.clone(), 1);
+        sess.close();
+        receive_loop(inner.clone(), sess.clone()).await;
+        assert_eq!(
+            client.written.load(Ordering::SeqCst),
+            0,
+            "cancelled scalar receive_loop must not write back a ready datagram"
+        );
+
+        // Batch receive_loop: cancel and arriving batch both immediately Ready.
+        let batch_wire = Arc::new(Wire {
+            recv_batches: true,
+            ..Wire::default()
+        });
+        lock(&batch_wire.arriving)
+            .push_back((b"hi".to_vec(), SocketAddr::from(([1, 1, 1, 1], 53))));
+        let batch_client = Arc::new(Client::default());
+        let batch_sess = session(&inner, batch_wire, batch_client.clone(), 2);
+        batch_sess.close();
+        receive_loop(inner.clone(), batch_sess.clone()).await;
+        assert_eq!(
+            batch_client.written.load(Ordering::SeqCst),
+            0,
+            "cancelled batch receive_loop must not write back a ready datagram"
+        );
+
+        // Direct write_back: cancel and poll_write_back both immediately Ready.
+        let wb_client = Arc::new(Client::default());
+        let wb_sess = session(&inner, Arc::default(), wb_client.clone(), 3);
+        let cancel = wb_sess.registration.tracked().record.cancel.clone();
+        cancel.cancel();
+        let pkt = PacketBuf::from_slice(b"hi");
+        assert!(!super::recv::write_back(&wb_sess, &cancel, &pkt, &target()).await);
+        assert_eq!(
+            wb_client.written.load(Ordering::SeqCst),
+            0,
+            "cancelled write_back must not write back a ready datagram"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assoc_close_before_announce_suppresses_post_close_request() {
+    struct CountingEventSink {
+        requests: AtomicUsize,
+        closed: AtomicUsize,
+    }
+    impl concord_common::EventSink for CountingEventSink {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, event: concord_common::CoreEvent) {
+            if matches!(event, concord_common::CoreEvent::Request(_)) {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn closed(&self, _record: &ConnRecord) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let sink = Arc::new(CountingEventSink {
+        requests: AtomicUsize::new(0),
+        closed: AtomicUsize::new(0),
+    });
+    let table = ConnTable::new(sink.clone(), Default::default());
+    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let inner = _tunnel.inner().clone();
+    let assoc = TunnelAssoc::new(inner.clone());
+    let assoc_hook = assoc.clone();
+    lock(&assoc.hooks).before_announce = Some(Arc::new(move || {
+        assoc_hook.close();
+    }));
+
+    let wire = Arc::new(Wire::default());
+    let gate = GateOutbound::arc(false, []);
+    let decision = direct_decision(gate);
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let dst = target();
+    let state = udp_state(dst.clone());
+    let spec = SessionSpec {
+        state: &state,
+        conn: 93,
+        decision: &decision,
+        reply: &reply,
+        target: &dst,
+        closes: inner.table.closes(),
+    };
+    let wire_tx = wire.clone();
+    let sess = assoc
+        .session_for_with_test(
+            &spec,
+            || async move { Ok(wire_tx as Arc<dyn PacketSession>) },
+        )
+        .await
+        .expect("published before close");
+    drop(sess);
+
+    assert!(wire.closed.load(Ordering::SeqCst));
+    assert!(inner.table.snapshot().is_empty());
+    assert_eq!(
+        sink.requests.load(Ordering::SeqCst),
+        0,
+        "assoc.close() before announce_listed must suppress post-close Request"
+    );
+    assert_eq!(sink.closed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn take_batch_close_mid_poll_stops_before_write_back() {
+    struct CountingBatchWire {
+        recv_calls: AtomicUsize,
+        on_recv: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    }
+    impl PacketSession for CountingBatchWire {
+        fn poll_send(
+            &self,
+            _cx: &mut Context<'_>,
+            _packet: &mut PacketBuf,
+            _target: &Address,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _packet: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+        fn recv_batches(&self) -> bool {
+            true
+        }
+        fn poll_recv_batch(
+            &self,
+            _cx: &mut Context<'_>,
+            batch: &mut RecvBatch,
+        ) -> Poll<io::Result<()>> {
+            self.recv_calls.fetch_add(1, Ordering::SeqCst);
+            let slots = batch.prepare();
+            slots[..2].copy_from_slice(b"p1");
+            slots[RECV_SLOT..RECV_SLOT + 2].copy_from_slice(b"p2");
+            let from = SocketAddr::from(([1, 1, 1, 1], 53));
+            batch.received(2, |_| (2, Some(from)));
+            if let Some(cb) = lock(&self.on_recv).take() {
+                cb();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+    struct HookReply {
+        writes: AtomicUsize,
+        on_write: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    }
+    impl UdpReply for HookReply {
+        fn poll_write_back(
+            &self,
+            _cx: &mut Context<'_>,
+            _payload: &[u8],
+            _from: &Address,
+        ) -> Poll<io::Result<()>> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if let Some(cb) = lock(&self.on_write).take() {
+                cb();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let (_tunnel, inner) = inner();
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    // 1) Pre-closed session: take_batch exits before calling poll_recv_batch.
+    let wire1 = Arc::new(CountingBatchWire {
+        recv_calls: AtomicUsize::new(0),
+        on_recv: Mutex::new(None),
+    });
+    let reply1 = Arc::new(HookReply {
+        writes: AtomicUsize::new(0),
+        on_write: Mutex::new(None),
+    });
+    let sess1 = session_with(&inner, wire1.clone(), reply1.clone(), 101);
+    let tracked1 = sess1.registration.tracked().clone();
+    sess1.close();
+    let mut ans1 = None;
+    let poll1 = super::recv::take_batch(&mut cx, &inner, &sess1, &tracked1, &mut ans1);
+    assert!(matches!(poll1, Poll::Ready(None)));
+    assert_eq!(wire1.recv_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(reply1.writes.load(Ordering::SeqCst), 0);
+
+    // 2) Close right after poll_recv_batch returns 2 datagrams: zero write_back calls.
+    let wire2 = Arc::new(CountingBatchWire {
+        recv_calls: AtomicUsize::new(0),
+        on_recv: Mutex::new(None),
+    });
+    let reply2 = Arc::new(HookReply {
+        writes: AtomicUsize::new(0),
+        on_write: Mutex::new(None),
+    });
+    let sess2 = session_with(&inner, wire2.clone(), reply2.clone(), 102);
+    let tracked2 = sess2.registration.tracked().clone();
+    let close2 = sess2.clone();
+    *lock(&wire2.on_recv) = Some(Box::new(move || close2.close()));
+    let mut ans2 = None;
+    let poll2 = super::recv::take_batch(&mut cx, &inner, &sess2, &tracked2, &mut ans2);
+    assert!(matches!(poll2, Poll::Ready(None)));
+    assert_eq!(wire2.recv_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reply2.writes.load(Ordering::SeqCst), 0);
+
+    // 3) Close during first datagram's write_back: second datagram in batch is not written.
+    let wire3 = Arc::new(CountingBatchWire {
+        recv_calls: AtomicUsize::new(0),
+        on_recv: Mutex::new(None),
+    });
+    let reply3 = Arc::new(HookReply {
+        writes: AtomicUsize::new(0),
+        on_write: Mutex::new(None),
+    });
+    let sess3 = session_with(&inner, wire3.clone(), reply3.clone(), 103);
+    let tracked3 = sess3.registration.tracked().clone();
+    let close3 = sess3.clone();
+    *lock(&reply3.on_write) = Some(Box::new(move || close3.close()));
+    let mut ans3 = None;
+    let poll3 = super::recv::take_batch(&mut cx, &inner, &sess3, &tracked3, &mut ans3);
+    assert!(matches!(poll3, Poll::Ready(None)));
+    assert_eq!(wire3.recv_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reply3.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assoc_close_after_early_receive_removes_slot_still_suppresses_request() {
+    struct CountingEventSink {
+        requests: AtomicUsize,
+        closed: AtomicUsize,
+    }
+    impl concord_common::EventSink for CountingEventSink {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, event: concord_common::CoreEvent) {
+            if matches!(event, concord_common::CoreEvent::Request(_)) {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn closed(&self, _record: &ConnRecord) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    struct TriggerErrWire {
+        trigger: AtomicBool,
+        waker: Mutex<Option<std::task::Waker>>,
+        closed_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    }
+    impl PacketSession for TriggerErrWire {
+        fn poll_send(
+            &self,
+            _cx: &mut Context<'_>,
+            _packet: &mut PacketBuf,
+            _target: &Address,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_recv(
+            &self,
+            cx: &mut Context<'_>,
+            _packet: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            if self.trigger.load(Ordering::Acquire) {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+            }
+            *lock(&self.waker) = Some(cx.waker().clone());
+            if self.trigger.load(Ordering::Acquire) {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+            }
+            Poll::Pending
+        }
+        fn close(&self) {
+            if let Some(tx) = lock(&self.closed_tx).take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let sink = Arc::new(CountingEventSink {
+        requests: AtomicUsize::new(0),
+        closed: AtomicUsize::new(0),
+    });
+    let table = ConnTable::new(sink.clone(), Default::default());
+    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let inner = _tunnel.inner().clone();
+    let assoc = TunnelAssoc::new(inner.clone());
+    let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
+    let wire = Arc::new(TriggerErrWire {
+        trigger: AtomicBool::new(false),
+        waker: Mutex::new(None),
+        closed_tx: Mutex::new(Some(closed_tx)),
+    });
+
+    let wire_hook = wire.clone();
+    let assoc_hook = assoc.clone();
+    let inner_hook = inner.clone();
+    let closed_rx = Mutex::new(closed_rx);
+    lock(&assoc.hooks).before_announce = Some(Arc::new(move || {
+        // Trigger receive_loop exit AFTER publish_once so Ready is removed from open.slots
+        // BEFORE assoc.close() runs.
+        wire_hook.trigger.store(true, Ordering::Release);
+        if let Some(w) = lock(&wire_hook.waker).take() {
+            w.wake();
+        }
+        lock(&closed_rx)
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive_loop must exit and close wire");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inner_hook.nat.assoc_slots.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "receive_loop must remove slot");
+            std::thread::yield_now();
+        }
+        assoc_hook.close();
+    }));
+
+    let gate = GateOutbound::arc(false, []);
+    let decision = direct_decision(gate);
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let dst = target();
+    let state = udp_state(dst.clone());
+    let spec = SessionSpec {
+        state: &state,
+        conn: 98,
+        decision: &decision,
+        reply: &reply,
+        target: &dst,
+        closes: inner.table.closes(),
+    };
+    let wire_tx = wire.clone();
+    let sess = assoc
+        .session_for_with_test(
+            &spec,
+            || async move { Ok(wire_tx as Arc<dyn PacketSession>) },
+        )
+        .await
+        .expect("published before receive exit");
+    drop(sess);
+
+    assert!(inner.table.snapshot().is_empty());
+    assert_eq!(
+        sink.requests.load(Ordering::SeqCst),
+        0,
+        "assoc.close() after receive_loop removed Ready slot must still suppress Request"
+    );
+    assert_eq!(sink.closed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assoc_close_waits_for_in_flight_announce_before_returning() {
+    struct BlockingRequestSink {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        finished: AtomicBool,
+        events: Mutex<Vec<&'static str>>,
+    }
+    impl concord_common::EventSink for BlockingRequestSink {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, event: concord_common::CoreEvent) {
+            if matches!(event, concord_common::CoreEvent::Request(_)) {
+                lock(&self.events).push("request");
+                let _ = self.entered.send(());
+                if let Some(rx) = lock(&self.release).take() {
+                    rx.recv_timeout(Duration::from_secs(2))
+                        .expect("release request sink");
+                }
+                self.finished.store(true, Ordering::SeqCst);
+            }
+        }
+        fn closed(&self, _record: &ConnRecord) {
+            lock(&self.events).push("closed");
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let sink = Arc::new(BlockingRequestSink {
+        entered: entered_tx,
+        release: Mutex::new(Some(release_rx)),
+        finished: AtomicBool::new(false),
+        events: Mutex::new(Vec::new()),
+    });
+    let table = ConnTable::new(sink.clone(), Default::default());
+    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let inner = _tunnel.inner().clone();
+    let assoc = TunnelAssoc::new(inner.clone());
+
+    let dial_task = tokio::spawn({
+        let inner = inner.clone();
+        let assoc = assoc.clone();
+        async move {
+            let wire = Arc::new(Wire::default());
+            let gate = GateOutbound::arc(false, []);
+            let decision = direct_decision(gate);
+            let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+            let dst = target();
+            let state = udp_state(dst.clone());
+            let spec = SessionSpec {
+                state: &state,
+                conn: 99,
+                decision: &decision,
+                reply: &reply,
+                target: &dst,
+                closes: inner.table.closes(),
+            };
+            assoc
+                .session_for_with_test(&spec, || async move { Ok(wire as Arc<dyn PacketSession>) })
+                .await
+                .expect("published")
+        }
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("announce_listed must reach Request sink");
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let wait_tx = ev_tx.clone();
+    lock(&assoc.hooks).emit_wait_entered = Some(Arc::new(move || {
+        let _ = wait_tx.send(("waiting", false));
+    }));
+    let assoc_close = assoc.clone();
+    let sink_check = sink.clone();
+    let t_close = std::thread::spawn(move || {
+        assoc_close.close();
+        let _ = ev_tx.send(("done", sink_check.finished.load(Ordering::SeqCst)));
+    });
+
+    assert_eq!(
+        ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("assoc.close() must wait for in-flight Request announce"),
+        ("waiting", false)
+    );
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("assoc.close() must finish once Request announce returns"),
+        ("done", true)
+    );
+    t_close.join().unwrap();
+    let sess = dial_task.await.unwrap();
+    drop(sess);
+    assert_eq!(*lock(&sink.events), vec!["request", "closed"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assoc_close_waits_for_in_gate_spawn_established() {
+    let (tunnel, inner) = inner();
+    let wire = Arc::new(Wire::default());
+    let gate = GateOutbound::arc(false, [wire.clone() as Arc<dyn PacketSession>]);
+    let _runtime = test_runtime(&tunnel, &inner, gate);
+    let handle = tunnel.open_udp_assoc().expect("open_udp_assoc");
+    let assoc = lock(&inner.nat.assocs)[0]
+        .upgrade()
+        .expect("opened TunnelAssoc");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let release_rx = Mutex::new(release_rx);
+    lock(&assoc.hooks).before_spawn = Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+        lock(&release_rx)
+            .recv_timeout(Duration::from_secs(2))
+            .expect("before_spawn release");
+    }));
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let contend_tx = ev_tx.clone();
+    lock(&assoc.hooks).close_contended = Some(Arc::new(move || {
+        let _ = contend_tx.send("contended");
+    }));
+
+    let rt = tokio::runtime::Handle::current();
+    let handle_tx = handle.clone();
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let t_handle = std::thread::spawn(move || {
+        let _enter = rt.enter();
+        let inbound = InboundInfo::new(InboundKind::Socks5);
+        handle_tx.handle(
+            UdpFlow {
+                inbound: &inbound,
+                src: source(),
+                conn: 94,
+                dst: target(),
+                dscp: 0,
+            },
+            UdpPayload::Borrowed(b"first"),
+            &reply,
+        );
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("spawn_established must fire before_spawn hook");
+
+    let assoc_close = assoc.clone();
+    let t_close = std::thread::spawn(move || {
+        assoc_close.close();
+        let _ = ev_tx.send("done");
+    });
+    assert_eq!(
+        ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("assoc.close() must contend or finish"),
+        "contended",
+        "spawn_established must run while AssocAdmit blocks assoc.close()"
+    );
+
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        ev_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("assoc.close() must finish once spawn_established releases gate"),
+        "done"
+    );
+    t_handle.join().unwrap();
+    t_close.join().unwrap();
+    assert!(assoc.gate.cancel.is_cancelled());
+    assert_eq!(inner.nat.assoc_flows.load(Ordering::Acquire), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "re-entrant TunnelAssoc::close()")]
+fn nested_admit_debug_assert_catches_outer_assoc_reentry() {
+    let (_tunnel, inner) = inner();
+    let assoc_a = TunnelAssoc::new(inner.clone());
+    let assoc_b = TunnelAssoc::new(inner);
+    let _admit_a = assoc_a.admit().expect("admit A");
+    let _admit_b = assoc_b.admit().expect("admit B");
+    // Closing outer assoc_a while inner assoc_b also holds an AssocAdmit must still trip.
+    assoc_a.close();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn out_of_order_admit_drop_clears_tracking_cleanly() {
+    let (_tunnel, inner) = inner();
+    let assoc_a = TunnelAssoc::new(inner.clone());
+    let assoc_b = TunnelAssoc::new(inner);
+    let admit_a = assoc_a.admit().expect("admit A");
+    let admit_b = assoc_b.admit().expect("admit B");
+    drop(admit_a);
+    assoc_a.close();
+    drop(admit_b);
+    assoc_b.close();
+    assert!(assoc_a.gate.cancel.is_cancelled());
+    assert!(assoc_b.gate.cancel.is_cancelled());
 }

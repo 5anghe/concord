@@ -66,13 +66,15 @@ pub(crate) struct UdpNat {
     pub(super) flows: DashMap<FlowId, Arc<Flow>>,
     /// The flows in the order the sweep clock last saw them active, oldest first.
     recency: Mutex<VecDeque<Recent>>,
-    pub(super) slots: DashMap<SessionKey, Arc<OnceCell<Arc<Session>>>>,
+    pub(super) slots: DashMap<SessionKey, SessionSlot>,
     /// Counts the idle sweep's ticks.
     pub(super) clock: AtomicU32,
     pub(super) scanning: AtomicBool,
     pub(super) assoc_flows: AtomicUsize,
     pub(super) assoc_slots: AtomicUsize,
     pub(super) assocs: Mutex<Vec<Weak<TunnelAssoc>>>,
+    #[cfg(test)]
+    pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl UdpNat {
@@ -80,16 +82,21 @@ impl UdpNat {
         self.clock.load(Ordering::Relaxed)
     }
 
-    pub(super) fn take_flow(
-        &self,
-        id: &FlowId,
-        ptr: *const Flow,
-    ) -> Option<(Arc<Flow>, Option<FlowBinding>)> {
+    fn take_flow(&self, id: &FlowId, ptr: *const Flow) -> Option<(Arc<Flow>, Option<FlowBinding>)> {
         let mut binding = None;
         let (_, flow) = self.flows.remove_if(id, |_, cur| {
             std::ptr::eq(Arc::as_ptr(cur), ptr) && binding.replace(cur.take_for_retire()).is_none()
         })?;
         Some((flow, binding?))
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_flow_for_test(
+        &self,
+        id: &FlowId,
+        ptr: *const Flow,
+    ) -> Option<(Arc<Flow>, Option<FlowBinding>)> {
+        self.take_flow(id, ptr)
     }
 
     pub(super) fn retire_flow_instance(&self, id: &FlowId, flow: &Arc<Flow>) {
@@ -113,7 +120,7 @@ impl UdpNat {
             }
         }
         self.slots.remove_if(&session.key, |_, slot| {
-            slot.get()
+            slot.ready()
                 .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), session))
         });
         session.inner.close();
@@ -246,19 +253,24 @@ pub(super) fn ready_or_queue(
     payload: &[u8],
 ) -> Option<(Arc<Session>, Address)> {
     flow.last_active.store(inner.nat.now(), Ordering::Relaxed);
-    if let Some(ready) = flow.snapshot()? {
-        return Some(ready);
+    match flow.snapshot() {
+        FlowSnapshot::Ready(session, target) => return Some((session, target)),
+        FlowSnapshot::Retired => return None,
+        FlowSnapshot::Pending => {}
     }
     let mut pending = lock(&flow.pending);
-    if let Some(ready) = flow.snapshot()? {
-        return Some(ready);
+    match flow.snapshot() {
+        FlowSnapshot::Ready(session, target) => return Some((session, target)),
+        FlowSnapshot::Retired => return None,
+        FlowSnapshot::Pending => {}
     }
-    let wake = pending.sniff.feed(payload);
+    let discarded = pending.sniff.feed(payload);
     if pending.queue.len() < PENDING_CAPACITY {
         pending.queue.push_back(Queued::unsent(payload));
     }
     drop(pending);
-    if wake {
+    if let Some(discarded) = discarded {
+        drop(discarded);
         flow.sniffed.notify_one();
     }
     None
@@ -306,6 +318,10 @@ pub(super) fn build_flow(inner: &Inner, plan: Option<QuicPlan>) -> Arc<Flow> {
 }
 
 pub(super) fn spawn_established(inner: &Arc<Inner>, init: FlowInit) {
+    #[cfg(test)]
+    if let FlowTarget::Assoc(ref flow) = init.target {
+        flow.fire_before_spawn();
+    }
     start_scanner(inner);
     let (id, target) = (init.id.clone(), init.target.clone());
     if !inner.tasks.spawn_to_end(establish(inner.clone(), init)) {
@@ -392,8 +408,8 @@ pub(super) async fn finish_sniffing(flow: &Flow, state: &mut FlowState) {
     {
         let _ = timeout_at(deadline, notified).await;
     }
-    let outcome = lock(&flow.pending).sniff.finish();
-    if let Some(outcome) = outcome {
+    let prev = std::mem::replace(&mut lock(&flow.pending).sniff, SniffState::Idle);
+    if let SniffState::Done(outcome) = prev {
         outcome.apply(&mut state.sniff_target());
     }
 }
@@ -422,12 +438,23 @@ pub(super) fn bind_flow_to_session(
     }
     flows.insert(id.clone(), Arc::downgrade(flow_arc));
     drop(guard);
-    if let (Some(origin), Some(ip)) = (id.dst.ip(), target.ip()) {
-        session.map_target(unmap(ip), unmap(origin));
-    }
+    let restore = match (id.dst.ip(), target.ip()) {
+        (Some(origin), Some(ip)) => {
+            let (ip, origin) = (unmap(ip), unmap(origin));
+            session.map_target(ip, origin).then_some((ip, origin))
+        }
+        _ => None,
+    };
     session.update_reply(reply);
     let cancel = CancellationToken::new();
-    *phase = FlowPhase::Bound(FlowBinding(session.clone(), id.clone()), cancel.clone());
+    *phase = FlowPhase::Active(
+        FlowBinding {
+            session: session.clone(),
+            id: id.clone(),
+            restore,
+        },
+        ActiveState::Bound(cancel.clone()),
+    );
     drop(phase);
     Some(BoundFlow {
         flow,
@@ -540,15 +567,16 @@ pub(super) async fn flush_bound(inner: &Arc<Inner>, bound: &BoundFlow) -> bool {
             let mut pending = lock(&flow.pending);
             if pending.queue.is_empty() {
                 let mut phase = write(&flow.phase);
-                let FlowPhase::Bound(b, _) = &mut *phase else {
+                let FlowPhase::Active(_, active @ ActiveState::Bound(_)) = &mut *phase else {
                     return false;
                 };
-                let next =
-                    FlowPhase::Ready(bound.target.clone(), FlowBinding(b.0.clone(), b.1.clone()));
-                _replaced = std::mem::replace(&mut *phase, next);
+                _replaced = std::mem::replace(active, ActiveState::Ready(bound.target.clone()));
                 return true;
             }
-            if !matches!(*read(&flow.phase), FlowPhase::Bound(..)) {
+            if !matches!(
+                *read(&flow.phase),
+                FlowPhase::Active(_, ActiveState::Bound(_))
+            ) {
                 return false;
             }
             std::mem::take(&mut pending.queue)
