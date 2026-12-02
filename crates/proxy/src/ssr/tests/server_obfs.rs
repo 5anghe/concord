@@ -167,7 +167,7 @@ impl Layer for ServerObfs {
         Ok(())
     }
 
-    fn split(self) -> (BoxLayer, BoxLayer) {
+    fn split_decoder(&mut self) -> BoxLayer {
         unreachable!("the test server is never split")
     }
 }

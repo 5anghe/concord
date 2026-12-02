@@ -49,7 +49,7 @@ impl Layer for ServerCipher {
         self.inner.decode(input, decoded, reply)
     }
 
-    fn split(self) -> (BoxLayer, BoxLayer) {
+    fn split_decoder(&mut self) -> BoxLayer {
         unreachable!("the test server is never split")
     }
 }
@@ -212,7 +212,7 @@ impl Layer for ServerProtocol {
         }
     }
 
-    fn split(self) -> (BoxLayer, BoxLayer) {
+    fn split_decoder(&mut self) -> BoxLayer {
         unreachable!("the test server is never split")
     }
 }

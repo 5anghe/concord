@@ -240,6 +240,7 @@ async fn resumption_defers_hello_and_uses_sealed_ticket_context() {
             assert!(far.read(&mut [0]).now_or_never().is_none());
             let writing = tokio::spawn(async move {
                 io.write_all(b"hi").await.unwrap();
+                io.flush().await.unwrap();
                 io
             });
             let mut hello = vec![0; 48 + 18 + 32 + 5 + 2 + 16];

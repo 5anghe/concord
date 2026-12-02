@@ -612,7 +612,12 @@ async fn reset_sessions_closes_underlying_connection_while_old_tunnel_is_held() 
     .await
     .expect("reset_sessions must close the underlying TCP/TLS connection even while a tunnel handle lives");
 
-    assert!(old.write_all(b"after reset").await.is_err());
+    let result = async {
+        old.write_all(b"after reset").await?;
+        old.flush().await
+    }
+    .await;
+    assert!(result.is_err());
     drop(old);
 }
 

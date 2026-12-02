@@ -10,14 +10,20 @@ enum State {
     Closed,
 }
 
-pub(crate) struct Outgoing {
+pub struct Outgoing {
     buf: Vec<u8>,
     off: usize,
     state: State,
 }
 
+impl Default for Outgoing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Outgoing {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Outgoing {
             buf: Vec::new(),
             off: 0,
@@ -25,20 +31,20 @@ impl Outgoing {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.off >= self.buf.len()
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         matches!(self.state, State::Active)
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.buf.clear();
         self.off = 0;
     }
 
-    pub(crate) fn check_state(&mut self) -> io::Result<()> {
+    pub fn check_state(&mut self) -> io::Result<()> {
         match std::mem::replace(&mut self.state, State::Closed) {
             State::Active => {
                 self.state = State::Active;
@@ -49,13 +55,13 @@ impl Outgoing {
         }
     }
 
-    pub(crate) fn fail(&mut self, err: io::Error) -> io::Error {
+    pub fn fail(&mut self, err: io::Error) -> io::Error {
         self.clear();
         self.state = State::Closed;
         err
     }
 
-    pub(crate) fn defer_error(&mut self, err: io::Error) {
+    pub fn defer_error(&mut self, err: io::Error) {
         self.clear();
         self.state = State::Deferred(err);
     }
@@ -65,11 +71,11 @@ impl Outgoing {
         self.buf.len().saturating_sub(self.off)
     }
 
-    pub(crate) fn queue_raw(&mut self, bytes: &[u8]) {
+    pub fn queue_raw(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
 
-    pub(crate) fn queue_vec(&mut self, bytes: Vec<u8>) {
+    pub fn queue_vec(&mut self, bytes: Vec<u8>) {
         if self.is_empty() {
             self.buf = bytes;
             self.off = 0;
@@ -78,21 +84,24 @@ impl Outgoing {
         }
     }
 
-    pub(crate) fn queue_with(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
+    pub fn queue_with(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
         encode(&mut self.buf);
     }
 
-    pub(crate) fn poll_drain<S: AsyncWrite + Unpin + ?Sized>(
+    pub fn poll_drain_chunked<S: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         inner: &mut S,
         cx: &mut Context<'_>,
+        mut next_chunk: impl FnMut(usize) -> usize,
     ) -> Poll<io::Result<()>> {
         self.check_state()?;
         while let Some(pending) = self.buf.get(self.off..) {
             if pending.is_empty() {
                 break;
             }
-            match Pin::new(&mut *inner).poll_write(cx, pending) {
+            let take = next_chunk(pending.len()).clamp(1, pending.len());
+            let chunk = pending.get(..take).unwrap_or(pending);
+            match Pin::new(&mut *inner).poll_write(cx, chunk) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(self.fail(io::ErrorKind::WriteZero.into())));
@@ -106,18 +115,39 @@ impl Outgoing {
         Poll::Ready(Ok(()))
     }
 
+    pub fn poll_drain<S: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_drain_chunked(inner, cx, |remaining| remaining)
+    }
+
+    /// Opportunistically drains a just-committed record, deferring any error to the next poll
+    /// so the partial record is never resent.
+    pub fn poll_drain_committed_chunked<S: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut Context<'_>,
+        next_chunk: impl FnMut(usize) -> usize,
+    ) {
+        if let Poll::Ready(Err(err)) = self.poll_drain_chunked(inner, cx, next_chunk) {
+            self.defer_error(err);
+        }
+    }
+
     /// Drains any previously accepted record, then encodes up to `max` bytes of `data`
     /// and starts draining it. Returns `Ready(Ok(take))` once encoded so `Pending` never
     /// consumes caller bytes (`tokio::io::AsyncWrite` contract). If the opportunistic
     /// drain errors after commit, the buffer is cleared and the error is deferred to the
     /// next poll so the partial record is never resent.
-    pub(crate) fn poll_write_record<S: AsyncWrite + Unpin + ?Sized>(
+    pub fn poll_write_record_try<S: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         inner: &mut S,
         cx: &mut Context<'_>,
         data: &[u8],
         max: usize,
-        encode: impl FnOnce(&mut Vec<u8>, &[u8]),
+        encode: impl FnOnce(&mut Vec<u8>, &[u8]) -> io::Result<()>,
     ) -> Poll<io::Result<usize>> {
         let take = data.len().min(max);
         let Some(chunk) = data.get(..take).filter(|chunk| !chunk.is_empty()) else {
@@ -125,14 +155,28 @@ impl Outgoing {
             return Poll::Ready(Ok(0));
         };
         ready!(self.poll_drain(inner, cx))?;
-        encode(&mut self.buf, chunk);
-        if let Poll::Ready(Err(err)) = self.poll_drain(inner, cx) {
-            self.defer_error(err);
+        if let Err(err) = encode(&mut self.buf, chunk) {
+            return Poll::Ready(Err(self.fail(err)));
         }
+        self.poll_drain_committed_chunked(inner, cx, |remaining| remaining);
         Poll::Ready(Ok(take))
     }
 
-    pub(crate) fn poll_write_passthrough<S: AsyncWrite + Unpin + ?Sized>(
+    pub fn poll_write_record<S: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut Context<'_>,
+        data: &[u8],
+        max: usize,
+        encode: impl FnOnce(&mut Vec<u8>, &[u8]),
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_record_try(inner, cx, data, max, |out, chunk| {
+            encode(out, chunk);
+            Ok(())
+        })
+    }
+
+    pub fn poll_write_passthrough<S: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         inner: &mut S,
         cx: &mut Context<'_>,
@@ -148,7 +192,7 @@ impl Outgoing {
 
     /// Sends `prefix` ahead of the first non-empty write as one record, then passes later
     /// writes straight through once the first write drains.
-    pub(crate) fn poll_write_prefixed<S: AsyncWrite + Unpin + ?Sized>(
+    pub fn poll_write_prefixed<S: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         inner: &mut S,
         cx: &mut Context<'_>,

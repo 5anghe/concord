@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
+use concord_transport::Outgoing;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::crypto::Aead;
@@ -60,10 +61,7 @@ pub(crate) struct EncryptedWrite {
     aead: Aead,
     united: Arc<[u8]>,
     prewrite: Vec<u8>,
-    pending: Vec<u8>,
-    position: usize,
-    accepted: Option<usize>,
-    failed: bool,
+    out: Outgoing,
 }
 
 impl Encrypted {
@@ -108,10 +106,7 @@ impl Encrypted {
                 aead: session.send,
                 united: session.united,
                 prewrite: session.prewrite,
-                pending: Vec::new(),
-                position: 0,
-                accepted: None,
-                failed: false,
+                out: Outgoing::new(),
             },
         }
     }
@@ -264,50 +259,30 @@ impl EncryptedWrite {
     pub(crate) fn raw_mut(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin + 'static) {
         &mut self.io
     }
+}
 
-    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while let Some(rest) = self.pending.get(self.position..).filter(|r| !r.is_empty()) {
-            let result = ready!(Pin::new(&mut self.io).poll_write(cx, rest));
-            let n = match result {
-                Ok(0) => {
-                    self.failed = true;
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
-                Ok(n) => n,
-                Err(error) => {
-                    self.failed = true;
-                    return Poll::Ready(Err(error));
-                }
-            };
-            self.position += n;
-        }
-        self.pending.clear();
-        self.position = 0;
-        Poll::Ready(Ok(()))
+fn seal_record(
+    aead: &mut Aead,
+    united: &[u8],
+    prewrite: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    chunk: &[u8],
+) -> io::Result<()> {
+    let length = u16::try_from(chunk.len() + 16)
+        .map_err(invalid)?
+        .to_be_bytes();
+    let header = [23, 3, 3, length[0], length[1]];
+    out.append(prewrite);
+    let record_start = out.len();
+    out.extend_from_slice(&header);
+    let body_start = out.len();
+    out.extend_from_slice(chunk);
+    let tag = aead.seal_slice(out.split_at_mut(body_start).1, &header)?;
+    out.extend_from_slice(tag.as_ref());
+    if aead.nonce_wrapped() {
+        *aead = Aead::new(out.split_at(record_start).1, united, aead.uses_aes())?;
     }
-
-    fn stage(&mut self, data: &[u8]) -> io::Result<usize> {
-        let take = data.len().min(MAX_PLAINTEXT);
-        let length = u16::try_from(take + 16).map_err(invalid)?.to_be_bytes();
-        let header = [23, 3, 3, length[0], length[1]];
-        self.pending.append(&mut self.prewrite);
-        let record_start = self.pending.len();
-        self.pending.extend_from_slice(&header);
-        let body_start = self.pending.len();
-        self.pending.extend_from_slice(data.split_at(take).0);
-        let tag = self
-            .aead
-            .seal_slice(self.pending.split_at_mut(body_start).1, &header)?;
-        self.pending.extend_from_slice(tag.as_ref());
-        if self.aead.nonce_wrapped() {
-            self.aead = Aead::new(
-                self.pending.split_at(record_start).1,
-                &self.united,
-                self.aead.uses_aes(),
-            )?;
-        }
-        Ok(take)
-    }
+    Ok(())
 }
 
 impl AsyncWrite for EncryptedWrite {
@@ -317,33 +292,24 @@ impl AsyncWrite for EncryptedWrite {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.failed {
-            return Poll::Ready(Err(invalid("write after transport failure")));
-        }
-        if let Some(accepted) = this.accepted {
-            ready!(this.drain(cx))?;
-            this.accepted = None;
-            return Poll::Ready(Ok(accepted));
-        }
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let accepted = this.stage(data)?;
-        this.accepted = Some(accepted);
-        ready!(this.drain(cx))?;
-        this.accepted = None;
-        Poll::Ready(Ok(accepted))
+        let aead = &mut this.aead;
+        let united = &this.united;
+        let prewrite = &mut this.prewrite;
+        this.out
+            .poll_write_record_try(&mut this.io, cx, data, MAX_PLAINTEXT, |out, chunk| {
+                seal_record(aead, united, prewrite, out, chunk)
+            })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.drain(cx))?;
+        ready!(this.out.poll_drain(&mut this.io, cx))?;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.drain(cx))?;
+        ready!(this.out.poll_drain(&mut this.io, cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }
@@ -381,5 +347,94 @@ impl Stream for Encrypted {
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         (Box::new(self.reader), Box::new(self.writer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use concord_common::sync::lock;
+
+    use super::*;
+
+    #[test]
+    fn encrypted_write_cancelled_with_same_length_replacement_delivers_both_records() {
+        struct GateState {
+            budget: usize,
+            written: Vec<u8>,
+        }
+        struct GateWrite(Arc<Mutex<GateState>>);
+        impl AsyncWrite for GateWrite {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut g = lock(&self.0);
+                if g.budget == 0 {
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(g.budget);
+                g.written.extend_from_slice(&buf[..take]);
+                g.budget -= take;
+                Poll::Ready(Ok(take))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let united: Arc<[u8]> = Arc::from(&[0x33u8; 32][..]);
+        let iv = [0x44u8; 16];
+        let state = Arc::new(Mutex::new(GateState {
+            budget: 8,
+            written: Vec::new(),
+        }));
+        let mut writer = EncryptedWrite {
+            io: MaskedWrite::new(Box::new(GateWrite(state.clone())), None),
+            aead: Aead::new(&iv, &united, true).unwrap(),
+            united: united.clone(),
+            prewrite: Vec::new(),
+            out: Outgoing::new(),
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"AAAA"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(
+            Pin::new(&mut writer)
+                .poll_write(&mut cx, b"BBBB")
+                .is_pending()
+        );
+        lock(&state).budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"BBBB"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let wire = lock(&state).written.clone();
+        let mut opener = Aead::new(&iv, &united, true).unwrap();
+        let mut cursor = 0;
+        let mut plain = Vec::new();
+        while cursor < wire.len() {
+            let header = &wire[cursor..cursor + 5];
+            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            cursor += 5;
+            let mut body = wire[cursor..cursor + len].to_vec();
+            cursor += len;
+            let n = opener.open_slice(&mut body, header).unwrap();
+            plain.extend_from_slice(&body[..n]);
+        }
+        assert_eq!(plain, b"AAAABBBB");
     }
 }

@@ -6,6 +6,7 @@ use std::task::{Context, Poll, ready};
 
 use concord_common::{Address, BoxRead, BoxWrite, Stream};
 use concord_tls::{TlsConn, TlsRead, TlsWrite};
+use concord_transport::Outgoing;
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -348,12 +349,9 @@ struct VisionWriter<W> {
     write_filter: bool,
     write_direct: bool,
     user_once: Option<[u8; 16]>,
-    tls_out: Vec<u8>,
-    tls_pos: usize,
-    raw_out: Vec<u8>,
-    raw_pos: usize,
+    tls_out: Outgoing,
+    raw_out: Outgoing,
     switch_pending: bool,
-    staged: Option<usize>,
 }
 
 impl Vision {
@@ -429,12 +427,9 @@ impl<R, W> Vision<R, W> {
                 write_filter: true,
                 write_direct: false,
                 user_once: Some(user),
-                tls_out: Vec::new(),
-                tls_pos: 0,
-                raw_out: Vec::new(),
-                raw_pos: 0,
+                tls_out: Outgoing::new(),
+                raw_out: Outgoing::new(),
                 switch_pending: false,
-                staged: None,
             },
         }
     }
@@ -467,13 +462,10 @@ impl<R: VisionRead> VisionReader<R> {
 impl<W: VisionWrite> VisionWriter<W> {
     fn stage_filtered(&mut self, data: &[u8]) {
         if data.is_empty() {
-            apply_padding(
-                &mut self.tls_out,
-                &[],
-                COMMAND_CONTINUE,
-                &mut self.user_once,
-                true,
-            );
+            let user_once = &mut self.user_once;
+            self.tls_out.queue_with(|out| {
+                apply_padding(out, &[], COMMAND_CONTINUE, user_once, true);
+            });
             return;
         }
         let mut filter = lock(&self.filter);
@@ -487,7 +479,7 @@ impl<W: VisionWrite> VisionWriter<W> {
                 } else {
                     &mut self.tls_out
                 };
-                target.extend_from_slice(content);
+                target.queue_raw(content);
                 continue;
             }
             let mut command = COMMAND_CONTINUE;
@@ -504,41 +496,27 @@ impl<W: VisionWrite> VisionWriter<W> {
                 self.write_filter = false;
                 padding = false;
             }
-            apply_padding(
-                &mut self.tls_out,
-                content,
-                command,
-                &mut self.user_once,
-                filter.is_tls,
-            );
+            let user_once = &mut self.user_once;
+            let is_tls = filter.is_tls;
+            self.tls_out.queue_with(|out| {
+                apply_padding(out, content, command, user_once, is_tls);
+            });
         }
     }
 
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while let Some(rest) = self.tls_out.get(self.tls_pos..).filter(|r| !r.is_empty()) {
-            match ready!(Pin::new(&mut self.io).poll_write(cx, rest)) {
-                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Ok(n) => self.tls_pos += n,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-        self.tls_out.clear();
-        self.tls_pos = 0;
+        ready!(self.tls_out.poll_drain(&mut self.io, cx))?;
         if self.switch_pending {
-            ready!(Pin::new(&mut self.io).poll_flush(cx))?;
-            self.switch_pending = false;
-            self.write_direct = true;
-        }
-        while let Some(rest) = self.raw_out.get(self.raw_pos..).filter(|r| !r.is_empty()) {
-            let raw = self.io.get_mut().raw_write();
-            match ready!(Pin::new(&mut *raw).poll_write(cx, rest)) {
-                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Ok(n) => self.raw_pos += n,
-                Err(err) => return Poll::Ready(Err(err)),
+            match ready!(Pin::new(&mut self.io).poll_flush(cx)) {
+                Ok(()) => {
+                    self.switch_pending = false;
+                    self.write_direct = true;
+                }
+                Err(err) => return Poll::Ready(Err(self.tls_out.fail(err))),
             }
         }
-        self.raw_out.clear();
-        self.raw_pos = 0;
+        let raw = self.io.get_mut().raw_write();
+        ready!(self.raw_out.poll_drain(&mut *raw, cx))?;
         Poll::Ready(Ok(()))
     }
 }
@@ -656,14 +634,11 @@ impl<W: VisionWrite> AsyncWrite for VisionWriter<W> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
-        if let Some(accepted) = this.staged.take() {
-            return Poll::Ready(Ok(accepted));
-        }
         if this.write_filter {
             this.stage_filtered(data);
-            this.staged = Some(data.len());
-            ready!(this.drain(cx))?;
-            this.staged = None;
+            if let Poll::Ready(Err(err)) = this.drain(cx) {
+                this.tls_out.defer_error(err);
+            }
             return Poll::Ready(Ok(data.len()));
         }
         if this.write_direct {
@@ -675,10 +650,11 @@ impl<W: VisionWrite> AsyncWrite for VisionWriter<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.write_filter && this.user_once.is_some() && this.staged.is_none() {
-            ready!(Pin::new(&mut *this).poll_write(cx, &[]))?;
-        }
         ready!(this.drain(cx))?;
+        if this.write_filter && this.user_once.is_some() {
+            this.stage_filtered(&[]);
+            ready!(this.drain(cx))?;
+        }
         if this.write_direct {
             let raw = this.io.get_mut().raw_write();
             return Pin::new(&mut *raw).poll_flush(cx);
@@ -822,5 +798,100 @@ mod tests {
         filter.run(&hello);
         assert!(filter.is_tls && filter.is_tls12_or_above);
         assert!(filter.enable_xtls);
+    }
+
+    #[test]
+    fn vision_writer_cancelled_write_with_same_length_replacement_delivers_both_frames() {
+        struct GateWrite {
+            budget: usize,
+            written: Vec<u8>,
+        }
+
+        impl AsyncWrite for GateWrite {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.budget == 0 {
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.budget);
+                self.written.extend_from_slice(&buf[..take]);
+                self.budget -= take;
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl VisionWrite for GateWrite {
+            type Raw = Self;
+            fn raw_write(&mut self) -> &mut Self::Raw {
+                self
+            }
+        }
+
+        let user = [0x5Au8; 16];
+        let mut writer = VisionWriter {
+            io: HeadFirst::new(
+                GateWrite {
+                    budget: 10,
+                    written: Vec::new(),
+                },
+                Vec::new(),
+            ),
+            filter: Arc::new(Mutex::new(Filter::new())),
+            write_filter: true,
+            write_direct: false,
+            user_once: Some(user),
+            tls_out: Outgoing::new(),
+            raw_out: Outgoing::new(),
+            switch_pending: false,
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"AAAA"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(
+            Pin::new(&mut writer)
+                .poll_write(&mut cx, b"BBBB")
+                .is_pending()
+        );
+        writer.io.get_mut().budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"BBBB"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        // Decode Vision padding frames from wire and verify both AAAA and BBBB arrived in order.
+        let wire = &writer.io.get_mut().written;
+        assert_eq!(&wire[..16], &user);
+        let mut cursor = 16;
+        let mut payloads = Vec::new();
+        while cursor + 5 <= wire.len() {
+            let cmd = wire[cursor];
+            let content_len = usize::from(u16::from_be_bytes([wire[cursor + 1], wire[cursor + 2]]));
+            let pad_len = usize::from(u16::from_be_bytes([wire[cursor + 3], wire[cursor + 4]]));
+            cursor += 5;
+            payloads.push(wire[cursor..cursor + content_len].to_vec());
+            cursor += content_len + pad_len;
+            if cmd != COMMAND_CONTINUE {
+                break;
+            }
+        }
+        assert_eq!(payloads, vec![b"AAAA".to_vec(), b"BBBB".to_vec()]);
     }
 }

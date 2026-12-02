@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use concord_common::{BoxRead, BoxWrite};
+use concord_transport::Outgoing;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::crypto::Ctr;
@@ -84,9 +85,7 @@ impl AsyncRead for MaskedRead {
 pub(super) struct MaskedWrite {
     inner: BoxWrite,
     mask: Option<HeaderMask>,
-    pending: Vec<u8>,
-    position: usize,
-    accepted: usize,
+    out: Outgoing,
 }
 
 impl MaskedWrite {
@@ -94,23 +93,8 @@ impl MaskedWrite {
         Self {
             inner,
             mask,
-            pending: Vec::new(),
-            position: 0,
-            accepted: 0,
+            out: Outgoing::new(),
         }
-    }
-
-    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while let Some(rest) = self.pending.get(self.position..).filter(|r| !r.is_empty()) {
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, rest))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.position += n;
-        }
-        self.pending.clear();
-        self.position = 0;
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -121,29 +105,26 @@ impl AsyncWrite for MaskedWrite {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.mask.is_none() {
-            return Pin::new(&mut this.inner).poll_write(cx, data);
-        }
-        if this.pending.is_empty() {
-            this.pending.extend_from_slice(data);
-            this.accepted = data.len();
-            if let Some(mask) = &mut this.mask {
-                mask.apply(&mut this.pending, false);
-            }
-        }
-        ready!(this.drain(cx))?;
-        Poll::Ready(Ok(this.accepted))
+        let Some(mask) = &mut this.mask else {
+            return this.out.poll_write_passthrough(&mut this.inner, cx, data);
+        };
+        this.out
+            .poll_write_record(&mut this.inner, cx, data, usize::MAX, |out, chunk| {
+                let start = out.len();
+                out.extend_from_slice(chunk);
+                mask.apply(out.split_at_mut(start).1, false);
+            })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.drain(cx))?;
+        ready!(this.out.poll_drain(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.drain(cx))?;
+        ready!(this.out.poll_drain(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -194,5 +175,72 @@ mod invalid_prefix_tests {
         assert_eq!(actual, expected);
         HeaderMask::new(b"key", [7; 16], 0).apply(&mut actual, true);
         assert_eq!(actual, input);
+    }
+
+    #[test]
+    fn masked_write_cancelled_with_same_length_replacement_delivers_both() {
+        use concord_common::sync::lock;
+        use std::sync::{Arc, Mutex};
+
+        struct GateState {
+            budget: usize,
+            written: Vec<u8>,
+        }
+        struct GateWrite(Arc<Mutex<GateState>>);
+        impl AsyncWrite for GateWrite {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut g = lock(&self.0);
+                if g.budget == 0 {
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(g.budget);
+                g.written.extend_from_slice(&buf[..take]);
+                g.budget -= take;
+                Poll::Ready(Ok(take))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let state = Arc::new(Mutex::new(GateState {
+            budget: 2,
+            written: Vec::new(),
+        }));
+        let mut writer = MaskedWrite::new(
+            Box::new(GateWrite(state.clone())),
+            Some(HeaderMask::new(b"key", [7; 16], 0)),
+        );
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"AAAA"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(
+            Pin::new(&mut writer)
+                .poll_write(&mut cx, b"BBBB")
+                .is_pending()
+        );
+        lock(&state).budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"BBBB"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let mut decoded = lock(&state).written.clone();
+        HeaderMask::new(b"key", [7; 16], 0).apply(&mut decoded, true);
+        assert_eq!(&decoded, b"AAAABBBB");
     }
 }

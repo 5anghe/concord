@@ -9,6 +9,7 @@ use concord_common::stream_buffer::{
 };
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxWrite, Stream};
+use concord_transport::Outgoing;
 use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -16,30 +17,16 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// `write`. A zero-length write sends the header alone.
 pub(crate) struct HeadFirst<S> {
     inner: S,
-    head: Head,
-}
-
-enum Head {
-    Held(Vec<u8>),
-    Staged(Stage),
-    Open,
-}
-
-struct Stage {
-    out: Vec<u8>,
-    pos: usize,
-    data_len: usize,
+    head: Option<Vec<u8>>,
+    out: Outgoing,
 }
 
 impl<S> HeadFirst<S> {
     pub(crate) fn new(inner: S, head: Vec<u8>) -> Self {
         HeadFirst {
             inner,
-            head: if head.is_empty() {
-                Head::Open
-            } else {
-                Head::Held(head)
-            },
+            head: (!head.is_empty()).then_some(head),
+            out: Outgoing::new(),
         }
     }
 
@@ -58,6 +45,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for HeadFirst<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> HeadFirst<S> {
+    fn poll_commit_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.out.check_state()?;
+        if let Some(head) = self.head.take() {
+            self.out.queue_vec(head);
+        }
+        self.out.poll_drain(&mut self.inner, cx)
+    }
+}
+
 impl<S: AsyncWrite + Unpin> AsyncWrite for HeadFirst<S> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -65,47 +62,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HeadFirst<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        loop {
-            match &mut this.head {
-                Head::Staged(stage) => {
-                    while let Some(rest) = stage.out.get(stage.pos..).filter(|r| !r.is_empty()) {
-                        match Pin::new(&mut this.inner).poll_write(cx, rest) {
-                            Poll::Ready(Ok(0)) => {
-                                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                            }
-                            Poll::Ready(Ok(n)) => stage.pos += n,
-                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                            Poll::Pending => return Poll::Pending,
-                        }
-                    }
-                    let accepted = stage.data_len;
-                    this.head = Head::Open;
-                    return Poll::Ready(Ok(accepted));
-                }
-                Head::Open => return Pin::new(&mut this.inner).poll_write(cx, data),
-                Head::Held(head) => {
-                    let mut out = std::mem::take(head);
-                    out.extend_from_slice(data);
-                    this.head = Head::Staged(Stage {
-                        out,
-                        pos: 0,
-                        data_len: data.len(),
-                    });
-                }
-            }
+        if data.is_empty() {
+            std::task::ready!(this.poll_commit_head(cx))?;
+            return Poll::Ready(Ok(0));
         }
+        this.out
+            .poll_write_prefixed(&mut this.inner, cx, &mut this.head, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if matches!(this.head, Head::Held(_)) {
-            std::task::ready!(Pin::new(&mut *this).poll_write(cx, &[]))?;
-        }
+        std::task::ready!(this.poll_commit_head(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        std::task::ready!(this.out.poll_drain(&mut this.inner, cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -117,10 +91,7 @@ impl<S: Stream> Stream for HeadFirst<S> {
 
     fn write_requirements(&self) -> BufferRequirements {
         BufferRequirements {
-            front: match &self.head {
-                Head::Held(head) => head.len(),
-                Head::Staged(_) | Head::Open => 0,
-            },
+            front: self.head.as_ref().map_or(0, Vec::len),
             ..Default::default()
         }
         .compose_writer(self.inner.write_requirements())
@@ -131,7 +102,7 @@ impl<S: Stream> Stream for HeadFirst<S> {
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        if matches!(self.head, Head::Open) {
+        if self.head.is_none() && self.out.is_empty() && self.out.is_active() {
             self.inner.poll_write_buffer(cx, buffer)
         } else {
             poll_write_buffer(self, cx, buffer)
@@ -139,9 +110,13 @@ impl<S: Stream> Stream for HeadFirst<S> {
     }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        let HeadFirst { inner, head } = *self;
+        let HeadFirst { inner, head, out } = *self;
         let (read, write) = Box::new(inner).into_split();
-        let write = HeadFirst { inner: write, head };
+        let write = HeadFirst {
+            inner: write,
+            head,
+            out,
+        };
         (read, Box::new(write))
     }
 }
@@ -601,23 +576,29 @@ mod tests {
         let (near, mut far) = duplex(2);
         let mut stream = Kick::new(HeadFirst::new(near, b"HEAD".to_vec()));
         let mut cx = Context::from_waker(Waker::noop());
-        let mut buffer = bytes(options(), b"data");
-        assert!(stream.poll_write_buffer(&mut cx, &mut buffer).is_pending());
-        assert_eq!(buffer.as_slice(), b"data");
-        assert!(stream.needs_handshake());
-        let mut seen = [0u8; 8];
+        let mut first = bytes(options(), b"data");
+        assert!(matches!(
+            stream.poll_write_buffer(&mut cx, &mut first),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(first.is_empty());
+        assert!(!stream.needs_handshake());
+
+        let mut second = bytes(options(), b"xy");
+        assert!(stream.poll_write_buffer(&mut cx, &mut second).is_pending());
+        assert_eq!(second.as_slice(), b"xy");
+        let mut seen = [0u8; 10];
         let (written, read) = bounded(async {
             tokio::join!(
-                poll_fn(|cx| stream.poll_write_buffer(cx, &mut buffer)),
+                poll_fn(|cx| stream.poll_write_buffer(cx, &mut second)),
                 far.read_exact(&mut seen)
             )
         })
         .await;
-        assert_eq!(written.unwrap(), 4);
+        assert_eq!(written.unwrap(), 2);
         read.unwrap();
-        assert_eq!(&seen, b"HEADdata");
-        assert!(buffer.is_empty());
-        assert!(!stream.needs_handshake());
+        assert_eq!(&seen, b"HEADdataxy");
+        assert!(second.is_empty());
     }
 
     #[tokio::test]
@@ -625,24 +606,25 @@ mod tests {
         let (inner, mut far) = duplex(2);
         let mut stream = HeadFirst::new(OwnedReply { inner, reply: None }, b"HEAD".to_vec());
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(
-            Pin::new(&mut stream)
-                .poll_write(&mut cx, b"data")
-                .is_pending()
-        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"data"),
+            Poll::Ready(Ok(4))
+        ));
         let (_read, mut write) = Box::new(stream).into_split();
-        let mut seen = [0u8; 8];
+        let mut seen = [0u8; 12];
         let (written, read) = bounded(async {
             tokio::join!(
-                poll_fn(|cx| Pin::new(&mut write).poll_write(cx, b"data")),
+                async {
+                    write.write_all(b"more").await?;
+                    write.shutdown().await
+                },
                 far.read_exact(&mut seen)
             )
         })
         .await;
-        assert_eq!(written.unwrap(), 4);
+        written.unwrap();
         read.unwrap();
-        assert_eq!(&seen, b"HEADdata");
-        bounded(write.shutdown()).await.unwrap();
+        assert_eq!(&seen, b"HEADdatamore");
         let mut extra = Vec::new();
         bounded(far.read_to_end(&mut extra)).await.unwrap();
         assert!(extra.is_empty());
@@ -753,7 +735,11 @@ mod tests {
         let (near, mut far) = duplex(4);
         let stream = Kick::new(HeadFirst::new(near, b"HEAD".to_vec()));
         let (mut read, mut write) = tokio::io::split(stream);
-        let writer = tokio::spawn(async move { write.write_all(b"data").await.map(|()| write) });
+        let writer = tokio::spawn(async move {
+            write.write_all(b"data").await?;
+            write.flush().await?;
+            Ok::<_, io::Error>(write)
+        });
         tokio::task::yield_now().await;
         let reader = tokio::spawn(async move {
             let mut buf = [0u8; 2];
@@ -782,7 +768,11 @@ mod tests {
             buf
         });
         tokio::task::yield_now().await;
-        let writer = tokio::spawn(async move { write.write_all(b"data").await.map(|()| write) });
+        let writer = tokio::spawn(async move {
+            write.write_all(b"data").await?;
+            write.flush().await?;
+            Ok::<_, io::Error>(write)
+        });
         let mut seen = [0u8; 8];
         far.read_exact(&mut seen).await.unwrap();
         assert_eq!(&seen, b"HEADdata");
@@ -857,7 +847,11 @@ mod tests {
                 .is_pending()
         );
         assert!(read_woken.0.load(Ordering::Relaxed));
-        let writer = tokio::spawn(async move { write.write_all(b"data").await.map(|()| write) });
+        let writer = tokio::spawn(async move {
+            write.write_all(b"data").await?;
+            write.flush().await?;
+            Ok::<_, io::Error>(write)
+        });
         let mut seen = [0u8; 6];
         far.read_exact(&mut seen).await.unwrap();
         assert_eq!(&seen, b"ADdata");
@@ -1172,5 +1166,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn head_first_cancelled_write_and_partial_flush_preserve_header_and_replacement() {
+        struct GateIo {
+            budget: usize,
+            written: Vec<u8>,
+            flushes: usize,
+        }
+
+        impl AsyncWrite for GateIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.budget == 0 {
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.budget);
+                self.written.extend_from_slice(&buf[..take]);
+                self.budget -= take;
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flushes += 1;
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // 1. Cancelled write replaced with same-length buffer delivers both A and B.
+        let mut stream = HeadFirst::new(
+            GateIo {
+                budget: 5,
+                written: Vec::new(),
+                flushes: 0,
+            },
+            b"HEAD".to_vec(),
+        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"AAAA"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut cx, b"BBBB")
+                .is_pending()
+        );
+        stream.get_mut().budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"BBBB"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.get_mut().written, b"HEADAAAABBBB");
+
+        // 2. Partial flush of Held header must keep returning Pending until header finishes draining.
+        let mut flush_only = HeadFirst::new(
+            GateIo {
+                budget: 2,
+                written: Vec::new(),
+                flushes: 0,
+            },
+            b"HEAD".to_vec(),
+        );
+        assert!(Pin::new(&mut flush_only).poll_flush(&mut cx).is_pending());
+        assert_eq!(flush_only.get_mut().written, b"HE");
+        assert_eq!(flush_only.get_mut().flushes, 0);
+        // Second poll_flush while still blocked must NOT skip remaining header bytes.
+        assert!(Pin::new(&mut flush_only).poll_flush(&mut cx).is_pending());
+        assert_eq!(flush_only.get_mut().flushes, 0);
+        flush_only.get_mut().budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut flush_only).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(flush_only.get_mut().written, b"HEAD");
+        assert_eq!(flush_only.get_mut().flushes, 1);
     }
 }

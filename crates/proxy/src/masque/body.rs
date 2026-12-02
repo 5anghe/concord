@@ -1,14 +1,12 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
-use bytes::{Buf, Bytes};
 use concord_common::{BoxRead, BoxWrite, Stream};
 use concord_quic::io_error;
-use concord_transport::h3io::H3Reader;
+use concord_transport::h3io::{H3Reader, SendFlight};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::sync::ReusableBoxFuture;
 
 use super::h3;
 
@@ -30,42 +28,14 @@ impl AsyncRead for Read {
 }
 
 pub(super) struct Write {
-    stream: Option<h3::Send>,
-    pending: ReusableBoxFuture<'static, Sent>,
-    in_flight: bool,
-    unreported: Bytes,
-    finished: bool,
-    failed: bool,
+    flight: SendFlight<h3::Send>,
     _client: Arc<h3::Client>,
-}
-
-impl Write {
-    fn complete(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.failed {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if self.in_flight {
-            let (stream, result) = ready!(self.pending.poll(cx));
-            self.stream = Some(stream);
-            self.in_flight = false;
-            if let Err(error) = result {
-                self.unreported = Bytes::new();
-                self.failed = true;
-                return Poll::Ready(Err(error));
-            }
-        }
-        Poll::Ready(Ok(()))
-    }
 }
 
 impl Drop for Write {
     fn drop(&mut self) {
-        if self.in_flight && !self.finished {
+        if let Some(sending) = self.flight.take_sending() {
             // Finish an already-started DATA frame before Quinn's implicit FIN.
-            let sending = std::mem::replace(
-                &mut self.pending,
-                ReusableBoxFuture::new(std::future::pending()),
-            );
             super::tunnel::finish_write(sending, self._client.clone());
         }
     }
@@ -77,62 +47,25 @@ impl AsyncWrite for Write {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.finished || this.failed {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        // h3 send_data can emit a frame header before Pending. Its owned payload must still
-        // finish after cancellation, or the peer would receive a truncated DATA frame.
-        if this.in_flight || !this.unreported.is_empty() {
-            ready!(this.complete(cx))?;
-            let count = data.len().min(this.unreported.len());
-            if this.unreported.get(..count) == data.get(..count) {
-                this.unreported.advance(count);
-                return Poll::Ready(Ok(count));
-            }
-            this.unreported = Bytes::new();
-        }
-        let Some(mut stream) = this.stream.take() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
-        let bytes = Bytes::copy_from_slice(data);
-        this.unreported = bytes.clone();
-        this.pending.set(async move {
-            let result = stream.send_data(bytes).await.map_err(io_error);
-            (stream, result)
-        });
-        this.in_flight = true;
-        ready!(this.complete(cx))?;
-        this.unreported = Bytes::new();
-        Poll::Ready(Ok(data.len()))
+        self.get_mut()
+            .flight
+            .poll_write(cx, data, |mut stream, bytes| async move {
+                let result = stream.send_data(bytes).await.map_err(io_error);
+                (stream, result)
+            })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.complete(cx))?;
-        this.unreported = Bytes::new();
-        Poll::Ready(Ok(()))
+        self.get_mut().flight.poll_drain(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.complete(cx))?;
-        this.unreported = Bytes::new();
-        if !this.finished {
-            let Some(mut stream) = this.stream.take() else {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            };
-            this.pending.set(async move {
+        self.get_mut()
+            .flight
+            .poll_shutdown(cx, |mut stream| async move {
                 let result = stream.finish().await.map_err(io_error);
                 (stream, result)
-            });
-            this.in_flight = true;
-            this.finished = true;
-        }
-        this.complete(cx)
+            })
     }
 }
 
@@ -150,12 +83,7 @@ impl Body {
                 _client: client.clone(),
             },
             write: Write {
-                stream: Some(send),
-                pending: ReusableBoxFuture::new(std::future::pending()),
-                in_flight: false,
-                unreported: Bytes::new(),
-                finished: false,
-                failed: false,
+                flight: SendFlight::new(send),
                 _client: client,
             },
         }

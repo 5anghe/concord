@@ -6,6 +6,7 @@ use std::task::{Context, Poll, ready};
 
 use concord_common::stream_buffer::{self, BufferRequirements, OwnedDrain, StreamBuffer};
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
+use concord_transport::Outgoing;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::cfb::CfbDecryptor;
@@ -403,15 +404,14 @@ fn copy_out(data: &[u8], out: &mut ReadBuf<'_>) -> usize {
     take
 }
 
-/// Lifecycle of the outbound VMess request header on `Writer`:
-/// - `Pending`: client has not yet encoded and staged the request header into `Writer.out`.
-/// - `Staged`: request header was encoded and staged (or server side has no request header to send).
-/// - `Failed`: request header encoding failed; all subsequent writes/flush/shutdown must error.
+/// Lifecycle of the outbound VMess request/response header on `Writer`.
 enum OutboundHandshake {
     Pending {
         cfg: Arc<VmessCfg>,
         outbound: OutboundRequest,
     },
+    #[cfg(feature = "server")]
+    Response(Vec<u8>),
     Staged,
     Failed,
 }
@@ -420,26 +420,47 @@ impl OutboundHandshake {
     fn is_staged(&self) -> bool {
         matches!(self, Self::Staged)
     }
+
+    fn stage_into(&mut self, dst: &mut Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Pending { cfg, outbound } => match cfg.handshake(outbound) {
+                Ok(head) => {
+                    debug_assert!(dst.is_empty());
+                    *dst = head;
+                    *self = Self::Staged;
+                }
+                Err(err) => {
+                    *self = Self::Failed;
+                    return Err(err);
+                }
+            },
+            #[cfg(feature = "server")]
+            Self::Response(head) => {
+                debug_assert!(dst.is_empty());
+                *dst = std::mem::take(head);
+                *self = Self::Staged;
+            }
+            Self::Staged => {}
+            Self::Failed => return Err(invalid_data("vmess handshake failed")),
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Writer {
     handshake: OutboundHandshake,
     encoder: BodyEncoder,
-    out: Vec<u8>,
-    pos: usize,
-    staged: Option<usize>,
+    out: Outgoing,
     ended: bool,
     owned: OwnedDrain,
 }
 
 impl Writer {
-    fn new(handshake: OutboundHandshake, encoder: BodyEncoder, out: Vec<u8>) -> Self {
+    fn new(handshake: OutboundHandshake, encoder: BodyEncoder) -> Self {
         Writer {
             handshake,
             encoder,
-            out,
-            pos: 0,
-            staged: None,
+            out: Outgoing::new(),
             ended: false,
             owned: OwnedDrain::default(),
         }
@@ -460,39 +481,19 @@ impl Writer {
             .poll_drain(|buffer| stream_buffer::poll_write_buffer(&mut *io, cx, buffer))
     }
 
-    fn drain<W: AsyncWrite + Unpin>(
+    fn poll_drain_handshake<W: AsyncWrite + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut W,
     ) -> Poll<io::Result<()>> {
-        while let Some(rest) = self.out.get(self.pos..).filter(|r| !r.is_empty()) {
-            match ready!(Pin::new(&mut *io).poll_write(cx, rest)) {
-                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Ok(n) => self.pos += n,
-                Err(err) => return Poll::Ready(Err(err)),
-            }
+        ready!(self.out.poll_drain(io, cx))?;
+        let mut head = Vec::new();
+        self.handshake.stage_into(&mut head)?;
+        if !head.is_empty() {
+            self.out.queue_vec(head);
+            ready!(self.out.poll_drain(io, cx))?;
         }
-        self.out.clear();
-        self.pos = 0;
         Poll::Ready(Ok(()))
-    }
-
-    fn stage_handshake(&mut self) -> io::Result<()> {
-        match &self.handshake {
-            OutboundHandshake::Pending { cfg, outbound } => match cfg.handshake(outbound) {
-                Ok(head) => {
-                    self.out.extend_from_slice(&head);
-                    self.handshake = OutboundHandshake::Staged;
-                    Ok(())
-                }
-                Err(err) => {
-                    self.handshake = OutboundHandshake::Failed;
-                    Err(err)
-                }
-            },
-            OutboundHandshake::Staged => Ok(()),
-            OutboundHandshake::Failed => Err(invalid_data("vmess handshake failed")),
-        }
     }
 
     fn seal_payload(enc: &mut BodyEncoder, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
@@ -508,9 +509,16 @@ impl Writer {
 
     /// Seals one UDP datagram (plus any unstaged handshake/response header) into `out`.
     pub(crate) fn seal_datagram(&mut self, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        self.stage_handshake()?;
-        out.append(&mut self.out);
+        self.handshake.stage_into(out)?;
         Self::seal_payload(&mut self.encoder, payload, out)
+    }
+
+    fn check_open(&mut self) -> io::Result<()> {
+        if self.ended {
+            self.out.check_state()?;
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
     }
 
     fn poll_send<W: AsyncWrite + Unpin>(
@@ -520,25 +528,22 @@ impl Writer {
         request: &Request,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        ready!(self.drain(cx, io))?;
-        if let Some(accepted) = self.staged.take() {
-            return Poll::Ready(Ok(accepted));
+        self.check_open()?;
+        if data.is_empty() {
+            ready!(self.poll_drain_handshake(cx, io))?;
+            return Poll::Ready(Ok(0));
         }
-        if self.is_raw(request) && self.handshake.is_staged() {
-            return Pin::new(io).poll_write(cx, data);
+        let raw = self.is_raw(request);
+        if raw && self.handshake.is_staged() {
+            return self.out.poll_write_passthrough(io, cx, data);
         }
-        let take = if self.is_raw(request) {
-            data.len()
-        } else {
-            data.len().min(CHUNK)
-        };
-        self.stage_handshake()?;
-        let payload = data.get(..take).unwrap_or_default();
-        Self::seal_payload(&mut self.encoder, payload, &mut self.out)?;
-        self.staged = Some(take);
-        ready!(self.drain(cx, io))?;
-        self.staged = None;
-        Poll::Ready(Ok(take))
+        let max = if raw { usize::MAX } else { CHUNK };
+        let (handshake, encoder) = (&mut self.handshake, &mut self.encoder);
+        self.out
+            .poll_write_record_try(io, cx, data, max, |buf, chunk| {
+                handshake.stage_into(buf)?;
+                Self::seal_payload(encoder, chunk, buf)
+            })
     }
 
     fn poll_flush<W: AsyncWrite + Unpin>(
@@ -546,9 +551,7 @@ impl Writer {
         cx: &mut Context<'_>,
         io: &mut W,
     ) -> Poll<io::Result<()>> {
-        ready!(self.drain(cx, io))?;
-        self.stage_handshake()?;
-        ready!(self.drain(cx, io))?;
+        ready!(self.poll_drain_handshake(cx, io))?;
         Pin::new(io).poll_flush(cx)
     }
 
@@ -557,15 +560,16 @@ impl Writer {
         cx: &mut Context<'_>,
         io: &mut W,
     ) -> Poll<io::Result<()>> {
-        ready!(self.drain(cx, io))?;
+        ready!(self.poll_drain_handshake(cx, io))?;
         if !self.ended {
-            self.stage_handshake()?;
             if self.encoder.chunked() {
-                self.encoder.seal(&[], &mut self.out)?;
+                let mut end = Vec::new();
+                self.encoder.seal(&[], &mut end)?;
+                self.out.queue_vec(end);
             }
             self.ended = true;
         }
-        ready!(self.drain(cx, io))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
     }
 }
@@ -586,11 +590,7 @@ impl<S> VmessStream<S> {
             io,
             request,
             reader: Reader::for_client(cfg.clone()),
-            writer: Writer::new(
-                OutboundHandshake::Pending { cfg, outbound },
-                encoder,
-                Vec::new(),
-            ),
+            writer: Writer::new(OutboundHandshake::Pending { cfg, outbound }, encoder),
         })
     }
 
@@ -608,13 +608,14 @@ impl<S> VmessStream<S> {
         let cfb = (request.security == Security::Legacy)
             .then(|| legacy_response_decryptor(&request.key, &request.nonce))
             .transpose()?;
-        let reader = Reader::for_server(decoder, cfb);
-        let encoder = BodyEncoder::new(&request, key, iv)?;
+        let handshake = (!response_head.is_empty())
+            .then_some(response_head)
+            .map_or(OutboundHandshake::Staged, OutboundHandshake::Response);
         Ok(VmessStream {
             io,
-            writer: Writer::new(OutboundHandshake::Staged, encoder, response_head),
+            writer: Writer::new(handshake, BodyEncoder::new(&request, key, iv)?),
             request: Arc::new(request),
-            reader,
+            reader: Reader::for_server(decoder, cfb),
         })
     }
 }
@@ -750,19 +751,16 @@ impl<S: Stream> Stream for VmessStream<S> {
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
+        self.writer.check_open()?;
         ready!(self.poll_owned(cx))?;
-        ready!(self.writer.drain(cx, &mut self.io))?;
-        if self.writer.is_raw(&self.request)
-            && self.writer.handshake.is_staged()
-            && self.writer.staged.is_none()
-            && !buffer.is_empty()
-        {
+        ready!(self.writer.out.poll_drain(&mut self.io, cx))?;
+        let raw = self.writer.is_raw(&self.request);
+        if raw && self.writer.handshake.is_staged() && !buffer.is_empty() {
             return self.io.poll_write_buffer(cx, buffer);
         }
         let length = buffer.len();
         let requirements = self.write_requirements();
         if !self.writer.handshake.is_staged()
-            || self.writer.staged.is_some()
             || self.writer.encoder.owned_requirements().is_none()
             || length == 0
             || length > CHUNK
@@ -1174,6 +1172,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(n, first.len());
         assert!(first_buf.is_empty());
+        stream.flush().await.unwrap();
         assert_eq!(stream.io.scalar_writes.len(), 1);
         assert!(stream.io.scalar_writes[0] > first.len());
         assert!(stream.io.wire.ends_with(&first));
@@ -1488,6 +1487,196 @@ pub(super) mod tests {
             }
             assert_eq!(stream.io.reads, reads_after_first, "{label}");
             assert!(matches!(stream.reader.stage, ReadStage::Failed), "{label}");
+        }
+    }
+
+    struct SharedGate {
+        budget: usize,
+        written: Vec<u8>,
+        shutdowns: usize,
+    }
+
+    struct SharedGateIo(Arc<std::sync::Mutex<SharedGate>>);
+
+    impl AsyncRead for SharedGateIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for SharedGateIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut g = concord_common::sync::lock(&self.0);
+            if g.budget == 0 {
+                return Poll::Pending;
+            }
+            let take = buf.len().min(g.budget);
+            g.written.extend_from_slice(&buf[..take]);
+            g.budget -= take;
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            concord_common::sync::lock(&self.0).shutdowns += 1;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for SharedGateIo {
+        concord_common::stream_policy!(default: all);
+    }
+
+    fn decode_aead_body(cmd_key: &[u8; 16], req: &Request, wire: &[u8]) -> (Vec<u8>, bool, usize) {
+        let body = strip_aead_handshake(cmd_key, wire);
+        let mut decoder = BodyDecoder::new(req, &req.key, &req.nonce).unwrap();
+        let (mut cursor, mut got, mut saw_end) = (0, Vec::new(), false);
+        while cursor < body.len() {
+            let len_bytes = decoder.length_bytes();
+            let mut len_field = body[cursor..cursor + len_bytes].to_vec();
+            cursor += len_bytes;
+            let frame = decoder.parse_length(&mut len_field).unwrap();
+            let mut sealed = body[cursor..cursor + frame.sealed].to_vec();
+            cursor += frame.sealed + frame.padding;
+            match decoder.open(&mut sealed).unwrap() {
+                Chunk::End => {
+                    saw_end = true;
+                    break;
+                }
+                Chunk::Data(range) => got.extend_from_slice(&sealed[range]),
+            }
+        }
+        (got, saw_end, body.len() - cursor)
+    }
+
+    fn new_gated_vmess(
+        budget: usize,
+    ) -> (
+        Arc<std::sync::Mutex<SharedGate>>,
+        [u8; 16],
+        VmessStream<SharedGateIo>,
+    ) {
+        let cfg = Arc::new(VmessCfg::new(
+            "00000000-0000-0000-0000-000000000001",
+            0,
+            Security::Aes128Gcm,
+            RequestOptions::default(),
+            Arc::new(SystemTime::now),
+        ));
+        let cmd_key = cfg.user;
+        let state = Arc::new(std::sync::Mutex::new(SharedGate {
+            budget,
+            written: Vec::new(),
+            shutdowns: 0,
+        }));
+        let stream = VmessStream::new(
+            SharedGateIo(state.clone()),
+            cfg,
+            RequestTarget::Tcp(Address::new("example.com", 443)),
+        )
+        .unwrap();
+        (state, cmd_key, stream)
+    }
+
+    #[test]
+    fn vmess_cancelled_write_with_same_length_replacement_delivers_both_chunks() {
+        let (state, cmd_key, mut stream) = new_gated_vmess(8);
+        let req = stream.test_request();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"AAAA"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut cx, b"BBBB")
+                .is_pending()
+        );
+        concord_common::sync::lock(&state).budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"BBBB"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let (got, _, trailing) =
+            decode_aead_body(&cmd_key, &req, &concord_common::sync::lock(&state).written);
+        assert_eq!(got, b"AAAABBBB");
+        assert_eq!(trailing, 0);
+    }
+
+    #[test]
+    fn vmess_write_after_pending_shutdown_returns_error_and_emits_nothing_after_end() {
+        fn drive_shutdown<W: AsyncWrite + Unpin>(
+            write: &mut W,
+            state: &std::sync::Mutex<SharedGate>,
+            cx: &mut Context<'_>,
+            mut extra: impl FnMut(&mut W, &mut Context<'_>),
+        ) {
+            assert!(matches!(
+                Pin::new(&mut *write).poll_write(cx, b"BEFORE"),
+                Poll::Ready(Ok(6))
+            ));
+            assert!(matches!(
+                Pin::new(&mut *write).poll_flush(cx),
+                Poll::Ready(Ok(()))
+            ));
+            concord_common::sync::lock(state).budget = 2;
+            assert!(Pin::new(&mut *write).poll_shutdown(cx).is_pending());
+            assert!(matches!(
+                Pin::new(&mut *write).poll_write(cx, b"LATE"),
+                Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+            ));
+            extra(write, cx);
+            concord_common::sync::lock(state).budget = usize::MAX;
+            assert!(matches!(
+                Pin::new(&mut *write).poll_shutdown(cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(matches!(
+                Pin::new(&mut *write).poll_write(cx, b"AFTER"),
+                Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+            ));
+            extra(write, cx);
+        }
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for split in [false, true] {
+            let (state, cmd_key, mut stream) = new_gated_vmess(usize::MAX);
+            let req = stream.test_request();
+            if split {
+                let (_read, mut write) = Box::new(stream).into_split();
+                drive_shutdown(&mut write, &state, &mut cx, |_, _| {});
+            } else {
+                let mut owned = filled(stream.write_requirements(), b"LATE-OWNED");
+                drive_shutdown(&mut stream, &state, &mut cx, |s, cx| {
+                    assert!(matches!(
+                        s.poll_write_buffer(cx, &mut owned),
+                        Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+                    ));
+                });
+            }
+            let g = concord_common::sync::lock(&state);
+            assert_eq!(g.shutdowns, 1);
+            let (got, saw_end, trailing) = decode_aead_body(&cmd_key, &req, &g.written);
+            assert!(saw_end);
+            assert_eq!(trailing, 0, "no bytes may follow the VMess end chunk");
+            assert_eq!(got, b"BEFORE");
         }
     }
 }

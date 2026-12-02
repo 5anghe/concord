@@ -243,17 +243,15 @@ impl Layer for CipherLayer {
         Ok(())
     }
 
-    fn split(self) -> (BoxLayer, BoxLayer) {
-        let decode = CipherLayer {
+    fn split_decoder(&mut self) -> BoxLayer {
+        Box::new(CipherLayer {
             kind: self.kind,
             key: self.key.clone(),
             iv: Vec::new(),
             enc: None,
             wrote_iv: true,
-            dec: self.dec,
-        };
-        let encode = CipherLayer { dec: None, ..self };
-        (Box::new(decode), Box::new(encode))
+            dec: self.dec.take(),
+        })
     }
 }
 

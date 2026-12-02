@@ -30,6 +30,7 @@ use futures_util::future::BoxFuture;
 pub use gun::{GrpcOptions, GunClient};
 pub use h2_transport::H2Options;
 pub use http_obfs::HttpOptions;
+pub use outgoing::Outgoing;
 pub use shadowtls::{
     Accepted as ShadowTlsAccepted, DEFAULT_ALPN, Dial as ShadowTlsDial, HandshakeTarget,
     ShadowTlsClient, ShadowTlsOptions, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser,

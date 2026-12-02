@@ -10,7 +10,7 @@ mod write;
 
 pub use body::{H3Body, H3Response};
 pub use errors::h3_io_error;
-pub use write::{H3Upload, H3Writer, Keep, SendStream};
+pub use write::{H3Upload, H3Writer, Keep, SendFlight, SendStream};
 
 pub type RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 

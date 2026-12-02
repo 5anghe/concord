@@ -4,6 +4,7 @@ use std::task::{Context, Poll, ready};
 
 use concord_common::stream_buffer::{StreamBuffer, poll_write_buffer};
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
+use concord_transport::Outgoing;
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -142,27 +143,38 @@ impl Unpad {
     }
 }
 
-/// A frame encoded but not yet all written; its payload counts as written once it is.
-struct Framed {
-    bytes: Vec<u8>,
-    sent: usize,
-    payload: usize,
-    split: bool,
+#[derive(Default, Clone, Copy)]
+enum Chunking {
+    #[default]
+    Whole,
+    Random,
+}
+
+impl Chunking {
+    fn next(self, remaining: usize) -> usize {
+        match self {
+            Self::Whole => remaining,
+            Self::Random => {
+                remaining.min(rand::rng().random_range(SPLIT_CHUNK_MIN..=SPLIT_CHUNK_MAX))
+            }
+        }
+    }
 }
 
 /// The sending half of Variant1, shaped as naiveproxy shapes the client's writes to the server.
 #[derive(Default)]
 struct Pad {
     frames: u32,
-    framed: Option<Framed>,
+    out: Outgoing,
+    chunking: Chunking,
 }
 
 impl Pad {
     fn done(&self) -> bool {
-        self.frames >= FRAMES && self.framed.is_none()
+        self.frames >= FRAMES && self.out.is_empty() && self.out.is_active()
     }
 
-    fn frame(data: &[u8]) -> Framed {
+    fn encode_frame(out: &mut Vec<u8>, data: &[u8]) -> (usize, Chunking) {
         let mut rng = rand::rng();
         let padding = if data.len() < SHORT_PAYLOAD {
             rng.random_range(MAX_PADDING - data.len()..=MAX_PADDING)
@@ -170,38 +182,27 @@ impl Pad {
             rng.random_range(0..=MAX_PADDING)
         };
         let payload = data.len().min(MAX_FRAME - HEADER - padding);
-        let mut bytes = Vec::with_capacity(HEADER + payload + padding);
-        bytes.extend_from_slice(&u16::try_from(payload).unwrap_or(u16::MAX).to_be_bytes());
-        bytes.push(u8::try_from(padding).unwrap_or(u8::MAX));
-        bytes.extend_from_slice(data.get(..payload).unwrap_or_default());
-        bytes.resize(HEADER + payload + padding, 0);
-        Framed {
-            bytes,
-            sent: 0,
-            payload,
-            split: payload > SPLIT_ABOVE && payload < SPLIT_BELOW,
-        }
+        out.reserve(HEADER + payload + padding);
+        out.extend_from_slice(&u16::try_from(payload).unwrap_or(u16::MAX).to_be_bytes());
+        out.push(u8::try_from(padding).unwrap_or(u8::MAX));
+        out.extend_from_slice(data.get(..payload).unwrap_or_default());
+        out.resize(out.len() + padding, 0);
+        let chunking = if payload > SPLIT_ABOVE && payload < SPLIT_BELOW {
+            Chunking::Random
+        } else {
+            Chunking::Whole
+        };
+        (payload, chunking)
     }
 
     fn poll_drain<W: AsyncWrite + Unpin + ?Sized>(
-        framed: &mut Framed,
+        &mut self,
         inner: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        while framed.sent < framed.bytes.len() {
-            let mut end = framed.bytes.len();
-            if framed.split {
-                let chunk = rand::rng().random_range(SPLIT_CHUNK_MIN..=SPLIT_CHUNK_MAX);
-                end = end.min(framed.sent + chunk);
-            }
-            let chunk = framed.bytes.get(framed.sent..end).unwrap_or_default();
-            let written = ready!(Pin::new(&mut *inner).poll_write(cx, chunk))?;
-            if written == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            framed.sent += written;
-        }
-        Poll::Ready(Ok(()))
+        let chunking = self.chunking;
+        self.out
+            .poll_drain_chunked(inner, cx, |rem| chunking.next(rem))
     }
 
     fn poll_write<W: AsyncWrite + Unpin + ?Sized>(
@@ -213,19 +214,25 @@ impl Pad {
         if self.done() {
             return Pin::new(inner).poll_write(cx, data);
         }
-        if self.framed.is_none() {
-            if data.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            self.framed = Some(Pad::frame(data));
-            self.frames += 1;
-        }
-        let Some(framed) = self.framed.as_mut() else {
+        if data.is_empty() {
+            self.out.check_state()?;
             return Poll::Ready(Ok(0));
-        };
-        ready!(Pad::poll_drain(framed, inner, cx))?;
-        let payload = framed.payload;
-        self.framed = None;
+        }
+        ready!(self.poll_drain(inner, cx))?;
+        if self.frames >= FRAMES {
+            return Pin::new(inner).poll_write(cx, data);
+        }
+        let mut payload = 0;
+        let mut chunking = Chunking::Whole;
+        self.out.queue_with(|buf| {
+            let (p, c) = Pad::encode_frame(buf, data);
+            payload = p;
+            chunking = c;
+        });
+        self.chunking = chunking;
+        self.frames += 1;
+        self.out
+            .poll_drain_committed_chunked(inner, cx, |rem| chunking.next(rem));
         Poll::Ready(Ok(payload))
     }
 
@@ -234,10 +241,7 @@ impl Pad {
         inner: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.framed.as_mut() {
-            Some(framed) => Pad::poll_drain(framed, inner, cx),
-            None => Poll::Ready(Ok(())),
-        }
+        self.poll_drain(inner, cx)
     }
 }
 

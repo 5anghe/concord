@@ -186,6 +186,9 @@ impl WriteLayer for MuxWrite {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.ended_sent {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         let new_frame = &mut self.new_frame;
         self.out
             .poll_write_record(io, cx, data, MAX_DATA, |out, chunk| {
@@ -212,6 +215,7 @@ impl WriteLayer for MuxWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
+        self.out.check_state()?;
         if !self.ended_sent {
             self.ended_sent = true;
             if let Some(frame) = self.new_frame.take() {
@@ -364,6 +368,37 @@ mod tests {
         want.extend_from_slice(b"FIRST-LONG");
         want.extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA, 0, 2]);
         want.extend_from_slice(b"HI");
+        assert_eq!(io.written, want);
+    }
+
+    #[test]
+    fn v2ray_plugin_write_after_pending_shutdown_returns_error_and_emits_nothing_after_end() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut io = crate::outgoing::GateWriter::new(10);
+        let mut write = MuxWrite {
+            out: Outgoing::new(),
+            new_frame: Some(new_session_frame()),
+            ended_sent: false,
+        };
+
+        // Shutdown queues session + END frame, then hits backpressure and is cancelled.
+        assert!(write.poll_shutdown(&mut io, &mut cx).is_pending());
+
+        // Subsequent poll_write must fail with BrokenPipe instead of appending after END.
+        let late = write.poll_write(&mut io, &mut cx, b"late-data");
+        assert!(
+            matches!(late, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "expected BrokenPipe after shutdown queued END, got {late:?}"
+        );
+
+        // Unblock writer and finish shutdown: wire must end cleanly with END and zero data after it.
+        io.budget = usize::MAX;
+        assert!(matches!(
+            write.poll_shutdown(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let mut want = new_session_frame();
+        want.extend_from_slice(&[0, 4, 0, 0, STATUS_END, 0]);
         assert_eq!(io.written, want);
     }
 }

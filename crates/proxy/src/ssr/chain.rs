@@ -276,15 +276,14 @@ impl Chain {
         }
     }
 
-    pub(super) fn split(self: Box<Self>) -> (Box<Chain>, Box<Chain>) {
+    pub(super) fn split_decoder(&mut self) -> Box<Chain> {
         let mut decode = self.clone();
-        let mut encode = self;
-        if !encode.sent_header {
+        if !self.sent_header {
             let seed = Arc::new(OnceLock::new());
             decode.seed = Some(seed.clone());
-            encode.seed = Some(seed);
+            self.seed = Some(seed);
         }
-        (decode, encode)
+        Box::new(decode)
     }
 
     fn rand_len(

@@ -1,12 +1,12 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker, ready};
 
 use bytes::{Buf, BytesMut};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxWrite, Stream};
+use concord_transport::Outgoing;
 use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -30,95 +30,123 @@ pub(super) trait Layer: Send + Unpin + 'static {
         false
     }
 
-    /// The decode half and the encode half of a layer that is not handshaking.
-    fn split(self) -> (BoxLayer, BoxLayer)
-    where
-        Self: Sized;
+    /// Detaches the decode half of a settled layer, leaving `self` as the encode half.
+    fn split_decoder(&mut self) -> BoxLayer;
 }
 
 pub(super) type BoxLayer = Box<dyn Layer>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum ReplyPhase {
-    #[default]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarrierProgress {
     Idle,
-    /// Decode-produced reply bytes occupy `buf[..end]` and must be written then flushed
-    /// before any later upload reaches the inner writer or the reader waits for peer input.
-    Draining(usize),
-    /// Reply bytes reached the inner writer; its `poll_flush` must complete before any
-    /// later upload is handed to the inner writer.
-    Flushing,
+    Cleared,
+}
+
+#[derive(Default)]
+enum OutStage {
+    /// No active reply barrier; `upload` drains directly to `io`.
+    #[default]
+    Upload,
+    /// A pre-barrier upload must finish draining before `reply` reaches `io`.
+    PreReply { pre: Outgoing, reply: Vec<u8> },
+    /// Decode-produced reply bytes are being written to `io`.
+    WriteReply { reply: Vec<u8>, sent: usize },
+    /// Reply bytes reached `io`; its `poll_flush` must complete before post-barrier uploads.
+    FlushReply,
 }
 
 #[derive(Default)]
 struct PendingOut {
-    buf: Vec<u8>,
-    sent: usize,
-    reply: ReplyPhase,
+    stage: OutStage,
+    upload: Outgoing,
 }
 
 impl PendingOut {
-    fn queue_reply(&mut self, reply: &[u8]) {
-        if !reply.is_empty() {
-            self.buf.extend_from_slice(reply);
-            self.reply = ReplyPhase::Draining(self.buf.len());
+    fn queue_reply(&mut self, reply: Vec<u8>) {
+        if reply.is_empty() {
+            return;
         }
+        debug_assert!(matches!(self.stage, OutStage::Upload));
+        self.stage = if self.upload.is_empty() && self.upload.is_active() {
+            OutStage::WriteReply { reply, sent: 0 }
+        } else {
+            OutStage::PreReply {
+                pre: std::mem::take(&mut self.upload),
+                reply,
+            }
+        };
     }
 
     fn has_reply_barrier(&self) -> bool {
-        self.reply != ReplyPhase::Idle
-    }
-
-    fn drain_up_to<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-        limit: usize,
-    ) -> Poll<io::Result<()>> {
-        let target = limit.min(self.buf.len());
-        while self.sent < target {
-            let rest = self.buf.get(self.sent..target).unwrap_or_default();
-            let n = ready!(Pin::new(&mut *io).poll_write(cx, rest))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.sent += n;
-        }
-        if self.sent >= self.buf.len() {
-            self.buf.clear();
-            self.sent = 0;
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    fn drain_all<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        let len = self.buf.len();
-        self.drain_up_to(io, cx, len)
+        !matches!(self.stage, OutStage::Upload)
     }
 
     fn poll_reply_barrier<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<io::Result<BarrierProgress>> {
         loop {
-            match self.reply {
-                ReplyPhase::Idle => return Poll::Ready(Ok(())),
-                ReplyPhase::Draining(end) => {
-                    ready!(self.drain_up_to(io, cx, end))?;
-                    self.reply = ReplyPhase::Flushing;
+            match &mut self.stage {
+                OutStage::Upload => return Poll::Ready(Ok(BarrierProgress::Idle)),
+                OutStage::PreReply { pre, reply } => {
+                    ready!(pre.poll_drain(io, cx))?;
+                    let reply = std::mem::take(reply);
+                    self.stage = OutStage::WriteReply { reply, sent: 0 };
                 }
-                ReplyPhase::Flushing => {
+                OutStage::WriteReply { reply, sent } => {
+                    while let Some(rest) = reply.get(*sent..).filter(|r| !r.is_empty()) {
+                        let n = ready!(Pin::new(&mut *io).poll_write(cx, rest))?;
+                        if n == 0 {
+                            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                        }
+                        *sent += n;
+                    }
+                    self.stage = OutStage::FlushReply;
+                }
+                OutStage::FlushReply => {
                     ready!(Pin::new(&mut *io).poll_flush(cx))?;
-                    self.reply = ReplyPhase::Idle;
-                    return Poll::Ready(Ok(()));
+                    self.stage = OutStage::Upload;
+                    return Poll::Ready(Ok(BarrierProgress::Cleared));
                 }
             }
         }
+    }
+
+    fn poll_clear_barrier<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> (Poll<io::Result<()>>, bool) {
+        match self.poll_reply_barrier(io, cx) {
+            Poll::Pending => (Poll::Pending, false),
+            Poll::Ready(Err(err)) => (Poll::Ready(Err(err)), true),
+            Poll::Ready(Ok(progress)) => {
+                (Poll::Ready(Ok(())), progress == BarrierProgress::Cleared)
+            }
+        }
+    }
+
+    fn queue_behind_barrier(
+        &mut self,
+        layer: &mut dyn Layer,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Err(err) = self.upload.check_state() {
+            return Poll::Ready(Err(err));
+        }
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if !self.upload.is_empty() {
+            return Poll::Pending;
+        }
+        let mut encoded = Vec::new();
+        if let Err(err) = layer.encode(&mut encoded, data) {
+            return Poll::Ready(Err(self.upload.fail(err)));
+        }
+        self.upload.queue_vec(encoded);
+        Poll::Ready(Ok(data.len()))
     }
 
     fn poll_write<W: AsyncWrite + Unpin + ?Sized>(
@@ -127,38 +155,53 @@ impl PendingOut {
         cx: &mut Context<'_>,
         layer: &mut dyn Layer,
         data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        // Keep later uploads out of the inner writer until any queued decode reply is flushed,
-        // so an inner buffered writer cannot stall the reader's flush behind ordinary uploads.
-        ready!(self.poll_reply_barrier(io, cx))?;
-        ready!(self.drain_all(io, cx))?;
-        layer.encode(&mut self.buf, data)?;
-        if let Poll::Ready(Err(err)) = self.drain_all(io, cx) {
-            return Poll::Ready(Err(err));
+    ) -> (Poll<io::Result<usize>>, bool) {
+        match self.poll_clear_barrier(io, cx) {
+            (Poll::Pending, _) => (self.queue_behind_barrier(layer, data), false),
+            (Poll::Ready(Err(err)), wake) => (Poll::Ready(Err(err)), wake),
+            (Poll::Ready(Ok(())), wake) => (
+                self.upload
+                    .poll_write_record_try(io, cx, data, usize::MAX, |out, chunk| {
+                        layer.encode(out, chunk)
+                    }),
+                wake,
+            ),
         }
-        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_drain_all<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> (Poll<io::Result<()>>, bool) {
+        match self.poll_clear_barrier(io, cx) {
+            (Poll::Ready(Ok(())), wake) => (self.upload.poll_drain(io, cx), wake),
+            other => other,
+        }
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.has_reply_barrier() {
-            return self.poll_reply_barrier(io, cx);
+    ) -> (Poll<io::Result<()>>, bool) {
+        let (drained, wake_reader) = self.poll_drain_all(io, cx);
+        match drained {
+            Poll::Ready(Ok(())) => (Pin::new(io).poll_flush(cx), wake_reader),
+            other => (other, wake_reader),
         }
-        ready!(self.drain_all(io, cx))?;
-        Pin::new(io).poll_flush(cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        ready!(self.poll_reply_barrier(io, cx))?;
-        ready!(self.drain_all(io, cx))?;
-        Pin::new(io).poll_shutdown(cx)
+    ) -> (Poll<io::Result<()>>, bool) {
+        let (drained, wake_reader) = self.poll_drain_all(io, cx);
+        match drained {
+            Poll::Ready(Ok(())) => (Pin::new(io).poll_shutdown(cx), wake_reader),
+            other => (other, wake_reader),
+        }
     }
 }
 
@@ -212,7 +255,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, L: Layer> AsyncRead for CodecStream<S, L
             this.layer
                 .decode(&mut this.input, &mut this.decoded, &mut reply)?;
             if !reply.is_empty() {
-                this.out.queue_reply(&reply);
+                this.out.queue_reply(reply);
                 if let Poll::Ready(Err(err)) = this.out.poll_reply_barrier(&mut this.inner, cx) {
                     return Poll::Ready(Err(err));
                 }
@@ -230,16 +273,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin, L: Layer> AsyncWrite for CodecStream<S, 
         let this = self.get_mut();
         this.out
             .poll_write(&mut this.inner, cx, &mut this.layer, data)
+            .0
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.out.poll_flush(&mut this.inner, cx)
+        this.out.poll_flush(&mut this.inner, cx).0
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.out.poll_shutdown(&mut this.inner, cx)
+        this.out.poll_shutdown(&mut this.inner, cx).0
     }
 }
 
@@ -253,52 +297,31 @@ impl<S: Stream, L: Layer> Stream for CodecStream<S, L> {
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let CodecStream {
             inner,
-            layer,
+            mut layer,
             out,
             input,
             decoded,
         } = *self;
         let (io_read, io_write) = Box::new(inner).into_split();
         let side = WriteSide { io: io_write, out };
-        if layer.handshaking() || side.out.has_reply_barrier() {
-            let shared = Arc::new(Shared {
-                settled: AtomicBool::new(false),
-                slot: Mutex::new(Slot {
-                    layer: Some(layer),
-                    write: Some(side),
-                    encode: None,
-                }),
-                wakers: Arc::new(Wakers {
-                    read: AtomicWaker::new(),
-                    write: AtomicWaker::new(),
-                }),
-            });
-            return (
-                Box::new(ReadPart {
-                    io: io_read,
-                    mode: ReadMode::Shared(shared.clone()),
-                    input,
-                    decoded,
-                }),
-                Box::new(WritePart {
-                    mode: WriteMode::Shared(shared),
-                }),
-            );
-        }
-        let (decode, encode) = layer.split();
+        let (read_mode, shared) = if layer.handshaking() || side.out.has_reply_barrier() {
+            let shared = Arc::new(Shared::new(layer, side, false));
+            (ReadMode::Shared(shared.clone()), shared)
+        } else {
+            let decode = layer.split_decoder();
+            (
+                ReadMode::Free(decode),
+                Arc::new(Shared::new(layer, side, true)),
+            )
+        };
         (
-            Box::new(ReadPart::<L> {
+            Box::new(ReadPart {
                 io: io_read,
-                mode: ReadMode::Free(decode),
+                mode: read_mode,
                 input,
                 decoded,
             }),
-            Box::new(WritePart::<L> {
-                mode: WriteMode::Free(Free {
-                    side,
-                    layer: encode,
-                }),
-            }),
+            Box::new(WritePart { shared }),
         )
     }
 }
@@ -331,56 +354,58 @@ impl Wake for Wakers {
 /// decode and the write half takes to encode. Once the layer is settled it is split, the
 /// write half takes its side out and neither half locks again.
 struct Shared<L> {
-    settled: AtomicBool,
     slot: Mutex<Slot<L>>,
     wakers: Arc<Wakers>,
 }
 
 struct Slot<L> {
-    layer: Option<L>,
-    write: Option<WriteSide>,
-    encode: Option<BoxLayer>,
+    layer: L,
+    write: WriteSide,
+    settled: bool,
 }
 
 impl<L> Shared<L> {
+    fn new(layer: L, write: WriteSide, settled: bool) -> Self {
+        Self {
+            slot: Mutex::new(Slot {
+                layer,
+                write,
+                settled,
+            }),
+            wakers: Arc::new(Wakers {
+                read: AtomicWaker::new(),
+                write: AtomicWaker::new(),
+            }),
+        }
+    }
+
     fn slot(&self) -> MutexGuard<'_, Slot<L>> {
         lock(&self.slot)
     }
 }
 
 impl<L: Layer> Shared<L> {
-    fn try_settle_locked(&self, slot: &mut Slot<L>) -> Option<BoxLayer> {
-        match slot.layer.take() {
-            Some(layer) if !layer.handshaking() => {
-                let (decode, enc) = layer.split();
-                slot.encode = Some(enc);
-                self.settled.store(true, Ordering::Release);
-                Some(decode)
-            }
-            other => {
-                slot.layer = other;
-                None
-            }
+    fn try_settle_locked(slot: &mut Slot<L>) -> Option<BoxLayer> {
+        debug_assert!(!slot.settled);
+        if slot.layer.handshaking() {
+            return None;
         }
+        slot.settled = true;
+        Some(slot.layer.split_decoder())
     }
 
     /// Advances any pending decode reply barrier and settles the layer once the barrier is clear.
     /// Returns `(outcome, wake_writer)`.
     fn advance_reply_and_settle_locked(
-        &self,
         slot: &mut Slot<L>,
         cx: &mut Context<'_>,
     ) -> (Poll<io::Result<Option<BoxLayer>>>, bool) {
-        let Some(write) = slot.write.as_mut() else {
-            return (Poll::Ready(Ok(None)), false);
-        };
-        let had_barrier = write.out.has_reply_barrier();
-        match write.out.poll_reply_barrier(&mut write.io, cx) {
+        match slot.write.out.poll_reply_barrier(&mut slot.write.io, cx) {
             Poll::Pending => (Poll::Pending, false),
-            Poll::Ready(Err(err)) => (Poll::Ready(Err(err)), had_barrier),
-            Poll::Ready(Ok(())) => {
-                let decode = self.try_settle_locked(slot);
-                let wake_writer = had_barrier || decode.is_some();
+            Poll::Ready(Err(err)) => (Poll::Ready(Err(err)), true),
+            Poll::Ready(Ok(progress)) => {
+                let decode = Self::try_settle_locked(slot);
+                let wake_writer = progress == BarrierProgress::Cleared || decode.is_some();
                 (Poll::Ready(Ok(decode)), wake_writer)
             }
         }
@@ -391,7 +416,7 @@ impl<L: Layer> Shared<L> {
         let waker = Waker::from(self.wakers.clone());
         let mut both = Context::from_waker(&waker);
         let mut guard = self.slot();
-        let (result, wake_writer) = self.advance_reply_and_settle_locked(&mut guard, &mut both);
+        let (result, wake_writer) = Self::advance_reply_and_settle_locked(&mut guard, &mut both);
         drop(guard);
         if wake_writer {
             self.wakers.write.wake();
@@ -430,14 +455,11 @@ impl<L: Layer> ReadPart<L> {
         let mut both = Context::from_waker(&waker);
         let (result, wake_writer) = {
             let mut guard = shared.slot();
-            let slot = &mut *guard;
-            if let (Some(layer), Some(write)) = (slot.layer.as_mut(), slot.write.as_mut()) {
-                layer.decode(&mut self.input, &mut self.decoded, &mut reply)?;
-                write.out.queue_reply(&reply);
-                shared.advance_reply_and_settle_locked(slot, &mut both)
-            } else {
-                (Poll::Ready(Ok(None)), false)
-            }
+            guard
+                .layer
+                .decode(&mut self.input, &mut self.decoded, &mut reply)?;
+            guard.write.out.queue_reply(reply);
+            Shared::advance_reply_and_settle_locked(&mut guard, &mut both)
         };
         if wake_writer {
             shared.wakers.write.wake();
@@ -485,57 +507,37 @@ impl<L: Layer> AsyncRead for ReadPart<L> {
     }
 }
 
-struct Free {
-    side: WriteSide,
-    layer: BoxLayer,
-}
-
-enum WriteMode<L> {
-    Shared(Arc<Shared<L>>),
-    Free(Free),
-}
-
 struct WritePart<L> {
-    mode: WriteMode<L>,
+    shared: Arc<Shared<L>>,
 }
 
 impl<L: Layer> WritePart<L> {
     fn with<T>(
         &mut self,
         cx: &mut Context<'_>,
-        f: impl FnOnce(&mut WriteSide, &mut dyn Layer, &mut Context<'_>) -> Poll<io::Result<T>>,
+        f: impl FnOnce(&mut WriteSide, &mut dyn Layer, &mut Context<'_>) -> (Poll<io::Result<T>>, bool),
     ) -> Poll<io::Result<T>> {
-        if let WriteMode::Shared(shared) = &self.mode {
-            let shared = shared.clone();
-            if shared.settled.load(Ordering::Acquire) {
-                let mut slot = shared.slot();
-                if let (Some(side), Some(layer)) = (slot.write.take(), slot.encode.take()) {
-                    self.mode = WriteMode::Free(Free { side, layer });
-                }
-            } else {
-                shared.wakers.write.register(cx.waker());
-                let waker = Waker::from(shared.wakers.clone());
-                let mut both = Context::from_waker(&waker);
-                let mut guard = shared.slot();
-                let slot = &mut *guard;
-                if let (Some(layer), Some(side)) = (slot.layer.as_mut(), slot.write.as_mut()) {
-                    let had_barrier = side.out.has_reply_barrier();
-                    let out = f(side, layer, &mut both);
-                    let wake_reader = had_barrier
-                        && (!side.out.has_reply_barrier() || matches!(out, Poll::Ready(Err(_))));
-                    drop(guard);
-                    if wake_reader {
-                        shared.wakers.read.wake();
-                    }
-                    return out;
-                }
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
+        // Once ReadPart drops its Arc after settling (or closing), WritePart owns the slot
+        // exclusively without locking the mutex again.
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            let slot = shared.slot.get_mut().unwrap_or_else(|e| e.into_inner());
+            return f(&mut slot.write, &mut slot.layer, cx).0;
         }
-        match &mut self.mode {
-            WriteMode::Free(free) => f(&mut free.side, &mut *free.layer, cx),
-            WriteMode::Shared(_) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        self.shared.wakers.write.register(cx.waker());
+        let waker = Waker::from(self.shared.wakers.clone());
+        let mut both = Context::from_waker(&waker);
+        let mut guard = self.shared.slot();
+        if guard.settled {
+            let slot = &mut *guard;
+            return f(&mut slot.write, &mut slot.layer, cx).0;
         }
+        let slot = &mut *guard;
+        let (out, wake_reader) = f(&mut slot.write, &mut slot.layer, &mut both);
+        drop(guard);
+        if wake_reader {
+            self.shared.wakers.read.wake();
+        }
+        out
     }
 }
 
@@ -563,6 +565,8 @@ impl<L: Layer> AsyncWrite for WritePart<L> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
@@ -596,11 +600,8 @@ mod tests {
             self.handshaking
         }
 
-        fn split(self) -> (BoxLayer, BoxLayer) {
-            (
-                Box::new(Replying { handshaking: false }),
-                Box::new(Replying { handshaking: false }),
-            )
+        fn split_decoder(&mut self) -> BoxLayer {
+            Box::new(Replying { handshaking: false })
         }
     }
 
@@ -738,11 +739,8 @@ mod tests {
             self.handshaking
         }
 
-        fn split(self) -> (BoxLayer, BoxLayer) {
-            (
-                Box::new(HandshakeOnly { handshaking: false }),
-                Box::new(HandshakeOnly { handshaking: false }),
-            )
+        fn split_decoder(&mut self) -> BoxLayer {
+            Box::new(HandshakeOnly { handshaking: false })
         }
     }
 
@@ -857,8 +855,8 @@ mod tests {
             fn handshaking(&self) -> bool {
                 true
             }
-            fn split(self) -> (BoxLayer, BoxLayer) {
-                (Box::new(QuietHandshake), Box::new(QuietHandshake))
+            fn split_decoder(&mut self) -> BoxLayer {
+                Box::new(QuietHandshake)
             }
         }
 
@@ -1137,10 +1135,16 @@ mod tests {
                 assert!(Pin::new(&mut read).poll_read(&mut cx, &mut rb).is_pending());
                 assert_eq!(lock(&state).staged, b"FINISHED");
 
-                // Attempt upload U while reply R is still Flushing: U must NOT be handed to inner.
+                // Upload U is accepted into PendingOut while R is still Flushing, NOT handed to inner.
+                assert!(matches!(
+                    Pin::new(&mut write).poll_write(&mut cx, b"UPLOAD-BIG"),
+                    Poll::Ready(Ok(10))
+                ));
+                assert_eq!(lock(&state).staged, b"FINISHED");
+                // A second upload while R is still Flushing hits Pending (bounded buffer).
                 assert!(
                     Pin::new(&mut write)
-                        .poll_write(&mut cx, b"UPLOAD-BIG")
+                        .poll_write(&mut cx, b"SECOND")
                         .is_pending()
                 );
                 assert_eq!(lock(&state).staged, b"FINISHED");
@@ -1158,6 +1162,14 @@ mod tests {
                 ));
                 assert_eq!(lock(&state).flushed, b"FINISHED");
                 assert_eq!(rb.filled(), b"DATA");
+
+                // Open U's gate and flush without resubmitting U: U must be written exactly once.
+                lock(&state).flush_limit = usize::MAX;
+                assert!(matches!(
+                    Pin::new(&mut write).poll_flush(&mut cx),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(lock(&state).flushed, b"FINISHEDUPLOAD-BIG");
             } else {
                 let mut stream = stream;
                 assert!(
@@ -1167,9 +1179,14 @@ mod tests {
                 );
                 assert_eq!(lock(&state).staged, b"FINISHED");
 
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_write(&mut cx, b"UPLOAD-BIG"),
+                    Poll::Ready(Ok(10))
+                ));
+                assert_eq!(lock(&state).staged, b"FINISHED");
                 assert!(
                     Pin::new(&mut stream)
-                        .poll_write(&mut cx, b"UPLOAD-BIG")
+                        .poll_write(&mut cx, b"SECOND")
                         .is_pending()
                 );
                 assert_eq!(lock(&state).staged, b"FINISHED");
@@ -1185,7 +1202,273 @@ mod tests {
                 ));
                 assert_eq!(lock(&state).flushed, b"FINISHED");
                 assert_eq!(rb.filled(), b"DATA");
+
+                lock(&state).flush_limit = usize::MAX;
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_flush(&mut cx),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(lock(&state).flushed, b"FINISHEDUPLOAD-BIG");
             }
+        }
+    }
+
+    #[test]
+    fn write_part_handover_after_read_settles_without_false_broken_pipe() {
+        use std::sync::Condvar;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct Signal {
+            done: Mutex<bool>,
+            cv: Condvar,
+        }
+
+        impl Signal {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    done: Mutex::new(false),
+                    cv: Condvar::new(),
+                })
+            }
+
+            fn signal(&self) {
+                *lock(&self.done) = true;
+                self.cv.notify_all();
+            }
+
+            fn is_set(&self) -> bool {
+                *lock(&self.done)
+            }
+
+            fn wait(&self, label: &str) {
+                let mut done = lock(&self.done);
+                while !*done {
+                    let (guard, res) = self.cv.wait_timeout(done, Duration::from_secs(5)).unwrap();
+                    done = guard;
+                    assert!(*done || !res.timed_out(), "timed out waiting for {label}");
+                }
+            }
+        }
+
+        struct DropSignalWaker {
+            dropped: Arc<Signal>,
+            wakes: Arc<AtomicUsize>,
+        }
+
+        impl Wake for DropSignalWaker {
+            fn wake(self: Arc<Self>) {
+                self.wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl Drop for DropSignalWaker {
+            fn drop(&mut self) {
+                self.dropped.signal();
+            }
+        }
+
+        struct IoState {
+            input: Vec<u8>,
+            written: Vec<u8>,
+            flush_pending: bool,
+            flush_pause: Option<(Arc<Signal>, Arc<Signal>)>,
+        }
+
+        struct ContendedIo(Arc<Mutex<IoState>>);
+
+        impl AsyncRead for ContendedIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let mut g = lock(&self.0);
+                if g.input.is_empty() {
+                    return Poll::Pending;
+                }
+                let take = g.input.len().min(buf.remaining());
+                buf.put_slice(&g.input[..take]);
+                g.input.drain(..take);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for ContendedIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                lock(&self.0).written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                let pause = {
+                    let mut g = lock(&self.0);
+                    if g.flush_pending {
+                        return Poll::Pending;
+                    }
+                    g.flush_pause.take()
+                };
+                if let Some((entered, release)) = pause {
+                    entered.signal();
+                    release.wait("writer entering slot contention window");
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Stream for ContendedIo {
+            concord_common::stream_policy!(
+                default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
+                    tcp, peer_addr, needs_handshake, into_tcp, direct;
+                own: into_split
+            );
+
+            fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+                (Box::new(ContendedIo(self.0.clone())), self)
+            }
+        }
+
+        struct ContendedSettle {
+            handshaking: bool,
+            emit_reply: bool,
+            decode_pause: Option<(Arc<Signal>, Arc<Signal>)>,
+        }
+
+        impl Layer for ContendedSettle {
+            fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+                out.extend_from_slice(data);
+                Ok(())
+            }
+
+            fn decode(
+                &mut self,
+                input: &mut BytesMut,
+                decoded: &mut BytesMut,
+                reply: &mut Vec<u8>,
+            ) -> io::Result<()> {
+                if self.handshaking {
+                    if let Some((entered, release)) = self.decode_pause.take() {
+                        entered.signal();
+                        release.wait("writer entering slot contention window");
+                    }
+                    if self.emit_reply {
+                        reply.extend_from_slice(b"ACK");
+                    }
+                    self.handshaking = false;
+                }
+                decoded.extend_from_slice(&input.split());
+                Ok(())
+            }
+
+            fn handshaking(&self) -> bool {
+                self.handshaking
+            }
+
+            fn split_decoder(&mut self) -> BoxLayer {
+                Box::new(ContendedSettle {
+                    handshaking: false,
+                    emit_reply: false,
+                    decode_pause: None,
+                })
+            }
+        }
+
+        for emit_reply in [false, true] {
+            let in_lock = Signal::new();
+            let writer_registered = Signal::new();
+            let primed_wakes = Arc::new(AtomicUsize::new(0));
+            let io_state = Arc::new(Mutex::new(IoState {
+                input: b"hi".to_vec(),
+                written: Vec::new(),
+                flush_pending: true,
+                flush_pause: None,
+            }));
+            let stream = CodecStream::new(
+                ContendedIo(io_state.clone()),
+                ContendedSettle {
+                    handshaking: true,
+                    emit_reply,
+                    decode_pause: (!emit_reply)
+                        .then(|| (in_lock.clone(), writer_registered.clone())),
+                },
+            );
+            let (mut read, mut write) = Box::new(stream).into_split();
+            let mut noop = Context::from_waker(Waker::noop());
+
+            if emit_reply {
+                let mut storage = [0u8; 2];
+                let mut buf = ReadBuf::new(&mut storage);
+                assert!(matches!(
+                    Pin::new(&mut read).poll_read(&mut noop, &mut buf),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(buf.filled(), b"hi");
+            }
+
+            {
+                let primed_waker = Waker::from(Arc::new(DropSignalWaker {
+                    dropped: writer_registered.clone(),
+                    wakes: primed_wakes.clone(),
+                }));
+                let mut primed_cx = Context::from_waker(&primed_waker);
+                assert!(Pin::new(&mut write).poll_flush(&mut primed_cx).is_pending());
+            }
+            assert!(!writer_registered.is_set());
+
+            {
+                let mut g = lock(&io_state);
+                g.flush_pending = false;
+                if emit_reply {
+                    g.flush_pause = Some((in_lock.clone(), writer_registered.clone()));
+                }
+            }
+
+            let reader_thread = std::thread::spawn(move || {
+                let mut storage = [0u8; 2];
+                let mut buf = ReadBuf::new(&mut storage);
+                let mut cx = Context::from_waker(Waker::noop());
+                (
+                    Pin::new(&mut read).poll_read(&mut cx, &mut buf),
+                    buf.filled().to_vec(),
+                )
+            });
+
+            in_lock.wait("reader holding shared slot before settle");
+
+            assert!(matches!(
+                Pin::new(&mut write).poll_write(&mut noop, b"after-settle"),
+                Poll::Ready(Ok(12))
+            ));
+            assert!(writer_registered.is_set());
+            assert_eq!(primed_wakes.load(Ordering::Relaxed), 0);
+
+            let (read_res, read_bytes) = reader_thread.join().unwrap();
+            if emit_reply {
+                assert!(read_res.is_pending());
+                assert!(read_bytes.is_empty());
+            } else {
+                assert!(matches!(read_res, Poll::Ready(Ok(()))));
+                assert_eq!(read_bytes, b"hi");
+            }
+
+            assert!(matches!(
+                Pin::new(&mut write).poll_flush(&mut noop),
+                Poll::Ready(Ok(()))
+            ));
+            let expected: &[u8] = if emit_reply {
+                b"ACKafter-settle"
+            } else {
+                b"after-settle"
+            };
+            assert_eq!(lock(&io_state).written, expected);
         }
     }
 }

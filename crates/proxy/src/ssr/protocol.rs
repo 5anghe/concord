@@ -405,27 +405,12 @@ impl Layer for ProtocolLayer {
         }
     }
 
-    fn split(self) -> (BoxLayer, BoxLayer) {
+    fn split_decoder(&mut self) -> BoxLayer {
         match self {
-            ProtocolLayer::Origin => (
-                Box::new(ProtocolLayer::Origin),
-                Box::new(ProtocolLayer::Origin),
-            ),
-            ProtocolLayer::Sha1V4(layer) => (
-                Box::new(ProtocolLayer::Sha1V4(layer.clone())),
-                Box::new(ProtocolLayer::Sha1V4(layer)),
-            ),
-            ProtocolLayer::Aes(layer) => (
-                Box::new(ProtocolLayer::Aes(layer.clone())),
-                Box::new(ProtocolLayer::Aes(layer)),
-            ),
-            ProtocolLayer::Chain(layer) => {
-                let (decode, encode) = layer.split();
-                (
-                    Box::new(ProtocolLayer::Chain(decode)),
-                    Box::new(ProtocolLayer::Chain(encode)),
-                )
-            }
+            ProtocolLayer::Origin => Box::new(ProtocolLayer::Origin),
+            ProtocolLayer::Sha1V4(layer) => Box::new(ProtocolLayer::Sha1V4(layer.clone())),
+            ProtocolLayer::Aes(layer) => Box::new(ProtocolLayer::Aes(layer.clone())),
+            ProtocolLayer::Chain(layer) => Box::new(ProtocolLayer::Chain(layer.split_decoder())),
         }
     }
 }

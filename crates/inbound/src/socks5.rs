@@ -149,9 +149,10 @@ async fn read_udp_bind_target<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Ud
     })
 }
 
-async fn reject_auth<S: AsyncWrite + Unpin>(io: &mut S) -> io::Result<()> {
+async fn reject_auth<S: AsyncWrite + Unpin, T>(io: &mut S) -> io::Result<T> {
     io.write_all(&[1, 1]).await?;
-    io.flush().await
+    io.flush().await?;
+    Err(refused("auth failed"))
 }
 
 /// `transport/socks5.ServerHandshake`: password auth is selected whenever required or
@@ -181,8 +182,7 @@ where
         io.read_exact(&mut header).await?;
         let user_len = usize::from(header[1]);
         if user_len == 0 {
-            reject_auth(io).await?;
-            return Err(refused("auth failed"));
+            return reject_auth(io).await;
         }
         let mut user_buf = [0u8; 255];
         let user = user_buf
@@ -192,8 +192,7 @@ where
 
         let pass_len = usize::from(io.read_u8().await?);
         if pass_len == 0 {
-            reject_auth(io).await?;
-            return Err(refused("auth failed"));
+            return reject_auth(io).await;
         }
         let mut pass_buf = [0u8; 255];
         let pass = pass_buf
@@ -202,8 +201,7 @@ where
         io.read_exact(pass).await?;
 
         let Some(auth) = creds.authenticate(Some((user, pass))) else {
-            reject_auth(io).await?;
-            return Err(refused("auth failed"));
+            return reject_auth(io).await;
         };
         io.write_all(&[1, 0]).await?;
         io.flush().await?;

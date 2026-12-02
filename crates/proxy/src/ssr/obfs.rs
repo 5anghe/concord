@@ -160,8 +160,8 @@ impl Layer for ObfsLayer {
         }
     }
 
-    fn split(self) -> (BoxLayer, BoxLayer) {
-        (Box::new(self.clone()), Box::new(self))
+    fn split_decoder(&mut self) -> BoxLayer {
+        Box::new(self.clone())
     }
 }
 
