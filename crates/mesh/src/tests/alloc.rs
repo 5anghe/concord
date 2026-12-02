@@ -28,10 +28,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::attempt::NodeSlot;
 use crate::inbox::RingRx;
-use crate::launch::ManagedNode;
 use crate::launch::tests::{MockNode, MockState};
+use crate::launch::{ActiveStack, ManagedNode};
+use crate::tunnel::Bridge;
 use crate::tunnel::tests::test_start_fixture;
-use crate::tunnel::{Bridge, Tunnel};
 
 struct CountingAlloc;
 
@@ -179,7 +179,7 @@ async fn production_bridge_readable_ring_rx_zero_alloc_and_fallback() {
     let local_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2));
     let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), 8080);
 
-    let (tunnel, send_task, _send_done, rx_return) = Tunnel::wire(
+    let active = ActiveStack::wire(
         bridge.clone(),
         node,
         Box::new(RingRx::new(ring, bridge.readable_wake())),
@@ -187,6 +187,7 @@ async fn production_bridge_readable_ring_rx_zero_alloc_and_fallback() {
         &tasks,
         &launch_stop,
     );
+    let tunnel = active.tunnel().clone();
 
     let mut conn = tunnel.stack.connect_tcp(remote, Congestion::Cubic).unwrap();
     let syn_raw = wait_for_packet(&sent, |pkt| {
@@ -343,15 +344,8 @@ async fn production_bridge_readable_ring_rx_zero_alloc_and_fallback() {
     assert_eq!(&batch_got, b"batch-1:batch-2!");
     peer_seq = expected_after_batch;
 
-    // After stop_stack_until() returns, DirectRx is closed/returned and late callback is 0/0/0.
-    let mut rx_return = rx_return;
-    assert!(
-        tunnel
-            .stop_stack_until(tokio::time::Instant::now() + Duration::from_secs(2))
-            .await
-    );
-    assert!(rx_return.try_recv().unwrap().is_some());
-    let _ = tokio::time::timeout(Duration::from_secs(2), send_task).await;
+    // After production teardown() returns, DirectRx is closed/returned and late callback is 0/0/0.
+    assert!(active.teardown(Duration::from_secs(2)).await.is_some());
 
     let late_pkt = build_tcp_packet(remote, local, peer_seq, client_seq, FLAG_ACK, b"late");
     assert!(!prod.try_push(&[&late_pkt], || {}));

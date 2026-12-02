@@ -251,17 +251,29 @@ impl Launch {
     }
 }
 
+/// Unconditional idempotent RAII fallback: if `ActiveStack` is dropped without completing
+/// `teardown`/`finish_supervise_exit` (e.g. mid-Phase-1 cancellation), detaches or installs
+/// deferred stop off-lock without blocking.
+struct StopOnDrop(Arc<Tunnel>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.request_stop();
+    }
+}
+
 /// One live userspace stack and its send task, bundled so teardown stops the stack, awaits the
 /// send task, and reclaims exclusive ownership of `DirectRx` before another stack opens it.
-struct ActiveStack {
+pub(super) struct ActiveStack {
     tunnel: Arc<Tunnel>,
     send: tokio::task::JoinHandle<()>,
     send_done: oneshot::Receiver<io::Result<()>>,
     rx_return: RxReturn,
+    _stop_on_drop: StopOnDrop,
 }
 
 impl ActiveStack {
-    fn wire(
+    pub(super) fn wire(
         bridge: Arc<Bridge>,
         node: Arc<NodeSlot>,
         rx: Box<dyn DirectRx>,
@@ -271,12 +283,19 @@ impl ActiveStack {
     ) -> Self {
         let (tunnel, send, send_done, rx_return) =
             Tunnel::wire(bridge, node, rx, addrs, tasks, stop);
+        let stop_on_drop = StopOnDrop(tunnel.clone());
         Self {
             tunnel,
             send,
             send_done,
             rx_return,
+            _stop_on_drop: stop_on_drop,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn tunnel(&self) -> &Arc<Tunnel> {
+        &self.tunnel
     }
 
     async fn exited(&mut self) -> ExitReason {
@@ -290,23 +309,43 @@ impl ActiveStack {
         }
     }
 
-    async fn teardown(self, swap_grace: Duration) -> Option<Box<dyn DirectRx>> {
-        let deadline = tokio::time::Instant::now() + swap_grace;
-        self.tunnel.request_stop();
-        self.finish_teardown_until(deadline, swap_grace).await
+    pub(super) async fn teardown(self, swap_grace: Duration) -> Option<Box<dyn DirectRx>> {
+        self.teardown_with(swap_grace, || {}).await
     }
 
-    async fn finish_teardown_until(
+    async fn teardown_with(
         self,
-        deadline: tokio::time::Instant,
         swap_grace: Duration,
+        after_detach: impl FnOnce(),
     ) -> Option<Box<dyn DirectRx>> {
-        let stop_done = self.tunnel.wait_driver_stopped_until(deadline);
+        let deadline = tokio::time::Instant::now() + swap_grace;
+        let Self {
+            tunnel,
+            send,
+            send_done: _,
+            rx_return,
+            _stop_on_drop,
+        } = self;
+        if !tunnel.detach_until(deadline).await {
+            #[cfg(test)]
+            tunnel.bridge().notify_detach_timed_out();
+            tracing::warn!(
+                "[Tailscale]({}) Bridge inline borrow did not exit within {}s; deferring cleanup",
+                tunnel.bridge().name(),
+                swap_grace.as_secs()
+            );
+            tunnel.defer_on_timeout();
+            drop(rx_return);
+            after_detach();
+            return None;
+        }
+        tunnel.stop_now();
+        after_detach();
         await_teardown(
-            self.tunnel.bridge().name(),
-            self.send,
-            stop_done,
-            self.rx_return,
+            tunnel.bridge().name(),
+            send,
+            tunnel.wait_driver_stopped_until(deadline),
+            rx_return,
             deadline,
             swap_grace,
         )
@@ -325,12 +364,23 @@ async fn await_teardown(
     let send_done = tokio::time::timeout_at(deadline, &mut send);
     let rx_done = tokio::time::timeout_at(deadline, rx_return);
     let (send_res, stopped, rx_res) = tokio::join!(send_done, stop_done, rx_done);
-    if send_res.is_err() {
-        tracing::warn!(
-            "[Tailscale]({name}) stack send task did not stop within {}s; aborting",
-            swap_grace.as_secs()
-        );
-        send.abort();
+    let send_ok = match send_res {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            tracing::warn!("[Tailscale]({name}) stack send task ended abnormally: {err}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                "[Tailscale]({name}) stack send task did not stop within {}s; aborting",
+                swap_grace.as_secs()
+            );
+            send.abort();
+            false
+        }
+    };
+    if !send_ok {
+        return None;
     }
     if !stopped {
         tracing::warn!(
@@ -582,10 +632,9 @@ async fn finish_supervise_exit(
         declare_supervise_fail(slot, bridge, generation, reason.clone());
     }
     if let Some(old) = active.take() {
-        let deadline = tokio::time::Instant::now() + swap_grace;
-        old.tunnel.request_stop();
-        exit_guard.finish(reason);
-        let _ = old.finish_teardown_until(deadline, swap_grace).await;
+        let _ = old
+            .teardown_with(swap_grace, || exit_guard.finish(reason))
+            .await;
     } else {
         exit_guard.finish(reason);
     }
@@ -1022,6 +1071,94 @@ pub(super) mod tests {
             aborted_rx.await.is_ok(),
             "stuck task was aborted and dropped"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_teardown_send_timeout_or_panic_fails_handover_and_drops_rx_f265() {
+        struct DropTrackRx {
+            wake: Arc<Notify>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl DirectRx for DropTrackRx {
+            fn open(&mut self) {}
+            fn close(&mut self) {}
+            fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
+            fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+                false
+            }
+            fn wake(&self) -> Arc<Notify> {
+                self.wake.clone()
+            }
+        }
+        impl Drop for DropTrackRx {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        struct DropSignal(Option<oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        // Subcase A: driver stops cleanly and returns Some(rx), while send alone times out.
+        let (aborted_tx, aborted_rx) = oneshot::channel();
+        let guard = DropSignal(Some(aborted_tx));
+        let stuck_send = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let rx_dropped = Arc::new(AtomicBool::new(false));
+        let (rx_tx, rx_rx) = oneshot::channel();
+        let _ = rx_tx.send(Some(Box::new(DropTrackRx {
+            wake: Arc::new(Notify::new()),
+            dropped: rx_dropped.clone(),
+        }) as Box<dyn DirectRx>));
+        let started = tokio::time::Instant::now();
+        let returned = await_teardown(
+            "ts",
+            stuck_send,
+            std::future::ready(true),
+            rx_rx,
+            started + SWAP_GRACE,
+            SWAP_GRACE,
+        )
+        .await;
+        assert!(
+            returned.is_none(),
+            "send timeout must fail handover even when driver stopped and rx returned Some"
+        );
+        assert!(rx_dropped.load(Ordering::SeqCst));
+        assert!(started.elapsed() >= SWAP_GRACE);
+        assert!(aborted_rx.await.is_ok(), "stuck send task must be aborted");
+
+        // Subcase B: driver stops cleanly and returns Some(rx), while send panics (JoinError).
+        let panicking_send = tokio::spawn(async {
+            panic!("simulated send task panic");
+        });
+        let rx_dropped_b = Arc::new(AtomicBool::new(false));
+        let (rx_tx_b, rx_rx_b) = oneshot::channel();
+        let _ = rx_tx_b.send(Some(Box::new(DropTrackRx {
+            wake: Arc::new(Notify::new()),
+            dropped: rx_dropped_b.clone(),
+        }) as Box<dyn DirectRx>));
+        let returned_b = await_teardown(
+            "ts",
+            panicking_send,
+            std::future::ready(true),
+            rx_rx_b,
+            tokio::time::Instant::now() + SWAP_GRACE,
+            SWAP_GRACE,
+        )
+        .await;
+        assert!(
+            returned_b.is_none(),
+            "send JoinError must fail handover and drop returned rx"
+        );
+        assert!(rx_dropped_b.load(Ordering::SeqCst));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1821,11 +1958,13 @@ pub(super) mod tests {
         })
         .await;
 
-        assert!(
-            second
-                .stop_stack_until(tokio::time::Instant::now() + SWAP_WAIT)
-                .await
-        );
+        h.attempt.stop.cancel();
+        tokio::time::timeout(
+            SWAP_WAIT,
+            crate::slot_view::wait_stopped(vec![h.attempt.receipt.clone()], None),
+        )
+        .await
+        .expect("attempt did not stop cleanly");
         let after_stop = h.state.handover.inline_calls.load(Ordering::SeqCst);
         let bridge_for_thread = h.bridge.clone();
         std::thread::spawn(move || bridge_for_thread.readable())
@@ -1956,6 +2095,283 @@ pub(super) mod tests {
             assert!(tracked.tracker.is_empty());
 
             drop(held_tunnel);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn f315_backlog_parent_cancel_and_swap_never_close_rx_before_inline_borrow_exits() {
+        use std::net::SocketAddr;
+        use std::sync::mpsc as std_mpsc;
+
+        use concord_proxy::stack::{Congestion, OUTBOUND_QUEUE};
+
+        #[derive(Clone, Copy)]
+        enum Trigger {
+            AttemptStopFirst,
+            FailAndRevoke,
+            AddressSwap,
+        }
+
+        for trigger in [
+            Trigger::AttemptStopFirst,
+            Trigger::FailAndRevoke,
+            Trigger::AddressSwap,
+        ] {
+            let tracked = crate::testing::Tracked::new();
+            let state = Arc::new(MockState::default());
+            state.block_send.store(true, Ordering::SeqCst);
+            let h = mock_harness(&tracked.tasks, SWAP_GRACE, state);
+            let receipt = h.attempt.receipt.clone();
+            let writable_pending = Arc::new(Notify::new());
+            *lock(&h.bridge.on_writable_pending) = Some(writable_pending.clone());
+            let (send_abort_tx, send_abort_rx) = oneshot::channel();
+            *lock(&h.bridge.on_send_spawned) = Some(Box::new(move |abort| {
+                let _ = send_abort_tx.send(abort);
+            }));
+            let send_done_notify = Arc::new(Notify::new());
+            *lock(&h.bridge.on_send_done) = Some(send_done_notify.clone());
+
+            h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+            let first = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
+            let send_abort = tokio::time::timeout(Duration::from_secs(2), send_abort_rx)
+                .await
+                .expect("send task handle not captured")
+                .unwrap();
+            if !concord_proxy::stack::INLINE_RX_SUPPORTED {
+                assert!(h.bridge.attach_inline(first.stack.clone()));
+            }
+            assert!(!h.bridge.is_inline_idle());
+
+            // Drive send into wait_writable and fill OUTBOUND_QUEUE + inner.tx.queue backlog so
+            // `drive_loop` actively selects on `out.closed()`.
+            let mut conns = Vec::with_capacity(OUTBOUND_QUEUE + 64);
+            for idx in 0..(OUTBOUND_QUEUE + 64) {
+                let port = 10000 + (idx % 50000) as u16;
+                let dst = SocketAddr::from(([100, 64, 0, 9], port));
+                conns.push(first.stack.connect_tcp(dst, Congestion::Cubic).unwrap());
+            }
+            tokio::time::timeout(Duration::from_secs(2), writable_pending.notified())
+                .await
+                .expect("send task did not reach wait_writable under TX backlog");
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let paused_once = Arc::new(AtomicBool::new(false));
+            h.bridge.set_before_inline(move || {
+                if !paused_once.swap(true, Ordering::SeqCst) {
+                    if let Some(tx) = lock(&entered_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
+                }
+            });
+            let (contended_tx, contended_rx) = oneshot::channel();
+            let contended_tx = Mutex::new(Some(contended_tx));
+            h.bridge.set_on_detach_contended(move || {
+                if let Some(tx) = lock(&contended_tx).take() {
+                    let _ = tx.send(());
+                }
+            });
+
+            let b_cb = h.bridge.clone();
+            let cb_thread = std::thread::spawn(move || b_cb.readable());
+            tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                .await
+                .expect("Bridge::readable did not acquire InlineBorrowGuard")
+                .unwrap();
+            assert_eq!(h.bridge.inline_in_flight(), 1);
+
+            match trigger {
+                Trigger::AttemptStopFirst => {
+                    h.attempt.stop.cancel();
+                }
+                Trigger::FailAndRevoke => {
+                    h.attempt.revoke();
+                    h.bridge.event(Event::Failed("backlog-fail"));
+                    // Wake `send` out of `wait_writable` so it observes `NodeSlot::Revoked`
+                    // (`Err(BrokenPipe)`) and MUST still retain `StackRecv` until `send_stop`.
+                    h.bridge.writable();
+                }
+                Trigger::AddressSwap => {
+                    h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.3"}"#));
+                }
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), contended_rx)
+                .await
+                .expect("teardown did not contend on InlineGate during active borrow")
+                .unwrap();
+            if matches!(trigger, Trigger::FailAndRevoke) {
+                tokio::time::timeout(Duration::from_secs(2), send_done_notify.notified())
+                    .await
+                    .expect("send task did not observe NodeSlot::Revoked and emit done");
+            }
+            // Deterministic single-thread scheduler turns: poke driver and yield until all ready
+            // tasks (`send`, `drive_loop`, `supervise`) have polled without any fixed-ms sleep.
+            h.bridge.readable_wake().notify_one();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!first.usable());
+            assert!(
+                !first.send_stop_is_cancelled(),
+                "send_stop must NOT cancel before Bridge inline borrow exits"
+            );
+            assert!(
+                !send_abort.is_finished(),
+                "send task must stay alive holding StackRecv while Bridge::readable holds borrow"
+            );
+            assert_eq!(
+                h.state.handover.closes.load(Ordering::SeqCst),
+                0,
+                "DirectRx must NOT close via out.closed() while Bridge::readable holds borrow"
+            );
+            assert!(!h.state.handover.rx_dropped.load(Ordering::SeqCst));
+            assert!(!first.driver_finished());
+            assert_eq!(h.bridge.inline_in_flight(), 1);
+
+            release_tx.send(()).unwrap();
+            cb_thread.join().unwrap();
+            drop(conns);
+
+            match trigger {
+                Trigger::AttemptStopFirst | Trigger::FailAndRevoke => {
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        crate::slot_view::wait_stopped(vec![receipt], None),
+                    )
+                    .await
+                    .expect("attempt must drain cleanly once callback exits");
+                    assert_eq!(h.state.handover.closes.load(Ordering::SeqCst), 1);
+                    assert!(h.state.handover.rx_dropped.load(Ordering::SeqCst));
+                    assert!(first.driver_finished());
+                    assert!(tracked.tracker.is_empty());
+                }
+                Trigger::AddressSwap => {
+                    let second = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
+                    assert_eq!(second.addrs(), &[IpAddr::from([100, 64, 0, 3])]);
+                    assert_eq!(h.state.handover.closes.load(Ordering::SeqCst), 1);
+                    assert_eq!(h.state.handover.opens.load(Ordering::SeqCst), 2);
+                    h.attempt.stop.cancel();
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        crate::slot_view::wait_stopped(vec![receipt], None),
+                    )
+                    .await
+                    .expect("swapped attempt must drain on stop");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f265_f239_detach_timeout_reports_failure_defers_cleanup_and_blocks_readmission_until_borrow_exits()
+     {
+        use std::sync::mpsc as std_mpsc;
+
+        for swap_trigger in [true, false] {
+            let tracked = crate::testing::Tracked::new();
+            let grace = Duration::from_millis(60);
+            let h = mock_harness(&tracked.tasks, grace, Arc::new(MockState::default()));
+            let receipt = h.attempt.receipt.clone();
+            h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+            let first = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
+            if !concord_proxy::stack::INLINE_RX_SUPPORTED {
+                assert!(h.bridge.attach_inline(first.stack.clone()));
+            }
+            assert!(!h.bridge.is_inline_idle());
+
+            let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let paused_once = Arc::new(AtomicBool::new(false));
+            h.bridge.set_before_inline(move || {
+                if !paused_once.swap(true, Ordering::SeqCst) {
+                    let _ = entered_tx.try_send(());
+                    let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
+                }
+            });
+            let (contended_tx, contended_rx) = std_mpsc::sync_channel(1);
+            h.bridge.set_on_detach_contended(move || {
+                let _ = contended_tx.try_send(());
+            });
+
+            let b_cb = h.bridge.clone();
+            let cb_thread = std::thread::spawn(move || b_cb.readable());
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Bridge::readable did not borrow stack");
+
+            let started = tokio::time::Instant::now();
+            if swap_trigger {
+                h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.3"}"#));
+            } else {
+                h.bridge.event(Event::Failed("exit-with-stuck-borrow"));
+            }
+            contended_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("teardown did not contend on InlineGate");
+
+            // Failure must be reported promptly at the shared deadline (not blocked for 5 s).
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let mut rx = h.slot.watch();
+                while h.slot.failed_reason().is_none() {
+                    let _ = rx.changed().await;
+                }
+            })
+            .await
+            .expect("detach timeout must report failure within bounded grace");
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            // While callback is STILL stuck after timeout:
+            // - DirectRx is NOT closed and NOT returned/dropped;
+            // - re-attachment on this Bridge is refused;
+            // - late readable() performs zero inline calls;
+            // - LifecycleReceipt::drained() stays blocked (Option A tradeoff: no premature same-dir restart).
+            assert_eq!(h.state.handover.closes.load(Ordering::SeqCst), 0);
+            assert!(!h.state.handover.rx_dropped.load(Ordering::SeqCst));
+            assert_eq!(h.state.handover.opens.load(Ordering::SeqCst), 1);
+            assert!(!h.bridge.attach_inline(first.stack.clone()));
+            let calls_before = h.state.handover.inline_calls.load(Ordering::SeqCst);
+            let b_late = h.bridge.clone();
+            std::thread::spawn(move || b_late.readable())
+                .join()
+                .unwrap();
+            assert_eq!(
+                h.state.handover.inline_calls.load(Ordering::SeqCst),
+                calls_before
+            );
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(40),
+                    crate::slot_view::wait_stopped(vec![receipt.clone()], None),
+                )
+                .await
+                .is_err(),
+                "receipt.drained() must stay pending while lingering borrow keeps send/drive alive"
+            );
+
+            // Release the stuck callback AFTER timeout: DeferredStop fires off-lock, closes & drops
+            // DirectRx (never returned to a replacement stack), seals Bridge Closed, and drains tracker.
+            release_tx.send(()).unwrap();
+            cb_thread.join().unwrap();
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::slot_view::wait_stopped(vec![receipt], None),
+            )
+            .await
+            .expect("attempt must drain cleanly once lingering callback exits");
+            assert!(h.bridge.is_inline_closed());
+            assert!(!h.bridge.attach_inline(first.stack.clone()));
+            assert_eq!(h.state.handover.closes.load(Ordering::SeqCst), 1);
+            assert_eq!(h.state.handover.opens.load(Ordering::SeqCst), 1);
+            assert!(h.state.handover.rx_dropped.load(Ordering::SeqCst));
+            assert!(first.driver_finished());
+            assert!(h.state.dropped.load(Ordering::SeqCst));
+            assert!(tracked.tracker.is_empty());
         }
     }
 }

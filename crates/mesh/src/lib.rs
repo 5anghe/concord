@@ -8,6 +8,7 @@ mod inbox;
 #[cfg(test)]
 #[path = "tests/alloc.rs"]
 mod inline_alloc;
+mod inline_gate;
 mod launch;
 mod outbound;
 mod receipts;
