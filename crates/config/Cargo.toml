@@ -27,6 +27,7 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 ipnetwork = { workspace = true }
+uuid = { workspace = true }
 
 [lints]
 workspace = true

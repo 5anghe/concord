@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::pool::Pool;
 use super::reader::FrameReader;
-use super::session::Session;
+use super::session::{CONTROL_WRITE_TIMEOUT, Session};
 use crate::util::lock;
 
 pub(super) struct SessionCloseGuard(Option<Arc<Session>>);
@@ -144,6 +144,8 @@ pub(super) struct Flow {
     pub(super) before_queued_write_send: Mutex<Option<SyncPause>>,
     #[cfg(test)]
     pub(super) before_owned_write_commit: Mutex<Option<SyncPause>>,
+    #[cfg(test)]
+    pub(super) after_partial_owned_write: Mutex<Option<SyncPause>>,
 }
 
 impl Flow {
@@ -216,8 +218,14 @@ pub(super) enum ReleaseAction {
 /// Completed stream removal carrying the exact post-unlock obligations owned by `StreamTable`.
 pub(super) struct ClosePlan {
     pub(super) entry: Entry,
-    pub(super) send_fin: bool,
     pub(super) release: ReleaseAction,
+}
+
+#[cfg(feature = "server")]
+pub(super) enum AcceptStream<R> {
+    Accepted(R),
+    Ignored,
+    LimitExceeded,
 }
 
 pub(super) enum Owner {
@@ -236,6 +244,8 @@ impl Owner {
     }
 }
 
+pub(super) type FinRequest = (u32, tokio::time::Instant);
+
 /// Single authoritative table of open streams, client monotonic `sid` allocator, server `sid`
 /// watermark, session ownership, and SYNACK timeout watch, guarded by `Session.streams`.
 pub(super) struct StreamTable {
@@ -243,6 +253,8 @@ pub(super) struct StreamTable {
     pub(super) next_sid: Option<u32>,
     #[cfg(feature = "server")]
     max_accepted_sid: Option<u32>,
+    fin_tx: mpsc::Sender<FinRequest>,
+    fin_in_flight: usize,
     pub(super) owner: Owner,
     pub(super) synack_watch: Option<JoinHandle<()>>,
     #[cfg(test)]
@@ -250,17 +262,28 @@ pub(super) struct StreamTable {
 }
 
 impl StreamTable {
-    pub(super) fn new(owner: Owner) -> Self {
+    pub(super) fn new(owner: Owner, fin_tx: mpsc::Sender<FinRequest>) -> Self {
         StreamTable {
             map: HashMap::new(),
             next_sid: Some(1),
             #[cfg(feature = "server")]
             max_accepted_sid: None,
+            fin_tx,
+            fin_in_flight: 0,
             owner,
             synack_watch: None,
             #[cfg(test)]
             before_local_close: None,
         }
+    }
+
+    pub(super) fn fin_done(&mut self) {
+        self.fin_in_flight = self.fin_in_flight.saturating_sub(1);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fin_channel_empty(&self) -> bool {
+        self.fin_tx.capacity() == concord_transport::MAX_INCOMING_STREAMS
     }
 
     /// Allocates the next strictly monotonic client stream ID using checked arithmetic;
@@ -285,44 +308,58 @@ impl StreamTable {
         &mut self,
         sid: u32,
         make: impl FnOnce() -> (Entry, R),
-    ) -> Option<R> {
+    ) -> AcceptStream<R> {
         if let Some(max) = self.max_accepted_sid
             && sid <= max
         {
             tracing::debug!(sid, max, "anytls: ignoring non-monotonic SYN");
-            return None;
+            return AcceptStream::Ignored;
+        }
+        self.max_accepted_sid = Some(sid);
+        if self.map.len() >= concord_transport::MAX_INCOMING_STREAMS {
+            return AcceptStream::LimitExceeded;
         }
         let (entry, out) = make();
-        self.max_accepted_sid = Some(sid);
         self.map.insert(sid, entry);
-        Some(out)
+        AcceptStream::Accepted(out)
     }
 
-    /// Removes `sid`, holding `Entry` alive until AFTER `FlowState::CleanEnd` is published so no
-    /// reader observes an aborted channel before clean EOF.
-    pub(super) fn finish_local(&mut self, sid: u32) -> Option<ClosePlan> {
+    /// Removes `sid`, holding `Entry` alive until AFTER `FlowState` is published so no reader
+    /// observes an aborted channel before clean EOF, and enqueues any FIN with its deadline at
+    /// this same close commit point.
+    fn finish(&mut self, sid: u32, close: FlowClose) -> Option<ClosePlan> {
         let entry = self.map.remove(&sid)?;
+        let send_fin = matches!(
+            close,
+            FlowClose::Local | FlowClose::Remote(RemoteClose::Refused(_))
+        );
         #[cfg(test)]
-        if let Some(hook) = self.before_local_close.take() {
+        if matches!(close, FlowClose::Local)
+            && let Some(hook) = self.before_local_close.take()
+        {
             hook();
         }
-        entry.flow.close(FlowClose::Local);
-        Some(ClosePlan {
-            entry,
-            send_fin: true,
-            release: self.release_action(),
-        })
+        entry.flow.close(close);
+        let mut release = self.release_action();
+        if send_fin && !matches!(release, ReleaseAction::Close) {
+            let deadline = tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT;
+            if self.fin_in_flight < concord_transport::MAX_INCOMING_STREAMS
+                && self.fin_tx.try_send((sid, deadline)).is_ok()
+            {
+                self.fin_in_flight += 1;
+            } else {
+                release = ReleaseAction::Close;
+            }
+        }
+        Some(ClosePlan { entry, release })
+    }
+
+    pub(super) fn finish_local(&mut self, sid: u32) -> Option<ClosePlan> {
+        self.finish(sid, FlowClose::Local)
     }
 
     pub(super) fn finish_remote(&mut self, sid: u32, close: RemoteClose) -> Option<ClosePlan> {
-        let entry = self.map.remove(&sid)?;
-        let send_fin = matches!(close, RemoteClose::Refused(_));
-        entry.flow.close(FlowClose::Remote(close));
-        Some(ClosePlan {
-            entry,
-            send_fin,
-            release: self.release_action(),
-        })
+        self.finish(sid, FlowClose::Remote(close))
     }
 
     pub(super) fn close_all(&mut self) -> (Vec<Entry>, Option<JoinHandle<()>>, Option<Weak<Pool>>) {
@@ -331,6 +368,7 @@ impl StreamTable {
             entry.flow.close(FlowClose::SessionAbort);
             removed.push(entry);
         }
+        self.fin_in_flight = 0;
         let watch = self.synack_watch.take();
         let pool = self.owner.pool().cloned();
         (removed, watch, pool)

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use concord_common::serve::InboundCx;
+use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx};
 use concord_common::{Address, BoxStream};
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 use h3::server::RequestStream;
@@ -109,6 +109,40 @@ impl Reverse {
         }
     }
 
+    async fn start_exchange(
+        &self,
+        request: &Request<()>,
+        body: Outgoing,
+        cx: &Arc<InboundCx>,
+    ) -> io::Result<(
+        Response<Incoming>,
+        bool,
+        hyper::client::conn::http1::Connection<TokioIo<BoxStream>, Outgoing>,
+    )> {
+        let io = inner::dial(cx, Address::new(&self.host, self.port), None, None);
+        let io: BoxStream = match &self.tls {
+            None => io,
+            Some(tls) => Box::new(handshake(tls.clone(), io, &self.host, cx).await?),
+        };
+        let (out, gzip) = self.outgoing(request, body)?;
+        let (mut sender, mut conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(io::Error::other)?;
+        let response = {
+            let send_req = sender.send_request(out);
+            tokio::pin!(send_req);
+            tokio::select! {
+                res = &mut send_req => res.map_err(io::Error::other),
+                res = &mut conn => {
+                    res.map_err(io::Error::other)?;
+                    send_req.await.map_err(io::Error::other)
+                }
+            }
+        }?;
+        drop(sender);
+        Ok((response, gzip, conn))
+    }
+
     /// Fails only before the response has started, when Go's `ErrorHandler` answers 502.
     async fn exchange<S: h3::quic::SendStream<Bytes>>(
         &self,
@@ -117,22 +151,20 @@ impl Reverse {
         cx: &Arc<InboundCx>,
         send: &mut RequestStream<S, Bytes>,
     ) -> io::Result<()> {
-        let io = inner::dial(cx, Address::new(&self.host, self.port), None, None);
-        let io: BoxStream = match &self.tls {
-            None => io,
-            Some(tls) => Box::new(handshake(tls.clone(), io, &self.host, cx).await?),
-        };
-        let (out, gzip) = self.outgoing(request, body)?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(io::Error::other)?;
-        let relay = async move {
-            let response = sender.send_request(out).await.map_err(io::Error::other);
-            drop(sender);
-            relay(response?, gzip, send).await;
-            Ok(())
-        };
-        tokio::join!(conn, relay).1
+        let (response, gzip, conn) =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.start_exchange(request, body, cx))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "masquerade response head")
+                })??;
+        tokio::pin!(conn);
+        let relay_fut = relay(response, gzip, send);
+        tokio::pin!(relay_fut);
+        tokio::select! {
+            () = &mut relay_fut => {}
+            _ = &mut conn => relay_fut.await,
+        }
+        Ok(())
     }
 
     /// Go's `ProxyRequest.SetURL` with `Out.Host = In.Host`, on what is left once the

@@ -6,6 +6,7 @@ mod single;
 mod smux;
 pub use server::serve_session;
 pub(crate) use single::smux_stream;
+pub use yamux::MAX_INCOMING_STREAMS;
 #[cfg(test)]
 mod tests;
 mod wire;

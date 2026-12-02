@@ -35,7 +35,7 @@ use super::certs::ServerCerts;
 use super::mux::{Mux, MuxServe};
 use super::packets::{IdleSession, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
-use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets};
+use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets, user};
 use crate::hysteria2::udp::{HEADROOM, Sender};
 use crate::hysteria2::wire::{
     MAX_UDP, UdpMessage, padding, parse_udp, read_tcp_request, tcp_response,
@@ -51,8 +51,8 @@ use crate::util::parse_bps;
 const MAX_HEADER_BYTES: u64 = 1 << 20;
 
 pub(super) struct Hysteria2 {
-    /// By password, the name `IN-USER` gives.
-    users: HashMap<String, Arc<str>>,
+    /// By password, the name `IN-USER` gives (`None` for an unnamed user).
+    users: HashMap<String, Option<Arc<str>>>,
     send_bps: u64,
     receive_bps: u64,
     ignore_client_bandwidth: bool,
@@ -105,7 +105,7 @@ impl Hysteria2 {
             users: server
                 .users
                 .iter()
-                .map(|(name, password)| (password.clone(), Arc::from(name.as_str())))
+                .map(|(name, password)| (password.clone(), user(name)))
                 .collect(),
             send_bps: parse_bps(&server.up),
             receive_bps: parse_bps(&server.down),
@@ -235,7 +235,7 @@ impl QuicServer for Hysteria2 {
                 peer,
                 cx,
                 controllers,
-                user: watch::channel(None).0,
+                auth: watch::channel(Auth::Pending).0,
                 sessions: Sessions::new(SessionLimits {
                     max_packet_bytes: MAX_UDP,
                     ..SessionLimits::default()
@@ -253,6 +253,21 @@ enum Pace {
     Bbr,
 }
 
+#[derive(Clone)]
+enum Auth {
+    Pending,
+    Authed(Option<Arc<str>>),
+}
+
+impl Auth {
+    fn user(&self) -> Option<Option<Arc<str>>> {
+        match self {
+            Self::Pending => None,
+            Self::Authed(user) => Some(user.clone()),
+        }
+    }
+}
+
 /// One client connection: sing-quic's `serverSession`.
 struct Conn {
     server: Arc<Hysteria2>,
@@ -260,14 +275,18 @@ struct Conn {
     peer: Peer,
     cx: Arc<InboundCx>,
     controllers: Arc<SwitchFactory>,
-    /// The name of the user the connection authenticated as; the first stands.
-    user: watch::Sender<Option<Arc<str>>>,
+    /// Whether and as whom the connection authenticated; the first stands.
+    auth: watch::Sender<Auth>,
     sessions: Sessions<String>,
 }
 
 impl Conn {
-    fn user(&self) -> Option<Arc<str>> {
-        self.user.borrow().clone()
+    fn is_authed(&self) -> bool {
+        self.authed_user().is_some()
+    }
+
+    fn authed_user(&self) -> Option<Option<Arc<str>>> {
+        self.auth.borrow().user()
     }
 
     /// Serves HTTP/3 until it ends, which ends the connection, as `ServeQUICConn` returning
@@ -288,7 +307,7 @@ impl Conn {
                         conn.answer(request, stream).await;
                     }
                 };
-                if self.user().is_some() {
+                if self.is_authed() {
                     self.cx.tasks.spawn(request);
                 } else {
                     request.await;
@@ -345,7 +364,7 @@ impl Conn {
     fn authenticate(&self, request: &http::Request<()>) -> Option<String> {
         let server = &self.server;
         let leave_to_bbr = server.receive_bps == 0 && server.ignore_client_bandwidth;
-        if self.user().is_some() {
+        if self.is_authed() {
             return Some(server.rx_header(leave_to_bbr));
         }
         let header = |name: &str| {
@@ -353,7 +372,7 @@ impl Conn {
             std::str::from_utf8(value.as_bytes()).ok()
         };
         let user = server.users.get(header("Hysteria-Auth")?)?;
-        self.user.send_replace(Some(user.clone()));
+        self.auth.send_replace(Auth::Authed(user.clone()));
         let rx = header("Hysteria-CC-RX")
             .and_then(|rx| rx.parse::<u64>().ok())
             .unwrap_or(0);
@@ -389,7 +408,7 @@ impl Conn {
     /// A TCP request, which only an authenticated connection may make. The answer goes out
     /// with the first data back, as sing-quic's `serverConn` writes it.
     async fn tcp(self: Arc<Self>, send: quinn::SendStream, mut recv: quinn::RecvStream) {
-        let Some(user) = self.user() else {
+        let Some(user) = self.authed_user() else {
             return;
         };
         let request = bounded(async { read_tcp_request(&mut recv).await.ok() });
@@ -398,7 +417,7 @@ impl Conn {
         };
         let inbound = self
             .cx
-            .inbound(InboundKind::Hysteria2, self.peer.local, Some(user));
+            .inbound(InboundKind::Hysteria2, self.peer.local, user);
         let stream = HeadFirst::new(QuicStream::new(send, recv, Box::new(())), tcp_response());
         flows::tcp(
             Box::new(stream),
@@ -414,9 +433,9 @@ impl Conn {
     /// closes the connection, as in sing-quic's `loopMessages`.
     async fn datagrams(self: &Arc<Self>) {
         let authed = async {
-            let mut user = self.user.subscribe();
-            let user = user.wait_for(Option::is_some).await.ok()?;
-            user.clone()
+            let mut auth = self.auth.subscribe();
+            let auth = auth.wait_for(|state| state.user().is_some()).await.ok()?;
+            auth.user()
         };
         let user = tokio::select! {
             user = authed => user,
@@ -435,16 +454,16 @@ impl Conn {
     }
 
     /// Hands a datagram to its session, which the first datagram of it opens.
-    fn relay(self: &Arc<Self>, message: UdpMessage, user: &Arc<str>) {
+    fn relay(self: &Arc<Self>, message: UdpMessage, user: &Option<Arc<str>>) {
         let id = message.session;
         if let Some((_, inbox)) = self.sessions.register(|_| Some(id)) {
             let session = Arc::new(IdleSession::new(
                 Sender::new(id, self.conn.clone(), self.server.udp_mtu),
                 inbox,
             ));
-            let inbound =
-                self.cx
-                    .inbound(InboundKind::Hysteria2, self.peer.local, Some(user.clone()));
+            let inbound = self
+                .cx
+                .inbound(InboundKind::Hysteria2, self.peer.local, user.clone());
             self.cx.tasks.spawn(packets::serve_session(
                 session,
                 inbound,

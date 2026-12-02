@@ -648,6 +648,55 @@ fn tuic_server_becomes_a_default_listener_on_each_address() {
 }
 
 #[test]
+fn tuic_rejects_invalid_user_uuid_in_listeners_and_default_tuic_server() {
+    for bad in [
+        "not-a-uuid",
+        "",
+        "{b831381d63244d53ad4f8cda48b30811}",
+        "urn:uuid:{b831381d-6324-4d53-ad4f-8cda48b30811}",
+    ] {
+        let (defs, report) = general(json!({
+            "enable": true, "listen": "127.0.0.1:10443",
+            "users": {bad: "pw"},
+        }));
+        assert!(defs.listeners.is_empty(), "tuic-server accepted {bad:?}");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.code == "listener_skipped" && w.path == "tuic-server"),
+            "tuic-server missing skip warning for {bad:?}"
+        );
+
+        let mut report = LoadReport::default();
+        let listeners = vec![
+            json!({
+                "name": "bad-tuic", "type": "tuic", "port": 10443,
+                "users": {bad: "pw"},
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ];
+        assert!(
+            read(&listeners, &[], "", "", &mut report).is_err(),
+            "listeners[] accepted {bad:?}"
+        );
+    }
+
+    let (defs, _) = load(json!([{
+        "name": "ok-tuic", "type": "tuic", "port": 10443,
+        "users": {
+            "b831381d-6324-4d53-ad4f-8cda48b30811": "p1",
+            "B831381D63244D53AD4F8CDA48B30812": "p2",
+            "urn:uuid:b831381d-6324-4d53-ad4f-8cda48b30813": "p3",
+            "{b831381d-6324-4d53-ad4f-8cda48b30814}": "p4",
+        },
+    }]));
+    assert_eq!(defs.listeners.len(), 1);
+}
+
+#[test]
 fn an_anytls_listener_reads_users_padding_and_tls() {
     let (defs, report) = load(json!([{
         "name": "in", "type": "anytls", "port": 443,

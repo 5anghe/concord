@@ -126,10 +126,13 @@ impl Served {
     /// `ReadStreamRequest` (`protocol.go:116-135`) and the stream's handling
     /// (`server.go:87-151`).
     async fn stream(self, mut stream: BoxStream) {
-        let Ok(flags) = stream.read_u16().await else {
-            return;
-        };
-        let Ok(dst) = SOCKS.read(&mut stream).await else {
+        let Some((flags, dst)) = super::bounded(async {
+            let flags = stream.read_u16().await.ok()?;
+            let dst = SOCKS.read(&mut stream).await.ok()?;
+            Some((flags, dst))
+        })
+        .await
+        else {
             return;
         };
         let (inbound, src, cx) = (self.inbound.clone(), self.peer.src, self.cx.clone());
@@ -151,28 +154,31 @@ impl Served {
     /// The client's receive rate in, `WriteBrutalResponse` out (`server.go:100-134`,
     /// `brutal.go:22-41`): the server sends at the lower of its `up` and that rate.
     async fn brutal_exchange(self, mut stream: BoxStream) {
-        let Ok(client_receive) = stream.read_u64().await else {
-            return;
-        };
-        let response = match &self.serve.brutal {
-            None => refused("brutal is not enabled by the server"),
-            Some(brutal) => {
-                let socket = self.socket.as_ref().and_then(Weak::upgrade);
-                let set = match socket {
-                    None => Err("brutal: nested multiplexing is not supported".to_owned()),
-                    Some(socket) => {
-                        let send = brutal.send_bps.min(client_receive);
-                        concord_platform::set_brutal(&socket, send).map_err(|err| err.to_string())
+        let _ = super::bounded(async {
+            let client_receive = stream.read_u64().await.ok()?;
+            let response = match &self.serve.brutal {
+                None => refused("brutal is not enabled by the server"),
+                Some(brutal) => {
+                    let socket = self.socket.as_ref().and_then(Weak::upgrade);
+                    let set = match socket {
+                        None => Err("brutal: nested multiplexing is not supported".to_owned()),
+                        Some(socket) => {
+                            let send = brutal.send_bps.min(client_receive);
+                            concord_platform::set_brutal(&socket, send)
+                                .map_err(|err| err.to_string())
+                        }
+                    };
+                    match set {
+                        Ok(()) => [&[1][..], &brutal.receive_bps.to_be_bytes()].concat(),
+                        Err(err) => refused(&format!("enable TCP Brutal: {err}")),
                     }
-                };
-                match set {
-                    Ok(()) => [&[1][..], &brutal.receive_bps.to_be_bytes()].concat(),
-                    Err(err) => refused(&format!("enable TCP Brutal: {err}")),
                 }
-            }
-        };
-        let _ = stream.write_all(&response).await;
-        let _ = stream.shutdown().await;
+            };
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+            Some(())
+        })
+        .await;
     }
 }
 
@@ -332,5 +338,76 @@ mod tests {
             refusal.contains("enable TCP Brutal: brutal: nested"),
             "{refusal}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sing_mux_half_head_and_brutal_exchange_timeout_after_handshake_timeout() {
+        use std::time::Duration;
+
+        use concord_common::serve::HANDSHAKE_TIMEOUT;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        let tracker = TaskTracker::new();
+        let token = CancellationToken::new();
+        let cx = Arc::new(InboundCx {
+            name: "in".into(),
+            special: None,
+            handler: Arc::new(Flows::default()),
+            tasks: Tasks::current(tracker.clone(), token.clone()),
+        });
+        let peer = Peer {
+            src: "10.0.0.2:4000".parse().unwrap(),
+            local: "10.0.0.1:443".parse().unwrap(),
+        };
+        let inbound = cx.inbound(InboundKind::Vmess, peer.local, Some("alice".into()));
+        let serve = MuxServe::new(&MuxServer::default());
+
+        // 1. Half stream request header (only 1 byte of flags).
+        let (mut c1, s1) = tokio::io::duplex(1024);
+        let served1 = Served {
+            inbound: inbound.clone(),
+            peer,
+            cx: cx.clone(),
+            serve: serve.clone(),
+            socket: None,
+        };
+        cx.tasks.spawn(served1.stream(Box::new(s1)));
+        c1.write_all(&[0u8]).await.unwrap();
+
+        // 2. Half Brutal exchange (only 4 bytes of u64 client_receive).
+        let (mut c2, s2) = tokio::io::duplex(1024);
+        let served2 = Served {
+            inbound,
+            peer,
+            cx: cx.clone(),
+            serve,
+            socket: None,
+        };
+        cx.tasks.spawn(served2.brutal_exchange(Box::new(s2)));
+        c2.write_all(&[0u8; 4]).await.unwrap();
+
+        tokio::task::yield_now().await;
+        let start = tokio::time::Instant::now();
+        tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tracker.len(), 2, "sing-mux tasks closed too early");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let mut buf = [0u8; 8];
+        let n1 = tokio::time::timeout(Duration::from_millis(50), c1.read(&mut buf))
+            .await
+            .expect("sing-mux half-head did not close promptly after HANDSHAKE_TIMEOUT")
+            .unwrap();
+        let n2 = tokio::time::timeout(Duration::from_millis(50), c2.read(&mut buf))
+            .await
+            .expect("sing-mux brutal exchange did not close promptly after HANDSHAKE_TIMEOUT")
+            .unwrap();
+        assert_eq!((n1, n2), (0, 0));
+        assert!(start.elapsed() < HANDSHAKE_TIMEOUT + Duration::from_secs(1));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(tracker.is_empty());
     }
 }

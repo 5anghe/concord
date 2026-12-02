@@ -17,7 +17,7 @@ use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::{BoxStream, PeekedStream, Tasks};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
-use tokio::time::{Sleep, timeout};
+use tokio::time::{Instant, Sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::gun::{gun_framed, service_path};
@@ -38,7 +38,7 @@ pub(crate) const FIRST_SETTINGS: Duration = Duration::from_secs(2);
 /// mihomo's `http.Server{IdleTimeout}` for these carriers (`listener/sing_vmess/server.go:96`,
 /// `listener/sing_vless/server.go:86`, `listener/trojan/server.go:82`), which Go's HTTP/2
 /// server runs from the last stream's close (`server.go:804-806`, `:1590-1595`).
-pub(crate) const IDLE: Duration = Duration::from_secs(30);
+pub const IDLE: Duration = Duration::from_secs(30);
 /// Go's `defaultMaxStreams` (`server.go:61`), the SETTINGS a Go server advertises.
 const MAX_STREAMS: u32 = 250;
 /// The HTTP/2 server receive buffers of metacubex/http `v0.1.8`, which mihomo's gun and ws
@@ -110,9 +110,10 @@ pub async fn accept(
     tasks: &Tasks,
     on_stream: OnStream,
 ) -> io::Result<()> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut head = vec![0u8; H2_PREFACE.len()];
     let mut have = 0;
-    timeout(HANDSHAKE_TIMEOUT, async {
+    timeout_at(deadline, async {
         while have < head.len() {
             let n = stream
                 .read(head.get_mut(have..).unwrap_or_default())
@@ -137,7 +138,8 @@ pub async fn accept(
                 "HTTP/2 is not served",
             ));
         }
-        first_settings(&mut stream, &mut head).await?;
+        let settings_deadline = deadline.min(Instant::now() + FIRST_SETTINGS);
+        first_settings(&mut stream, &mut head, settings_deadline).await?;
         let stream: BoxStream = Box::new(PeekedStream::new(head, stream));
         let grpc_path = carriers.grpc_service_name.as_deref().map(service_path);
         tasks.spawn(serve_h2(
@@ -146,13 +148,14 @@ pub async fn accept(
             carriers.xhttp.clone(),
             tasks.clone(),
             on_stream,
+            settings_deadline,
         ));
         return Ok(());
     }
     let mut stream: BoxStream = Box::new(PeekedStream::new(head, stream));
     if let Some(xhttp) = carriers.xhttp.clone() {
         let mut reader = HeadReader::with_limit(MAX_REQUEST_HEAD);
-        let first_head = timeout(HANDSHAKE_TIMEOUT, reader.read_head(&mut stream))
+        let first_head = timeout_at(deadline, reader.read_head(&mut stream))
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "HTTP/1 request head timed out")
@@ -166,12 +169,13 @@ pub async fn accept(
             carriers.ws_path.clone(),
             tasks.clone(),
             on_stream,
+            deadline,
         ));
         return Ok(());
     }
     match &carriers.ws_path {
         Some(path) => {
-            let upgraded = timeout(HANDSHAKE_TIMEOUT, upgrade(stream, path))
+            let upgraded = timeout_at(deadline, upgrade(stream, path))
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "websocket upgrade timed out")
@@ -322,9 +326,13 @@ fn decode_early_data(value: &str) -> Option<Vec<u8>> {
 
 /// Reads the frame header after the preface, which must open a SETTINGS frame
 /// (RFC 9113 §3.4), as Go refuses any other first frame (`server.go:1442-1446`).
-async fn first_settings(stream: &mut BoxStream, head: &mut Vec<u8>) -> io::Result<()> {
+async fn first_settings(
+    stream: &mut BoxStream,
+    head: &mut Vec<u8>,
+    settings_deadline: Instant,
+) -> io::Result<()> {
     let mut frame = [0u8; 9];
-    timeout(FIRST_SETTINGS, stream.read_exact(&mut frame))
+    timeout_at(settings_deadline, stream.read_exact(&mut frame))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no HTTP/2 SETTINGS"))??;
     let [.., kind, _, a, b, c, d] = frame;
@@ -458,9 +466,10 @@ async fn serve_h2(
     xhttp: Option<Arc<XhttpServer>>,
     tasks: Tasks,
     on_stream: OnStream,
+    handshake_deadline: Instant,
 ) {
     let handshake = server_builder().handshake::<_, Bytes>(WriteTimeoutStream::new(stream));
-    let Ok(Ok(mut connection)) = timeout(FIRST_SETTINGS, handshake).await else {
+    let Ok(Ok(mut connection)) = timeout_at(handshake_deadline, handshake).await else {
         return;
     };
     let (count, mut open) = watch::channel(0usize);
@@ -704,5 +713,191 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() >= HANDSHAKE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ws_accept_shares_a_single_handshake_deadline_across_preface_and_head() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let carriers = HttpCarriers {
+            ws_path: Some("/ws".to_owned()),
+            grpc_service_name: None,
+            xhttp: None,
+        };
+        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
+        let tasks = Tasks::default();
+        let start = tokio::time::Instant::now();
+        let accept_task =
+            tokio::spawn(
+                async move { accept(Box::new(server), &carriers, &tasks, on_stream).await },
+            );
+
+        // Spend 10 s before sending the first non-H2 bytes, then stall the rest of the HTTP head.
+        // With a single shared HANDSHAKE_TIMEOUT (15 s) deadline, accept must time out at 15 s
+        // rather than granting a fresh 15 s window (25 s total) for the HTTP head phase.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        client.write_all(b"GET /ws HTTP/1.1\r\n").await.unwrap();
+        let err = accept_task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < HANDSHAKE_TIMEOUT + Duration::from_secs(1),
+            "accept stacked separate deadlines: elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn xhttp_cohosted_first_ws_upgrade_shares_accept_deadline() {
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        let xhttp = XhttpServer::new(crate::XhttpServerOptions {
+            path: "/xhttp".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let carriers = HttpCarriers {
+            ws_path: Some("/ws".to_owned()),
+            grpc_service_name: None,
+            xhttp: Some(xhttp),
+        };
+        let tracker = TaskTracker::new();
+        let token = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), token.clone());
+        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
+
+        // Tiny 32 B duplex stalls upgrade_parsed's 101 Switching Protocols reply write.
+        let (mut client, server) = tokio::io::duplex(32);
+        let accept_task = tokio::spawn({
+            let tasks = tasks.clone();
+            async move { accept(Box::new(server), &carriers, &tasks, on_stream).await }
+        });
+
+        // Let accept() start at t=0 and arm its 15 s deadline before advancing 10 s.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let ws_head = b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let writer = tokio::spawn(async move {
+            client.write_all(ws_head).await.unwrap();
+            client
+        });
+        accept_task.await.unwrap().unwrap();
+        let _client = writer.await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tracker.len(), 1, "serve_h1 should be blocked writing 101");
+
+        tokio::time::advance(Duration::from_millis(4900)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tracker.len(), 1, "first WS upgrade closed too early");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tracker.is_empty(),
+            "xhttp-cohosted first WS upgrade must share accept's 15 s deadline (not reset to 25 s)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h2_handshake_shares_first_settings_and_accept_deadline() {
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        // Case 1: 1.5 s before 9-byte SETTINGS header + stalled server SETTINGS flush -> closes at 2 s.
+        let carriers = HttpCarriers {
+            ws_path: None,
+            grpc_service_name: Some("grpc".to_owned()),
+            xhttp: None,
+        };
+        let tracker = TaskTracker::new();
+        let token = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), token.clone());
+        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out H2 must not open stream"));
+
+        // Tiny 8 B duplex stalls h2::server::handshake's server SETTINGS flush while client never reads.
+        let (mut client, server) = tokio::io::duplex(8);
+        let accept_task = tokio::spawn({
+            let carriers = carriers.clone();
+            let tasks = tasks.clone();
+            let on_stream = on_stream.clone();
+            async move { accept(Box::new(server), &carriers, &tasks, on_stream).await }
+        });
+
+        let preface_writer = tokio::spawn(async move {
+            client.write_all(H2_PREFACE).await.unwrap();
+            client
+        });
+        let mut client = preface_writer.await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        let settings_writer = tokio::spawn(async move {
+            client
+                .write_all(&[0, 0, 0, SETTINGS_FRAME, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            client
+        });
+        accept_task.await.unwrap().unwrap();
+        let _client = settings_writer.await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tracker.len(), 1);
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tracker.len(), 1, "H2 handshake closed too early");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tracker.is_empty(),
+            "H2 handshake must share FIRST_SETTINGS deadline with first_settings header read"
+        );
+        drop(_client);
+
+        // Case 2: 14 s spent before preface + SETTINGS header -> only 1 s left under 15 s cap.
+        let (mut client, server) = tokio::io::duplex(8);
+        let accept_task =
+            tokio::spawn(
+                async move { accept(Box::new(server), &carriers, &tasks, on_stream).await },
+            );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(14)).await;
+        let writer = tokio::spawn(async move {
+            client.write_all(H2_PREFACE).await.unwrap();
+            client
+                .write_all(&[0, 0, 0, SETTINGS_FRAME, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            client
+        });
+        accept_task.await.unwrap().unwrap();
+        let _client = writer.await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tracker.len(), 1);
+
+        tokio::time::advance(Duration::from_millis(900)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tracker.len(), 1, "H2 handshake closed before 15 s cap");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tracker.is_empty(),
+            "H2 handshake must respect outer 15 s HANDSHAKE_TIMEOUT cap"
+        );
+        drop(_client);
     }
 }

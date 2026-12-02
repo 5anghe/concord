@@ -4,7 +4,7 @@ use std::sync::Arc;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::{BoxStream, Tasks};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::super::h1::{Chunked, H1Body, RequestFraming};
@@ -39,6 +39,7 @@ async fn classify_or_upgrade_h1(
     server: &XhttpServer,
     ws_path: Option<&str>,
     on_stream: &OnStream,
+    ws_deadline: Instant,
 ) -> HeadDecision {
     let head = match parse_h1_head(raw_head) {
         Ok(head) => head,
@@ -63,8 +64,8 @@ async fn classify_or_upgrade_h1(
         && !server.matches_path(&head.decoded_path)
     {
         if let Some(s) = stream.take()
-            && let Ok(Ok(upgraded)) = timeout(
-                HANDSHAKE_TIMEOUT,
+            && let Ok(Ok(upgraded)) = timeout_at(
+                ws_deadline,
                 upgrade_parsed(
                     s,
                     &head.decoded_path,
@@ -157,6 +158,10 @@ async fn dispatch_h1_route(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "initial HTTP/1 handoff carries the accept deadline for the first WS upgrade"
+)]
 pub(crate) async fn serve_h1(
     stream: BoxStream,
     first_head: Vec<u8>,
@@ -165,12 +170,13 @@ pub(crate) async fn serve_h1(
     ws_path: Option<String>,
     tasks: Tasks,
     on_stream: OnStream,
+    first_deadline: Instant,
 ) {
     let mut stream_slot = Some(stream);
-    let mut raw_head = Some(first_head);
+    let mut head = (first_head, first_deadline);
     loop {
         let decision = {
-            let cur_head = raw_head.take().unwrap_or_default();
+            let (cur_head, ws_deadline) = head;
             classify_or_upgrade_h1(
                 &cur_head,
                 &mut stream_slot,
@@ -178,6 +184,7 @@ pub(crate) async fn serve_h1(
                 &server,
                 ws_path.as_deref(),
                 &on_stream,
+                ws_deadline,
             )
             .await
         };
@@ -208,7 +215,7 @@ pub(crate) async fn serve_h1(
             return;
         };
         stream_slot = Some(s);
-        raw_head = Some(next_head);
+        head = (next_head, Instant::now() + HANDSHAKE_TIMEOUT);
         rest = r;
     }
 }

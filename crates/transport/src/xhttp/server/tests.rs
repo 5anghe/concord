@@ -1823,6 +1823,7 @@ async fn h1_stalled_peer_error_and_continue_writes_time_out_cleanly() {
         None,
         tasks.clone(),
         on_stream.clone(),
+        tokio::time::Instant::now() + HANDSHAKE_TIMEOUT,
     ));
     for _ in 0..10 {
         tokio::task::yield_now().await;
@@ -1849,6 +1850,7 @@ async fn h1_stalled_peer_error_and_continue_writes_time_out_cleanly() {
         None,
         tasks,
         on_stream,
+        tokio::time::Instant::now() + HANDSHAKE_TIMEOUT,
     ));
     for _ in 0..10 {
         tokio::task::yield_now().await;
@@ -2009,6 +2011,7 @@ async fn stream_up_keepalive_exits_on_orphan_reap_when_peer_blocks_writes() {
         None,
         tasks.clone(),
         on_stream.clone(),
+        tokio::time::Instant::now() + HANDSHAKE_TIMEOUT,
     ));
     // Read just the 200 response head so write_keepalive enters and blocks on its 1024 B chunk.
     let mut head_buf = Vec::new();
@@ -2260,6 +2263,7 @@ async fn h1_ws_path_stalled_upgrade_write_times_out_cleanly() {
         Some("/ws".to_string()),
         tasks,
         on_stream,
+        tokio::time::Instant::now() + HANDSHAKE_TIMEOUT,
     ));
     for _ in 0..10 {
         tokio::task::yield_now().await;

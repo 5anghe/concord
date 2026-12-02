@@ -64,6 +64,7 @@ pub(super) struct Flows {
     kinds: Mutex<Vec<InboundKind>>,
     forward: AtomicBool,
     datagrams: Mutex<Vec<u64>>,
+    udp_users: Mutex<Vec<Option<Arc<str>>>>,
     replies: Mutex<Vec<Arc<dyn UdpReply>>>,
     changed: Notify,
 }
@@ -89,6 +90,10 @@ impl Flows {
     pub(super) async fn datagrams(&self, count: usize) -> Vec<u64> {
         self.until(|| Some(lock(&self.datagrams).clone()).filter(|seen| seen.len() >= count))
             .await
+    }
+
+    pub(super) fn udp_users(&self) -> Vec<Option<Arc<str>>> {
+        lock(&self.udp_users).clone()
     }
 
     async fn until<T>(&self, done: impl Fn() -> Option<T>) -> T {
@@ -123,6 +128,7 @@ impl FlowHandler for Flows {
 
     fn handle_udp(&self, flow: UdpFlow<'_>, _payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
         lock(&self.replies).push(reply.clone());
+        lock(&self.udp_users).push(flow.inbound.user.clone());
         lock(&self.datagrams).push(flow.conn);
         self.changed.notify_waiters();
     }

@@ -10,7 +10,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::PollSender;
 
 use super::frame::{CMD_PSH, HEADER, MAX_FRAME, frame, header};
-use super::session::{Chunk, Flow, Out, OwnedWrite, Session};
+use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
+#[cfg(feature = "server")]
+use super::writer::ControlEnd;
 
 struct Closer {
     sid: u32,
@@ -142,7 +144,9 @@ impl Outbox {
         let take = data.len().min(MAX_FRAME);
         let body = data.get(..take).unwrap_or_default();
         self.sink
-            .send_item(Out::Data(frame(CMD_PSH, closer.sid, body)))
+            .send_item(Out::Payload(Payload::Data(frame(
+                CMD_PSH, closer.sid, body,
+            ))))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         Poll::Ready(Ok(take))
     }
@@ -185,10 +189,19 @@ impl Outbox {
             Ok(true) => {
                 self.sink.abort_send();
             }
-            Ok(false) => self
-                .sink
-                .send_item(Out::Owned { frame, kind })
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?,
+            Ok(false) => {
+                #[cfg(test)]
+                if frame.len() < length + HEADER {
+                    let pause = crate::util::lock(&closer.flow.after_partial_owned_write).take();
+                    if let Some((entered, release)) = pause {
+                        let _ = entered.send(());
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                }
+                self.sink
+                    .send_item(Out::Payload(Payload::Owned { frame, kind }))
+                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
+            }
             Err(err) => {
                 closer.session.close();
                 self.sink.abort_send();
@@ -215,15 +228,19 @@ impl AnyTlsStream {
         if session.peer_version() < 2 {
             return Ok(());
         }
-        session
-            .sender()
-            .send(Out::Data(frame(
-                super::frame::CMD_SYNACK,
-                self.closer.sid,
-                &[],
-            )))
+        let deadline = tokio::time::Instant::now() + super::session::CONTROL_WRITE_TIMEOUT;
+        if session
+            .send_control(
+                frame(super::frame::CMD_SYNACK, self.closer.sid, &[]),
+                ControlEnd::KeepOpen,
+                deadline,
+            )
             .await
-            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
     }
 }
 

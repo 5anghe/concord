@@ -87,12 +87,15 @@ async fn relay(
     cx: Arc<InboundCx>,
     mux: Mux,
 ) {
-    let Ok(dst) = SOCKS.read(&mut stream).await else {
+    let Some(dst) = bounded(async {
+        let dst = SOCKS.read(&mut stream).await.ok()?;
+        stream.handshake_success().await.ok()?;
+        Some(dst)
+    })
+    .await
+    else {
         return;
     };
-    if stream.handshake_success().await.is_err() {
-        return;
-    }
     flows::tcp(Box::new(stream), dst, inbound, peer, &cx, &mux);
 }
 
@@ -143,5 +146,85 @@ mod tests {
             security: None,
         });
         assert!(matches!(built, Err(ServerError::Invalid(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_stream_closes_after_handshake_timeout() {
+        use std::time::Duration;
+
+        use concord_common::serve::HANDSHAKE_TIMEOUT;
+        use concord_common::{FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply};
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        struct NoopHandler;
+        impl FlowHandler for NoopHandler {
+            fn handle_tcp(&self, _meta: FlowMeta, _stream: BoxStream) {
+                panic!("silent stream must not open a tcp flow");
+            }
+            fn handle_udp(
+                &self,
+                _flow: UdpFlow<'_>,
+                _payload: UdpPayload<'_>,
+                _reply: &Arc<dyn UdpReply>,
+            ) {
+            }
+        }
+
+        let tracker = TaskTracker::new();
+        let token = CancellationToken::new();
+        let cx = Arc::new(InboundCx {
+            name: "anytls".into(),
+            special: None,
+            handler: Arc::new(NoopHandler),
+            tasks: Tasks::current(tracker.clone(), token.clone()),
+        });
+        let peer = Peer {
+            src: "127.0.0.1:41000".parse().unwrap(),
+            local: "127.0.0.1:8443".parse().unwrap(),
+        };
+        let (mut client, srv) = tokio::io::duplex(4096);
+        let handle = Arc::new(server()).handle(Box::new(srv), peer, cx, Mux::new(&Arc::default()));
+        tokio::spawn(handle);
+
+        let mut wire = Sha256::digest("pw").to_vec();
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        // CMD_SETTINGS (4), sid=0, "v=2"
+        wire.extend_from_slice(&[4, 0, 0, 0, 0, 0, 3, b'v', b'=', b'2']);
+        // CMD_SYN (1), sid=1, len=0 (silent: no SOCKS destination follows)
+        wire.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0]);
+        client.write_all(&wire).await.unwrap();
+
+        // Drain initial UPDATE_PADDING + SERVER_SETTINGS before advancing time, verifying
+        // the stream stays open right before HANDSHAKE_TIMEOUT and emits CMD_FIN right after.
+        let mut hdr = [0u8; 7];
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut hdr))
+                .await
+                .expect("missing server settings frame")
+                .unwrap();
+            let len = usize::from(u16::from_be_bytes([hdr[5], hdr[6]]));
+            let mut body = vec![0u8; len];
+            client.read_exact(&mut body).await.unwrap();
+        }
+        tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.read_exact(&mut hdr))
+                .await
+                .is_err(),
+            "silent stream must not close before HANDSHAKE_TIMEOUT"
+        );
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut hdr))
+            .await
+            .expect("silent stream must emit CMD_FIN after HANDSHAKE_TIMEOUT")
+            .unwrap();
+        assert_eq!(hdr[0], 3);
+        assert_eq!(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), 1);
+        token.cancel();
+        drop(client);
     }
 }

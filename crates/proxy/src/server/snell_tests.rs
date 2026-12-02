@@ -15,6 +15,7 @@ use crate::util::lock;
 #[derive(Default)]
 struct EchoHandler {
     tcp_meta: Mutex<Vec<FlowMeta>>,
+    udp_users: Mutex<Vec<Option<Arc<str>>>>,
     drop_without_write: bool,
 }
 
@@ -44,6 +45,7 @@ impl FlowHandler for EchoHandler {
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        lock(&self.udp_users).push(flow.inbound.user.clone());
         let from = match flow.dst {
             Address::Socket(addr) => Address::Socket(addr),
             Address::Domain(_, port) => Address::Socket(SocketAddr::new(
@@ -227,8 +229,8 @@ async fn ping_remote_eof_wrong_psk_and_replayed_salt_across_reloads() {
 
     // Remote EOF before any write -> CommandError(0x65, "Remote EOF")
     let (cx, peer) = test_cx(Arc::new(EchoHandler {
-        tcp_meta: Mutex::default(),
         drop_without_write: true,
+        ..EchoHandler::default()
     }));
     let (mut client, server_io) = tokio::io::duplex(4096);
     let srv = tokio::spawn(
@@ -551,4 +553,297 @@ async fn non_utf8_hostname_dials_and_returns_remote_eof() {
     assert!(plain.ends_with(b"Remote EOF"), "{plain:?}");
     assert_eq!(lock(&handler.tcp_meta).len(), 1);
     srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn reuse_shutdown_without_data_emits_single_remote_eof_and_keeps_reuse_sync() {
+    struct ShutdownWithoutWrite;
+    impl FlowHandler for ShutdownWithoutWrite {
+        fn handle_tcp(&self, _meta: FlowMeta, mut stream: BoxStream) {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = stream.shutdown().await;
+                let _ = stream.shutdown().await;
+                drop(stream);
+            });
+        }
+        fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {}
+    }
+
+    let psk = "secret";
+    let server = build(&snell_cfg(4, psk, "", true), &Kept::default(), None).unwrap();
+    let (cx, peer) = test_cx(Arc::new(ShutdownWithoutWrite));
+    let (mut client, server_io) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(server.serve_stream(Box::new(server_io), None, peer, cx));
+
+    let mut sealer = Sealer::new(Scheme::V4, psk.as_bytes());
+    let mut opener = Opener::new(Scheme::V4, psk.as_bytes());
+    let (mut input, mut plain) = (BytesMut::new(), BytesMut::new());
+
+    let mut wire = Vec::new();
+    sealer
+        .seal_stream(&mut wire, &tcp_req(CONNECT_V2, "", "example.com", 443))
+        .unwrap();
+    sealer.seal_zero(&mut wire).unwrap();
+    client.write_all(&wire).await.unwrap();
+
+    let chunk = read_frame(&mut client, &mut opener, &mut input, &mut plain)
+        .await
+        .unwrap();
+    assert!(matches!(chunk, Chunk::Data));
+    assert_eq!(plain.first().copied(), Some(REPLY_ERROR));
+    assert_eq!(plain.get(1).copied(), Some(ERR_REMOTE_EOF));
+    plain.clear();
+
+    // Reuse the same connection immediately with PING; a stray zero chunk would desync framing.
+    let mut ping = Vec::new();
+    sealer.seal_stream(&mut ping, &[PROTOCOL, PING]).unwrap();
+    client.write_all(&ping).await.unwrap();
+
+    let chunk = read_frame(&mut client, &mut opener, &mut input, &mut plain)
+        .await
+        .unwrap();
+    assert!(
+        matches!(chunk, Chunk::Data),
+        "reused request after Remote EOF must not emit a trailing zero chunk"
+    );
+    assert_eq!(&plain[..], &[PONG]);
+    srv.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reuse_connection_closes_after_idle_timeout() {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+
+    let psk = "secret";
+    let server = build(&snell_cfg(4, psk, "", true), &Kept::default(), None).unwrap();
+    let tracker = TaskTracker::new();
+    let token = CancellationToken::new();
+    let cx = Arc::new(InboundCx {
+        name: "snell".into(),
+        special: None,
+        handler: Arc::new(EchoHandler::default()),
+        tasks: Tasks::current(tracker.clone(), token.clone()),
+    });
+    let peer = Peer {
+        src: "127.0.0.1:41000".parse().unwrap(),
+        local: "127.0.0.1:8388".parse().unwrap(),
+    };
+    let (mut client, server_io) = tokio::io::duplex(4096);
+    tokio::spawn(server.serve_stream(Box::new(server_io), None, peer, cx));
+
+    let mut sealer = Sealer::new(Scheme::V4, psk.as_bytes());
+    let mut opener = Opener::new(Scheme::V4, psk.as_bytes());
+    let (mut input, mut plain) = (BytesMut::new(), BytesMut::new());
+
+    let mut req = tcp_req(CONNECT_V2, "", "example.com", 80);
+    req.extend_from_slice(b"hi");
+    let mut wire = Vec::new();
+    sealer.seal_stream(&mut wire, &req).unwrap();
+    sealer.seal_zero(&mut wire).unwrap();
+    client.write_all(&wire).await.unwrap();
+
+    assert!(matches!(
+        read_frame(&mut client, &mut opener, &mut input, &mut plain)
+            .await
+            .unwrap(),
+        Chunk::Data
+    ));
+    assert_eq!(&plain[..], &[REPLY_TUNNEL, b'h', b'i']);
+    plain.clear();
+    assert!(matches!(
+        read_frame(&mut client, &mut opener, &mut input, &mut plain)
+            .await
+            .unwrap(),
+        Chunk::Zero
+    ));
+
+    tokio::task::yield_now().await;
+    let start = tokio::time::Instant::now();
+    tokio::time::advance(concord_transport::server::IDLE - Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert!(!tracker.is_empty(), "idle reuse conn closed too early");
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let mut tail = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_millis(50), client.read(&mut tail))
+        .await
+        .expect("idle reuse conn did not close promptly after IDLE")
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(start.elapsed() < concord_transport::server::IDLE + Duration::from_secs(1));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(tracker.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reuse_connection_bounds_half_encrypted_frame_with_handshake_timeout() {
+    use concord_common::serve::HANDSHAKE_TIMEOUT;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+
+    let psk = "secret";
+    let server = build(&snell_cfg(4, psk, "", true), &Kept::default(), None).unwrap();
+    let tracker = TaskTracker::new();
+    let token = CancellationToken::new();
+    let cx = Arc::new(InboundCx {
+        name: "snell".into(),
+        special: None,
+        handler: Arc::new(EchoHandler::default()),
+        tasks: Tasks::current(tracker.clone(), token.clone()),
+    });
+    let peer = Peer {
+        src: "127.0.0.1:41000".parse().unwrap(),
+        local: "127.0.0.1:8388".parse().unwrap(),
+    };
+    let (mut client, server_io) = tokio::io::duplex(4096);
+    tokio::spawn(server.serve_stream(Box::new(server_io), None, peer, cx));
+
+    let mut sealer = Sealer::new(Scheme::V4, psk.as_bytes());
+    let mut opener = Opener::new(Scheme::V4, psk.as_bytes());
+    let (mut input, mut plain) = (BytesMut::new(), BytesMut::new());
+
+    let mut req = tcp_req(CONNECT_V2, "", "example.com", 80);
+    req.extend_from_slice(b"hi");
+    let mut wire = Vec::new();
+    sealer.seal_stream(&mut wire, &req).unwrap();
+    sealer.seal_zero(&mut wire).unwrap();
+    client.write_all(&wire).await.unwrap();
+
+    assert!(matches!(
+        read_frame(&mut client, &mut opener, &mut input, &mut plain)
+            .await
+            .unwrap(),
+        Chunk::Data
+    ));
+    plain.clear();
+    assert!(matches!(
+        read_frame(&mut client, &mut opener, &mut input, &mut plain)
+            .await
+            .unwrap(),
+        Chunk::Zero
+    ));
+
+    // Send only 1 raw wire byte of the next AEAD frame and stall.
+    client.write_all(&[0x42]).await.unwrap();
+    tokio::task::yield_now().await;
+    let start = tokio::time::Instant::now();
+    tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !tracker.is_empty(),
+        "half-frame reuse conn closed too early"
+    );
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let mut tail = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_millis(50), client.read(&mut tail))
+        .await
+        .expect("half-frame reuse conn did not close promptly after HANDSHAKE_TIMEOUT")
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(start.elapsed() < HANDSHAKE_TIMEOUT + Duration::from_secs(1));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(tracker.is_empty());
+}
+
+#[tokio::test]
+async fn signed_front_user_takes_precedence_over_snell_client_id() {
+    let psk = "secret";
+    let handler = Arc::new(EchoHandler::default());
+    let server = build(&snell_cfg(4, psk, "", true), &Kept::default(), None).unwrap();
+
+    // TCP with outer signed user + inner spoofed client_id.
+    let (cx, peer) = test_cx(handler.clone());
+    let (mut client, server_io) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(server.clone().serve_stream(
+        Box::new(server_io),
+        Some(Arc::from("front-alice")),
+        peer,
+        cx,
+    ));
+    let mut sealer = Sealer::new(Scheme::V4, psk.as_bytes());
+    let mut wire = Vec::new();
+    let mut req = tcp_req(CONNECT, "spoofed-bob", "example.com", 443);
+    req.extend_from_slice(b"ok");
+    sealer.seal_stream(&mut wire, &req).unwrap();
+    client.write_all(&wire).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut sink = Vec::new();
+    let _ = client.read_to_end(&mut sink).await;
+    srv.await.unwrap();
+    assert_eq!(
+        lock(&handler.tcp_meta)
+            .last()
+            .and_then(|m| m.inbound.user.as_deref()),
+        Some("front-alice")
+    );
+
+    // UDP with outer signed user + inner spoofed client_id.
+    let (cx, peer) = test_cx(handler.clone());
+    let (mut client, server_io) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(server.clone().serve_stream(
+        Box::new(server_io),
+        Some(Arc::from("front-alice")),
+        peer,
+        cx,
+    ));
+    let mut sealer = Sealer::new(Scheme::V4, psk.as_bytes());
+    let mut wire = Vec::new();
+    let mut udp_head = vec![PROTOCOL, UDP, 11];
+    udp_head.extend_from_slice(b"spoofed-bob");
+    sealer.seal_stream(&mut wire, &udp_head).unwrap();
+    // Snell UDP packet: cmd=1 (FORWARD), host_len=0, atyp=4 (IPv4), 1.1.1.1:53, payload="hi"
+    let pkt = [1u8, 0, 4, 1, 1, 1, 1, 0, 53, b'h', b'i'];
+    sealer.seal_stream(&mut wire, &pkt).unwrap();
+    client.write_all(&wire).await.unwrap();
+    let mut opener = Opener::new(Scheme::V4, psk.as_bytes());
+    let (mut input, mut plain) = (BytesMut::new(), BytesMut::new());
+    read_frame(&mut client, &mut opener, &mut input, &mut plain)
+        .await
+        .unwrap();
+    assert_eq!(plain.first().copied(), Some(REPLY_TUNNEL));
+    plain.clear();
+    read_frame(&mut client, &mut opener, &mut input, &mut plain)
+        .await
+        .unwrap();
+    drop(client);
+    srv.await.unwrap();
+    assert_eq!(
+        lock(&handler.udp_users).last().and_then(|u| u.as_deref()),
+        Some("front-alice")
+    );
+
+    // Control: without signed front user, Snell client_id is still used.
+    let (cx, peer) = test_cx(handler.clone());
+    let (mut client, server_io) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(server.serve_stream(Box::new(server_io), None, peer, cx));
+    let mut sealer = Sealer::new(Scheme::V4, psk.as_bytes());
+    let mut wire = Vec::new();
+    let mut req = tcp_req(CONNECT, "inner-bob", "example.com", 443);
+    req.extend_from_slice(b"ok");
+    sealer.seal_stream(&mut wire, &req).unwrap();
+    client.write_all(&wire).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut sink = Vec::new();
+    let _ = client.read_to_end(&mut sink).await;
+    srv.await.unwrap();
+    assert_eq!(
+        lock(&handler.tcp_meta)
+            .last()
+            .and_then(|m| m.inbound.user.as_deref()),
+        Some("inner-bob")
+    );
 }

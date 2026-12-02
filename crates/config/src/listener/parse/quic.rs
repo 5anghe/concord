@@ -1,6 +1,6 @@
 use super::masquerade::masquerade;
 use super::{R, client_auth, mux_option, server_tls, skip};
-use crate::error::Result;
+use crate::error::{ConfigError, Result};
 use crate::lenient::Fields;
 use crate::listener::{
     Hysteria2Obfs, Hysteria2RealmServer, Hysteria2Server, Hysteria2ServerRealm, MuxServer,
@@ -37,9 +37,17 @@ pub(super) fn tuic_server(
     bbr_profile: String,
     mux: MuxServer,
 ) -> Result<TuicServer> {
+    let users = f.string_map("users")?;
+    for uuid in users.keys() {
+        if let Err(err) = uuid::Uuid::parse_str(uuid) {
+            return Err(ConfigError::new(format!(
+                "invalid tuic user uuid {uuid:?}: {err}"
+            )));
+        }
+    }
     Ok(TuicServer {
         tokens: f.strings("token")?,
-        users: f.string_map("users")?,
+        users,
         tls,
         alpn: f.strings("alpn")?,
         congestion: f.string("congestion-controller")?,

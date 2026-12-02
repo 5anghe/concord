@@ -7,13 +7,18 @@ use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::frame::{
-    CMD_ALERT, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYNACK, CMD_UPDATE_PADDING,
-    CMD_WASTE, HEADER,
+    CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
+    CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING, HEADER,
 };
 
 pub(super) enum Frame {
     Data { sid: u32, payload: StreamBuffer },
     Control { cmd: u8, sid: u32, payload: Vec<u8> },
+}
+
+enum AfterDiscard {
+    Skip,
+    Control { cmd: u8, sid: u32 },
 }
 
 enum Body {
@@ -27,6 +32,10 @@ enum Body {
         sid: u32,
         payload: Vec<u8>,
         filled: usize,
+    },
+    Discard {
+        remaining: usize,
+        after: AfterDiscard,
     },
 }
 
@@ -104,6 +113,25 @@ impl FrameReader {
                         return Poll::Ready(Ok(Frame::Control { cmd, sid, payload }));
                     }
                 }
+                Some(Body::Discard { remaining, .. }) => {
+                    let mut scratch = [0u8; 4096];
+                    while *remaining > 0 {
+                        let want = (*remaining).min(scratch.len());
+                        let rest = scratch.get_mut(..want).unwrap_or_default();
+                        *remaining -= ready!(poll_fill(&mut self.source, cx, rest))?;
+                    }
+                    if let Some(Body::Discard {
+                        after: AfterDiscard::Control { cmd, sid },
+                        ..
+                    }) = self.body.take()
+                    {
+                        return Poll::Ready(Ok(Frame::Control {
+                            cmd,
+                            sid,
+                            payload: Vec::new(),
+                        }));
+                    }
+                }
             }
         }
     }
@@ -127,22 +155,26 @@ fn start(
         let payload = options.take_for_read(len, 0)?;
         return Ok(Some(Body::Data { sid, payload, len }));
     }
-    let carries_payload = matches!(
-        cmd,
-        CMD_SYNACK
-            | CMD_WASTE
-            | CMD_SETTINGS
-            | CMD_ALERT
-            | CMD_UPDATE_PADDING
-            | CMD_SERVER_SETTINGS
-    );
-    let len = if carries_payload { len } else { 0 };
-    Ok(Some(Body::Control {
-        cmd,
-        sid,
-        payload: vec![0; len],
-        filled: 0,
-    }))
+    let body = match cmd {
+        CMD_SYNACK | CMD_SETTINGS | CMD_ALERT | CMD_UPDATE_PADDING | CMD_SERVER_SETTINGS => {
+            Body::Control {
+                cmd,
+                sid,
+                payload: vec![0; len],
+                filled: 0,
+            }
+        }
+        CMD_SYN | CMD_FIN | CMD_HEART_REQUEST | CMD_HEART_RESPONSE => Body::Discard {
+            remaining: len,
+            after: AfterDiscard::Control { cmd, sid },
+        },
+        _ if len == 0 => return Ok(None),
+        _ => Body::Discard {
+            remaining: len,
+            after: AfterDiscard::Skip,
+        },
+    };
+    Ok(Some(body))
 }
 
 fn poll_fill(

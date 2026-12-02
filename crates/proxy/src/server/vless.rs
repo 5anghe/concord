@@ -93,7 +93,7 @@ impl Vless {
         io.read_exact(&mut id).await.ok()?;
         let mut addons = vec![0u8; usize::from(io.read_u8().await.ok()?)];
         io.read_exact(&mut addons).await.ok()?;
-        let flow = match addon_flow(&addons) {
+        let flow = match addon_flow(&addons)? {
             [] => Flow::Plain,
             flow if flow == FLOW_VISION.as_bytes() => Flow::Vision,
             _ => return None,
@@ -131,22 +131,37 @@ fn relay(stream: BoxStream, request: Request, peer: Peer, cx: &Arc<InboundCx>, m
     }
 }
 
-/// The `flow` of the request's addons, protobuf field 1; any other field is skipped.
-fn addon_flow(mut addons: &[u8]) -> &[u8] {
-    while let [tag, rest @ ..] = addons {
-        let Some((&len, rest)) = rest.split_first() else {
-            return &[];
-        };
-        let len = usize::from(len);
-        let Some((value, rest)) = rest.split_at_checked(len) else {
-            return &[];
-        };
-        if *tag == 0x0a {
-            return value;
+fn read_uvarint(input: &mut &[u8]) -> Option<usize> {
+    let mut val = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = input.split_first()?;
+        *input = rest;
+        if byte < 0x80 {
+            if shift == 63 && byte > 1 {
+                return None;
+            }
+            return usize::try_from(val | (u64::from(byte) << shift)).ok();
         }
-        addons = rest;
+        val |= u64::from(byte & 0x7f) << shift;
     }
-    &[]
+    None
+}
+
+/// The `flow` of the request's addons (`sing-vmess` `vless/protocol.go:85-128`): only field 1
+/// (`0x0a`, Flow) and field 2 (`0x12`, Seed) with uvarint lengths are accepted.
+fn addon_flow(mut addons: &[u8]) -> Option<&[u8]> {
+    let mut flow: &[u8] = &[];
+    while let Some((&tag, mut rest)) = addons.split_first() {
+        let len = read_uvarint(&mut rest)?;
+        let (value, tail) = rest.split_at_checked(len)?;
+        match tag {
+            0x0a => flow = value,
+            0x12 => {}
+            _ => return None,
+        }
+        addons = tail;
+    }
+    Some(flow)
 }
 
 impl Vless {
@@ -268,10 +283,36 @@ mod tests {
     #[test]
     fn the_flow_is_read_from_the_addons() {
         let addons = [0x0a, 3, b'a', b'b', b'c', 0x12, 1, 9];
-        assert_eq!(addon_flow(&addons), b"abc");
-        assert_eq!(addon_flow(&[0x12, 1, 9, 0x0a, 1, b'x']), b"x");
-        assert_eq!(addon_flow(&[0x0a, 9]), b"");
-        assert_eq!(addon_flow(&[]), b"");
+        assert_eq!(addon_flow(&addons), Some(&b"abc"[..]));
+        assert_eq!(addon_flow(&[0x12, 1, 9, 0x0a, 1, b'x']), Some(&b"x"[..]));
+        assert_eq!(addon_flow(&[]), Some(&[][..]));
+
+        // 2-byte varint Seed (130 bytes) followed by Flow::Vision.
+        let mut long_seed = vec![0x12, 0x82, 0x01];
+        long_seed.extend_from_slice(&[0x5a; 130]);
+        long_seed.push(0x0a);
+        long_seed.push(u8::try_from(FLOW_VISION.len()).unwrap());
+        long_seed.extend_from_slice(FLOW_VISION.as_bytes());
+        assert_eq!(addon_flow(&long_seed), Some(FLOW_VISION.as_bytes()));
+
+        // Truncated length, unknown tag, trailing unknown tag, bad varint, 10th-byte overflow,
+        // and 10 continuation bytes are all rejected.
+        assert_eq!(addon_flow(&[0x0a, 9]), None);
+        assert_eq!(addon_flow(&[0x1a, 1, 0]), None);
+        assert_eq!(addon_flow(&[0x0a, 1, b'x', 0x1a, 0]), None);
+        assert_eq!(addon_flow(&[0x0a, 0x80]), None);
+        assert_eq!(
+            addon_flow(&[
+                0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02
+            ]),
+            None
+        );
+        assert_eq!(
+            addon_flow(&[
+                0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80
+            ]),
+            None
+        );
     }
 
     const PLAIN: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -326,6 +367,32 @@ mod tests {
             taken(header("00000000-0000-0000-0000-000000000000", "")).await,
             None
         );
+
+        // Request with 2-byte-varint Seed + Vision succeeds; corrupt/unknown addons fail even for
+        // a plain user.
+        let mut with_seed = vec![VERSION];
+        with_seed.extend_from_slice(&user_id(VISION));
+        let mut addons = vec![0x12, 0x82, 0x01];
+        addons.extend_from_slice(&[0xaa; 130]);
+        addons.push(0x0a);
+        addons.push(u8::try_from(FLOW_VISION.len()).unwrap());
+        addons.extend_from_slice(FLOW_VISION.as_bytes());
+        with_seed.push(u8::try_from(addons.len()).unwrap());
+        with_seed.extend_from_slice(&addons);
+        with_seed.extend_from_slice(&[CMD_TCP, 0, 80, 1, 1, 2, 3, 4]);
+        assert_eq!(
+            taken(with_seed).await,
+            Some((Some("vic".into()), Flow::Vision))
+        );
+
+        for bad_addons in [&[0x0a, 9][..], &[0x1a, 1, 0][..]] {
+            let mut bad = vec![VERSION];
+            bad.extend_from_slice(&user_id(PLAIN));
+            bad.push(u8::try_from(bad_addons.len()).unwrap());
+            bad.extend_from_slice(bad_addons);
+            bad.extend_from_slice(&[CMD_TCP, 0, 80, 1, 1, 2, 3, 4]);
+            assert_eq!(taken(bad).await, None);
+        }
     }
 
     #[test]

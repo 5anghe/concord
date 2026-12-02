@@ -122,6 +122,22 @@ async fn a_wrong_password_gets_the_404_and_no_tcp_is_served_before_authenticatio
 }
 
 #[tokio::test]
+async fn an_empty_username_authenticates_as_none_for_tcp_and_udp() {
+    let running = Running::start(server(&[("", "secret")]));
+    let conn = running.connect(b"h3").await;
+    let mut requests = h3(&conn).await;
+    assert_eq!(authenticate(&mut requests, "secret").await, AUTH_OK);
+    requests_tcp(&conn).await;
+    let opened = running.flows.wait_for(1).await;
+    assert_eq!(opened, [(Address::new("1.2.3.4", 80), None)]);
+
+    conn.send_datagram(datagram(9)).unwrap();
+    let packets = running.flows.datagrams(1).await;
+    assert_eq!(packets.len(), 1);
+    assert_eq!(running.flows.udp_users(), [None]);
+}
+
+#[tokio::test]
 async fn a_header_block_over_the_limit_is_refused_from_its_length_and_the_connection_stays() {
     let running = Running::start(server(&[("alice", "secret")]));
     let conn = running.connect(b"h3").await;
@@ -472,7 +488,7 @@ async fn ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr() {
                     peer,
                     cx: inbound_cx,
                     controllers,
-                    user: watch::channel(None).0,
+                    auth: watch::channel(Auth::Pending).0,
                     sessions: Sessions::default(),
                 });
                 let _ = conn_tx.send(server_conn.clone());
@@ -699,7 +715,7 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
                     peer,
                     cx: inbound_cx,
                     controllers,
-                    user: watch::channel(None).0,
+                    auth: watch::channel(Auth::Pending).0,
                     sessions: Sessions::default(),
                 });
                 let _ = conn_tx.send(server_conn.clone());

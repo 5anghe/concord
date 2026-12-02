@@ -35,8 +35,8 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 const QUEUE: usize = 64;
 /// metacubex/yamux's `AcceptBacklog`: a SYN past it is reset.
 const ACCEPT_BACKLOG: usize = 256;
-/// metacubex/yamux's `MaxIncomingStreams`: a SYN past this many open streams is reset.
-const MAX_INCOMING_STREAMS: usize = 1000;
+/// metacubex/yamux `dd5f17c0` `mux.go:77` `MaxIncomingStreams`: a SYN past this many open streams is reset.
+pub const MAX_INCOMING_STREAMS: usize = 1000;
 const GO_AWAY_PROTOCOL_ERROR: u32 = 1;
 
 fn header(kind: u8, flags: u16, sid: u32, length: u32) -> Vec<u8> {

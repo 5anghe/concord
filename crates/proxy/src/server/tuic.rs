@@ -51,14 +51,16 @@ impl Tuic {
         let users: HashMap<[u8; 16], (String, Arc<str>)> = server
             .users
             .iter()
-            .map(|(uuid, password)| {
-                let uuid = uuid::Uuid::parse_str(uuid).unwrap_or_default();
-                (
+            .map(|(raw, password)| {
+                let uuid = uuid::Uuid::parse_str(raw).map_err(|err| {
+                    ServerError::Invalid(format!("invalid tuic user uuid {raw:?}: {err}"))
+                })?;
+                Ok((
                     *uuid.as_bytes(),
                     (password.clone(), Arc::from(uuid.to_string())),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_, ServerError>>()?;
         let tokens: Vec<[u8; 32]> = server
             .tokens
             .iter()
@@ -969,6 +971,34 @@ mod tests {
             transport.contains(&expected),
             "server should retain quinn's local 10 MB send_window cap ({expected}): {transport}"
         );
+    }
+
+    #[test]
+    fn invalid_user_uuid_is_rejected_at_construction() {
+        for bad in [
+            "not-a-uuid",
+            "",
+            "{b831381d63244d53ad4f8cda48b30811}",
+            "urn:uuid:{b831381d-6324-4d53-ad4f-8cda48b30811}",
+        ] {
+            let mut cfg = config();
+            cfg.users.insert(bad.into(), "pw".into());
+            assert!(
+                matches!(Tuic::new(&cfg, tls_setup()), Err(ServerError::Invalid(_))),
+                "Tuic::new accepted {bad:?}"
+            );
+        }
+
+        let mut ok_cfg = config();
+        for good in [
+            "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "B831381D63244D53AD4F8CDA48B30812",
+            "urn:uuid:b831381d-6324-4d53-ad4f-8cda48b30813",
+            "{b831381d-6324-4d53-ad4f-8cda48b30814}",
+        ] {
+            ok_cfg.users.insert(good.into(), "pw".into());
+        }
+        assert!(Tuic::new(&ok_cfg, tls_setup()).is_ok());
     }
 
     #[tokio::test]

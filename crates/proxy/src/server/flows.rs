@@ -73,10 +73,13 @@ pub(super) fn tcp(
 /// sing's UoT v2 request: whether the stream connects to one destination, then that
 /// destination (`common/uot/protocol.go`).
 async fn uot(mut stream: BoxStream, inbound: InboundInfo, peer: Peer, cx: Arc<InboundCx>) {
-    let Ok(connect) = stream.read_u8().await else {
-        return;
-    };
-    let Ok(dst) = SOCKS.read(&mut stream).await else {
+    let Some((connect, dst)) = super::bounded(async {
+        let connect = stream.read_u8().await.ok()?;
+        let dst = SOCKS.read(&mut stream).await.ok()?;
+        Some((connect, dst))
+    })
+    .await
+    else {
         return;
     };
     if connect != 0 {
@@ -274,5 +277,57 @@ mod tests {
             assert!(tcp_carried);
             assert_eq!(dst, target);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uot_v2_half_head_closes_after_handshake_timeout() {
+        use concord_common::serve::HANDSHAKE_TIMEOUT;
+        use tokio::io::AsyncReadExt;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        let tracker = TaskTracker::new();
+        let token = CancellationToken::new();
+        let cx = Arc::new(InboundCx {
+            name: "ss".into(),
+            special: None,
+            handler: Arc::new(SeenUdp::default()),
+            tasks: Tasks::current(tracker.clone(), token.clone()),
+        });
+        let peer = Peer {
+            src: "127.0.0.1:41234".parse().unwrap(),
+            local: "127.0.0.1:8388".parse().unwrap(),
+        };
+        let (mut client, far) = tokio::io::duplex(4096);
+        let inbound = cx.inbound(InboundKind::Shadowsocks, peer.local, None);
+        tcp(
+            Box::new(far),
+            Address::new(UOT_MAGIC, 0),
+            inbound,
+            peer,
+            &cx,
+            &Mux::new(&MuxServe::new(&MuxServer::default())),
+        );
+        // Send only the 1-byte connect flag, omitting the SOCKS destination.
+        client.write_all(&[1u8]).await.unwrap();
+        tokio::task::yield_now().await;
+
+        let start = tokio::time::Instant::now();
+        tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        assert!(!tracker.is_empty(), "UoT v2 half-head closed too early");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(50), client.read(&mut buf))
+            .await
+            .expect("UoT v2 half-head did not close promptly after HANDSHAKE_TIMEOUT")
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(start.elapsed() < HANDSHAKE_TIMEOUT + Duration::from_secs(1));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(tracker.is_empty());
     }
 }
