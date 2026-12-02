@@ -1,7 +1,9 @@
 mod decode;
 mod encode;
 mod plain_url;
+mod shadowsocks;
 mod urlx;
+mod v2ray;
 mod xhttp;
 
 use crate::Map;

@@ -440,3 +440,174 @@ fn naive_links_follow_ducksofts_scheme() {
         ],
     );
 }
+
+#[test]
+fn vless_share_link_options_decode_all_branches() {
+    let rich = decode_link(
+        "vless://u-1@d.example:443?security=reality&pbk=PK&sid=AB&support-x25519mlkem768=false&fp=safari&alpn=h2,http/1.1&pcs=sha256&packetEncoding=packet&type=ws&path=/ws&host=ws.example&ed=2048&eh=X-Early&encryption=none&flow=XTLS-RPRX-VISION#rich",
+    );
+    assert_eq!(rich.len(), 1);
+    let node = &rich[0];
+    assert_eq!(node["tls"], true);
+    assert_eq!(node["client-fingerprint"], "safari");
+    assert_eq!(node["alpn"], json!(["h2", "http/1.1"]));
+    assert_eq!(node["fingerprint"], "sha256");
+    assert_eq!(
+        node["reality-opts"],
+        json!({"public-key": "PK", "short-id": "AB", "support-x25519mlkem768": false})
+    );
+    assert_eq!(node["packet-addr"], true);
+    assert!(node.get("xudp").is_none());
+    assert_eq!(node["ws-opts"]["path"], "/ws");
+    assert_eq!(node["ws-opts"]["headers"]["Host"], "ws.example");
+    assert_eq!(node["ws-opts"]["max-early-data"], 2048);
+    assert_eq!(node["ws-opts"]["early-data-header-name"], "X-Early");
+    assert_eq!(node["flow"], "xtls-rprx-vision");
+    assert_eq!(node["encryption"], "none");
+
+    let http = decode_link(
+        "vless://u-2@d.example:80?pbk=PK&support-x25519mlkem768=1&packetEncoding=none&type=tcp&headerType=http&host=h.example&path=/p&method=POST#http",
+    );
+    assert_eq!(http[0]["reality-opts"]["support-x25519mlkem768"], true);
+    assert!(http[0].get("packet-addr").is_none() && http[0].get("xudp").is_none());
+    assert_eq!(http[0]["network"], "http");
+    assert_eq!(
+        serde_json::to_string(&http[0]["http-opts"]).unwrap(),
+        r#"{"path":["/p"],"method":"POST","headers":{"Host":["h.example"]}}"#
+    );
+
+    let h2 =
+        decode_link("vless://u-3@d.example:443?pbk=PK&support-x25519mlkem768=bad&type=http#h2");
+    assert!(
+        h2[0]["reality-opts"]
+            .get("support-x25519mlkem768")
+            .is_none()
+    );
+    assert_eq!(h2[0]["network"], "h2");
+    assert_eq!(h2[0]["h2-opts"], json!({"path": "/"}));
+
+    let xhttp = decode_link(
+        "vless://u-4@d.example:443?type=xhttp&path=/x&host=x.example&mode=stream-one#xh",
+    );
+    assert_eq!(
+        xhttp[0]["xhttp-opts"],
+        json!({"path": "/x", "host": "x.example", "mode": "stream-one"})
+    );
+
+    assert!(decode_link("vless://u@d.example:443?type=ws&ed=bad#err").is_empty());
+    assert!(decode_link("vless://u@d.example?type=tcp#noport").is_empty());
+}
+
+#[test]
+fn vmess_json_transports_and_early_data_query_decoding() {
+    use base64::Engine as _;
+    let encode_vmess = |val: Value| {
+        format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(val.to_string())
+        )
+    };
+
+    let http = decode_link(&encode_vmess(json!({
+        "ps": "v-http", "add": "c.example", "port": 80, "id": "u", "net": "tcp", "type": "http", "host": "h.example"
+    })));
+    assert_eq!(http[0]["network"], "http");
+    assert_eq!(
+        http[0]["http-opts"],
+        json!({"path": ["/"], "headers": {"Host": ["h.example"]}})
+    );
+
+    let h2 = decode_link(&encode_vmess(json!({
+        "ps": "v-h2", "add": "c.example", "port": 443, "id": "u", "net": "http",
+        "host": "h2.example", "path": "/h2", "tls": "tls", "alpn": "h2,http/1.1"
+    })));
+    assert_eq!(h2[0]["network"], "h2");
+    assert_eq!(h2[0]["tls"], true);
+    assert_eq!(h2[0]["alpn"], json!(["h2", "http/1.1"]));
+    assert_eq!(
+        h2[0]["h2-opts"],
+        json!({"path": "/h2", "host": ["h2.example"]})
+    );
+
+    let ws = decode_link(&encode_vmess(json!({
+        "ps": "v-ws", "add": "c.example", "port": 443, "id": "u", "net": "ws",
+        "host": "ws.example", "path": "/ray?ed=2048&eh=X-Custom&keep=1"
+    })));
+    assert_eq!(
+        ws[0]["ws-opts"],
+        json!({
+            "path": "/ray?eh=X-Custom&keep=1",
+            "headers": {"Host": "ws.example"},
+            "max-early-data": 2048,
+            "early-data-header-name": "X-Custom",
+        })
+    );
+
+    let up = decode_link(&encode_vmess(json!({
+        "ps": "v-up", "add": "c.example", "port": 443, "id": "u", "net": "httpupgrade", "path": "/up?ed=1"
+    })));
+    assert_eq!(up[0]["ws-opts"]["path"], "/up");
+    assert_eq!(up[0]["ws-opts"]["v2ray-http-upgrade-fast-open"], true);
+    assert!(up[0]["ws-opts"].get("max-early-data").is_none());
+
+    assert!(decode_link(&encode_vmess(json!({"add": "c.example", "port": 443}))).is_empty());
+}
+
+#[test]
+fn protocol_line_decoders_cover_realm_tuic_socks_ss_and_mieru_variants() {
+    use base64::Engine as _;
+
+    let realm = decode_link(
+        "hysteria2+realm://tok@r.example:8443/realm-1?stun=s1.example&stun=s2.example&auth=pw&insecure=1#rm",
+    );
+    assert_eq!(realm[0]["type"], "hysteria2");
+    assert_eq!(realm[0]["password"], "pw");
+    assert_eq!(realm[0]["skip-cert-verify"], true);
+    assert_eq!(
+        realm[0]["realm-opts"],
+        json!({
+            "enable": true,
+            "server-url": "https://r.example:8443",
+            "token": "tok",
+            "realm-id": "realm-1",
+            "stun-servers": ["s1.example", "s2.example"],
+        })
+    );
+
+    let tuic = decode_link("tuic://tok@t.example:443?disable_sni=1#tv4");
+    assert_eq!(tuic[0]["token"], "tok");
+    assert_eq!(tuic[0]["disable-sni"], true);
+    assert!(tuic[0].get("uuid").is_none());
+
+    let cred = base64::engine::general_purpose::STANDARD.encode("u:p");
+    let socks = decode_link(&format!("socks5://{cred}@s.example:1080"));
+    assert_eq!(socks[0]["name"], "s.example:1080");
+    assert_eq!(socks[0]["type"], "socks5");
+    assert_eq!(socks[0]["username"], "u");
+    assert_eq!(socks[0]["password"], "p");
+
+    let legacy = base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:pw@ss.example:8388");
+    let ss_legacy = decode_link(&format!("ss://{legacy}#leg"));
+    assert_eq!(ss_legacy[0]["name"], "leg");
+    assert_eq!(ss_legacy[0]["cipher"], "aes-128-gcm");
+    assert_eq!(ss_legacy[0]["password"], "pw");
+    assert_eq!(ss_legacy[0]["server"], "ss.example");
+
+    let ss_v2 = decode_link(
+        "ss://aes-128-gcm:pw@ss.example:443?uot=1&plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dv.example%3Bpath%3D%2Fv%3Btls#v2",
+    );
+    assert_eq!(ss_v2[0]["udp-over-tcp"], true);
+    assert_eq!(ss_v2[0]["plugin"], "v2ray-plugin");
+    assert_eq!(
+        ss_v2[0]["plugin-opts"],
+        json!({"mode": "websocket", "host": "v.example", "path": "/v", "tls": true})
+    );
+
+    let mieru =
+        decode_link("mierus://u:p@m.example?port=2000-2010&protocol=UDP&port=3000&protocol=TCP#m");
+    assert_eq!(mieru.len(), 2);
+    assert_eq!(mieru[0]["name"], "m:2000-2010/UDP");
+    assert_eq!(mieru[0]["port-range"], "2000-2010");
+    assert_eq!(mieru[1]["name"], "m:3000/TCP");
+    assert_eq!(mieru[1]["port"], 3000);
+}
