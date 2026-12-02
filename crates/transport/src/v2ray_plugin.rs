@@ -2,10 +2,11 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use concord_common::layered::{Layered, ReadLayer, WriteLayer, poll_drain};
+use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use concord_common::{BoxStream, Tasks};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::outgoing::Outgoing;
 use crate::ws::{self, WsOptions};
 
 const STATUS_NEW: u8 = 0x01;
@@ -57,9 +58,7 @@ impl Read {
 }
 
 struct MuxWrite {
-    out: Vec<u8>,
-    out_off: usize,
-    inflight: Option<usize>,
+    out: Outgoing,
     new_frame: Option<Vec<u8>>,
     ended_sent: bool,
 }
@@ -79,9 +78,7 @@ fn new_session_frame() -> Vec<u8> {
 /// all the plugin's server side needs from a shadowsocks client.
 fn mux(io: BoxStream) -> BoxStream {
     let write = MuxWrite {
-        out: Vec::new(),
-        out_off: 0,
-        inflight: None,
+        out: Outgoing::new(),
         new_frame: Some(new_session_frame()),
         ended_sent: false,
     };
@@ -189,28 +186,16 @@ impl WriteLayer for MuxWrite {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(done) = self.inflight {
-            ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-            self.inflight = None;
-            return Poll::Ready(Ok(done));
-        }
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        let take = data.len().min(MAX_DATA);
-        let Some(chunk) = data.get(..take).filter(|c| !c.is_empty()) else {
-            return Poll::Ready(Ok(0));
-        };
-        if let Some(frame) = self.new_frame.take() {
-            self.out = frame;
-        }
+        let new_frame = &mut self.new_frame;
         self.out
-            .extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA]);
-        self.out
-            .extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-        self.out.extend_from_slice(chunk);
-        self.inflight = Some(take);
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        self.inflight = None;
-        Poll::Ready(Ok(take))
+            .poll_write_record(io, cx, data, MAX_DATA, |out, chunk| {
+                if let Some(frame) = new_frame.take() {
+                    *out = frame;
+                }
+                out.extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA]);
+                out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                out.extend_from_slice(chunk);
+            })
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -218,7 +203,7 @@ impl WriteLayer for MuxWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_flush(cx)
     }
 
@@ -230,11 +215,11 @@ impl WriteLayer for MuxWrite {
         if !self.ended_sent {
             self.ended_sent = true;
             if let Some(frame) = self.new_frame.take() {
-                self.out.extend_from_slice(&frame);
+                self.out.queue_raw(&frame);
             }
-            self.out.extend_from_slice(&[0, 4, 0, 0, STATUS_END, 0]);
+            self.out.queue_raw(&[0, 4, 0, 0, STATUS_END, 0]);
         }
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
     }
 }
@@ -345,5 +330,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reader.await.unwrap(), b"ok");
+    }
+
+    #[test]
+    fn mux_cancelled_write_with_replacement_preserves_both_frames() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(16);
+        let mut write = MuxWrite {
+            out: Outgoing::new(),
+            new_frame: Some(new_session_frame()),
+            ended_sent: false,
+        };
+
+        let first = write.poll_write(&mut io, &mut cx, b"FIRST-LONG");
+        if matches!(first, Poll::Ready(Ok(10))) {
+            let cancelled = write.poll_write(&mut io, &mut cx, b"CANCELLED!");
+            assert!(cancelled.is_pending());
+        } else {
+            assert!(first.is_pending());
+        }
+
+        io.budget = usize::MAX;
+        let second = write.poll_write(&mut io, &mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            write.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let mut want = new_session_frame();
+        want.extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA, 0, 10]);
+        want.extend_from_slice(b"FIRST-LONG");
+        want.extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA, 0, 2]);
+        want.extend_from_slice(b"HI");
+        assert_eq!(io.written, want);
     }
 }

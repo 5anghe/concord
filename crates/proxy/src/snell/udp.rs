@@ -6,24 +6,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::BytesMut;
-use concord_common::{Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use concord_common::{Address, BoxRead, BoxStream, PacketBuf, PacketSession, Tasks};
+use tokio::io::{AsyncRead, ReadBuf};
 
 use super::codec::{Decode, Encode};
 use super::frame::{Chunk, MAX_CHUNK, Opener, Scheme, Sealer};
 use super::stream::Reply;
+use crate::dgram::StreamOutbox;
 use crate::util::{invalid_data, lock};
 
 const FORWARD: u8 = 1;
 const READ_CHUNK: usize = 17 * 1024;
 
-struct Writer<E> {
-    io: BoxWrite,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Client,
+    #[cfg(feature = "server")]
+    Server,
+}
+
+struct SnellWriter<E> {
     sealer: E,
     scratch: Vec<u8>,
-    out: Vec<u8>,
-    sent: usize,
-    inflight: bool,
 }
 
 struct Reader<D> {
@@ -35,10 +39,10 @@ struct Reader<D> {
 }
 
 pub(crate) struct SnellPackets<E = Sealer, D = Opener> {
-    writer: Mutex<Writer<E>>,
+    outbox: StreamOutbox<SnellWriter<E>>,
     reader: Mutex<Reader<D>>,
     closed: AtomicBool,
-    server: bool,
+    role: Role,
 }
 
 fn closed() -> io::Error {
@@ -46,14 +50,28 @@ fn closed() -> io::Error {
 }
 
 impl SnellPackets {
-    pub(crate) fn new(io: BoxStream, scheme: Scheme, psk: &[u8], sealer: Sealer) -> Self {
-        Self::with_codecs(io, sealer, Opener::new(scheme, psk))
+    pub(crate) fn new(
+        io: BoxStream,
+        scheme: Scheme,
+        psk: &[u8],
+        sealer: Sealer,
+        tasks: &Tasks,
+    ) -> Self {
+        Self::with_codecs(io, sealer, Opener::new(scheme, psk), tasks)
     }
 }
 
 impl<E: Encode, D: Decode> SnellPackets<E, D> {
-    pub(super) fn with_codecs(io: BoxStream, sealer: E, opener: D) -> Self {
-        Self::build(io, sealer, opener, BytesMut::new(), BytesMut::new(), false)
+    pub(super) fn with_codecs(io: BoxStream, sealer: E, opener: D, tasks: &Tasks) -> Self {
+        Self::build(
+            io,
+            sealer,
+            opener,
+            BytesMut::new(),
+            BytesMut::new(),
+            Role::Client,
+            tasks,
+        )
     }
 
     #[cfg(feature = "server")]
@@ -63,8 +81,9 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
         opener: D,
         input: BytesMut,
         plain: BytesMut,
+        tasks: &Tasks,
     ) -> Self {
-        Self::build(io, sealer, opener, input, plain, true)
+        Self::build(io, sealer, opener, input, plain, Role::Server, tasks)
     }
 
     fn build(
@@ -73,27 +92,32 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
         opener: D,
         input: BytesMut,
         plain: BytesMut,
-        server: bool,
+        role: Role,
+        tasks: &Tasks,
     ) -> Self {
         let (read, write) = io.into_split();
         SnellPackets {
-            writer: Mutex::new(Writer {
-                io: write,
-                sealer,
-                scratch: Vec::new(),
-                out: Vec::new(),
-                sent: 0,
-                inflight: false,
-            }),
+            outbox: StreamOutbox::new(
+                write,
+                SnellWriter {
+                    sealer,
+                    scratch: Vec::new(),
+                },
+                tasks,
+            ),
             reader: Mutex::new(Reader {
                 io: read,
                 opener,
                 input,
                 plain,
-                reply: if server { Reply::Done } else { Reply::Start },
+                reply: match role {
+                    #[cfg(feature = "server")]
+                    Role::Server => Reply::Done,
+                    Role::Client => Reply::Start,
+                },
             }),
             closed: AtomicBool::new(false),
-            server,
+            role,
         }
     }
 
@@ -191,6 +215,7 @@ fn parse_source(packet: &[u8]) -> io::Result<(SocketAddr, &[u8])> {
     Ok((SocketAddr::new(ip, port), rest.get(2..).unwrap_or_default()))
 }
 
+#[cfg(any(test, feature = "server"))]
 fn put_udp_response(out: &mut Vec<u8>, from: &Address, payload: &[u8]) -> io::Result<()> {
     let Address::Socket(addr) = from else {
         return Err(invalid_data("snell UDP response address invalid"));
@@ -210,6 +235,7 @@ fn put_udp_response(out: &mut Vec<u8>, from: &Address, payload: &[u8]) -> io::Re
     Ok(())
 }
 
+#[cfg(any(test, feature = "server"))]
 fn parse_udp_request(packet: &[u8]) -> io::Result<(Address, &[u8])> {
     let Some(&[FORWARD, host_len, ..]) = packet.get(..2) else {
         return Err(invalid_data("snell invalid UDP request"));
@@ -275,47 +301,21 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(closed()));
-        }
-        let mut guard = lock(&self.writer);
-        let writer = &mut *guard;
-        if !writer.inflight {
+        self.outbox.poll_enqueue(cx, |writer, frames| {
             writer.scratch.clear();
-            if self.server {
-                put_udp_response(&mut writer.scratch, dst, pkt.as_slice())?;
-            } else {
-                put_destination(&mut writer.scratch, dst)?;
-                if writer.scratch.len() + pkt.len() > MAX_CHUNK {
-                    return Poll::Ready(Err(invalid_data("snell UDP payload too large")));
+            match self.role {
+                #[cfg(feature = "server")]
+                Role::Server => put_udp_response(&mut writer.scratch, dst, pkt.as_slice())?,
+                Role::Client => {
+                    put_destination(&mut writer.scratch, dst)?;
+                    if writer.scratch.len() + pkt.len() > MAX_CHUNK {
+                        return Err(invalid_data("snell UDP payload too large"));
+                    }
+                    writer.scratch.extend_from_slice(pkt.as_slice());
                 }
-                writer.scratch.extend_from_slice(pkt.as_slice());
             }
-            writer.out.clear();
-            writer.sent = 0;
-            writer.sealer.seal_chunk(&mut writer.out, &writer.scratch)?;
-            writer.inflight = true;
-        }
-        while let Some(rest) = writer
-            .out
-            .get(writer.sent..)
-            .filter(|rest| !rest.is_empty())
-        {
-            match Pin::new(&mut writer.io).poll_write(cx, rest) {
-                Poll::Ready(Ok(0)) => {
-                    writer.inflight = false;
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
-                Poll::Ready(Ok(n)) => writer.sent += n,
-                Poll::Ready(Err(err)) => {
-                    writer.inflight = false;
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        writer.inflight = false;
-        Poll::Ready(Ok(()))
+            writer.sealer.seal_chunk(frames, &writer.scratch)
+        })
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, out: &mut PacketBuf) -> Poll<io::Result<Address>> {
@@ -332,16 +332,21 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
             if reader.plain.is_empty() {
                 ready!(fill(reader, cx))?;
             }
-            if self.server {
-                let (dst, payload) = parse_udp_request(&reader.plain)?;
-                out.extend_from_slice(payload);
-                reader.plain.clear();
-                return Poll::Ready(Ok(dst));
-            }
-            let (from, payload) = parse_source(&reader.plain)?;
-            out.extend_from_slice(payload);
+            let addr = match self.role {
+                #[cfg(feature = "server")]
+                Role::Server => {
+                    let (dst, payload) = parse_udp_request(&reader.plain)?;
+                    out.extend_from_slice(payload);
+                    dst
+                }
+                Role::Client => {
+                    let (from, payload) = parse_source(&reader.plain)?;
+                    out.extend_from_slice(payload);
+                    Address::from(from)
+                }
+            };
             reader.plain.clear();
-            return Poll::Ready(Ok(Address::from(from)));
+            return Poll::Ready(Ok(addr));
         }
     }
 
@@ -351,5 +356,329 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.outbox.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::sync::Arc;
+    use std::task::Waker;
+    use std::time::Duration;
+
+    use concord_common::Stream;
+    use tokio::io::AsyncWrite;
+
+    use super::*;
+    use crate::testing::{gun_window4_client, read_gun_message, send_gun_message};
+
+    struct WriteGateState {
+        open: bool,
+        fail: bool,
+        written: Vec<u8>,
+        waker: Option<Waker>,
+        exited: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    struct WriteGate(Arc<Mutex<WriteGateState>>);
+
+    impl Drop for WriteGate {
+        fn drop(&mut self) {
+            if let Some(tx) = lock(&self.0).exited.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl AsyncRead for WriteGate {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for WriteGate {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = lock(&self.0);
+            if state.fail {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "snell-writer-reset-marker",
+                )));
+            }
+            if !state.open {
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            state.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut state = lock(&self.0);
+            if state.fail {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "snell-writer-reset-marker",
+                )));
+            }
+            if !state.open {
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct PendingRead;
+
+    impl AsyncRead for PendingRead {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl Stream for WriteGate {
+        concord_common::stream_policy!(own: into_split;
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+
+        fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
+            (Box::new(PendingRead), self)
+        }
+    }
+
+    fn decode_snell_packets(wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut opener = Opener::new(Scheme::V4, b"psk");
+        let mut input = BytesMut::from(wire);
+        let mut plain = BytesMut::new();
+        let mut out = Vec::new();
+        while matches!(
+            opener.open(&mut input, &mut plain).unwrap(),
+            Some(Chunk::Data)
+        ) {
+            let (_dst, payload) = parse_udp_request(&plain).unwrap();
+            out.push(payload.to_vec());
+            plain.clear();
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn snell_udp_outbox_handles_pending_retry_cancel_and_writer_error() {
+        let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
+        let state = Arc::new(Mutex::new(WriteGateState {
+            open: false,
+            fail: false,
+            written: Vec::new(),
+            waker: None,
+            exited: Some(exited_tx),
+        }));
+        let tasks = Tasks::default();
+        let session = SnellPackets::new(
+            Box::new(WriteGate(state.clone())),
+            Scheme::V4,
+            b"psk",
+            Sealer::new(Scheme::V4, b"psk"),
+            &tasks,
+        );
+        let dst = Address::new("1.1.1.1", 53);
+        let mut noop = Context::from_waker(Waker::noop());
+
+        let fill_until_pending = |tag: u8| {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut count = 0usize;
+            // First packet wakes the writer task which blocks at WriteGate; further sends fill MAX_QUEUED.
+            loop {
+                let mut pkt = PacketBuf::from_slice(&[tag; 8192]);
+                match session.poll_send(&mut cx, &mut pkt, &dst) {
+                    Poll::Ready(Ok(())) => count += 1,
+                    Poll::Pending => break count,
+                    Poll::Ready(Err(err)) => panic!("unexpected error while filling: {err}"),
+                }
+            }
+        };
+
+        // (a) Pending retry of the same packet does not duplicate it.
+        let mut first = PacketBuf::from_slice(b"probe");
+        assert!(matches!(
+            session.poll_send(&mut noop, &mut first, &dst),
+            Poll::Ready(Ok(()))
+        ));
+        tokio::task::yield_now().await;
+        let filler_a = fill_until_pending(b'F');
+        let mut pkt_a = PacketBuf::from_slice(b"packet-A");
+        assert!(session.poll_send(&mut noop, &mut pkt_a, &dst).is_pending());
+
+        {
+            let mut g = lock(&state);
+            g.open = true;
+            if let Some(w) = g.waker.take() {
+                w.wake();
+            }
+        }
+        poll_fn(|cx| session.poll_send(cx, &mut pkt_a, &dst))
+            .await
+            .unwrap();
+        // Wait until writer drains pkt_a as well.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let packets = decode_snell_packets(&lock(&state).written);
+                if packets.len() > 1 + filler_a {
+                    assert_eq!(packets.len(), 1 + filler_a + 1);
+                    assert_eq!(packets.last().unwrap().as_slice(), b"packet-A");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("packet-A did not drain");
+
+        // (b) A dropped while Pending; B only gets Ok after its own enqueue and arrives in order.
+        lock(&state).open = false;
+        let mut gate_pkt = PacketBuf::from_slice(b"gate-B");
+        assert!(matches!(
+            session.poll_send(&mut noop, &mut gate_pkt, &dst),
+            Poll::Ready(Ok(()))
+        ));
+        tokio::task::yield_now().await;
+        let filler_b = fill_until_pending(b'G');
+
+        let mut dropped_a = PacketBuf::from_slice(b"dropped-A");
+        assert!(
+            session
+                .poll_send(&mut noop, &mut dropped_a, &dst)
+                .is_pending()
+        );
+        drop(dropped_a);
+
+        let mut pkt_b = PacketBuf::from_slice(b"packet-B");
+        assert!(session.poll_send(&mut noop, &mut pkt_b, &dst).is_pending());
+
+        {
+            let mut g = lock(&state);
+            g.open = true;
+            if let Some(w) = g.waker.take() {
+                w.wake();
+            }
+        }
+        poll_fn(|cx| session.poll_send(cx, &mut pkt_b, &dst))
+            .await
+            .unwrap();
+        let expected_total = (1 + filler_a + 1) + (1 + filler_b + 1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let packets = decode_snell_packets(&lock(&state).written);
+                if packets.len() >= expected_total {
+                    assert_eq!(packets.len(), expected_total);
+                    assert!(packets.iter().all(|p| p.as_slice() != b"dropped-A"));
+                    assert_eq!(packets.last().unwrap().as_slice(), b"packet-B");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("packet-B did not drain");
+
+        // (c) Writer error is reported on the very first poll_send after the writer exits.
+        lock(&state).fail = true;
+        let mut trigger = PacketBuf::from_slice(b"trigger-err");
+        assert!(matches!(
+            session.poll_send(&mut noop, &mut trigger, &dst),
+            Poll::Ready(Ok(()))
+        ));
+        tokio::time::timeout(Duration::from_secs(2), exited_rx)
+            .await
+            .expect("writer task did not exit after error")
+            .expect("writer exit signal dropped");
+        let mut probe = PacketBuf::from_slice(b"after-err");
+        let err = match session.poll_send(&mut noop, &mut probe, &dst) {
+            Poll::Ready(Err(err)) => err,
+            other => {
+                panic!("first send after writer error must return original error, got {other:?}")
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(
+            err.to_string().contains("snell-writer-reset-marker"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snell_udp_single_packet_completes_over_gun_with_backpressured_h2_window() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let gun = gun_window4_client(|mut body, mut send| {
+                Box::pin(async move {
+                    let mut buf = Vec::new();
+                    let mut opener = Opener::new(Scheme::V4, b"psk");
+                    let mut input = BytesMut::new();
+                    let mut plain = BytesMut::new();
+                    loop {
+                        let Some(chunk) = read_gun_message(&mut body, &mut buf).await else {
+                            return;
+                        };
+                        input.extend_from_slice(&chunk);
+                        if matches!(
+                            opener.open(&mut input, &mut plain).unwrap(),
+                            Some(Chunk::Data)
+                        ) {
+                            break;
+                        }
+                    }
+                    let (dst, payload) = parse_udp_request(&plain).unwrap();
+                    assert_eq!(dst, Address::new("1.1.1.1", 53));
+                    assert_eq!(payload, b"dns-query");
+
+                    let mut reply_plain = vec![0x00]; // Reply::Tunnel
+                    put_udp_response(&mut reply_plain, &dst, b"dns-answer").unwrap();
+                    let mut sealer = Sealer::new(Scheme::V4, b"psk");
+                    let mut wire = Vec::new();
+                    sealer.seal_chunk(&mut wire, &reply_plain).unwrap();
+                    send_gun_message(&mut send, &wire);
+                    let _ = send.send_data(bytes::Bytes::new(), true);
+                })
+            })
+            .await;
+
+            let tasks = Tasks::default();
+            let stream = gun.dial().await.unwrap();
+            let session = SnellPackets::new(
+                stream,
+                Scheme::V4,
+                b"psk",
+                Sealer::new(Scheme::V4, b"psk"),
+                &tasks,
+            );
+            let mut pkt = PacketBuf::from_slice(b"dns-query");
+            let dst = Address::new("1.1.1.1", 53);
+            poll_fn(|cx| session.poll_send(cx, &mut pkt, &dst))
+                .await
+                .unwrap();
+
+            let mut out = PacketBuf::take();
+            let from = poll_fn(|cx| session.poll_recv(cx, &mut out)).await.unwrap();
+            assert_eq!(from, dst);
+            assert_eq!(out.as_slice(), b"dns-answer");
+        })
+        .await
+        .expect("snell udp over gun timed out");
     }
 }

@@ -4,7 +4,9 @@ mod tests;
 
 use std::borrow::Cow;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -22,6 +24,7 @@ use russh::keys::{
     decode_secret_key,
 };
 use russh::{Preferred, SshId};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, oneshot};
 
 use self::rsa_key::{RsaSigner, Sign};
@@ -80,6 +83,76 @@ struct Ssh {
     tasks: Tasks,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdFlush {
+    BeforeWrite,
+    NeedsFlush,
+    Done,
+}
+
+/// Flushes the client SSH identification before `russh` switches to reading the peer's
+/// identification, so a buffered transport beneath `connect_stream` never holds the tail.
+struct FlushBeforeFirstRead<S> {
+    inner: S,
+    state: IdFlush,
+}
+
+impl<S> FlushBeforeFirstRead<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            state: IdFlush::BeforeWrite,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> FlushBeforeFirstRead<S> {
+    fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        if self.state == IdFlush::NeedsFlush {
+            self.state = IdFlush::Done;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FlushBeforeFirstRead<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.state == IdFlush::NeedsFlush {
+            ready!(this.poll_flush_inner(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FlushBeforeFirstRead<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let n = ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?;
+        if n > 0 && this.state == IdFlush::BeforeWrite {
+            this.state = IdFlush::NeedsFlush;
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().poll_flush_inner(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 fn auth_error(err: russh::Error) -> io::Error {
     io::Error::other(format!("ssh: {err}"))
 }
@@ -98,7 +171,7 @@ impl Ssh {
     }
 
     async fn establish(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
-        let raw = self.link.open(cx).await?;
+        let raw = FlushBeforeFirstRead::new(self.link.open(cx).await?);
         let (ended, session_ended) = oneshot::channel();
         self.tasks.spawn_to_end(async move {
             let _ = session_ended.await;

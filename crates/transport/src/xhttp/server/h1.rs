@@ -240,7 +240,7 @@ async fn serve_h1_stream_one(
     }
     let (read_half, write_half) = conn.stream.into_split();
     let reader = Box::new(H1Body::for_request(read_half, conn.rest, conn.meta.framing));
-    let writer = Box::new(Chunked::new(write_half, true));
+    let writer = Box::new(Chunked::per_chunk(write_half));
     on_stream(
         Box::new(XhttpServerStream::new(reader, writer, || {})),
         AuthHandle::noop(),
@@ -292,7 +292,7 @@ async fn serve_h1_download(
     let cleanup_server = server.clone();
     let cleanup_session = session.clone();
     let reader = Box::new(session.queue.reader());
-    let writer = Box::new(Chunked::new(write_half, true));
+    let writer = Box::new(Chunked::per_chunk(write_half));
     on_stream(
         Box::new(XhttpServerStream::new(reader, writer, move || {
             drop(watcher);
@@ -341,7 +341,7 @@ async fn serve_h1_stream_up(
     if !wrote_head {
         return;
     }
-    let mut chunked = Chunked::new(writer, true);
+    let mut chunked = Chunked::per_chunk(writer);
     if ready.keepalive {
         write_keepalive(
             &mut chunked,

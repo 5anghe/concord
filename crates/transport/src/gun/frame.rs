@@ -2,12 +2,13 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use concord_common::layered::{Layered, ReadLayer, WriteLayer, poll_drain};
+use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use concord_common::stream_buffer::{self, BufferRequirements, OwnedDrain, StreamBuffer};
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::invalid;
+use crate::outgoing::Outgoing;
 
 const FRONT_HEADROOM: usize = 6 + 10;
 
@@ -68,7 +69,7 @@ pub(crate) fn put_uvarint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-pub(crate) fn encode_message(out: &mut Vec<u8>, data: &[u8]) {
+fn encode_message(out: &mut Vec<u8>, data: &[u8]) {
     let var_len = uvarint_len(data.len() as u64);
     out.push(0x00);
     out.extend_from_slice(&((1 + var_len + data.len()) as u32).to_be_bytes());
@@ -77,52 +78,89 @@ pub(crate) fn encode_message(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+enum GunPending {
+    Idle,
+    Owned(OwnedDrain),
+    Scalar,
+}
+
 struct GunWrite {
-    out: Vec<u8>,
-    out_off: usize,
-    inflight: Option<usize>,
-    owned: OwnedDrain,
+    out: Outgoing,
+    pending: GunPending,
 }
 
 impl GunWrite {
-    fn poll_message<W: AsyncWrite + Unpin + ?Sized>(
+    fn new() -> Self {
+        GunWrite {
+            out: Outgoing::new(),
+            pending: GunPending::Idle,
+        }
+    }
+
+    fn poll_drain_pending<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+        mut write_owned: impl FnMut(
+            &mut W,
+            &mut Context<'_>,
+            &mut StreamBuffer,
+        ) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<()>> {
+        self.out.check_state()?;
+        match &mut self.pending {
+            GunPending::Idle => Poll::Ready(Ok(())),
+            GunPending::Scalar => {
+                ready!(self.out.poll_drain(io, cx))?;
+                self.pending = GunPending::Idle;
+                Poll::Ready(Ok(()))
+            }
+            GunPending::Owned(owned) => {
+                match owned.poll_drain(|buffer| write_owned(io, cx, buffer)) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(())) => {
+                        self.pending = GunPending::Idle;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Ready(Err(err)) => {
+                        self.pending = GunPending::Idle;
+                        Poll::Ready(Err(self.out.fail(err)))
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_write_with<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
         cx: &mut Context<'_>,
         data: &[u8],
+        write_owned: impl FnMut(&mut W, &mut Context<'_>, &mut StreamBuffer) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        if let Some(done) = self.inflight {
-            ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-            self.inflight = None;
-            return Poll::Ready(Ok(done));
-        }
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        let max_payload = usize::try_from(u32::MAX - 6).unwrap_or(usize::MAX);
-        let take = data.len().min(max_payload);
-        let Some(chunk) = data.get(..take).filter(|c| !c.is_empty()) else {
+        if data.is_empty() {
+            self.out.check_state()?;
             return Poll::Ready(Ok(0));
-        };
-        encode_message(&mut self.out, chunk);
-        self.inflight = Some(take);
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        self.inflight = None;
-        Poll::Ready(Ok(take))
+        }
+        ready!(self.poll_drain_pending(io, cx, write_owned))?;
+        let max_payload = usize::try_from(u32::MAX - 6).unwrap_or(usize::MAX);
+        let res = self
+            .out
+            .poll_write_record(io, cx, data, max_payload, encode_message);
+        if !self.out.is_empty() {
+            self.pending = GunPending::Scalar;
+        }
+        res
     }
 }
 
 /// gun's framing: each chunk is one gRPC message holding a protobuf message with a
 /// single `bytes` field.
 pub(crate) fn gun_framed<S: Stream>(inner: S) -> BoxStream {
-    let write = GunWrite {
-        out: Vec::new(),
-        out_off: 0,
-        inflight: None,
-        owned: OwnedDrain::default(),
-    };
     Box::new(GunStream {
         io: inner,
         read: Read::header(),
-        write,
+        write: GunWrite::new(),
     })
 }
 
@@ -152,40 +190,31 @@ impl<S: Stream> AsyncWrite for GunStream<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        ready!(this.poll_owned(cx))?;
-        this.write.poll_message(&mut this.io, cx, data)
+        this.write
+            .poll_write_with(&mut this.io, cx, data, |io, cx, buf| {
+                io.poll_write_buffer(cx, buf)
+            })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_owned(cx))?;
-        ready!(poll_drain(
-            &mut this.io,
-            cx,
-            &mut this.write.out,
-            &mut this.write.out_off
-        ))?;
+        ready!(this.poll_pending(cx))?;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_owned(cx))?;
-        ready!(poll_drain(
-            &mut this.io,
-            cx,
-            &mut this.write.out,
-            &mut this.write.out_off
-        ))?;
+        ready!(this.poll_pending(cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }
 
 impl<S: Stream> GunStream<S> {
-    fn poll_owned(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.write
-            .owned
-            .poll_drain(|buffer| self.io.poll_write_buffer(cx, buffer))
+            .poll_drain_pending(&mut self.io, cx, |io, cx, buf| {
+                io.poll_write_buffer(cx, buf)
+            })
     }
 }
 
@@ -208,25 +237,17 @@ impl<S: Stream> Stream for GunStream<S> {
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        ready!(self.poll_owned(cx))?;
-        if self.write.inflight.is_some() {
-            return stream_buffer::poll_write_buffer(self, cx, buffer);
+        if buffer.is_empty() {
+            self.write.out.check_state()?;
+            return Poll::Ready(Ok(0));
         }
-        ready!(poll_drain(
-            &mut self.io,
-            cx,
-            &mut self.write.out,
-            &mut self.write.out_off
-        ))?;
+        ready!(self.poll_pending(cx))?;
         let length = buffer.len();
         let requirements = self.write_requirements();
         let Some(msg_len) = wire_message_len(length) else {
             return stream_buffer::poll_write_buffer(self, cx, buffer);
         };
-        if length == 0
-            || buffer.headroom() < requirements.front
-            || buffer.tailroom() < requirements.rear
-        {
+        if buffer.headroom() < requirements.front || buffer.tailroom() < requirements.rear {
             return stream_buffer::poll_write_buffer(self, cx, buffer);
         }
         let var_len = uvarint_len(length as u64);
@@ -244,9 +265,11 @@ impl<S: Stream> Stream for GunStream<S> {
                 *byte |= 0x80;
             }
         }
-        self.write.owned.start(buffer);
-        if let Poll::Ready(Err(error)) = self.poll_owned(cx) {
-            return Poll::Ready(Err(error));
+        let mut owned = OwnedDrain::default();
+        owned.start(buffer);
+        self.write.pending = GunPending::Owned(owned);
+        if let Poll::Ready(Err(error)) = self.poll_pending(cx) {
+            self.write.out.defer_error(error);
         }
         Poll::Ready(Ok(length))
     }
@@ -397,8 +420,9 @@ impl WriteLayer for GunWrite {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        ready!(self.poll_owned_plain(io, cx))?;
-        self.poll_message(io, cx, data)
+        self.poll_write_with(io, cx, data, |io, cx, buf| {
+            stream_buffer::poll_write_buffer(io, cx, buf)
+        })
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -406,8 +430,9 @@ impl WriteLayer for GunWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.poll_owned_plain(io, cx))?;
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.poll_drain_pending(io, cx, |io, cx, buf| {
+            stream_buffer::poll_write_buffer(io, cx, buf)
+        }))?;
         Pin::new(io).poll_flush(cx)
     }
 
@@ -416,20 +441,10 @@ impl WriteLayer for GunWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.poll_owned_plain(io, cx))?;
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.poll_drain_pending(io, cx, |io, cx, buf| {
+            stream_buffer::poll_write_buffer(io, cx, buf)
+        }))?;
         Pin::new(io).poll_shutdown(cx)
-    }
-}
-
-impl GunWrite {
-    fn poll_owned_plain<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.owned
-            .poll_drain(|buffer| stream_buffer::poll_write_buffer(&mut *io, cx, buffer))
     }
 }
 
@@ -687,5 +702,147 @@ mod tests {
         far_write.write_all(b"pong").await.unwrap();
         far_write.shutdown().await.unwrap();
         assert_eq!(reader.await.unwrap(), b"pong");
+    }
+
+    #[test]
+    fn gun_cancelled_write_with_replacement_preserves_both_messages() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(8);
+        let mut write = GunWrite::new();
+
+        let first = write.poll_write(&mut io, &mut cx, b"FIRST-LONG");
+        if matches!(first, Poll::Ready(Ok(10))) {
+            let cancelled = write.poll_write(&mut io, &mut cx, b"CANCELLED!");
+            assert!(cancelled.is_pending());
+        } else {
+            assert!(first.is_pending());
+        }
+
+        io.budget = usize::MAX;
+        let second = write.poll_write(&mut io, &mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            write.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let mut want = Vec::new();
+        encode_message(&mut want, b"FIRST-LONG");
+        encode_message(&mut want, b"HI");
+        assert_eq!(io.written, want);
+    }
+
+    struct GateStream(crate::outgoing::GateWriter);
+
+    impl AsyncRead for GateStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for GateStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for GateStream {
+        concord_common::stream_policy!(default: all);
+    }
+
+    #[test]
+    fn gun_owned_post_commit_error_clears_buffer_delivers_once_and_never_resends() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut gate = crate::outgoing::GateWriter::new(6);
+        gate.write_err = Some(io::ErrorKind::ConnectionReset);
+        let mut sender = GunStream {
+            io: GateStream(gate),
+            read: Read::header(),
+            write: GunWrite::new(),
+        };
+        let options =
+            ReadBufferOptions::for_copy(Default::default(), sender.write_requirements()).unwrap();
+        let mut buffer = options.take_for_read(10, 0).unwrap();
+        buffer.spare_mut()[..10].copy_from_slice(b"FIRST-LONG");
+        buffer.advance(10).unwrap();
+
+        // Consumes owned buffer, writes 6 wire bytes, then hits ConnectionReset.
+        let first = sender.poll_write_buffer(&mut cx, &mut buffer);
+        assert!(matches!(first, Poll::Ready(Ok(10))), "got {first:?}");
+        assert!(buffer.is_empty());
+        let partial = sender.io.0.written.clone();
+        assert_eq!(partial.len(), 6);
+
+        // Even if the inner sink recovers, the deferred error is delivered once without resending.
+        sender.io.0.write_err = None;
+        sender.io.0.budget = usize::MAX;
+        let retry = Pin::new(&mut sender).poll_write(&mut cx, b"SECOND");
+        assert!(
+            matches!(retry, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionReset),
+            "expected deferred ConnectionReset, got {retry:?}"
+        );
+        assert_eq!(sender.io.0.written, partial);
+
+        // Subsequent flush stays closed with BrokenPipe.
+        let flush = Pin::new(&mut sender).poll_flush(&mut cx);
+        assert!(
+            matches!(flush, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "expected BrokenPipe, got {flush:?}"
+        );
+        assert_eq!(sender.io.0.written, partial);
+    }
+
+    #[tokio::test]
+    async fn gun_owned_write_after_backpressured_scalar_write_preserves_both_messages() {
+        let (near, mut far) = duplex(8);
+        let mut sender = gun_framed(near);
+        let first = std::future::poll_fn(|cx| {
+            Poll::Ready(Pin::new(&mut sender).poll_write(cx, b"FIRST-LONG"))
+        })
+        .await;
+        assert!(matches!(first, Poll::Ready(Ok(10))), "got {first:?}");
+        let mut owned_buf = owned(&sender, b"HI");
+        let pending =
+            std::future::poll_fn(|cx| Poll::Ready(sender.poll_write_buffer(cx, &mut owned_buf)))
+                .await;
+        assert!(pending.is_pending());
+        assert_eq!(owned_buf.as_slice(), b"HI");
+
+        let writer = async {
+            let n = std::future::poll_fn(|cx| sender.poll_write_buffer(cx, &mut owned_buf))
+                .await
+                .unwrap();
+            assert_eq!(n, 2);
+            assert!(owned_buf.is_empty());
+            sender.shutdown().await.unwrap();
+        };
+        let reader = async {
+            let mut wire = Vec::new();
+            far.read_to_end(&mut wire).await.unwrap();
+            wire
+        };
+        let ((), wire) = tokio::join!(writer, reader);
+        let mut want = Vec::new();
+        encode_message(&mut want, b"FIRST-LONG");
+        encode_message(&mut want, b"HI");
+        assert_eq!(wire, want);
     }
 }

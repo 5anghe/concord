@@ -166,7 +166,7 @@ impl Snell {
                         return;
                     }
                     let inbound = cx.inbound(InboundKind::Snell, peer.local, client_id.or(signed));
-                    let session = Arc::new(conn.into_packets());
+                    let session = Arc::new(conn.into_packets(&cx.tasks));
                     packets::serve_session(session, inbound.over_tcp(), peer.src, cx).await;
                     return;
                 }
@@ -255,8 +255,15 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
         }
     }
 
-    fn into_packets(self) -> SnellPackets<E, D> {
-        SnellPackets::server(self.io, self.sealer, self.opener, self.input, self.plain)
+    fn into_packets(self, tasks: &concord_common::Tasks) -> SnellPackets<E, D> {
+        SnellPackets::server(
+            self.io,
+            self.sealer,
+            self.opener,
+            self.input,
+            self.plain,
+            tasks,
+        )
     }
 
     fn check_salt(&mut self) -> io::Result<()> {

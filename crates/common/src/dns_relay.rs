@@ -75,6 +75,7 @@ where
         out.extend_from_slice(&framed_len.to_be_bytes());
         out.extend_from_slice(&answer);
         stream.write_all(&out).await?;
+        stream.flush().await?;
     }
 }
 

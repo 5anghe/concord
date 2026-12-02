@@ -12,7 +12,7 @@ use super::dest::{DestRead, DestReader, REALITY_SIZE};
 use super::fallback::{self, relay, upload_beside};
 use super::hello::ClientHello;
 use super::limit::FallbackLimit;
-use super::mirror::{MAX_USELESS, MirroredHello, mirror_client_hello};
+use super::mirror::{MAX_USELESS, MirrorOutcome, MirroredHello, mirror_client_hello};
 use crate::ciphers::tls13_keys;
 use crate::record::RecordStream;
 use crate::record_io::RecordIo;
@@ -26,7 +26,7 @@ type Half<T> = (ReadHalf<T>, WriteHalf<T>);
 
 /// What ends the wait for the client's hello: the hello, or `dest` speaking first.
 enum First {
-    Hello(Option<MirroredHello>),
+    Hello(MirrorOutcome),
     Dest(io::Result<usize>),
 }
 
@@ -57,8 +57,8 @@ pub(crate) async fn serve(
         hello = &mut mirror => First::Hello(hello?),
         read = dest.0.read(&mut buf) => First::Dest(read),
     };
-    let hello = match first {
-        First::Hello(hello) => hello,
+    let outcome = match first {
+        First::Hello(outcome) => outcome,
         First::Dest(Ok(read)) if read > 0 => {
             let saved = buf.get(..read).unwrap_or_default().to_vec();
             let answered = fallback::answer(&mut dest.0, &mut client.1, saved, &server.download);
@@ -72,7 +72,7 @@ pub(crate) async fn serve(
                 }
             };
             drop(mirror);
-            hello?;
+            hello?.into_handoff(dest_gone)?;
             let answered = async {
                 match spoke {
                     Some(spoke) => spoke,
@@ -85,7 +85,7 @@ pub(crate) async fn serve(
         First::Dest(_) => return Err(dest_gone()),
     };
     drop(mirror);
-    match hello {
+    match outcome.into_handoff(dest_gone)? {
         Some(mirrored) => authenticate(client, dest, mirrored, server).await,
         None => fall_back(client, dest, Vec::new(), server).await,
     }
@@ -587,5 +587,119 @@ mod tests {
             .expect("expected TimedOut");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(start.elapsed(), FINISHED_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mirror_flush_error_aborts_serve_on_both_handoff_paths() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailFirstFlushStream {
+            inner: DuplexStream,
+            failed: bool,
+        }
+
+        impl AsyncRead for FailFirstFlushStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for FailFirstFlushStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if !self.failed {
+                    self.failed = true;
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        impl concord_common::Stream for FailFirstFlushStream {
+            concord_common::stream_policy!(
+                default: read_requirements, write_requirements, poll_read_buffer,
+                    poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp,
+                    into_split
+            );
+        }
+
+        for dest_speaks_first in [false, true] {
+            let mut key = [0; 32];
+            aws_lc_rs::rand::fill(&mut key).unwrap();
+            let public = agreement::PrivateKey::from_private_key(&X25519, &key)
+                .unwrap()
+                .compute_public_key()
+                .unwrap()
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let auth = RealityAuth::new(
+                &key,
+                HashSet::from([NAME.to_owned()]),
+                HashSet::from([SHORT_ID]),
+                Duration::ZERO,
+                Arc::default(),
+            )
+            .unwrap();
+            let server = RealityServer {
+                auth,
+                cert: reality_cert(),
+                upload: FallbackLimit::default(),
+                download: FallbackLimit::default(),
+                clock: Arc::new(ClockOffset::default()),
+            };
+            let (near_client, mut client) = duplex(1 << 16);
+            let (near_dest, mut dest) = duplex(1 << 16);
+            let wrapped_dest = FailFirstFlushStream {
+                inner: near_dest,
+                failed: false,
+            };
+            let handle = tokio::spawn(async move {
+                serve(Box::new(near_client), Box::new(wrapped_dest), &server).await
+            });
+            let hello = record(
+                CT_HANDSHAKE,
+                &sealed_hello(
+                    public,
+                    [7; 32],
+                    NAME,
+                    SHORT_ID,
+                    unix(&ClockOffset::default()).as_secs(),
+                ),
+            );
+            if dest_speaks_first {
+                dest.write_all(b"banner").await.unwrap();
+                assert_eq!(read_len(&mut client, 6).await, b"banner");
+            }
+            client.write_all(&hello).await.unwrap();
+            let err = ended(handle)
+                .await
+                .err()
+                .expect("serve must reject after mirror flush error");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "dest_speaks_first={dest_speaks_first}: expected dest_gone, got {err}"
+            );
+        }
     }
 }

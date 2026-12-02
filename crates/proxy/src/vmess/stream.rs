@@ -422,7 +422,7 @@ impl OutboundHandshake {
     }
 }
 
-struct Writer {
+pub(crate) struct Writer {
     handshake: OutboundHandshake,
     encoder: BodyEncoder,
     out: Vec<u8>,
@@ -495,6 +495,24 @@ impl Writer {
         }
     }
 
+    fn seal_payload(enc: &mut BodyEncoder, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if enc.chunked() {
+            return enc.seal(data, out);
+        }
+        out.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Seals one UDP datagram (plus any unstaged handshake/response header) into `out`.
+    pub(crate) fn seal_datagram(&mut self, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        self.stage_handshake()?;
+        out.append(&mut self.out);
+        Self::seal_payload(&mut self.encoder, payload, out)
+    }
+
     fn poll_send<W: AsyncWrite + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
@@ -515,14 +533,8 @@ impl Writer {
             data.len().min(CHUNK)
         };
         self.stage_handshake()?;
-        if take > 0 {
-            let payload = data.get(..take).unwrap_or_default();
-            if self.encoder.chunked() {
-                self.encoder.seal(payload, &mut self.out)?;
-            } else {
-                self.out.extend_from_slice(payload);
-            }
-        }
+        let payload = data.get(..take).unwrap_or_default();
+        Self::seal_payload(&mut self.encoder, payload, &mut self.out)?;
         self.staged = Some(take);
         ready!(self.drain(cx, io))?;
         self.staged = None;
@@ -607,28 +619,6 @@ impl<S> VmessStream<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> VmessStream<S> {
-    /// One call writes at most one chunk, so a datagram is never split.
-    pub(crate) fn poll_send(
-        &mut self,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.writer.poll_send(cx, &mut self.io, &self.request, data)
-    }
-
-    pub(crate) fn poll_recv_chunk(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<Option<Range<usize>>>> {
-        self.reader.poll_chunk(cx, &mut self.io, &self.request)
-    }
-
-    pub(crate) fn chunk(&self, range: Range<usize>) -> &[u8] {
-        self.reader.io_buf.buf.get(range).unwrap_or_default()
-    }
-}
-
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -646,6 +636,16 @@ impl<S: Stream> VmessStream<S> {
             .owned
             .poll_drain(|buffer| self.io.poll_write_buffer(cx, buffer))
     }
+
+    pub(crate) fn into_packet_parts(self) -> (ReadHalf, BoxWrite, Writer) {
+        let (io, io_write) = Box::new(self.io).into_split();
+        let read = ReadHalf {
+            io,
+            request: self.request,
+            reader: self.reader,
+        };
+        (read, io_write, self.writer)
+    }
 }
 
 impl<S: Stream> AsyncWrite for VmessStream<S> {
@@ -656,7 +656,7 @@ impl<S: Stream> AsyncWrite for VmessStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_owned(cx))?;
-        this.poll_send(cx, data)
+        this.writer.poll_send(cx, &mut this.io, &this.request, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -672,10 +672,18 @@ impl<S: Stream> AsyncWrite for VmessStream<S> {
     }
 }
 
-struct ReadHalf {
+pub(crate) struct ReadHalf {
     io: BoxRead,
     request: Arc<Request>,
     reader: Reader,
+}
+
+impl ReadHalf {
+    pub(crate) fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<&[u8]>>> {
+        let range = ready!(self.reader.poll_chunk(cx, &mut self.io, &self.request))?;
+        let slice = range.map(|r| self.reader.io_buf.buf.get(r).unwrap_or_default());
+        Poll::Ready(Ok(slice))
+    }
 }
 
 impl AsyncRead for ReadHalf {
@@ -772,21 +780,12 @@ impl<S: Stream> Stream for VmessStream<S> {
     }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        let VmessStream {
-            io,
-            request,
-            reader,
-            writer,
-        } = *self;
-        let (io_read, io_write) = Box::new(io).into_split();
+        let (read, io, writer) = (*self).into_packet_parts();
+        let request = read.request.clone();
         (
-            Box::new(ReadHalf {
-                io: io_read,
-                request: request.clone(),
-                reader,
-            }),
+            Box::new(read),
             Box::new(WriteHalf {
-                io: io_write,
+                io,
                 request,
                 writer,
             }),
@@ -797,7 +796,7 @@ impl<S: Stream> Stream for VmessStream<S> {
 pub(crate) type BoxedVmess = VmessStream<BoxStream>;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::SystemTime;
 
     use concord_common::Address;
@@ -808,7 +807,16 @@ mod tests {
     use crate::vmess::crypto::{kdf, one_shot_seal};
     use crate::vmess::header::RequestOptions;
 
-    fn strip_aead_handshake<'a>(cmd_key: &[u8; 16], wire: &'a [u8]) -> &'a [u8] {
+    impl<S> VmessStream<S> {
+        pub(in crate::vmess) fn test_request(&self) -> Arc<Request> {
+            self.request.clone()
+        }
+    }
+
+    pub(in crate::vmess) fn strip_aead_handshake<'a>(
+        cmd_key: &[u8; 16],
+        wire: &'a [u8],
+    ) -> &'a [u8] {
         use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 
         let auth_id = &wire[..16];
@@ -952,6 +960,12 @@ mod tests {
         let head = [request.response_header, 0, 0, 0];
         wire.extend(one_shot_seal(&head_key[..16], &head_nonce[..12], &[], &head).unwrap());
         wire
+    }
+
+    impl<S> VmessStream<S> {
+        pub(crate) fn test_response_head(&self) -> Vec<u8> {
+            response_head(&self.request)
+        }
     }
 
     #[tokio::test]
@@ -1462,7 +1476,10 @@ mod tests {
             assert_eq!(stream.io.reads, reads_after_first, "{label}");
 
             let mut cx = Context::from_waker(std::task::Waker::noop());
-            match stream.poll_recv_chunk(&mut cx) {
+            match stream
+                .reader
+                .poll_chunk(&mut cx, &mut stream.io, &stream.request)
+            {
                 Poll::Ready(Err(err)) => {
                     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
                     assert_eq!(err.to_string(), "vmess stream failed", "{label}");

@@ -178,7 +178,7 @@ impl Conn for Vmess {
                     } else {
                         VmessPacketMode::Fixed(dst)
                     };
-                    let session = Arc::new(VmessPackets::new(stream, mode));
+                    let session = Arc::new(VmessPackets::new(stream, mode, &cx.tasks));
                     cx.tasks.spawn(packets::serve_session(
                         session,
                         inbound.over_tcp(),

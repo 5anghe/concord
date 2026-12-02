@@ -2,13 +2,14 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 
 use concord_common::stream_buffer::{
     BufferRequirements, ReadBufferOptions, StreamBuffer, poll_write_buffer,
 };
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxWrite, Stream};
+use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Holds the protocol header back until the first write and sends both in one
@@ -158,6 +159,7 @@ pub(crate) struct Kick<S> {
 enum KickState {
     Fresh,
     Kicking,
+    Flushing,
     Writing,
     Done,
 }
@@ -171,17 +173,35 @@ impl<S> Kick<S> {
     }
 }
 
+/// Single settlement point for the flush required after a read-triggered empty kick write.
+fn poll_finish_kick_flush<W: AsyncWrite + Unpin + ?Sized>(
+    io: &mut W,
+    state: &mut KickState,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    if *state == KickState::Flushing {
+        std::task::ready!(Pin::new(io).poll_flush(cx))?;
+        *state = KickState::Done;
+    }
+    Poll::Ready(Ok(()))
+}
+
 fn kick<W: AsyncWrite + Unpin + ?Sized>(
     io: &mut W,
     state: &mut KickState,
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<()>> {
-    if matches!(*state, KickState::Fresh | KickState::Kicking) {
-        *state = KickState::Kicking;
-        std::task::ready!(Pin::new(io).poll_write(cx, &[]))?;
-        *state = KickState::Done;
+    loop {
+        match *state {
+            KickState::Fresh | KickState::Kicking => {
+                *state = KickState::Kicking;
+                std::task::ready!(Pin::new(&mut *io).poll_write(cx, &[]))?;
+                *state = KickState::Flushing;
+            }
+            KickState::Flushing => return poll_finish_kick_flush(io, state, cx),
+            KickState::Writing | KickState::Done => return Poll::Ready(Ok(())),
+        }
     }
-    Poll::Ready(Ok(()))
 }
 
 fn kick_write<W: AsyncWrite + Unpin + ?Sized>(
@@ -190,6 +210,7 @@ fn kick_write<W: AsyncWrite + Unpin + ?Sized>(
     cx: &mut Context<'_>,
     data: &[u8],
 ) -> Poll<io::Result<usize>> {
+    std::task::ready!(poll_finish_kick_flush(io, state, cx))?;
     loop {
         match Pin::new(&mut *io).poll_write(cx, data) {
             Poll::Pending => {
@@ -208,6 +229,26 @@ fn kick_write<W: AsyncWrite + Unpin + ?Sized>(
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
         }
     }
+}
+
+fn kick_flush<W: AsyncWrite + Unpin + ?Sized>(
+    io: &mut W,
+    state: &mut KickState,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    if *state == KickState::Flushing {
+        return poll_finish_kick_flush(io, state, cx);
+    }
+    Pin::new(io).poll_flush(cx)
+}
+
+fn kick_shutdown<W: AsyncWrite + Unpin + ?Sized>(
+    io: &mut W,
+    state: &mut KickState,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    std::task::ready!(poll_finish_kick_flush(io, state, cx))?;
+    Pin::new(io).poll_shutdown(cx)
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Kick<S> {
@@ -233,11 +274,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Kick<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        kick_flush(&mut this.inner, &mut this.state, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        kick_shutdown(&mut this.inner, &mut this.state, cx)
+    }
+}
+
+/// Fan-out waker owned separately from `KickShared` so the inner writer cannot pin the slot.
+struct KickWakers {
+    reader: AtomicWaker,
+    writer: AtomicWaker,
+}
+
+impl Wake for KickWakers {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.reader.wake();
+        self.writer.wake();
     }
 }
 
@@ -245,19 +305,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Kick<S> {
 struct KickShared {
     done: AtomicBool,
     slot: Mutex<Slot>,
+    wakers: Arc<KickWakers>,
 }
 
 struct Slot {
     write: Option<BoxWrite>,
     state: KickState,
-    /// The inner writer keeps one waker, so a read half waiting on its kick is woken here when the
-    /// write half finishes the header.
-    reader: Option<Waker>,
+}
+
+#[derive(Clone, Copy)]
+enum KickSide {
+    Read,
+    Write,
+}
+
+impl KickWakers {
+    fn sides(&self, side: KickSide) -> (&AtomicWaker, &AtomicWaker) {
+        match side {
+            KickSide::Read => (&self.reader, &self.writer),
+            KickSide::Write => (&self.writer, &self.reader),
+        }
+    }
 }
 
 impl KickShared {
     fn slot(&self) -> MutexGuard<'_, Slot> {
         lock(&self.slot)
+    }
+
+    /// Runs `f` on the shared write slot for `side`, publishing `done` once `KickState::Done`
+    /// is reached and waking the opposite side on completion or error.
+    fn poll_side<T>(
+        &self,
+        side: KickSide,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&mut BoxWrite, &mut KickState, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Option<Poll<io::Result<T>>> {
+        let (own, peer) = self.wakers.sides(side);
+        own.register(cx.waker());
+        let waker = Waker::from(self.wakers.clone());
+        let mut both = Context::from_waker(&waker);
+        let mut slot = self.slot();
+        let Slot { write, state } = &mut *slot;
+        let write = write.as_mut()?;
+        let out = f(write, state, &mut both);
+        let finished = *state == KickState::Done;
+        if finished {
+            self.done.store(true, Ordering::Release);
+        }
+        let notify_peer = finished || matches!(out, Poll::Ready(Err(_)));
+        drop(slot);
+        if notify_peer {
+            peer.wake();
+        }
+        Some(out)
     }
 }
 
@@ -273,20 +374,10 @@ impl AsyncRead for KickRead {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.shared.done.load(Ordering::Acquire) {
-            let mut slot = this.shared.slot();
-            let Slot {
-                write,
-                state,
-                reader,
-            } = &mut *slot;
-            if let Some(write) = write {
-                if kick(write, state, cx)?.is_pending() {
-                    *reader = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                this.shared.done.store(true, Ordering::Release);
-            }
+        if !this.shared.done.load(Ordering::Acquire)
+            && let Some(res) = this.shared.poll_side(KickSide::Read, cx, kick)
+        {
+            std::task::ready!(res)?;
         }
         Pin::new(&mut this.read).poll_read(cx, buf)
     }
@@ -300,31 +391,18 @@ struct KickWrite {
 impl KickWrite {
     fn with_slot<T>(
         &mut self,
-        f: impl FnOnce(&mut BoxWrite, &mut KickState) -> Poll<io::Result<T>>,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&mut BoxWrite, &mut KickState, &mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         if self.own.is_none() && self.shared.done.load(Ordering::Acquire) {
             self.own = self.shared.slot().write.take();
         }
         if let Some(write) = &mut self.own {
-            return f(write, &mut KickState::Done);
+            return f(write, &mut KickState::Done, cx);
         }
-        let mut slot = self.shared.slot();
-        let Slot {
-            write,
-            state,
-            reader,
-        } = &mut *slot;
-        let Some(write) = write.as_mut() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
-        let out = f(write, state);
-        if *state == KickState::Done {
-            self.shared.done.store(true, Ordering::Release);
-            if let Some(reader) = reader.take() {
-                reader.wake();
-            }
-        }
-        out
+        self.shared
+            .poll_side(KickSide::Write, cx, f)
+            .unwrap_or_else(|| Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())))
     }
 }
 
@@ -335,17 +413,15 @@ impl AsyncWrite for KickWrite {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.get_mut()
-            .with_slot(|io, state| kick_write(io, state, cx, data))
+            .with_slot(cx, |io, state, cx| kick_write(io, state, cx, data))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut()
-            .with_slot(|io, _| Pin::new(io).poll_flush(cx))
+        self.get_mut().with_slot(cx, kick_flush)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut()
-            .with_slot(|io, _| Pin::new(io).poll_shutdown(cx))
+        self.get_mut().with_slot(cx, kick_shutdown)
     }
 }
 
@@ -391,7 +467,10 @@ impl<S: Stream> Stream for Kick<S> {
             slot: Mutex::new(Slot {
                 write: Some(write),
                 state,
-                reader: None,
+            }),
+            wakers: Arc::new(KickWakers {
+                reader: AtomicWaker::new(),
+                writer: AtomicWaker::new(),
             }),
         });
         (
@@ -806,5 +885,292 @@ mod tests {
         let mut got = Vec::new();
         read.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"down");
+    }
+
+    #[tokio::test]
+    async fn kick_server_first_completes_over_gun_with_backpressured_h2_window() {
+        use crate::testing::{gun_window4_client, read_gun_message, send_gun_message};
+
+        bounded(async {
+            let gun = gun_window4_client(|mut body, mut send| {
+                Box::pin(async move {
+                    let mut buf = Vec::new();
+                    let Some(header) = read_gun_message(&mut body, &mut buf).await else {
+                        return;
+                    };
+                    assert_eq!(header, b"TROJAN-HEADER");
+                    send_gun_message(&mut send, b"220 ready");
+                    let _ = send.send_data(bytes::Bytes::new(), true);
+                })
+            })
+            .await;
+
+            // Negative control: empty write on HeadFirst without flush stalls under the 4-byte H2 window.
+            let mut unflushed =
+                HeadFirst::new(gun.dial().await.unwrap(), b"TROJAN-HEADER".to_vec());
+            assert_eq!(unflushed.write(&[]).await.unwrap(), 0);
+            let mut banner = [0u8; 9];
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(120),
+                    unflushed.read_exact(&mut banner)
+                )
+                .await
+                .is_err(),
+                "expected HeadFirst empty write without Kick flush to stall"
+            );
+            drop(unflushed);
+
+            // Positive control (both unsplit and split): Kick flushes the header before reading.
+            for split in [false, true] {
+                let raw = gun.dial().await.unwrap();
+                let stream = Kick::new(HeadFirst::new(raw, b"TROJAN-HEADER".to_vec()));
+                let mut banner = [0u8; 9];
+                if split {
+                    let (mut read, _write) = Box::new(stream).into_split();
+                    read.read_exact(&mut banner).await.unwrap();
+                } else {
+                    let mut stream = stream;
+                    stream.read_exact(&mut banner).await.unwrap();
+                    assert!(!stream.needs_handshake());
+                }
+                assert_eq!(&banner, b"220 ready", "split={split}");
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn split_kick_flush_serializes_non_empty_write_and_notifies_both_wakers() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone, Copy)]
+        enum FlushOutcome {
+            Pending,
+            Ok,
+            Err,
+        }
+
+        struct CountingWake(AtomicUsize);
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        struct GatedState {
+            flush: FlushOutcome,
+            events: Vec<&'static str>,
+            saved_waker: Option<Waker>,
+        }
+
+        struct GatedStream {
+            state: Arc<Mutex<GatedState>>,
+            read_ready: Vec<u8>,
+        }
+
+        impl AsyncRead for GatedStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.read_ready.is_empty() {
+                    return Poll::Pending;
+                }
+                let take = self.read_ready.len().min(buf.remaining());
+                buf.put_slice(&self.read_ready[..take]);
+                self.read_ready.drain(..take);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for GatedStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut state = lock(&self.state);
+                if buf.is_empty() {
+                    state.events.push("write-empty");
+                } else {
+                    state.events.push("write-data");
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                let mut state = lock(&self.state);
+                match state.flush {
+                    FlushOutcome::Pending => {
+                        state.saved_waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                    FlushOutcome::Ok => {
+                        state.events.push("flush-ok");
+                        Poll::Ready(Ok(()))
+                    }
+                    FlushOutcome::Err => {
+                        state.events.push("flush-err");
+                        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+                    }
+                }
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Stream for GatedStream {
+            concord_common::stream_policy!(
+                default: read_requirements, write_requirements, poll_read_buffer,
+                    poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp,
+                    into_split
+            );
+        }
+
+        let make = |reply: &[u8]| {
+            let state = Arc::new(Mutex::new(GatedState {
+                flush: FlushOutcome::Pending,
+                events: Vec::new(),
+                saved_waker: None,
+            }));
+            let stream = Kick::new(GatedStream {
+                state: state.clone(),
+                read_ready: reply.to_vec(),
+            });
+            let (read, write) = Box::new(stream).into_split();
+            let r_hits = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let w_hits = Arc::new(CountingWake(AtomicUsize::new(0)));
+            (state, read, write, r_hits, w_hits)
+        };
+
+        // Case 1: writer sees Flushing on non-empty write (must NOT skip flush), reader completes flush and wakes writer.
+        {
+            let (state, mut read, mut write, r_hits, w_hits) = make(b"ok");
+            let rw = Waker::from(r_hits.clone());
+            let ww = Waker::from(w_hits.clone());
+            let mut rcx = Context::from_waker(&rw);
+            let mut wcx = Context::from_waker(&ww);
+            let mut buf = [0u8; 2];
+
+            assert!(
+                Pin::new(&mut read)
+                    .poll_read(&mut rcx, &mut ReadBuf::new(&mut buf))
+                    .is_pending()
+            );
+            assert!(
+                Pin::new(&mut write)
+                    .poll_write(&mut wcx, b"body")
+                    .is_pending(),
+                "non-empty write must wait for kick flush instead of skipping to Done"
+            );
+            assert_eq!(lock(&state).events, vec!["write-empty"]);
+
+            lock(&state).flush = FlushOutcome::Ok;
+            assert!(
+                Pin::new(&mut read)
+                    .poll_read(&mut rcx, &mut ReadBuf::new(&mut buf))
+                    .is_ready()
+            );
+            assert_eq!(&buf, b"ok");
+            assert!(
+                w_hits.0.load(Ordering::Relaxed) >= 1,
+                "reader completing kick flush must wake waiting writer"
+            );
+            assert_eq!(
+                Pin::new(&mut write)
+                    .poll_write(&mut wcx, b"body")
+                    .map(|r| r.unwrap()),
+                Poll::Ready(4)
+            );
+            assert_eq!(
+                lock(&state).events,
+                vec!["write-empty", "flush-ok", "write-data"]
+            );
+        }
+
+        // Case 2: reader waits on Flushing; writer finishes flush before writing its own data and wakes reader.
+        {
+            let (state, mut read, mut write, r_hits, w_hits) = make(b"hi");
+            let rw = Waker::from(r_hits.clone());
+            let ww = Waker::from(w_hits.clone());
+            let mut rcx = Context::from_waker(&rw);
+            let mut wcx = Context::from_waker(&ww);
+            let mut buf = [0u8; 2];
+
+            assert!(
+                Pin::new(&mut read)
+                    .poll_read(&mut rcx, &mut ReadBuf::new(&mut buf))
+                    .is_pending()
+            );
+            lock(&state).flush = FlushOutcome::Ok;
+            assert_eq!(
+                Pin::new(&mut write)
+                    .poll_write(&mut wcx, b"body")
+                    .map(|r| r.unwrap()),
+                Poll::Ready(4)
+            );
+            assert_eq!(
+                lock(&state).events,
+                vec!["write-empty", "flush-ok", "write-data"]
+            );
+            assert!(
+                r_hits.0.load(Ordering::Relaxed) >= 1,
+                "writer completing kick flush must wake waiting reader"
+            );
+            assert!(
+                Pin::new(&mut read)
+                    .poll_read(&mut rcx, &mut ReadBuf::new(&mut buf))
+                    .is_ready()
+            );
+            assert_eq!(&buf, b"hi");
+        }
+
+        // Case 3: flush error notifies the waiting peer in both directions.
+        for reader_drives_error in [true, false] {
+            let (state, mut read, mut write, r_hits, w_hits) = make(b"no");
+            let rw = Waker::from(r_hits.clone());
+            let ww = Waker::from(w_hits.clone());
+            let mut rcx = Context::from_waker(&rw);
+            let mut wcx = Context::from_waker(&ww);
+            let mut buf = [0u8; 2];
+
+            assert!(
+                Pin::new(&mut read)
+                    .poll_read(&mut rcx, &mut ReadBuf::new(&mut buf))
+                    .is_pending()
+            );
+            assert!(
+                Pin::new(&mut write)
+                    .poll_write(&mut wcx, b"body")
+                    .is_pending()
+            );
+            lock(&state).flush = FlushOutcome::Err;
+            if reader_drives_error {
+                let res = Pin::new(&mut read).poll_read(&mut rcx, &mut ReadBuf::new(&mut buf));
+                assert!(
+                    matches!(res, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe)
+                );
+                assert!(
+                    w_hits.0.load(Ordering::Relaxed) >= 1,
+                    "reader error on kick flush must wake waiting writer"
+                );
+            } else {
+                let res = Pin::new(&mut write).poll_write(&mut wcx, b"body");
+                assert!(
+                    matches!(res, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe)
+                );
+                assert!(
+                    r_hits.0.load(Ordering::Relaxed) >= 1,
+                    "writer error on kick flush must wake waiting reader"
+                );
+            }
+        }
     }
 }

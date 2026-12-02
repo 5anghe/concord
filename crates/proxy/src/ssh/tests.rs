@@ -566,3 +566,46 @@ async fn a_target_the_server_cannot_reach_is_a_target_refusal() {
         Some(concord_common::CoreError::TargetRefused(_))
     ));
 }
+
+#[tokio::test]
+async fn flush_before_first_read_flushes_ssh_id_over_gun_with_backpressured_h2_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::FlushBeforeFirstRead;
+    use crate::testing::{gun_window4_client, read_gun_message, send_gun_message};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let gun = gun_window4_client(|mut body, mut send| {
+            Box::pin(async move {
+                let mut buf = Vec::new();
+                let Some(id) = read_gun_message(&mut body, &mut buf).await else {
+                    return;
+                };
+                assert_eq!(id, b"SSH-2.0-concord\r\n");
+                send_gun_message(&mut send, b"SSH-2.0-peer\r\n");
+                let _ = send.send_data(bytes::Bytes::new(), true);
+            })
+        })
+        .await;
+
+        // Negative control: raw GunClient without FlushBeforeFirstRead stalls on write_all + read.
+        let mut raw = gun.dial().await.unwrap();
+        raw.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
+        let mut peer = [0u8; 14];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), raw.read_exact(&mut peer))
+                .await
+                .is_err(),
+            "expected raw SSH id write without flush to stall under 4-byte H2 window"
+        );
+        drop(raw);
+
+        // Positive control: FlushBeforeFirstRead flushes the SSH id before reading peer's id.
+        let mut wrapped = FlushBeforeFirstRead::new(gun.dial().await.unwrap());
+        wrapped.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
+        wrapped.read_exact(&mut peer).await.unwrap();
+        assert_eq!(&peer, b"SSH-2.0-peer\r\n");
+    })
+    .await
+    .expect("ssh id flush over gun timed out");
+}

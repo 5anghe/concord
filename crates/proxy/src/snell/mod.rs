@@ -113,7 +113,7 @@ impl Outbound for Snell {
         sealer.seal_chunk(&mut head, &[PROTOCOL, UDP, 0])?;
         raw.write_all(&head).await?;
         raw.flush().await?;
-        let session = SnellPackets::new(raw, scheme, &self.psk, sealer);
+        let session = SnellPackets::new(raw, scheme, &self.psk, sealer, self.link.tasks());
         if scheme == Scheme::V4 {
             session.read_reply().await?;
         }

@@ -300,7 +300,8 @@ async fn udp_round_trip_and_disabled_udp_rejection() {
     sealer.seal_chunk(&mut wire, &[PROTOCOL, UDP, 0]).unwrap();
     client.write_all(&wire).await.unwrap();
     client.flush().await.unwrap();
-    let packets = SnellPackets::new(Box::new(client), Scheme::V4, psk.as_bytes(), sealer);
+    let tasks = concord_common::Tasks::default();
+    let packets = SnellPackets::new(Box::new(client), Scheme::V4, psk.as_bytes(), sealer, &tasks);
     packets.read_reply().await.unwrap();
 
     for dst in [

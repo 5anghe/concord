@@ -59,6 +59,7 @@ async fn over_stream(
     let mut framed = len.to_be_bytes().to_vec();
     framed.extend_from_slice(wire);
     conn.write_all(&framed).await?;
+    conn.flush().await?;
     let mut size = [0u8; 2];
     conn.read_exact(&mut size).await?;
     let mut reply = vec![0u8; usize::from(u16::from_be_bytes(size))];

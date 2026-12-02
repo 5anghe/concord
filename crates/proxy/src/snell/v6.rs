@@ -73,6 +73,7 @@ impl Outbound for SnellV6 {
             raw,
             sealer,
             Opener::new(self.mode, &self.psk, self.profile.clone()),
+            self.link.tasks(),
         );
         packets.read_reply().await?;
         Ok(Arc::new(packets))

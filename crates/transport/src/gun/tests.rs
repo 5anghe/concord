@@ -67,7 +67,9 @@ fn dial_to_server_with_limit(
                             match framed.read(&mut buf).await {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
-                                    if framed.write_all(&buf[..n]).await.is_err() {
+                                    if framed.write_all(&buf[..n]).await.is_err()
+                                        || framed.flush().await.is_err()
+                                    {
                                         break;
                                     }
                                 }
@@ -138,6 +140,7 @@ async fn custom_user_agent_is_sent() {
     let client = GunClient::new(o, dial_to_server(seen.clone(), 200), Default::default());
     let mut conn = client.dial().await.unwrap();
     conn.write_all(b"x").await.unwrap();
+    conn.flush().await.unwrap();
     let mut one = [0u8; 1];
     conn.read_exact(&mut one).await.unwrap();
     assert_eq!(lock(&seen.requests)[0].4, "my-agent");
@@ -158,6 +161,7 @@ async fn streams_share_one_connection_by_default() {
     for (idx, conn) in conns.iter_mut().enumerate() {
         let msg = [idx as u8; 3];
         conn.write_all(&msg).await.unwrap();
+        conn.flush().await.unwrap();
         let mut back = [0u8; 3];
         conn.read_exact(&mut back).await.unwrap();
         assert_eq!(back, msg);
@@ -238,6 +242,7 @@ async fn a_dead_connection_is_replaced() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut conn = client.dial().await.unwrap();
     conn.write_all(b"ok").await.unwrap();
+    conn.flush().await.unwrap();
     let mut back = [0u8; 2];
     conn.read_exact(&mut back).await.unwrap();
     assert_eq!(&back, b"ok");
@@ -262,6 +267,7 @@ async fn split_halves_echo_concurrently_and_shutdown_keeps_reading() {
 
 async fn echo_once(conn: &mut BoxStream, byte: u8) {
     conn.write_all(&[byte]).await.unwrap();
+    conn.flush().await.unwrap();
     let mut back = [0u8; 1];
     conn.read_exact(&mut back).await.unwrap();
     assert_eq!(back[0], byte);

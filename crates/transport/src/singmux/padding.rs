@@ -64,19 +64,8 @@ impl WriteLayer for RequestFirst {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let mut request = self.request.take();
-        let result = self
-            .out
-            .poll_write_record(io, cx, data, usize::MAX, |out, chunk| {
-                if let Some(request) = request.take() {
-                    out.extend_from_slice(&request);
-                }
-                out.extend_from_slice(chunk);
-            });
-        if request.is_some() {
-            self.request = request;
-        }
-        result
+        self.out
+            .poll_write_prefixed(io, cx, &mut self.request, data)
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -228,25 +217,25 @@ impl WriteLayer for PaddedWrite {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self;
-        let frames = &mut this.frames;
-        this.out
+        if self.frames >= FIRST_PADDINGS {
+            let take = data.len().min(MAX_FRAME);
+            let slice = data.get(..take).unwrap_or_default();
+            return self.out.poll_write_passthrough(io, cx, slice);
+        }
+        let frames = &mut self.frames;
+        self.out
             .poll_write_record(io, cx, data, MAX_FRAME, |out, chunk| {
-                if *frames < FIRST_PADDINGS {
-                    *frames += 1;
-                    let mut rng = rand::rng();
-                    let padding = 256 + rng.random_range(0..512usize);
-                    let [d0, d1] = u16::try_from(chunk.len()).unwrap_or(u16::MAX).to_be_bytes();
-                    let [p0, p1] = u16::try_from(padding).unwrap_or(256).to_be_bytes();
-                    out.extend_from_slice(&[d0, d1, p0, p1]);
-                    out.extend_from_slice(chunk);
-                    let start = out.len();
-                    out.resize(start + padding, 0);
-                    if let Some(tail) = out.get_mut(start..) {
-                        rng.fill(tail);
-                    }
-                } else {
-                    out.extend_from_slice(chunk);
+                *frames += 1;
+                let mut rng = rand::rng();
+                let padding = 256 + rng.random_range(0..512usize);
+                let [d0, d1] = u16::try_from(chunk.len()).unwrap_or(u16::MAX).to_be_bytes();
+                let [p0, p1] = u16::try_from(padding).unwrap_or(256).to_be_bytes();
+                out.extend_from_slice(&[d0, d1, p0, p1]);
+                out.extend_from_slice(chunk);
+                let start = out.len();
+                out.resize(start + padding, 0);
+                if let Some(tail) = out.get_mut(start..) {
+                    rng.fill(tail);
                 }
             })
     }
@@ -269,5 +258,84 @@ impl WriteLayer for PaddedWrite {
         let this = self;
         ready!(this.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_first_cancelled_write_with_replacement_preserves_both_writes() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(6);
+        let mut write = RequestFirst {
+            request: Some(b"REQ:".to_vec()),
+            out: Outgoing::new(),
+        };
+
+        let first = write.poll_write(&mut io, &mut cx, b"FIRST-LONG");
+        assert!(matches!(first, Poll::Ready(Ok(10))), "got {first:?}");
+        let cancelled = write.poll_write(&mut io, &mut cx, b"CANCELLED!");
+        assert!(cancelled.is_pending());
+
+        io.budget = usize::MAX;
+        let second = write.poll_write(&mut io, &mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            write.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(io.written, b"REQ:FIRST-LONGHI");
+    }
+
+    #[test]
+    fn padded_write_cancelled_write_with_replacement_preserves_both_frames() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(16);
+        let mut write = PaddedWrite {
+            frames: 0,
+            out: Outgoing::new(),
+        };
+
+        let first = write.poll_write(&mut io, &mut cx, b"FIRST-LONG");
+        assert!(matches!(first, Poll::Ready(Ok(10))), "got {first:?}");
+        let cancelled = write.poll_write(&mut io, &mut cx, b"CANCELLED!");
+        assert!(cancelled.is_pending());
+
+        io.budget = usize::MAX;
+        let second = write.poll_write(&mut io, &mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            write.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let raw = &io.written;
+        let d1 = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+        let p1 = usize::from(u16::from_be_bytes([raw[2], raw[3]]));
+        assert_eq!(&raw[4..4 + d1], b"FIRST-LONG");
+        let off2 = 4 + d1 + p1;
+        let d2 = usize::from(u16::from_be_bytes([raw[off2], raw[off2 + 1]]));
+        let p2 = usize::from(u16::from_be_bytes([raw[off2 + 2], raw[off2 + 3]]));
+        assert_eq!(&raw[off2 + 4..off2 + 4 + d2], b"HI");
+        assert_eq!(off2 + 4 + d2 + p2, raw.len());
+    }
+
+    #[test]
+    fn padded_write_caps_passthrough_after_first_paddings_at_max_frame() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(usize::MAX);
+        let mut write = PaddedWrite {
+            frames: FIRST_PADDINGS,
+            out: Outgoing::new(),
+        };
+        let big = vec![0x5Au8; MAX_FRAME + 100];
+        let res = write.poll_write(&mut io, &mut cx, &big);
+        assert!(matches!(res, Poll::Ready(Ok(MAX_FRAME))), "got {res:?}");
+        assert_eq!(io.written.len(), MAX_FRAME);
     }
 }

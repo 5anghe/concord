@@ -149,6 +149,11 @@ async fn read_udp_bind_target<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Ud
     })
 }
 
+async fn reject_auth<S: AsyncWrite + Unpin>(io: &mut S) -> io::Result<()> {
+    io.write_all(&[1, 1]).await?;
+    io.flush().await
+}
+
 /// `transport/socks5.ServerHandshake`: password auth is selected whenever required or
 /// when the client offers only method `0x02`; any other command, or an unknown address
 /// type on CONNECT, closes with no reply. UDP ASSOCIATE preserves wire ATYP so
@@ -171,11 +176,12 @@ where
 
     let auth = if matches!(creds.mode(), AuthMode::Required(_)) || methods == [2] {
         io.write_all(&[5, 2]).await?;
+        io.flush().await?;
         let mut header = [0u8; 2];
         io.read_exact(&mut header).await?;
         let user_len = usize::from(header[1]);
         if user_len == 0 {
-            io.write_all(&[1, 1]).await?;
+            reject_auth(io).await?;
             return Err(refused("auth failed"));
         }
         let mut user_buf = [0u8; 255];
@@ -186,7 +192,7 @@ where
 
         let pass_len = usize::from(io.read_u8().await?);
         if pass_len == 0 {
-            io.write_all(&[1, 1]).await?;
+            reject_auth(io).await?;
             return Err(refused("auth failed"));
         }
         let mut pass_buf = [0u8; 255];
@@ -196,13 +202,15 @@ where
         io.read_exact(pass).await?;
 
         let Some(auth) = creds.authenticate(Some((user, pass))) else {
-            io.write_all(&[1, 1]).await?;
+            reject_auth(io).await?;
             return Err(refused("auth failed"));
         };
         io.write_all(&[1, 0]).await?;
+        io.flush().await?;
         auth
     } else {
         io.write_all(&[5, 0]).await?;
+        io.flush().await?;
         Authenticated::Unverified(None)
     };
 
@@ -234,7 +242,8 @@ where
         out.put(&[5, 0, 0]);
         write_addr(&mut out, &bound);
     }
-    io.write_all(reply.get(..len).unwrap_or_default()).await
+    io.write_all(reply.get(..len).unwrap_or_default()).await?;
+    io.flush().await
 }
 
 pub(crate) async fn reply_error<S>(io: &mut S, rep: u8) -> io::Result<()>
@@ -242,7 +251,8 @@ where
     S: AsyncWrite + Unpin,
 {
     io.write_all(&[5, rep, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
-        .await
+        .await?;
+    io.flush().await
 }
 
 /// Splits `RSV RSV FRAG ATYP DST.ADDR DST.PORT` off a datagram. Reserved

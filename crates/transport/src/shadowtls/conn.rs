@@ -139,20 +139,17 @@ impl WriteLayer for V2Write {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let prefix = self.prefix;
-        let max = MAX_PLAINTEXT - prefix.map_or(0, |p| p.len());
-        let written = ready!(self.out.poll_write_record(io, cx, data, max, |out, chunk| {
-            let prefix_len = prefix.map_or(0, |p| p.len());
+        let max = MAX_PLAINTEXT - self.prefix.map_or(0, |p| p.len());
+        let prefix = &mut self.prefix;
+        self.out.poll_write_record(io, cx, data, max, |out, chunk| {
+            let taken = prefix.take();
+            let prefix_len = taken.map_or(0, |p| p.len());
             out.extend_from_slice(&record_header(prefix_len + chunk.len()));
-            if let Some(prefix) = prefix {
+            if let Some(prefix) = taken {
                 out.extend_from_slice(&prefix);
             }
             out.extend_from_slice(chunk);
-        }))?;
-        if written > 0 {
-            self.prefix = None;
-        }
-        Poll::Ready(Ok(written))
+        })
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -447,5 +444,64 @@ mod tests {
         far_read.read_to_end(&mut sent).await.unwrap();
         assert_eq!(sent.len(), ALERT_RECORD);
         assert_eq!(sent.first(), Some(&ALERT));
+    }
+
+    #[test]
+    fn v2_and_v3_cancelled_writes_with_replacement_preserve_both_records() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut io2 = crate::outgoing::GateWriter::new(8);
+        let mut v2 = V2Write {
+            prefix: Some(*b"PREFIX12"),
+            out: Outgoing::new(),
+        };
+        assert!(matches!(
+            v2.poll_write(&mut io2, &mut cx, b"FIRST-LONG"),
+            Poll::Ready(Ok(10))
+        ));
+        assert!(v2.poll_write(&mut io2, &mut cx, b"CANCELLED!").is_pending());
+        io2.budget = usize::MAX;
+        assert!(matches!(
+            v2.poll_write(&mut io2, &mut cx, b"HI"),
+            Poll::Ready(Ok(2))
+        ));
+        assert!(matches!(
+            v2.poll_flush(&mut io2, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let mut want2 = Vec::new();
+        want2.extend_from_slice(&record_header(18));
+        want2.extend_from_slice(b"PREFIX12FIRST-LONG");
+        want2.extend_from_slice(&record_header(2));
+        want2.extend_from_slice(b"HI");
+        assert_eq!(io2.written, want2);
+
+        let mut io3 = crate::outgoing::GateWriter::new(8);
+        let mut v3 = V3Write {
+            add: new_hmac(b"k"),
+            out: Outgoing::new(),
+            alert: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(matches!(
+            v3.poll_write(&mut io3, &mut cx, b"FIRST-LONG"),
+            Poll::Ready(Ok(10))
+        ));
+        assert!(v3.poll_write(&mut io3, &mut cx, b"CANCELLED!").is_pending());
+        io3.budget = usize::MAX;
+        assert!(matches!(
+            v3.poll_write(&mut io3, &mut cx, b"HI"),
+            Poll::Ready(Ok(2))
+        ));
+        assert!(matches!(
+            v3.poll_flush(&mut io3, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let mut mac = new_hmac(b"k");
+        let rec1_len = HEADER + HMAC_SIZE + 10;
+        assert!(verify_record(&io3.written[..rec1_len], &mut mac, true));
+        assert_eq!(&io3.written[HMAC_HEADER..rec1_len], b"FIRST-LONG");
+        assert!(verify_record(&io3.written[rec1_len..], &mut mac, true));
+        assert_eq!(&io3.written[rec1_len + HMAC_HEADER..], b"HI");
     }
 }

@@ -86,6 +86,7 @@ where
         ),
     };
     io.write_all(&[0, code, p1, p2, i1, i2, i3, i4]).await?;
+    io.flush().await?;
     outcome
 }
 

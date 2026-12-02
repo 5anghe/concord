@@ -7,7 +7,7 @@ mod relay;
 mod stream;
 
 pub(crate) use self::relay::{UdpRelay, Watch};
-pub(crate) use self::stream::StreamSession;
+pub(crate) use self::stream::{StreamOutbox, StreamSession};
 
 pub(crate) enum Decoded {
     NeedMore,

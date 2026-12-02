@@ -1,6 +1,7 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker, ready};
 
 use concord_common::sync::lock;
@@ -9,6 +10,7 @@ use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::invalid;
+use crate::outgoing::Outgoing;
 
 const OP_BINARY: u8 = 0x2;
 const OP_CLOSE: u8 = 0x8;
@@ -16,9 +18,9 @@ const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
 const MAX_CONTROL: usize = 125;
 
-pub(crate) fn apply_mask(key: [u8; 4], offset: usize, data: &mut [u8]) {
+pub(super) fn apply_mask(key: [u8; 4], phase: u8, data: &mut [u8]) {
     let mut rotated = key;
-    rotated.rotate_left(offset & 3);
+    rotated.rotate_left((phase & 3) as usize);
     let wide = u64::from_ne_bytes([
         rotated[0], rotated[1], rotated[2], rotated[3], rotated[0], rotated[1], rotated[2],
         rotated[3],
@@ -32,7 +34,7 @@ pub(crate) fn apply_mask(key: [u8; 4], offset: usize, data: &mut [u8]) {
     }
 }
 
-pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], client: bool) {
+pub(super) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], client: bool) {
     out.push(0x80 | opcode);
     let mask_bit = if client { 0x80 } else { 0 };
     let len = payload.len();
@@ -66,7 +68,7 @@ enum Read {
     Data {
         left: u64,
         mask: Option<[u8; 4]>,
-        pos: usize,
+        mask_phase: u8,
     },
     Control {
         op: u8,
@@ -89,10 +91,14 @@ impl Read {
     }
 }
 
-enum Step {
-    Filled,
+enum Reply {
     Ping(Vec<u8>),
     Close(Vec<u8>),
+}
+
+enum Step {
+    Filled,
+    Reply(Reply),
 }
 
 /// Reads until data fills `out`, the stream ends, or a control frame that needs an answer
@@ -111,7 +117,11 @@ fn poll_step<R: AsyncRead + Unpin + ?Sized>(
                 if *have >= need {
                     let (op, left, mask) = parse_head(buf, need)?;
                     *state = match op {
-                        0x0..=0x2 => Read::Data { left, mask, pos: 0 },
+                        0x0..=0x2 => Read::Data {
+                            left,
+                            mask,
+                            mask_phase: 0,
+                        },
                         OP_CLOSE | OP_PING | OP_PONG => {
                             if left > MAX_CONTROL as u64 {
                                 return Poll::Ready(Err(invalid("oversized control frame")));
@@ -142,30 +152,16 @@ fn poll_step<R: AsyncRead + Unpin + ?Sized>(
                 }
                 *have += got;
             }
-            Read::Data { left, mask, pos } => {
+            Read::Data {
+                left,
+                mask,
+                mask_phase,
+            } => {
                 if *left == 0 {
                     *state = Read::head();
                     continue;
                 }
-                let take = usize::try_from(*left)
-                    .unwrap_or(usize::MAX)
-                    .min(out.remaining());
-                if take == 0 {
-                    return Poll::Ready(Ok(Step::Filled));
-                }
-                let target = out.initialize_unfilled_to(take);
-                let mut window = ReadBuf::new(target);
-                ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                let got = window.filled().len();
-                if got == 0 {
-                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                }
-                if let Some(key) = *mask {
-                    apply_mask(key, *pos, window.filled_mut());
-                }
-                out.advance(got);
-                *pos += got;
-                *left -= got as u64;
+                ready!(poll_data(left, *mask, mask_phase, io, cx, out))?;
                 return Poll::Ready(Ok(Step::Filled));
             }
             Read::Skip { left } => {
@@ -203,11 +199,10 @@ fn poll_step<R: AsyncRead + Unpin + ?Sized>(
                     if got == 0 {
                         return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                     }
-                    let mut chunk = window.filled().to_vec();
                     if let Some(key) = mask {
-                        apply_mask(*key, payload.len(), &mut chunk);
+                        apply_mask(*key, (payload.len() & 3) as u8, window.filled_mut());
                     }
-                    payload.extend_from_slice(&chunk);
+                    payload.extend_from_slice(window.filled());
                     *left -= got;
                     continue;
                 }
@@ -215,16 +210,46 @@ fn poll_step<R: AsyncRead + Unpin + ?Sized>(
                 let payload = std::mem::take(payload);
                 *state = Read::head();
                 match op {
-                    OP_PING => return Poll::Ready(Ok(Step::Ping(payload))),
+                    OP_PING => return Poll::Ready(Ok(Step::Reply(Reply::Ping(payload)))),
                     OP_CLOSE => {
                         *state = Read::Eof;
-                        return Poll::Ready(Ok(Step::Close(payload)));
+                        return Poll::Ready(Ok(Step::Reply(Reply::Close(payload))));
                     }
                     _ => {}
                 }
             }
         }
     }
+}
+
+fn poll_data<R: AsyncRead + Unpin + ?Sized>(
+    left: &mut u64,
+    mask: Option<[u8; 4]>,
+    mask_phase: &mut u8,
+    io: &mut R,
+    cx: &mut Context<'_>,
+    out: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    let take = usize::try_from(*left)
+        .unwrap_or(usize::MAX)
+        .min(out.remaining());
+    if take == 0 {
+        return Poll::Ready(Ok(()));
+    }
+    let target = out.initialize_unfilled_to(take);
+    let mut window = ReadBuf::new(target);
+    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
+    let got = window.filled().len();
+    if got == 0 {
+        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+    }
+    if let Some(key) = mask {
+        apply_mask(key, *mask_phase, window.filled_mut());
+        *mask_phase = (*mask_phase + (got & 3) as u8) & 3;
+    }
+    out.advance(got);
+    *left -= got as u64;
+    Poll::Ready(Ok(()))
 }
 
 fn header_len(first_two: &[u8]) -> usize {
@@ -238,102 +263,218 @@ fn header_len(first_two: &[u8]) -> usize {
     2 + extra + mask
 }
 
-fn drain<W: AsyncWrite + Unpin + ?Sized>(
-    io: &mut W,
-    buf: &mut Vec<u8>,
-    off: &mut usize,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<()>> {
-    while let Some(pending) = buf.get(*off..) {
-        if pending.is_empty() {
-            break;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveCtrl {
+    Pong,
+    PeerCloseEcho,
+    LocalClose,
+}
+
+impl ActiveCtrl {
+    fn opcode(self) -> u8 {
+        match self {
+            ActiveCtrl::Pong => OP_PONG,
+            ActiveCtrl::PeerCloseEcho | ActiveCtrl::LocalClose => OP_CLOSE,
         }
-        let n = ready!(Pin::new(&mut *io).poll_write(cx, pending))?;
-        if n == 0 {
-            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-        }
-        *off += n;
     }
-    buf.clear();
-    *off = 0;
-    Poll::Ready(Ok(()))
+
+    fn is_read_reply(self) -> bool {
+        matches!(self, ActiveCtrl::Pong | ActiveCtrl::PeerCloseEcho)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendStep {
+    Draining,
+    Flushing,
+}
+
+enum CloseSource {
+    PeerEcho(Vec<u8>),
+    Local,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureOwner {
+    ReadReply,
+    LocalClose,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtrlDriver {
+    ReadReplies,
+    All,
+}
+
+enum CtrlPhase {
+    Idle,
+    Sending {
+        kind: ActiveCtrl,
+        step: SendStep,
+        after: Option<CloseSource>,
+    },
+    Closed,
+    Failed(FailureOwner),
+}
+
+fn is_peer_gone(err: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    matches!(
+        err.kind(),
+        BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected
+    )
 }
 
 /// Everything the write direction owns. Replies queued while reading (pong, close) go out
-/// only between data frames; mid-frame, the writer finishes them.
+/// only between data frames; the read side backpressures until its reply drains.
 struct WriteSide {
-    out: Vec<u8>,
-    out_off: usize,
-    ctrl: Vec<u8>,
-    ctrl_off: usize,
-    inflight: Option<usize>,
-    close_sent: bool,
+    out: Outgoing,
+    ctrl: Outgoing,
+    ctrl_phase: CtrlPhase,
     client: bool,
 }
 
 impl WriteSide {
-    fn new(client: bool) -> Self {
-        WriteSide {
-            out: Vec::new(),
-            out_off: 0,
-            ctrl: Vec::new(),
-            ctrl_off: 0,
-            inflight: None,
-            close_sent: false,
-            client,
+    fn is_closed(&self) -> bool {
+        match &self.ctrl_phase {
+            CtrlPhase::Idle => false,
+            CtrlPhase::Closed | CtrlPhase::Failed(_) => true,
+            CtrlPhase::Sending { kind, after, .. } => *kind != ActiveCtrl::Pong || after.is_some(),
         }
     }
 
-    fn poll_drain<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        drain(io, &mut self.out, &mut self.out_off, cx)
-    }
-
-    fn poll_drain_ctrl<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        drain(io, &mut self.ctrl, &mut self.ctrl_off, cx)
-    }
-
-    /// Sends queued replies if no data frame is half written; true once nothing is left to
-    /// send from the reading side's point of view.
-    fn pump_ctrl<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> bool {
-        if self.out.is_empty() && self.poll_drain_ctrl(io, cx).is_ready() {
-            self.ctrl.clear();
-            self.ctrl_off = 0;
-            return true;
-        }
-        false
-    }
-
-    fn has_ctrl(&self) -> bool {
-        !self.ctrl.is_empty()
-    }
-
-    fn queue_control(&mut self, opcode: u8, payload: &[u8]) {
-        if opcode == OP_CLOSE {
-            if self.close_sent {
-                return;
+    fn has_read_reply(&self) -> bool {
+        match &self.ctrl_phase {
+            CtrlPhase::Idle | CtrlPhase::Closed => false,
+            CtrlPhase::Failed(owner) => *owner == FailureOwner::ReadReply,
+            CtrlPhase::Sending { kind, after, .. } => {
+                kind.is_read_reply() || matches!(after, Some(CloseSource::PeerEcho(_)))
             }
-            self.close_sent = true;
         }
-        encode_frame(&mut self.ctrl, opcode, payload, self.client);
     }
 
-    fn queue_reply(&mut self, step: Step) {
-        match step {
-            Step::Ping(payload) => self.queue_control(OP_PONG, &payload),
-            Step::Close(payload) => self.queue_control(OP_CLOSE, &payload),
-            Step::Filled => {}
+    fn start_ctrl(&mut self, kind: ActiveCtrl, payload: &[u8]) {
+        self.ctrl
+            .queue_with(|out| encode_frame(out, kind.opcode(), payload, self.client));
+        self.ctrl_phase = CtrlPhase::Sending {
+            kind,
+            step: SendStep::Draining,
+            after: None,
+        };
+    }
+
+    fn start_close(&mut self, source: CloseSource) {
+        match source {
+            CloseSource::Local => self.start_ctrl(ActiveCtrl::LocalClose, &1000u16.to_be_bytes()),
+            CloseSource::PeerEcho(payload) => self.start_ctrl(ActiveCtrl::PeerCloseEcho, &payload),
+        }
+    }
+
+    fn fail_ctrl(&mut self, kind: ActiveCtrl) {
+        self.ctrl.clear();
+        self.ctrl_phase = CtrlPhase::Failed(if kind.is_read_reply() {
+            FailureOwner::ReadReply
+        } else {
+            FailureOwner::LocalClose
+        });
+    }
+
+    fn poll_read_replies<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_ctrl(io, cx, CtrlDriver::ReadReplies)
+    }
+
+    fn poll_all_ctrl<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_ctrl(io, cx, CtrlDriver::All)
+    }
+
+    /// Drains any in-flight data frame and pending control frames, flushing each control
+    /// frame on `io` before completing or starting a queued close frame.
+    fn poll_ctrl<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+        driver: CtrlDriver,
+    ) -> Poll<io::Result<()>> {
+        let read_only = driver == CtrlDriver::ReadReplies;
+        loop {
+            let (kind, step) = match self.ctrl_phase {
+                CtrlPhase::Idle | CtrlPhase::Closed => return Poll::Ready(Ok(())),
+                CtrlPhase::Failed(FailureOwner::LocalClose)
+                | CtrlPhase::Sending {
+                    kind: ActiveCtrl::LocalClose,
+                    ..
+                } if read_only => return Poll::Ready(Ok(())),
+                CtrlPhase::Failed(_) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                CtrlPhase::Sending { kind, step, .. } => (kind, step),
+            };
+            if let Err(err) = ready!(self.out.poll_drain(io, cx)) {
+                self.fail_ctrl(kind);
+                return Poll::Ready(Err(err));
+            }
+            let io_step = match step {
+                SendStep::Draining => self.ctrl.poll_drain(io, cx),
+                SendStep::Flushing => Pin::new(&mut *io).poll_flush(cx),
+            };
+            match ready!(io_step) {
+                Err(err) if kind == ActiveCtrl::PeerCloseEcho && is_peer_gone(&err) => {
+                    self.ctrl.clear();
+                    self.ctrl_phase = CtrlPhase::Closed;
+                    return Poll::Ready(Ok(()));
+                }
+                Err(err) => {
+                    self.fail_ctrl(kind);
+                    return Poll::Ready(Err(err));
+                }
+                Ok(()) if step == SendStep::Draining => {
+                    if let CtrlPhase::Sending { step, .. } = &mut self.ctrl_phase {
+                        *step = SendStep::Flushing;
+                    }
+                }
+                Ok(()) => {
+                    if let CtrlPhase::Sending { after, .. } = &mut self.ctrl_phase
+                        && let Some(next_close) = after.take()
+                    {
+                        self.start_close(next_close);
+                        continue;
+                    }
+                    self.ctrl_phase = match kind {
+                        ActiveCtrl::Pong => CtrlPhase::Idle,
+                        _ => CtrlPhase::Closed,
+                    };
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+
+    fn queue_close(&mut self, source: CloseSource) {
+        match &mut self.ctrl_phase {
+            CtrlPhase::Idle => self.start_close(source),
+            CtrlPhase::Sending {
+                kind: ActiveCtrl::Pong,
+                after: after @ None,
+                ..
+            } => *after = Some(source),
+            CtrlPhase::Sending { .. } | CtrlPhase::Closed | CtrlPhase::Failed(_) => {}
+        }
+    }
+
+    fn queue_reply(&mut self, reply: Reply) {
+        match reply {
+            Reply::Ping(payload) => {
+                if matches!(self.ctrl_phase, CtrlPhase::Idle) {
+                    self.start_ctrl(ActiveCtrl::Pong, &payload);
+                }
+            }
+            Reply::Close(payload) => self.queue_close(CloseSource::PeerEcho(payload)),
         }
     }
 
@@ -343,23 +484,19 @@ impl WriteSide {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.close_sent {
+        if self.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if let Some(done) = self.inflight {
-            ready!(self.poll_drain(io, cx))?;
-            self.inflight = None;
-            return Poll::Ready(Ok(done));
-        }
-        ready!(self.poll_drain_ctrl(io, cx))?;
         if data.is_empty() {
+            self.out.check_state()?;
             return Poll::Ready(Ok(0));
         }
-        encode_frame(&mut self.out, OP_BINARY, data, self.client);
-        self.inflight = Some(data.len());
-        ready!(self.poll_drain(io, cx))?;
-        self.inflight = None;
-        Poll::Ready(Ok(data.len()))
+        ready!(self.poll_all_ctrl(io, cx))?;
+        let client = self.client;
+        self.out
+            .poll_write_record(io, cx, data, usize::MAX, |out, chunk| {
+                encode_frame(out, OP_BINARY, chunk, client);
+            })
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -367,8 +504,8 @@ impl WriteSide {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.poll_drain(io, cx))?;
-        ready!(self.poll_drain_ctrl(io, cx))?;
+        ready!(self.poll_all_ctrl(io, cx))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_flush(cx)
     }
 
@@ -377,9 +514,9 @@ impl WriteSide {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.poll_drain(io, cx))?;
-        self.queue_control(OP_CLOSE, &1000u16.to_be_bytes());
-        ready!(self.poll_drain_ctrl(io, cx))?;
+        ready!(self.out.poll_drain(io, cx))?;
+        self.queue_close(CloseSource::Local);
+        ready!(self.poll_all_ctrl(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
     }
 }
@@ -395,7 +532,12 @@ impl<S> WsStream<S> {
         WsStream {
             inner,
             read: Read::head(),
-            write: WriteSide::new(client),
+            write: WriteSide {
+                out: Outgoing::new(),
+                ctrl: Outgoing::new(),
+                ctrl_phase: CtrlPhase::Idle,
+                client,
+            },
         }
     }
 }
@@ -440,10 +582,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            this.write.pump_ctrl(&mut this.inner, cx);
+            if this.write.has_read_reply() {
+                ready!(this.write.poll_read_replies(&mut this.inner, cx))?;
+            }
             match ready!(poll_step(&mut this.read, &mut this.inner, cx, buf))? {
                 Step::Filled => return Poll::Ready(Ok(())),
-                step => this.write.queue_reply(step),
+                Step::Reply(reply) => {
+                    this.write.queue_reply(reply);
+                }
             }
         }
     }
@@ -477,16 +623,18 @@ struct Locked {
 
 /// The write side is behind a mutex because the read half must be able to send a pong or a
 /// close echo itself when the writer is idle. The write half takes it per poll, the read
-/// half only when a control frame arrives or while a reply is still queued.
+/// half only when a control frame arrives or while a read reply is pending.
 struct Shared {
     locked: Mutex<Locked>,
+    read_reply_pending: AtomicBool,
     read: AtomicWaker,
     write: AtomicWaker,
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Locked> {
-        lock(&self.locked)
+    fn sync_read_reply(&self, side: &WriteSide) {
+        self.read_reply_pending
+            .store(side.has_read_reply(), Ordering::Release);
     }
 }
 
@@ -506,17 +654,31 @@ struct WsRead {
     io: BoxRead,
     state: Read,
     shared: Arc<Shared>,
-    reply_pending: bool,
 }
 
 impl WsRead {
-    fn send_replies(&mut self, cx: &mut Context<'_>) {
+    fn poll_send_replies(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.shared.read.register(cx.waker());
         let waker = Waker::from(self.shared.clone());
         let mut both = Context::from_waker(&waker);
-        let mut locked = self.shared.lock();
+        let mut locked = lock(&self.shared.locked);
         let Locked { io, side } = &mut *locked;
-        self.reply_pending = !side.pump_ctrl(io, &mut both);
+        let had_out = !side.out.is_empty();
+        let res = side.poll_read_replies(io, &mut both);
+        self.shared.sync_read_reply(side);
+        let local_close = matches!(
+            side.ctrl_phase,
+            CtrlPhase::Sending {
+                kind: ActiveCtrl::LocalClose,
+                ..
+            }
+        );
+        let wake_writer = (had_out && (side.out.is_empty() || res.is_ready())) || local_close;
+        drop(locked);
+        if wake_writer {
+            self.shared.write.wake();
+        }
+        res
     }
 }
 
@@ -528,15 +690,15 @@ impl AsyncRead for WsRead {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            if this.reply_pending {
-                this.send_replies(cx);
+            if this.shared.read_reply_pending.load(Ordering::Acquire) {
+                ready!(this.poll_send_replies(cx))?;
             }
             match ready!(poll_step(&mut this.state, &mut this.io, cx, buf))? {
                 Step::Filled => return Poll::Ready(Ok(())),
-                step => {
-                    this.shared.lock().side.queue_reply(step);
-                    this.reply_pending = true;
-                    this.send_replies(cx);
+                Step::Reply(reply) => {
+                    let mut locked = lock(&this.shared.locked);
+                    locked.side.queue_reply(reply);
+                    this.shared.sync_read_reply(&locked.side);
                 }
             }
         }
@@ -553,21 +715,25 @@ impl WsWrite {
         cx: &mut Context<'_>,
         f: impl FnOnce(&mut BoxWrite, &mut WriteSide, &mut Context<'_>) -> Poll<T>,
     ) -> Poll<T> {
-        let mut locked = self.shared.lock();
+        let mut locked = lock(&self.shared.locked);
         let Locked { io, side } = &mut *locked;
-        if !side.has_ctrl() {
+        if !side.has_read_reply() {
             let polled = f(io, side, cx);
             if polled.is_pending() {
                 self.shared.write.register(cx.waker());
             }
+            self.shared.sync_read_reply(side);
             return polled;
         }
         // The socket keeps one waker, so while a reply the read half queued is waiting, both
-        // halves must hear the socket, and the read half must hear when a data frame ends.
+        // halves must hear the socket, and the read half must hear once it can proceed.
         self.shared.write.register(cx.waker());
         let waker = Waker::from(self.shared.clone());
         let polled = f(io, side, &mut Context::from_waker(&waker));
-        if polled.is_ready() && side.has_ctrl() {
+        self.shared.sync_read_reply(side);
+        let wake_reader = !side.has_read_reply() || polled.is_ready();
+        drop(locked);
+        if wake_reader {
             self.shared.read.wake();
         }
         polled
@@ -598,12 +764,14 @@ impl<S: Stream> Stream for WsStream<S> {
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let WsStream { inner, read, write } = *self;
+        let read_reply_pending = AtomicBool::new(write.has_read_reply());
         let (io_read, io_write) = Box::new(inner).into_split();
         let shared = Arc::new(Shared {
             locked: Mutex::new(Locked {
                 io: io_write,
                 side: write,
             }),
+            read_reply_pending,
             read: AtomicWaker::new(),
             write: AtomicWaker::new(),
         });
@@ -612,7 +780,6 @@ impl<S: Stream> Stream for WsStream<S> {
                 io: io_read,
                 state: read,
                 shared: shared.clone(),
-                reply_pending: false,
             }),
             Box::new(WsWrite { shared }),
         )
@@ -630,11 +797,11 @@ mod tests {
     fn mask_is_an_involution_for_every_offset() {
         let key = [0x11, 0x22, 0x33, 0x44];
         let original: Vec<u8> = (0..37u8).collect();
-        for offset in 0..8 {
+        for phase in 0..8u8 {
             let mut data = original.clone();
-            apply_mask(key, offset, &mut data);
+            apply_mask(key, phase, &mut data);
             assert_ne!(data, original);
-            apply_mask(key, offset, &mut data);
+            apply_mask(key, phase, &mut data);
             assert_eq!(data, original);
         }
     }
@@ -643,9 +810,9 @@ mod tests {
     fn mask_matches_the_rfc_definition() {
         let key = [1, 2, 3, 4];
         for len in 0..32 {
-            for offset in 0..4 {
+            for offset in 0..4usize {
                 let mut data = vec![0u8; len];
-                apply_mask(key, offset, &mut data);
+                apply_mask(key, offset as u8, &mut data);
                 let expect: Vec<u8> = (0..len).map(|i| key[(i + offset) % 4]).collect();
                 assert_eq!(data, expect, "len {len} offset {offset}");
             }
@@ -860,5 +1027,568 @@ mod tests {
         let mut buf = [0u8; 12];
         client.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello masked");
+    }
+
+    struct ControlledIo {
+        read_buf: Vec<u8>,
+        read_off: usize,
+        write_budget: usize,
+        write_err: Option<io::ErrorKind>,
+        flush_pending: bool,
+        flush_err: Option<io::ErrorKind>,
+        flushes: usize,
+        written: Vec<u8>,
+    }
+
+    impl ControlledIo {
+        fn new(read_buf: Vec<u8>, write_budget: usize) -> Self {
+            Self {
+                read_buf,
+                read_off: 0,
+                write_budget,
+                write_err: None,
+                flush_pending: false,
+                flush_err: None,
+                flushes: 0,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl AsyncRead for ControlledIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let rem = &self.read_buf[self.read_off..];
+            if rem.is_empty() {
+                return Poll::Pending;
+            }
+            let take = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..take]);
+            self.read_off += take;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ControlledIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(kind) = self.write_err {
+                return Poll::Ready(Err(kind.into()));
+            }
+            if self.write_budget == 0 {
+                return Poll::Pending;
+            }
+            let take = buf.len().min(self.write_budget);
+            self.written.extend_from_slice(&buf[..take]);
+            self.write_budget -= take;
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if let Some(kind) = self.flush_err {
+                return Poll::Ready(Err(kind.into()));
+            }
+            if self.flush_pending {
+                return Poll::Pending;
+            }
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn decode_ws_frames(mut raw: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut frames = Vec::new();
+        while !raw.is_empty() {
+            let need = header_len(raw);
+            let mut head = [0u8; 14];
+            head[..need].copy_from_slice(&raw[..need]);
+            let (op, len, mask) = parse_head(&head, need).unwrap();
+            let len = len as usize;
+            let mut body = raw[need..need + len].to_vec();
+            if let Some(key) = mask {
+                apply_mask(key, 0, &mut body);
+            }
+            frames.push((op, body));
+            raw = &raw[need + len..];
+        }
+        frames
+    }
+
+    #[test]
+    fn ws_cancelled_write_with_replacement_preserves_both_frames() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut ws = WsStream::new(ControlledIo::new(Vec::new(), 6), true);
+
+        let first = Pin::new(&mut ws).poll_write(&mut cx, b"FIRST-LONG");
+        if matches!(first, Poll::Ready(Ok(10))) {
+            let cancelled = Pin::new(&mut ws).poll_write(&mut cx, b"CANCELLED!");
+            assert!(cancelled.is_pending());
+        } else {
+            assert!(first.is_pending());
+        }
+
+        ws.inner.write_budget = usize::MAX;
+        let second = Pin::new(&mut ws).poll_write(&mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            Pin::new(&mut ws).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            decode_ws_frames(&ws.inner.written),
+            vec![
+                (OP_BINARY, b"FIRST-LONG".to_vec()),
+                (OP_BINARY, b"HI".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn ws_pong_backpressure_bounds_ctrl_queue_when_write_is_blocked() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pings = Vec::new();
+        for i in 0..64u8 {
+            let payload = vec![i; 100];
+            encode_frame(&mut pings, OP_PING, &payload, false);
+        }
+        encode_frame(&mut pings, OP_BINARY, b"after", false);
+
+        let mut ws = WsStream::new(ControlledIo::new(pings, 0), true);
+        let mut dst = [0u8; 8];
+        let mut rb = ReadBuf::new(&mut dst);
+        let polled = Pin::new(&mut ws).poll_read(&mut cx, &mut rb);
+        assert!(polled.is_pending(), "expected Pending, got {polled:?}");
+        assert!(
+            ws.write.ctrl.buffered_len() <= 2 + 4 + MAX_CONTROL,
+            "unbounded pong backlog: {} bytes",
+            ws.write.ctrl.buffered_len()
+        );
+        // Once write backpressure clears, all 64 pongs drain and trailing data arrives.
+        ws.inner.write_budget = usize::MAX;
+        let mut out = [0u8; 5];
+        let mut rb2 = ReadBuf::new(&mut out);
+        assert!(matches!(
+            Pin::new(&mut ws).poll_read(&mut cx, &mut rb2),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb2.filled(), b"after");
+        let frames = decode_ws_frames(&ws.inner.written);
+        assert_eq!(frames.len(), 64);
+        assert!(frames.iter().all(|(op, _)| *op == OP_PONG));
+    }
+
+    #[test]
+    fn ws_pong_write_error_propagates_and_does_not_mark_drained() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, OP_PING, b"hi", false);
+        encode_frame(&mut wire, OP_BINARY, b"data", false);
+
+        let mut io = ControlledIo::new(wire, 0);
+        io.write_err = Some(io::ErrorKind::BrokenPipe);
+        let mut ws = WsStream::new(io, true);
+
+        let mut dst = [0u8; 8];
+        let mut rb = ReadBuf::new(&mut dst);
+        let polled = Pin::new(&mut ws).poll_read(&mut cx, &mut rb);
+        match polled {
+            Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
+            other => panic!("expected BrokenPipe error, got {other:?}"),
+        }
+        assert!(
+            ws.write.has_read_reply(),
+            "failed pong must not be marked drained"
+        );
+        // A retry must stay failed rather than continuing to read data.
+        ws.inner.write_err = None;
+        ws.inner.write_budget = usize::MAX;
+        let mut rb2 = ReadBuf::new(&mut dst);
+        assert!(matches!(
+            Pin::new(&mut ws).poll_read(&mut cx, &mut rb2),
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+
+    impl CountingWake {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(std::sync::atomic::AtomicUsize::new(0)))
+        }
+
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct SharedGate {
+        state: Arc<Mutex<ControlledIo>>,
+    }
+
+    impl AsyncRead for SharedGate {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut *lock(&self.state)).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for SharedGate {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut *lock(&self.state)).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut *lock(&self.state)).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut *lock(&self.state)).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for SharedGate {
+        concord_common::stream_policy!(own: into_split;
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+
+        fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+            let state = self.state;
+            (
+                Box::new(SharedGate {
+                    state: state.clone(),
+                }),
+                Box::new(SharedGate { state }),
+            )
+        }
+    }
+
+    #[test]
+    fn ws_split_cancelled_write_with_replacement_preserves_both_frames() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let state = Arc::new(Mutex::new(ControlledIo::new(Vec::new(), 6)));
+        let (_read, mut write) = (Box::new(WsStream::new(
+            SharedGate {
+                state: state.clone(),
+            },
+            true,
+        )) as BoxStream)
+            .into_split();
+
+        let first = Pin::new(&mut write).poll_write(&mut cx, b"FIRST-LONG");
+        if matches!(first, Poll::Ready(Ok(10))) {
+            let cancelled = Pin::new(&mut write).poll_write(&mut cx, b"CANCELLED!");
+            assert!(cancelled.is_pending());
+        } else {
+            assert!(first.is_pending());
+        }
+
+        lock(&state).write_budget = usize::MAX;
+        let second = Pin::new(&mut write).poll_write(&mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            Pin::new(&mut write).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            decode_ws_frames(&lock(&state).written),
+            vec![
+                (OP_BINARY, b"FIRST-LONG".to_vec()),
+                (OP_BINARY, b"HI".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn ws_split_pong_backpressure_and_write_error_propagate() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pings = Vec::new();
+        for i in 0..32u8 {
+            encode_frame(&mut pings, OP_PING, &[i; 100], false);
+        }
+        encode_frame(&mut pings, OP_BINARY, b"after", false);
+
+        let state = Arc::new(Mutex::new(ControlledIo::new(pings, 0)));
+        let (mut read, _write) = (Box::new(WsStream::new(
+            SharedGate {
+                state: state.clone(),
+            },
+            true,
+        )) as BoxStream)
+            .into_split();
+
+        let mut dst = [0u8; 8];
+        let mut rb = ReadBuf::new(&mut dst);
+        let polled = Pin::new(&mut read).poll_read(&mut cx, &mut rb);
+        assert!(polled.is_pending(), "expected Pending, got {polled:?}");
+        // Only the first Ping (2 + 100 = 102 bytes) should have been consumed from read_buf.
+        assert!(
+            lock(&state).read_off <= 102,
+            "split reader consumed {} bytes of Pings while write side was blocked",
+            lock(&state).read_off
+        );
+
+        // Now fail the write side: read must surface the write error instead of marking drained.
+        lock(&state).write_err = Some(io::ErrorKind::BrokenPipe);
+        let mut rb2 = ReadBuf::new(&mut dst);
+        let err_poll = Pin::new(&mut read).poll_read(&mut cx, &mut rb2);
+        match err_poll {
+            Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
+            other => panic!("expected BrokenPipe error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ws_data_mask_offset_crosses_u32_max_on_all_targets() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let key = [0x11, 0x22, 0x33, 0x44];
+        let plain = b"0123456789ab";
+        let start = u64::from(u32::MAX) - 3;
+        let phase = (start & 3) as u8;
+        let mut masked = *plain;
+        apply_mask(key, phase, &mut masked);
+        let mut io = ControlledIo::new(masked.to_vec(), 0);
+        let mut state = Read::Data {
+            left: plain.len() as u64,
+            mask: Some(key),
+            mask_phase: phase,
+        };
+        let mut out = Vec::new();
+        for chunk in [6usize, 6] {
+            let mut dst = vec![0u8; chunk];
+            let mut rb = ReadBuf::new(&mut dst);
+            assert!(matches!(
+                poll_step(&mut state, &mut io, &mut cx, &mut rb),
+                Poll::Ready(Ok(Step::Filled))
+            ));
+            out.extend_from_slice(rb.filled());
+        }
+        assert_eq!(out, plain);
+        assert!(matches!(
+            state,
+            Read::Data {
+                left: 0,
+                mask_phase,
+                ..
+            } if mask_phase == ((start + 12) & 3) as u8
+        ));
+    }
+
+    #[test]
+    fn ws_split_writer_draining_ctrl_deterministically_wakes_blocked_reader() {
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, OP_PING, b"p", false);
+        encode_frame(&mut wire, OP_BINARY, b"done", false);
+        let state = Arc::new(Mutex::new(ControlledIo::new(wire, 4)));
+        let (mut read, mut write) = (Box::new(WsStream::new(
+            SharedGate {
+                state: state.clone(),
+            },
+            true,
+        )) as BoxStream)
+            .into_split();
+
+        let w_wake = CountingWake::new();
+        let w_waker = Waker::from(w_wake.clone());
+        let mut w_cx = Context::from_waker(&w_waker);
+        assert!(matches!(
+            Pin::new(&mut write).poll_write(&mut w_cx, b"DATA"),
+            Poll::Ready(Ok(4))
+        ));
+
+        // Reader receives Ping, hits write backpressure, and registers its waker.
+        let r_wake = CountingWake::new();
+        let r_waker = Waker::from(r_wake.clone());
+        let mut r_cx = Context::from_waker(&r_waker);
+        let mut dst = [0u8; 4];
+        let mut rb = ReadBuf::new(&mut dst);
+        assert!(
+            Pin::new(&mut read)
+                .poll_read(&mut r_cx, &mut rb)
+                .is_pending()
+        );
+        assert_eq!(r_wake.count(), 0);
+
+        // Writer unblocks and flushes out + ctrl; reader's waker must be notified.
+        lock(&state).write_budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut write).poll_flush(&mut w_cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(
+            r_wake.count() >= 1,
+            "expected reader waker count >= 1, got {}",
+            r_wake.count()
+        );
+
+        let mut rb2 = ReadBuf::new(&mut dst);
+        assert!(matches!(
+            Pin::new(&mut read).poll_read(&mut r_cx, &mut rb2),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb2.filled(), b"done");
+        assert_eq!(
+            decode_ws_frames(&lock(&state).written),
+            vec![(OP_BINARY, b"DATA".to_vec()), (OP_PONG, b"p".to_vec())]
+        );
+    }
+
+    #[test]
+    fn ws_local_close_peer_gone_propagates_while_peer_close_echo_returns_eof() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Local shutdown hitting BrokenPipe must propagate the error.
+        let mut io = ControlledIo::new(Vec::new(), 0);
+        io.write_err = Some(io::ErrorKind::BrokenPipe);
+        let mut ws = WsStream::new(io, true);
+        let res = Pin::new(&mut ws).poll_shutdown(&mut cx);
+        assert!(
+            matches!(res, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "expected BrokenPipe from local shutdown, got {res:?}"
+        );
+
+        // Peer-initiated Close echo hitting BrokenPipe completes cleanly on read-driven drain.
+        let mut close = Vec::new();
+        encode_frame(&mut close, OP_CLOSE, &1000u16.to_be_bytes(), false);
+        let mut io = ControlledIo::new(close.clone(), 0);
+        io.write_err = Some(io::ErrorKind::BrokenPipe);
+        let mut ws = WsStream::new(io, true);
+        let mut dst = [0u8; 4];
+        let mut rb = ReadBuf::new(&mut dst);
+        assert!(matches!(
+            Pin::new(&mut ws).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(rb.filled().is_empty());
+
+        // Peer-initiated Close echo hitting BrokenPipe also completes cleanly on write-driven drain.
+        let mut ws = WsStream::new(ControlledIo::new(close.clone(), 0), true);
+        let mut rb = ReadBuf::new(&mut dst);
+        assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut rb).is_pending());
+        ws.inner.write_err = Some(io::ErrorKind::ConnectionReset);
+        assert!(matches!(
+            Pin::new(&mut ws).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        // Non-peer-gone errors on PeerCloseEcho still propagate.
+        let mut io = ControlledIo::new(close, 0);
+        io.write_err = Some(io::ErrorKind::TimedOut);
+        let mut ws = WsStream::new(io, true);
+        let mut rb = ReadBuf::new(&mut dst);
+        let res = Pin::new(&mut ws).poll_read(&mut cx, &mut rb);
+        assert!(
+            matches!(res, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::TimedOut),
+            "expected TimedOut from PeerCloseEcho, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn ws_split_after_blocked_local_shutdown_keeps_close_error_on_writer() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, OP_BINARY, b"peer", false);
+        let state = Arc::new(Mutex::new(ControlledIo::new(wire, 0)));
+        let mut ws = WsStream::new(
+            SharedGate {
+                state: state.clone(),
+            },
+            true,
+        );
+
+        // Start a local shutdown that blocks before the Close frame can drain, then split.
+        assert!(Pin::new(&mut ws).poll_shutdown(&mut cx).is_pending());
+        let (mut read, mut write) = (Box::new(ws) as BoxStream).into_split();
+
+        // Peer resets the write path: reader must not swallow LocalClose's error, and still reads.
+        lock(&state).write_err = Some(io::ErrorKind::BrokenPipe);
+        let mut dst = [0u8; 4];
+        let mut rb = ReadBuf::new(&mut dst);
+        assert!(matches!(
+            Pin::new(&mut read).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"peer");
+
+        // Writer observes the BrokenPipe error on poll_shutdown.
+        let res = Pin::new(&mut write).poll_shutdown(&mut cx);
+        assert!(
+            matches!(res, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "expected BrokenPipe on split writer shutdown, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn ws_pong_and_local_shutdown_flush_inner_and_send_both_frames_in_order() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, OP_PING, b"hi", false);
+        let mut io = ControlledIo::new(wire, 0);
+        io.flush_pending = true;
+        let mut ws = WsStream::new(io, true);
+
+        let mut dst = [0u8; 4];
+        let mut rb = ReadBuf::new(&mut dst);
+        assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut rb).is_pending());
+
+        // Local shutdown while Pong is pending queues Close after Pong rather than mixing buffers.
+        assert!(Pin::new(&mut ws).poll_shutdown(&mut cx).is_pending());
+
+        // Drain Pong bytes while flush is still Pending: Close must not start until Pong flushes.
+        ws.inner.write_budget = usize::MAX;
+        assert!(Pin::new(&mut ws).poll_shutdown(&mut cx).is_pending());
+        assert_eq!(
+            decode_ws_frames(&ws.inner.written),
+            vec![(OP_PONG, b"hi".to_vec())]
+        );
+
+        // Unblock flush: Pong flushes, then LocalClose drains and flushes.
+        ws.inner.flush_pending = false;
+        assert!(matches!(
+            Pin::new(&mut ws).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            decode_ws_frames(&ws.inner.written),
+            vec![
+                (OP_PONG, b"hi".to_vec()),
+                (OP_CLOSE, 1000u16.to_be_bytes().to_vec()),
+            ]
+        );
+        assert!(ws.inner.flushes >= 2);
     }
 }

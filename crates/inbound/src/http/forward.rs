@@ -191,6 +191,7 @@ where
                 .write_all(&interim)
                 .await
                 .map_err(|_| Failure::Broken)?;
+            client.flush().await.map_err(|_| Failure::Broken)?;
             continue;
         }
         break head;
@@ -227,6 +228,7 @@ where
     copy_body(framing, upstream, ubuf, client)
         .await
         .map_err(|_| Failure::Broken)?;
+    client.flush().await.map_err(|_| Failure::Broken)?;
     Ok(Outcome {
         upstream_reusable: !upstream_close && framing != Framing::Eof,
         client_close: close,
@@ -407,12 +409,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         out.extend_from_slice(b"\r\n");
         wr.write_all(&out).await?;
         copy_body(body, &mut upstream.rd, &mut upstream.buf, &mut wr).await?;
+        wr.flush().await?;
         if !switching {
             return Ok(());
         }
 
         upstream.wr.write_all(&rbuf.split()).await?;
         wr.write_all(&upstream.buf.split()).await?;
+        wr.flush().await?;
         let mut client = rd.unsplit(wr);
         let mut origin = upstream.rd.unsplit(upstream.wr);
         copy_bidirectional(&mut client, &mut origin).await?;
@@ -423,6 +427,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         self.wr
             .write_all(&super::status_response(minor, status, keep_alive))
             .await?;
+        self.wr.flush().await?;
         Ok(if keep_alive {
             Next::Continue
         } else {

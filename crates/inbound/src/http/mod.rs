@@ -128,7 +128,10 @@ pub(crate) async fn serve<S: Stream>(
             );
             let keep = keep_alive && !client_close && head.minor >= 1 && no_body;
             let reply = status_response(head.minor, 407, keep);
-            if session.wr.write_all(&reply).await.is_err() || !keep {
+            if session.wr.write_all(&reply).await.is_err()
+                || session.wr.flush().await.is_err()
+                || !keep
+            {
                 return;
             }
             continue;
@@ -163,7 +166,7 @@ async fn connect<S: Stream>(
         return;
     };
     let reply = format!("HTTP/1.{} 200 Connection established\r\n\r\n", head.minor);
-    if session.wr.write_all(reply.as_bytes()).await.is_err() {
+    if session.wr.write_all(reply.as_bytes()).await.is_err() || session.wr.flush().await.is_err() {
         return;
     }
     let Session {

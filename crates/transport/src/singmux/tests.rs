@@ -81,10 +81,12 @@ async fn padding_applies_to_the_first_sixteen_frames_each_way() {
     for i in 0..40u8 {
         let payload = vec![i; 100 + usize::from(i)];
         near.write_all(&payload).await.unwrap();
+        near.flush().await.unwrap();
         let mut got = vec![0u8; payload.len()];
         far.read_exact(&mut got).await.unwrap();
         assert_eq!(got, payload);
         far.write_all(&payload).await.unwrap();
+        far.flush().await.unwrap();
         let mut back = vec![0u8; payload.len()];
         near.read_exact(&mut back).await.unwrap();
         assert_eq!(back, payload);
@@ -340,6 +342,7 @@ async fn h2mux_opens_another_session_at_peer_stream_limit() {
         let stream = tokio::time::timeout(Duration::from_secs(2), async {
             let mut s = client.connect_tcp(&target).await.unwrap();
             s.write_all(&[idx]).await.unwrap();
+            s.flush().await.unwrap();
             let mut header = [0u8; 10];
             s.read_exact(&mut header).await.unwrap();
             s
@@ -438,6 +441,7 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
 
     let mut second = client.connect_tcp(&target).await.unwrap();
     second.write_all(b"z").await.unwrap();
+    second.flush().await.unwrap();
     let mut reply = [0u8; 10];
     second.read_exact(&mut reply).await.unwrap();
     assert_eq!(connections.load(Ordering::SeqCst), 2);

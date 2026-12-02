@@ -15,13 +15,120 @@ const INITIAL_READ_BUFFER: usize = 16 * 1024;
 const MAX_READ_BUFFER: usize = 2 * 65_536;
 
 /// Frames a send handed over that the writer task has not taken yet.
-struct Outbox<E> {
-    encoder: E,
+struct Outbox<S> {
+    state: S,
     frames: Vec<u8>,
     error: Option<(io::ErrorKind, String)>,
     closed: bool,
-    sender: Option<Waker>,
+    senders: Vec<Waker>,
     writer: Option<Waker>,
+}
+
+impl<S> Outbox<S> {
+    fn register_sender(&mut self, waker: &Waker) {
+        if Waker::noop().will_wake(waker) {
+            return;
+        }
+        if !self
+            .senders
+            .iter()
+            .any(|existing| existing.will_wake(waker))
+        {
+            self.senders.push(waker.clone());
+        }
+    }
+
+    fn take_senders(&mut self) -> Vec<Waker> {
+        if self.senders.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.senders)
+        }
+    }
+}
+
+fn wake_all(wakers: Vec<Waker>) {
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+/// Bounded write queue paired with one writer task that drains batches with `write_all` + `flush`.
+pub(crate) struct StreamOutbox<S> {
+    inner: Arc<Mutex<Outbox<S>>>,
+}
+
+fn signal_close<S>(inner: &Mutex<Outbox<S>>) {
+    let (writer, senders) = {
+        let mut outbox = lock(inner);
+        outbox.closed = true;
+        (outbox.writer.take(), outbox.take_senders())
+    };
+    if let Some(writer) = writer {
+        writer.wake();
+    }
+    wake_all(senders);
+}
+
+struct WriterDropGuard<S>(Arc<Mutex<Outbox<S>>>);
+
+impl<S> Drop for WriterDropGuard<S> {
+    fn drop(&mut self) {
+        signal_close(&self.0);
+    }
+}
+
+impl<S: Send + 'static> StreamOutbox<S> {
+    pub(crate) fn new(io: BoxWrite, state: S, tasks: &Tasks) -> Self {
+        let inner = Arc::new(Mutex::new(Outbox {
+            state,
+            frames: Vec::new(),
+            error: None,
+            closed: false,
+            senders: Vec::new(),
+            writer: None,
+        }));
+        let guard = WriterDropGuard(inner.clone());
+        tasks.spawn(write_out(guard, io));
+        StreamOutbox { inner }
+    }
+
+    pub(crate) fn poll_enqueue(
+        &self,
+        cx: &mut Context<'_>,
+        encode: impl FnOnce(&mut S, &mut Vec<u8>) -> io::Result<()>,
+    ) -> Poll<io::Result<()>> {
+        let writer = {
+            let mut outbox = lock(&self.inner);
+            if let Some((kind, message)) = &outbox.error {
+                return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+            }
+            if outbox.closed {
+                return Poll::Ready(Err(closed_error()));
+            }
+            if outbox.frames.len() >= MAX_QUEUED {
+                outbox.register_sender(cx.waker());
+                return Poll::Pending;
+            }
+            let Outbox { state, frames, .. } = &mut *outbox;
+            encode(state, frames)?;
+            outbox.writer.take()
+        };
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn close(&self) {
+        signal_close(&self.inner);
+    }
+}
+
+impl<S> Drop for StreamOutbox<S> {
+    fn drop(&mut self) {
+        signal_close(&self.inner);
+    }
 }
 
 struct Reader<D> {
@@ -42,7 +149,7 @@ struct Reader<D> {
 /// only one writing, so a frame never waits on the reader and the two halves seldom
 /// meet on the socket.
 pub(crate) struct StreamSession<E, D> {
-    outbox: Arc<Mutex<Outbox<E>>>,
+    outbox: StreamOutbox<E>,
     reader: Mutex<Reader<D>>,
     remote: Address,
     headroom: usize,
@@ -50,7 +157,7 @@ pub(crate) struct StreamSession<E, D> {
 }
 
 /// Queued frames past this make a send wait for the writer.
-const MAX_QUEUED: usize = 64 * 1024;
+pub(crate) const MAX_QUEUED: usize = 64 * 1024;
 
 impl<E: Encoder, D: Decoder> StreamSession<E, D> {
     pub(crate) fn new(
@@ -62,18 +169,9 @@ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
     ) -> Self {
         let (read, write) = io.into_split();
         let headroom = encoder.headroom();
-        let outbox = Arc::new(Mutex::new(Outbox {
-            encoder,
-            frames: Vec::new(),
-            error: None,
-            closed: false,
-            sender: None,
-            writer: None,
-        }));
-        tasks.spawn(write_out(outbox.clone(), write));
         StreamSession {
             headroom,
-            outbox,
+            outbox: StreamOutbox::new(write, encoder, tasks),
             reader: Mutex::new(Reader {
                 io: read,
                 decoder,
@@ -87,37 +185,26 @@ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
     }
 }
 
-impl<E, D> Drop for StreamSession<E, D> {
-    fn drop(&mut self) {
-        let writer = {
-            let mut outbox = lock(&self.outbox);
-            outbox.closed = true;
-            outbox.writer.take()
-        };
-        if let Some(writer) = writer {
-            writer.wake();
-        }
-    }
-}
-
 /// Takes everything queued, writes it, and flushes; ends once the session is closed or
 /// dropped and the outbox drained, or on the first error, which the next send reports.
-async fn write_out<E: Encoder>(outbox: Arc<Mutex<Outbox<E>>>, mut io: BoxWrite) {
+async fn write_out<S: Send + 'static>(guard: WriterDropGuard<S>, mut io: BoxWrite) {
+    let outbox = &guard.0;
     loop {
         let batch = poll_fn(|cx| {
-            let mut outbox = lock(&outbox);
-            if !outbox.frames.is_empty() {
-                let batch = std::mem::take(&mut outbox.frames);
-                if let Some(sender) = outbox.sender.take() {
-                    sender.wake();
+            let (result, senders) = {
+                let mut outbox = lock(outbox);
+                if !outbox.frames.is_empty() {
+                    let batch = std::mem::take(&mut outbox.frames);
+                    (Poll::Ready(Some(batch)), outbox.take_senders())
+                } else if outbox.closed {
+                    (Poll::Ready(None), Vec::new())
+                } else {
+                    outbox.writer = Some(cx.waker().clone());
+                    (Poll::Pending, Vec::new())
                 }
-                return Poll::Ready(Some(batch));
-            }
-            if outbox.closed {
-                return Poll::Ready(None);
-            }
-            outbox.writer = Some(cx.waker().clone());
-            Poll::Pending
+            };
+            wake_all(senders);
+            result
         })
         .await;
         let Some(batch) = batch else {
@@ -128,11 +215,12 @@ async fn write_out<E: Encoder>(outbox: Arc<Mutex<Outbox<E>>>, mut io: BoxWrite) 
             Err(err) => Err(err),
         };
         if let Err(err) = written {
-            let mut outbox = lock(&outbox);
-            outbox.error = Some((err.kind(), err.to_string()));
-            if let Some(sender) = outbox.sender.take() {
-                sender.wake();
-            }
+            let senders = {
+                let mut outbox = lock(outbox);
+                outbox.error = Some((err.kind(), err.to_string()));
+                outbox.take_senders()
+            };
+            wake_all(senders);
             return;
         }
     }
@@ -149,28 +237,8 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(closed_error()));
-        }
-        let writer = {
-            let mut outbox = lock(&self.outbox);
-            if let Some((kind, message)) = &outbox.error {
-                return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
-            }
-            if outbox.frames.len() >= MAX_QUEUED {
-                outbox.sender = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            let Outbox {
-                encoder, frames, ..
-            } = &mut *outbox;
-            encoder.encode_into(pkt, dst, frames)?;
-            outbox.writer.take()
-        };
-        if let Some(writer) = writer {
-            writer.wake();
-        }
-        Poll::Ready(Ok(()))
+        self.outbox
+            .poll_enqueue(cx, |encoder, frames| encoder.encode_into(pkt, dst, frames))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, out: &mut PacketBuf) -> Poll<io::Result<Address>> {
@@ -240,14 +308,7 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
-        let writer = {
-            let mut outbox = lock(&self.outbox);
-            outbox.closed = true;
-            outbox.writer.take()
-        };
-        if let Some(writer) = writer {
-            writer.wake();
-        }
+        self.outbox.close();
     }
 }
 
@@ -514,5 +575,525 @@ mod tests {
             .expect("the frame stayed in the writer's buffer")
             .unwrap();
         assert_eq!(&wire, b"\0\x05query");
+    }
+
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct GateState {
+        open: bool,
+        fail: bool,
+        written: Vec<u8>,
+        waker: Option<Waker>,
+        parked: Arc<tokio::sync::Notify>,
+        exited: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    struct GateWrite(Arc<Mutex<GateState>>);
+
+    impl Drop for GateWrite {
+        fn drop(&mut self) {
+            if let Some(tx) = lock(&self.0).exited.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for GateWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let parked = {
+                let mut g = lock(&self.0);
+                if g.fail {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "outbox-writer-reset",
+                    )));
+                }
+                if !g.open {
+                    g.waker = Some(cx.waker().clone());
+                    Some(g.parked.clone())
+                } else {
+                    g.written.extend_from_slice(buf);
+                    return Poll::Ready(Ok(buf.len()));
+                }
+            };
+            if let Some(parked) = parked {
+                parked.notify_one();
+            }
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn make_gate() -> (
+        Arc<Mutex<GateState>>,
+        Arc<tokio::sync::Notify>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
+        let state = Arc::new(Mutex::new(GateState {
+            open: false,
+            fail: false,
+            written: Vec::new(),
+            waker: None,
+            parked: parked.clone(),
+            exited: Some(exited_tx),
+        }));
+        (state, parked, exited_rx)
+    }
+
+    async fn seed_and_park(outbox: &StreamOutbox<()>, parked: &tokio::sync::Notify) {
+        let mut noop = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            outbox.poll_enqueue(&mut noop, |(), frames| {
+                frames.extend_from_slice(b"seed");
+                Ok(())
+            }),
+            Poll::Ready(Ok(()))
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
+            .await
+            .expect("writer did not take seed and park on GateWrite");
+    }
+
+    fn fill_to_full(outbox: &StreamOutbox<()>) {
+        let mut noop = Context::from_waker(Waker::noop());
+        loop {
+            match outbox.poll_enqueue(&mut noop, |(), frames| {
+                frames.extend_from_slice(&[b'x'; 16 * 1024]);
+                Ok(())
+            }) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Pending => break,
+                Poll::Ready(Err(err)) => panic!("unexpected error while filling: {err}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multiple_pending_senders_all_wake_when_one_is_cancelled() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        // Cover all three wake reasons: capacity freed, writer error, and explicit close.
+        for reason in ["capacity", "error", "close"] {
+            let (state, parked, _exited_rx) = make_gate();
+            let tasks = Tasks::default();
+            let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
+
+            // Deterministically wait until writer has taken `seed` and parked in GateWrite.
+            seed_and_park(&outbox, &parked).await;
+            fill_to_full(&outbox);
+
+            // Sender A registers Pending, then sender B registers Pending, then B is cancelled/dropped.
+            let wake_a = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let wake_b = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let wa = Waker::from(wake_a.clone());
+            let wb = Waker::from(wake_b.clone());
+            let mut first_cx = Context::from_waker(&wa);
+            assert!(
+                outbox
+                    .poll_enqueue(&mut first_cx, |(), frames| {
+                        frames.extend_from_slice(b"A");
+                        Ok(())
+                    })
+                    .is_pending()
+            );
+            {
+                let mut second_cx = Context::from_waker(&wb);
+                assert!(
+                    outbox
+                        .poll_enqueue(&mut second_cx, |(), frames| {
+                            frames.extend_from_slice(b"B");
+                            Ok(())
+                        })
+                        .is_pending()
+                );
+            }
+            drop(wb);
+
+            match reason {
+                "capacity" => {
+                    let mut g = lock(&state);
+                    g.open = true;
+                    if let Some(w) = g.waker.take() {
+                        w.wake();
+                    }
+                }
+                "error" => {
+                    let mut g = lock(&state);
+                    g.fail = true;
+                    if let Some(w) = g.waker.take() {
+                        w.wake();
+                    }
+                }
+                "close" => outbox.close(),
+                _ => unreachable!(),
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while wake_a.0.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("sender A was not woken on {reason} after B cancelled"));
+
+            let retry = outbox.poll_enqueue(&mut first_cx, |(), frames| {
+                frames.extend_from_slice(b"A");
+                Ok(())
+            });
+            match reason {
+                "capacity" => assert!(matches!(retry, Poll::Ready(Ok(())))),
+                "error" => match retry {
+                    Poll::Ready(Err(err)) => {
+                        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+                        assert!(err.to_string().contains("outbox-writer-reset"));
+                    }
+                    other => panic!("expected ConnectionReset, got {other:?}"),
+                },
+                "close" => assert!(
+                    matches!(retry, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe)
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn close_and_send_never_drop_confirmed_packet_or_confirm_after_close() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        // Order 1: sender acquires enqueue lock while a concurrent close() contends on the mutex.
+        // The confirmed packet must drain before writer exits; any later send must fail without encoding.
+        {
+            let (state, parked, exited_rx) = make_gate();
+            let tasks = Tasks::default();
+            let outbox = Arc::new(StreamOutbox::new(
+                Box::new(GateWrite(state.clone())),
+                (),
+                &tasks,
+            ));
+            seed_and_park(&outbox, &parked).await;
+
+            let mut noop = Context::from_waker(Waker::noop());
+            let encode_calls = AtomicUsize::new(0);
+            let mut close_thread = None;
+            let res = outbox.poll_enqueue(&mut noop, |(), frames| {
+                encode_calls.fetch_add(1, Ordering::Relaxed);
+                let outbox_for_close = outbox.clone();
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                close_thread = Some(std::thread::spawn(move || {
+                    let _ = entered_tx.send(());
+                    outbox_for_close.close();
+                }));
+                entered_rx.recv().unwrap();
+                frames.extend_from_slice(b"confirmed");
+                Ok(())
+            });
+            assert!(matches!(res, Poll::Ready(Ok(()))));
+            assert_eq!(encode_calls.load(Ordering::Relaxed), 1);
+            close_thread.take().unwrap().join().unwrap();
+
+            let mut post_close_encodes = 0usize;
+            let after = outbox.poll_enqueue(&mut noop, |(), frames| {
+                post_close_encodes += 1;
+                frames.extend_from_slice(b"late");
+                Ok(())
+            });
+            assert!(
+                matches!(after, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe)
+            );
+            assert_eq!(post_close_encodes, 0);
+
+            {
+                let mut g = lock(&state);
+                g.open = true;
+                if let Some(w) = g.waker.take() {
+                    w.wake();
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), exited_rx)
+                .await
+                .expect("writer did not exit after close")
+                .expect("writer exit signal dropped");
+            assert_eq!(lock(&state).written, b"seedconfirmed");
+        }
+
+        // Order 2: close() wins before sender enters enqueue lock, both while writer is parked and
+        // after writer has exited. Neither send may encode or confirm Ok.
+        {
+            let (state, parked, exited_rx) = make_gate();
+            let tasks = Tasks::default();
+            let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
+            seed_and_park(&outbox, &parked).await;
+
+            outbox.close();
+            let mut noop = Context::from_waker(Waker::noop());
+            let mut encodes = 0usize;
+            let while_parked = outbox.poll_enqueue(&mut noop, |(), frames| {
+                encodes += 1;
+                frames.extend_from_slice(b"rejected-while-parked");
+                Ok(())
+            });
+            assert!(
+                matches!(while_parked, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe)
+            );
+            assert_eq!(encodes, 0);
+
+            {
+                let mut g = lock(&state);
+                g.open = true;
+                if let Some(w) = g.waker.take() {
+                    w.wake();
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), exited_rx)
+                .await
+                .expect("writer did not exit after close")
+                .expect("writer exit signal dropped");
+
+            let after_exit = outbox.poll_enqueue(&mut noop, |(), frames| {
+                encodes += 1;
+                frames.extend_from_slice(b"rejected-after-exit");
+                Ok(())
+            });
+            assert!(
+                matches!(after_exit, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe)
+            );
+            assert_eq!(encodes, 0);
+            assert_eq!(lock(&state).written, b"seed");
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_dropped_by_owner_stop_closes_outbox_and_wakes_senders() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        // (a) Owner cancelled before write_out's first poll: drop guard closes outbox immediately.
+        {
+            let (state, _parked, exited_rx) = make_gate();
+            let tracker = TaskTracker::new();
+            let stop = CancellationToken::new();
+            stop.cancel();
+            let tasks = Tasks::current(tracker.clone(), stop);
+            let outbox = StreamOutbox::new(Box::new(GateWrite(state)), (), &tasks);
+            tracker.close();
+            tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+                .await
+                .expect("cancelled writer task did not complete");
+            exited_rx.await.expect("writer gate did not drop");
+
+            let mut noop = Context::from_waker(Waker::noop());
+            let mut encodes = 0usize;
+            let res = outbox.poll_enqueue(&mut noop, |(), frames| {
+                encodes += 1;
+                frames.extend_from_slice(b"never-sent");
+                Ok(())
+            });
+            assert!(
+                matches!(res, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe)
+            );
+            assert_eq!(encodes, 0);
+        }
+
+        // (b) Writer already parked Pending on GateWrite with full queue and parked sender:
+        // owner stop drops write_out, waking the sender and returning Err instead of hanging.
+        {
+            let (state, parked, exited_rx) = make_gate();
+            let tracker = TaskTracker::new();
+            let stop = CancellationToken::new();
+            let tasks = Tasks::current(tracker.clone(), stop.clone());
+            let outbox = StreamOutbox::new(Box::new(GateWrite(state)), (), &tasks);
+
+            seed_and_park(&outbox, &parked).await;
+            fill_to_full(&outbox);
+
+            let wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let waker = Waker::from(wake.clone());
+            let mut sender_cx = Context::from_waker(&waker);
+            assert!(
+                outbox
+                    .poll_enqueue(&mut sender_cx, |(), frames| {
+                        frames.extend_from_slice(b"blocked");
+                        Ok(())
+                    })
+                    .is_pending()
+            );
+
+            stop.cancel();
+            tracker.close();
+            tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+                .await
+                .expect("stopped writer task did not complete");
+            exited_rx.await.expect("writer gate did not drop");
+
+            assert!(
+                wake.0.load(Ordering::Relaxed) >= 1,
+                "parked sender must be woken when owner stops writer"
+            );
+            let retry = outbox.poll_enqueue(&mut sender_cx, |(), frames| {
+                frames.extend_from_slice(b"blocked");
+                Ok(())
+            });
+            assert!(
+                matches!(retry, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe)
+            );
+        }
+
+        // (c) Recorded write error keeps priority over WriterDropGuard's signal_close on exit.
+        {
+            let (state, parked, exited_rx) = make_gate();
+            let tasks = Tasks::default();
+            let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
+            seed_and_park(&outbox, &parked).await;
+            {
+                let mut g = lock(&state);
+                g.fail = true;
+                if let Some(w) = g.waker.take() {
+                    w.wake();
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), exited_rx)
+                .await
+                .expect("writer did not exit after error")
+                .expect("writer exit signal dropped");
+
+            let mut noop = Context::from_waker(Waker::noop());
+            let err = match outbox.poll_enqueue(&mut noop, |(), frames| {
+                frames.extend_from_slice(b"after-err");
+                Ok(())
+            }) {
+                Poll::Ready(Err(err)) => err,
+                other => panic!("expected ConnectionReset, got {other:?}"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+            assert!(err.to_string().contains("outbox-writer-reset"));
+        }
+    }
+
+    #[tokio::test]
+    async fn noop_waiters_are_skipped_and_cancelled_waiters_clear_on_drain_and_close() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        // 1. Waker::noop() is never stored; duplicate wakers dedup; cancelled waiters clear on batch take.
+        {
+            let (state, parked, _exited_rx) = make_gate();
+            let tasks = Tasks::default();
+            let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
+            seed_and_park(&outbox, &parked).await;
+            fill_to_full(&outbox);
+
+            let mut noop = Context::from_waker(Waker::noop());
+            assert!(
+                outbox
+                    .poll_enqueue(&mut noop, |(), frames| {
+                        frames.extend_from_slice(b"n");
+                        Ok(())
+                    })
+                    .is_pending()
+            );
+            assert_eq!(lock(&outbox.inner).senders.len(), 0);
+
+            let live_wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let live_waker = Waker::from(live_wake.clone());
+            let mut live_cx = Context::from_waker(&live_waker);
+            for _ in 0..2 {
+                assert!(
+                    outbox
+                        .poll_enqueue(&mut live_cx, |(), frames| {
+                            frames.extend_from_slice(b"live");
+                            Ok(())
+                        })
+                        .is_pending()
+                );
+            }
+            assert_eq!(lock(&outbox.inner).senders.len(), 1);
+
+            for _ in 0..4 {
+                let cancelled = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+                let mut cancel_cx = Context::from_waker(&cancelled);
+                assert!(
+                    outbox
+                        .poll_enqueue(&mut cancel_cx, |(), frames| {
+                            frames.extend_from_slice(b"dropped");
+                            Ok(())
+                        })
+                        .is_pending()
+                );
+            }
+            assert_eq!(lock(&outbox.inner).senders.len(), 5);
+
+            // Unblock writer so it takes the queued batch; all waiters (including cancelled ones) clear.
+            {
+                let mut g = lock(&state);
+                g.open = true;
+                if let Some(w) = g.waker.take() {
+                    w.wake();
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while live_wake.0.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("live sender was not woken on batch take");
+            assert_eq!(
+                lock(&outbox.inner).senders.len(),
+                0,
+                "cancelled waiters must be cleared on batch take and not accumulate across batches"
+            );
+        }
+
+        // 2. Cancelled waiters are also cleared when outbox.close() is called while writer is parked.
+        {
+            let (state, parked, _exited_rx) = make_gate();
+            let tasks = Tasks::default();
+            let outbox = StreamOutbox::new(Box::new(GateWrite(state)), (), &tasks);
+            seed_and_park(&outbox, &parked).await;
+            fill_to_full(&outbox);
+
+            for _ in 0..3 {
+                let cancelled = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+                let mut cancel_cx = Context::from_waker(&cancelled);
+                assert!(
+                    outbox
+                        .poll_enqueue(&mut cancel_cx, |(), frames| {
+                            frames.extend_from_slice(b"dropped");
+                            Ok(())
+                        })
+                        .is_pending()
+                );
+            }
+            assert_eq!(lock(&outbox.inner).senders.len(), 3);
+            outbox.close();
+            assert_eq!(lock(&outbox.inner).senders.len(), 0);
+        }
     }
 }

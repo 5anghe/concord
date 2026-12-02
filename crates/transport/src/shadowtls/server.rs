@@ -216,12 +216,15 @@ impl ShadowTlsServer {
         let Some(user) = user else {
             tracing::debug!("shadow-tls: client hello verify failed, relaying");
             handshake.write_all(&hello).await?;
+            handshake.flush().await?;
             relay(client, handshake).await?;
             return Ok(None);
         };
         handshake.write_all(&hello).await?;
+        handshake.flush().await?;
         let server_hello = read_frame(&mut FrameReader::new(), &mut handshake).await?;
         client.write_all(&server_hello).await?;
+        client.flush().await?;
         let random = server_random(&server_hello);
         let tls13 = server_hello_is_tls13(&server_hello);
         let Some(random) = random.filter(|_| tls13 || !self.options.strict_mode) else {
@@ -339,6 +342,7 @@ where
     loop {
         let frame = read_frame(&mut frames, from).await?;
         to.write_all(&frame).await?;
+        to.flush().await?;
         match frame.first().copied() {
             Some(HANDSHAKE) => {}
             Some(CHANGE_CIPHER_SPEC) if !changed => {
@@ -372,6 +376,7 @@ where
     W: AsyncWrite + Unpin,
 {
     to.write_all(hello).await?;
+    to.flush().await?;
     let mut unhashed = 0;
     loop {
         let frame = read_frame(frames, from).await?;
@@ -385,6 +390,7 @@ where
             unhashed += 1;
         }
         to.write_all(&frame).await?;
+        to.flush().await?;
         if unhashed > V2_FALLBACK_AFTER {
             return Ok(V2::Fallback);
         }
@@ -473,6 +479,7 @@ where
             }
         }
         to.write_all(&frame).await?;
+        to.flush().await?;
     }
 }
 

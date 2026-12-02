@@ -198,31 +198,15 @@ impl WriteLayer for HeadFirst {
     ) -> Poll<io::Result<usize>> {
         let this = self;
         if data.is_empty() {
+            this.out.check_state()?;
             if let Some(request) = this.request.take() {
-                this.out.queue_raw(&request);
+                this.out.queue_vec(request);
             }
             ready!(this.out.poll_drain(io, cx))?;
             return Poll::Ready(Ok(0));
         }
-        if this.request.is_none() {
-            if let Some(done) = ready!(this.out.poll_settle(io, cx))? {
-                return Poll::Ready(Ok(done));
-            }
-            return Pin::new(io).poll_write(cx, data);
-        }
-        let mut request = this.request.take();
-        let result = this
-            .out
-            .poll_write_record(io, cx, data, usize::MAX, |out, chunk| {
-                if let Some(request) = request.take() {
-                    out.extend_from_slice(&request);
-                }
-                out.extend_from_slice(chunk);
-            });
-        if request.is_some() {
-            this.request = request;
-        }
-        result
+        this.out
+            .poll_write_prefixed(io, cx, &mut this.request, data)
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -241,10 +225,42 @@ impl WriteLayer for HeadFirst {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self;
+        this.out.check_state()?;
         if let Some(request) = this.request.take() {
-            this.out.queue_raw(&request);
+            this.out.queue_vec(request);
         }
         ready!(this.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_first_cancelled_write_with_replacement_preserves_both_writes() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(6);
+        let mut write = HeadFirst {
+            request: Some(b"HDR:".to_vec()),
+            out: Outgoing::new(),
+            _keep: None,
+        };
+
+        let first = write.poll_write(&mut io, &mut cx, b"FIRST-LONG");
+        assert!(matches!(first, Poll::Ready(Ok(10))), "got {first:?}");
+        let cancelled = write.poll_write(&mut io, &mut cx, b"CANCELLED!");
+        assert!(cancelled.is_pending());
+
+        io.budget = usize::MAX;
+        let second = write.poll_write(&mut io, &mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            write.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(io.written, b"HDR:FIRST-LONGHI");
     }
 }

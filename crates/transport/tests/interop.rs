@@ -414,7 +414,9 @@ async fn grpc_follows_the_gun_server_contract_and_shares_a_connection() {
     let mut second = stack.apply_owned("node.example.com").await.unwrap();
     let big = pattern(70_000);
     first.write_all(&big).await.unwrap();
+    first.flush().await.unwrap();
     second.write_all(b"small").await.unwrap();
+    second.flush().await.unwrap();
     let mut got = vec![0u8; big.len()];
     first.read_exact(&mut got).await.unwrap();
     assert_eq!(got, big);
@@ -533,6 +535,7 @@ async fn grpc_round_trips_large_single_messages_above_32kib_and_1mib() {
     let medium = pattern(64 * 1024);
     let large = pattern(1 << 20);
     conn.write_all(&medium).await.unwrap();
+    conn.flush().await.unwrap();
     let mut got_medium = vec![0u8; medium.len()];
     conn.read_exact(&mut got_medium).await.unwrap();
     assert_eq!(got_medium, medium);

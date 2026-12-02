@@ -7,12 +7,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use concord_common::BoxStream;
-use concord_common::layered::{Layered, ReadLayer, WriteLayer, poll_drain};
+use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http_obfs::wrap_with;
 use crate::http1::HeaderMap;
+use crate::outgoing::Outgoing;
 
 const CHUNK: usize = 1 << 14;
 const SERVER_HELLO_PREFIX: usize = 105;
@@ -273,18 +274,14 @@ type FirstFrame = Box<dyn FnOnce(&[u8]) -> Vec<u8> + Send>;
 /// ClientHello or ServerHello), later ones in application data records.
 pub(crate) struct TlsWrite {
     first: Option<FirstFrame>,
-    out: Vec<u8>,
-    out_off: usize,
-    inflight: Option<usize>,
+    out: Outgoing,
 }
 
 impl TlsWrite {
     pub(crate) fn new(first: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static) -> Self {
         TlsWrite {
             first: Some(Box::new(first)),
-            out: Vec::new(),
-            out_off: 0,
-            inflight: None,
+            out: Outgoing::new(),
         }
     }
 }
@@ -381,28 +378,17 @@ impl WriteLayer for TlsWrite {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(done) = self.inflight {
-            ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-            self.inflight = None;
-            return Poll::Ready(Ok(done));
-        }
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        let take = data.len().min(CHUNK);
-        let Some(chunk) = data.get(..take).filter(|c| !c.is_empty()) else {
-            return Poll::Ready(Ok(0));
-        };
-        if let Some(build) = self.first.take() {
-            self.out = build(chunk);
-        } else {
-            self.out.extend_from_slice(&[0x17, 0x03, 0x03]);
-            self.out
-                .extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-            self.out.extend_from_slice(chunk);
-        }
-        self.inflight = Some(take);
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
-        self.inflight = None;
-        Poll::Ready(Ok(take))
+        let first = &mut self.first;
+        self.out
+            .poll_write_record(io, cx, data, CHUNK, |out, chunk| {
+                if let Some(build) = first.take() {
+                    *out = build(chunk);
+                } else {
+                    out.extend_from_slice(&[0x17, 0x03, 0x03]);
+                    out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                    out.extend_from_slice(chunk);
+                }
+            })
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -410,7 +396,7 @@ impl WriteLayer for TlsWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_flush(cx)
     }
 
@@ -419,7 +405,7 @@ impl WriteLayer for TlsWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(poll_drain(io, cx, &mut self.out, &mut self.out_off))?;
+        ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
     }
 }
@@ -545,6 +531,7 @@ mod tests {
             },
         );
         conn.write_all(b"payload").await.unwrap();
+        conn.flush().await.unwrap();
         let mut got = vec![0u8; 1024];
         let n = server.read(&mut got).await.unwrap();
         let text = String::from_utf8(got[..n].to_vec()).unwrap();
@@ -603,5 +590,40 @@ mod tests {
         far_write.write_all(&reply).await.unwrap();
         far_write.shutdown().await.unwrap();
         assert_eq!(reader.await.unwrap(), b"ok");
+    }
+
+    #[test]
+    fn tls_obfs_cancelled_write_with_replacement_preserves_both_records() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut io = crate::outgoing::GateWriter::new(8);
+        let mut write = TlsWrite::new(|chunk| {
+            let mut rec = vec![0x16, 0x03, 0x01];
+            rec.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            rec.extend_from_slice(chunk);
+            rec
+        });
+
+        let first = write.poll_write(&mut io, &mut cx, b"FIRST-LONG");
+        if matches!(first, Poll::Ready(Ok(10))) {
+            let cancelled = write.poll_write(&mut io, &mut cx, b"CANCELLED!");
+            assert!(cancelled.is_pending());
+        } else {
+            assert!(first.is_pending());
+        }
+
+        io.budget = usize::MAX;
+        let second = write.poll_write(&mut io, &mut cx, b"HI");
+        assert!(matches!(second, Poll::Ready(Ok(2))), "got {second:?}");
+        assert!(matches!(
+            write.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let mut want = vec![0x16, 0x03, 0x01, 0, 10];
+        want.extend_from_slice(b"FIRST-LONG");
+        want.extend_from_slice(&[0x17, 0x03, 0x03, 0, 2]);
+        want.extend_from_slice(b"HI");
+        assert_eq!(io.written, want);
     }
 }

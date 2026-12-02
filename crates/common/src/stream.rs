@@ -138,6 +138,11 @@ impl<T: Stream> IntoBoxStream for T {
     }
 }
 
+/// A bidirectional byte stream. Framed or buffered `Stream` layers follow Tokio's
+/// `AsyncWrite` contract: `poll_write` may return `Ready(Ok(n))` once a record is accepted
+/// into its internal buffer while still draining to the inner transport, so callers
+/// switching from writing to reading (such as handshakes or request/response turns) must
+/// call `flush()` (or `shutdown()`) before waiting for a peer response.
 pub trait Stream: AsyncRead + AsyncWrite + IntoBoxStream + Send + Unpin + 'static {
     fn read_requirements(&self) -> BufferRequirements {
         BufferRequirements::default()
@@ -207,6 +212,8 @@ pub type BoxStream = Box<dyn Stream>;
 /// through this type's own I/O, expose nothing beneath). xtask's `stream_policy` test requires
 /// every method of `Stream` to be named exactly once; `forward: all` and `default: all` stand alone.
 /// A wrapper that owns a lifetime ticket handles `into_tcp` as `own` so a handoff keeps the ticket.
+/// Layers implementing `Stream` may retain up to one accepted record in an internal write buffer
+/// after `poll_write` returns `Ready(Ok(n))`; callers must `flush()` before switching to read.
 ///
 /// ```ignore
 /// impl<S: Stream> Stream for Wrapper<S> {

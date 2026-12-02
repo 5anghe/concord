@@ -356,6 +356,34 @@ Concord already takes these from the references; keep them unless the reference 
   `abandoned_pending_write_does_not_stall_control_sibling_or_closing`, and
   `abandoned_queued_write_waiter_does_not_stall_following_sibling_when_conn_idle`.
 
+- [runtime-bound] **Framed transport scalar writes** share `Outgoing` (`crates/transport/src/outgoing.rs`) across
+  WebSocket (`crates/transport/src/ws/frame.rs`), gun (`crates/transport/src/gun/frame.rs`), sing-mux
+  (`crates/transport/src/singmux/padding.rs`, `crates/transport/src/singmux/wire.rs`), ShadowTLS
+  (`crates/transport/src/shadowtls/conn.rs`), v2ray-plugin (`crates/transport/src/v2ray_plugin.rs`), simple-obfs
+  (`crates/transport/src/simple_obfs.rs`), HTTP obfs (`crates/transport/src/http_obfs.rs`), and HTTP/1.1 chunked XHTTP
+  (`crates/transport/src/xhttp/h1.rs`). mihomo `v1.19.33` (`3f27ef39`) `transport/vmess/websocket.go:106-112`,
+  `transport/gun/gun.go:134-157` and sing-box `v1.15.0-alpha.13` (`824dbcf`) `transport/v2raywebsocket/conn.go:100-107`,
+  `transport/v2raygrpclite/conn.go:104-120` complete one framed `Write` synchronously in a single call and return
+  `len(b)`. In Tokio 1.54.1 (`vendor/tokio/src/io/async_write.rs:17-28`, `:40-56`), `AsyncWrite::poll_write` returning
+  `Pending` promises zero bytes of the caller's slice were consumed, so a cancelled future may be followed by a
+  different or shorter buffer. `Outgoing::poll_write_record` therefore drains any previously accepted record before
+  reading `data` (returning `Pending` without touching `data` while draining), encodes at most one record into its
+  internal buffer, opportunistically starts draining it, and returns `Ready(Ok(take))` once accepted; if the
+  opportunistic drain fails after commit, the buffer is cleared and the error is deferred to the next poll before
+  closing terminally. Callers switching from writing to reading flush before waiting for a peer response
+  (`crates/common/src/stream.rs`).
+
+- [language-neutral] **WebSocket control-frame backpressure and error handling** (`crates/transport/src/ws/frame.rs`)
+  follow mihomo `v1.19.33` (`3f27ef39`) `transport/vmess/websocket.go:84-93`, `:512-524` and sing-box
+  `v1.15.0-alpha.13` (`824dbcf`) `transport/v2raywebsocket/conn.go:31-38`, `:54-65`, `:83-89`: both handle control
+  frames synchronously inside `Read`, so at most one control reply is in flight at a time and Pong write errors end the
+  read rather than being treated as drained. Concord tracks control sends in a single `WriteSide` state machine with
+  depth-1 read-reply backpressure, flushes each control frame on the inner stream, keeps local Close separate from a
+  queued Pong, and propagates Pong and local Close errors without marking the reply drained; only a peer-gone error on
+  the peer-initiated Close echo after `Read::Eof` keeps clean EOF, matching sing-box closing TCP immediately after
+  writing its Close frame (`transport/v2raywebsocket/conn.go:62-63`). Frame unmasking tracks the mod-4 mask phase in a
+  `u8` (`mask_phase`), matching gobwas/ws's 64-bit frame length and mod-4 mask indexing without offset overflow.
+
 - [language-neutral] **Canceled HTTP/2 requests** follow the Go client mihomo pins, `processHeaders` and `processData`
   (`metacubex/http` 0.1.8 `h2_bundle.go:9637`, `:9965`): response HEADERS and DATA for forgotten local streams are
   ignored, with connection flow control refunded for DATA. The codec still updates HPACK state. Bounded reset history

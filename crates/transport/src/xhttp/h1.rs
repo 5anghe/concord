@@ -12,6 +12,7 @@ use super::request::Built;
 use super::{BoxRead, BoxWrite};
 use crate::DialFn;
 use crate::http1::{HeadReader, ResponseHead, invalid};
+use crate::outgoing::Outgoing;
 
 const MAX_LINE: usize = 4096;
 pub(crate) const MAX_TRAILER_BYTES: usize = 4096;
@@ -294,41 +295,53 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1Body<R> {
     }
 }
 
+enum FlushMode {
+    Buffered,
+    PerChunk { flush_due: bool },
+}
+
 pub(crate) struct Chunked<W> {
     inner: W,
-    out: Vec<u8>,
-    out_off: usize,
-    inflight: Option<usize>,
+    out: Outgoing,
+    flush: FlushMode,
     finished: bool,
-    flush_each: bool,
 }
 
 impl<W: AsyncWrite + Unpin> Chunked<W> {
-    pub(crate) fn new(inner: W, flush_each: bool) -> Self {
+    pub(crate) fn buffered(inner: W) -> Self {
         Chunked {
             inner,
-            out: Vec::new(),
-            out_off: 0,
-            inflight: None,
+            out: Outgoing::new(),
+            flush: FlushMode::Buffered,
             finished: false,
-            flush_each,
         }
     }
 
-    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while let Some(pending) = self.out.get(self.out_off..) {
-            if pending.is_empty() {
-                break;
-            }
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, pending))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.out_off += n;
+    pub(crate) fn per_chunk(inner: W) -> Self {
+        Chunked {
+            inner,
+            out: Outgoing::new(),
+            flush: FlushMode::PerChunk { flush_due: false },
+            finished: false,
         }
-        self.out.clear();
-        self.out_off = 0;
-        Poll::Ready(Ok(()))
+    }
+
+    fn clear_flush_due(&mut self) {
+        if let FlushMode::PerChunk { flush_due } = &mut self.flush {
+            *flush_due = false;
+        }
+    }
+
+    fn poll_drain_and_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.out.poll_drain(&mut self.inner, cx))?;
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                self.clear_flush_due();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(self.out.fail(err))),
+        }
     }
 }
 
@@ -339,47 +352,55 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Chunked<W> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Some(done) = this.inflight {
-            ready!(this.poll_drain(cx))?;
-            if this.flush_each {
-                ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
-            }
-            this.inflight = None;
-            return Poll::Ready(Ok(done));
-        }
         if this.finished {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if data.is_empty() {
+            this.out.check_state()?;
             return Poll::Ready(Ok(0));
         }
-        this.out
-            .extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
-        this.out.extend_from_slice(data);
-        this.out.extend_from_slice(b"\r\n");
-        this.inflight = Some(data.len());
-        ready!(this.poll_drain(cx))?;
-        if this.flush_each {
-            ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        if let FlushMode::PerChunk { flush_due: true } = this.flush {
+            ready!(this.poll_drain_and_flush(cx))?;
         }
-        this.inflight = None;
-        Poll::Ready(Ok(data.len()))
+        let written = ready!(this.out.poll_write_record(
+            &mut this.inner,
+            cx,
+            data,
+            usize::MAX,
+            |out, chunk| {
+                out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                out.extend_from_slice(chunk);
+                out.extend_from_slice(b"\r\n");
+            },
+        ))?;
+        if let FlushMode::PerChunk { flush_due } = &mut this.flush
+            && this.out.is_active()
+        {
+            if this.out.is_empty() {
+                match Pin::new(&mut this.inner).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Pending => *flush_due = true,
+                    Poll::Ready(Err(err)) => this.out.defer_error(err),
+                }
+            } else {
+                *flush_due = true;
+            }
+        }
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.poll_drain(cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        self.get_mut().poll_drain_and_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.out.check_state()?;
         if !this.finished {
             this.finished = true;
-            this.out.extend_from_slice(b"0\r\n\r\n");
+            this.out.queue_raw(b"0\r\n\r\n");
         }
-        ready!(this.poll_drain(cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        this.poll_drain_and_flush(cx)
     }
 }
 
@@ -503,7 +524,7 @@ impl H1Transport {
             let body: BoxRead = Box::new(H1Body::new(read, reader.into_rest(), &head));
             Ok((status, body))
         });
-        let writer: BoxWrite = Box::new(Chunked::new(write, false));
+        let writer: BoxWrite = Box::new(Chunked::buffered(write));
         Ok((writer, response))
     }
 }
@@ -657,7 +678,7 @@ mod tests {
     #[tokio::test]
     async fn a_large_write_is_one_chunk() {
         let (near, mut far) = duplex(1 << 18);
-        let mut chunked = Chunked::new(near, false);
+        let mut chunked = Chunked::buffered(near);
         let payload = vec![9u8; 100_000];
         assert_eq!(chunked.write(&payload).await.unwrap(), payload.len());
         let mut wire = vec![0u8; 7 + payload.len() + 2];
@@ -725,5 +746,105 @@ mod tests {
         let mut tail = vec![0u8; 5];
         server.read_exact(&mut tail).await.unwrap();
         assert_eq!(tail, b"0\r\n\r\n");
+    }
+
+    #[test]
+    fn chunked_cancelled_write_with_replacement_preserves_both_chunks() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        for per_chunk in [false, true] {
+            let inner = crate::outgoing::GateWriter::new(6);
+            let mut chunked = if per_chunk {
+                Chunked::per_chunk(inner)
+            } else {
+                Chunked::buffered(inner)
+            };
+            let first = Pin::new(&mut chunked).poll_write(&mut cx, b"FIRST-LONG");
+            if matches!(first, Poll::Ready(Ok(10))) {
+                let cancelled = Pin::new(&mut chunked).poll_write(&mut cx, b"CANCELLED!");
+                assert!(cancelled.is_pending(), "per_chunk={per_chunk}");
+            } else {
+                assert!(first.is_pending(), "per_chunk={per_chunk}");
+            }
+
+            chunked.inner.budget = usize::MAX;
+            let second = Pin::new(&mut chunked).poll_write(&mut cx, b"HI");
+            assert!(
+                matches!(second, Poll::Ready(Ok(2))),
+                "per_chunk={per_chunk}, got {second:?}"
+            );
+            assert!(matches!(
+                Pin::new(&mut chunked).poll_flush(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(
+                chunked.inner.written, b"a\r\nFIRST-LONG\r\n2\r\nHI\r\n",
+                "per_chunk={per_chunk}"
+            );
+        }
+
+        // Also cover per_chunk when the chunk itself drained but inner poll_flush was Pending.
+        let mut inner = crate::outgoing::GateWriter::new(usize::MAX);
+        inner.flush_pending = true;
+        let mut chunked = Chunked::per_chunk(inner);
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_write(&mut cx, b"FIRST-LONG"),
+            Poll::Ready(Ok(10))
+        ));
+        assert!(
+            Pin::new(&mut chunked)
+                .poll_write(&mut cx, b"CANCELLED!")
+                .is_pending()
+        );
+        chunked.inner.flush_pending = false;
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_write(&mut cx, b"HI"),
+            Poll::Ready(Ok(2))
+        ));
+        assert_eq!(chunked.inner.written, b"a\r\nFIRST-LONG\r\n2\r\nHI\r\n");
+        assert!(chunked.inner.flushes >= 2);
+    }
+
+    #[test]
+    fn chunked_per_chunk_single_write_drains_on_flush_and_defers_inline_flush_error() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Single backpressured chunk completes cleanly on flush without needing a second write.
+        let mut chunked = Chunked::per_chunk(crate::outgoing::GateWriter::new(5));
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_write(&mut cx, b"HELLO"),
+            Poll::Ready(Ok(5))
+        ));
+        assert!(Pin::new(&mut chunked).poll_flush(&mut cx).is_pending());
+        chunked.inner.budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(chunked.inner.written, b"5\r\nHELLO\r\n");
+        assert_eq!(chunked.inner.flushes, 1);
+
+        // Inline flush error after a chunk was written is deferred once and closes the writer.
+        let mut inner = crate::outgoing::GateWriter::new(usize::MAX);
+        inner.flush_err = Some(io::ErrorKind::ConnectionReset);
+        let mut chunked = Chunked::per_chunk(inner);
+        assert!(matches!(
+            Pin::new(&mut chunked).poll_write(&mut cx, b"ONE"),
+            Poll::Ready(Ok(3))
+        ));
+        assert_eq!(chunked.inner.written, b"3\r\nONE\r\n");
+        chunked.inner.flush_err = None;
+        let next = Pin::new(&mut chunked).poll_flush(&mut cx);
+        assert!(
+            matches!(next, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionReset),
+            "expected deferred ConnectionReset, got {next:?}"
+        );
+        let after = Pin::new(&mut chunked).poll_write(&mut cx, b"TWO");
+        assert!(
+            matches!(after, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "expected BrokenPipe after closed, got {after:?}"
+        );
+        assert_eq!(chunked.inner.written, b"3\r\nONE\r\n");
     }
 }

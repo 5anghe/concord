@@ -100,6 +100,7 @@ impl MockReality {
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S) -> io::Result<()> {
         let hello = mirror_client_hello(&mut io, &mut tokio::io::sink())
             .await?
+            .hello
             .ok_or_else(|| bad("not a ClientHello"))?
             .message;
         let parsed = ClientHello::parse(&hello)?;

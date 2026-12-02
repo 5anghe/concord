@@ -564,3 +564,133 @@ pub(crate) fn capture_errors() -> (Arc<Mutex<Vec<String>>>, tracing::subscriber:
     let guard = tracing::subscriber::set_default(ErrorCapture(errors.clone()));
     (errors, guard)
 }
+
+pub(crate) async fn read_gun_message(
+    body: &mut h2::RecvStream,
+    buf: &mut Vec<u8>,
+) -> Option<Vec<u8>> {
+    loop {
+        if let Some(head) = buf.get(..5) {
+            let msg_len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if buf.len() >= 5 + msg_len {
+                let msg: Vec<u8> = buf.drain(..5 + msg_len).collect();
+                assert_eq!(msg.first().copied(), Some(0));
+                assert_eq!(msg.get(5).copied(), Some(0x0A));
+                let mut payload_len = 0usize;
+                let mut shift = 0u32;
+                let mut idx = 6;
+                loop {
+                    let byte = *msg.get(idx)?;
+                    idx += 1;
+                    payload_len |= usize::from(byte & 0x7F) << shift;
+                    if byte & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                return Some(msg.get(idx..idx + payload_len)?.to_vec());
+            }
+        }
+        let chunk = body.data().await?.ok()?;
+        let n = chunk.len();
+        buf.extend_from_slice(&chunk);
+        body.flow_control().release_capacity(n).ok()?;
+    }
+}
+
+pub(crate) fn send_gun_message(send: &mut h2::SendStream<bytes::Bytes>, payload: &[u8]) {
+    let mut varint = Vec::new();
+    let mut v = payload.len();
+    while v >= 0x80 {
+        varint.push((v as u8 & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    varint.push(v as u8);
+    let msg_len = (1 + varint.len() + payload.len()) as u32;
+    let mut frame = Vec::with_capacity(5 + msg_len as usize);
+    frame.push(0);
+    frame.extend_from_slice(&msg_len.to_be_bytes());
+    frame.push(0x0A);
+    frame.extend_from_slice(&varint);
+    frame.extend_from_slice(payload);
+    let _ = send.send_data(bytes::Bytes::from(frame), false);
+}
+
+/// Real `GunClient` paired with an `h2` server advertising `initial_window_size(4)`, after a
+/// 1-byte warmup round-trip guarantees the client has applied `SETTINGS` on the pooled link.
+pub(crate) async fn gun_window4_client(
+    serve: impl Fn(
+        h2::RecvStream,
+        h2::SendStream<bytes::Bytes>,
+    ) -> futures_util::future::BoxFuture<'static, ()>
+    + Send
+    + Sync
+    + 'static,
+) -> Arc<concord_transport::GunClient> {
+    use concord_transport::{DialFn, GrpcOptions, GunClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    let serve = Arc::new(serve);
+    let dial: DialFn = Arc::new(move || {
+        let serve = serve.clone();
+        Box::pin(async move {
+            let (client, server) = duplex(1 << 16);
+            tokio::spawn(async move {
+                let mut builder = h2::server::Builder::new();
+                builder.initial_window_size(4);
+                let Ok(mut conn) = builder.handshake::<_, bytes::Bytes>(server).await else {
+                    return;
+                };
+                let mut stream_idx = 0usize;
+                while let Some(Ok((request, mut respond))) = conn.accept().await {
+                    let is_warmup = stream_idx == 0;
+                    stream_idx += 1;
+                    let serve = serve.clone();
+                    tokio::spawn(async move {
+                        let mut body = request.into_body();
+                        let Ok(resp) = http::Response::builder().status(200).body(()) else {
+                            return;
+                        };
+                        let Ok(mut send) = respond.send_response(resp, false) else {
+                            return;
+                        };
+                        if is_warmup {
+                            let mut buf = Vec::new();
+                            if let Some(msg) = read_gun_message(&mut body, &mut buf).await {
+                                send_gun_message(&mut send, &msg);
+                                let _ = send.send_data(bytes::Bytes::new(), true);
+                            }
+                            return;
+                        }
+                        serve(body, send).await;
+                    });
+                }
+            });
+            Ok(Box::new(client) as BoxStream)
+        })
+    });
+
+    let opts = GrpcOptions {
+        service_name: "svc".into(),
+        authority: "node.example.com:443".into(),
+        ..GrpcOptions::default()
+    };
+    let gun = GunClient::new(opts, dial, Default::default());
+    let mut warmup = match gun.dial().await {
+        Ok(stream) => stream,
+        Err(err) => panic!("gun warmup dial failed: {err}"),
+    };
+    if let Err(err) = warmup.write_all(&[0xAA]).await {
+        panic!("gun warmup write failed: {err}");
+    }
+    if let Err(err) = warmup.flush().await {
+        panic!("gun warmup flush failed: {err}");
+    }
+    let mut ack = [0u8; 1];
+    if let Err(err) = warmup.read_exact(&mut ack).await {
+        panic!("gun warmup read failed: {err}");
+    }
+    assert_eq!(ack, [0xAA]);
+    drop(warmup);
+    gun
+}
