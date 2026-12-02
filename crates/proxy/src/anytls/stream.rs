@@ -11,8 +11,10 @@ use tokio_util::sync::PollSender;
 
 use super::frame::{CMD_PSH, HEADER, MAX_FRAME, frame, header};
 use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
+use super::writer::OwnedWriteTry;
 #[cfg(feature = "server")]
-use super::writer::ControlEnd;
+use super::writer::{ControlEnd, WriteOutcome};
+use crate::util::lock;
 
 struct Closer {
     sid: u32,
@@ -22,7 +24,7 @@ struct Closer {
 
 impl Closer {
     fn close(&self) {
-        self.session.finish_local(self.sid);
+        self.session.finish_local(self.sid, &self.flow);
     }
 }
 
@@ -133,20 +135,26 @@ impl Outbox {
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         #[cfg(test)]
         {
-            let pause = crate::util::lock(&closer.flow.before_queued_write_send).take();
+            let pause = lock(&closer.flow.before_queued_write_send).take();
             if let Some((entered, release)) = pause {
                 let _ = entered.send(());
                 let _ = release.recv_timeout(std::time::Duration::from_secs(5));
             }
         }
+        let Some(ticket) = lock(&closer.session.streams).register_data(closer.sid, &closer.flow)
+        else {
+            self.sink.abort_send();
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
         closer.flow.wrote();
         self.wrote_since_read = false;
         let take = data.len().min(MAX_FRAME);
         let body = data.get(..take).unwrap_or_default();
         self.sink
-            .send_item(Out::Payload(Payload::Data(frame(
-                CMD_PSH, closer.sid, body,
-            ))))
+            .send_item(Out::Payload(Payload::Data(
+                frame(CMD_PSH, closer.sid, body),
+                ticket,
+            )))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         Poll::Ready(Ok(take))
     }
@@ -164,42 +172,59 @@ impl Outbox {
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         #[cfg(test)]
         {
-            let pause = crate::util::lock(&closer.flow.before_owned_write_commit).take();
+            let pause = lock(&closer.flow.before_owned_write_commit).take();
             if let Some((entered, release)) = pause {
                 let _ = entered.send(());
                 let _ = release.recv_timeout(std::time::Duration::from_secs(5));
             }
         }
-        closer.flow.wrote();
         let length = buffer.len();
         buffer
             .prepend(HEADER)?
             .copy_from_slice(&header(CMD_PSH, closer.sid, length));
-        let mut frame = buffer.take_owned();
         let kind = if self.wrote_since_read {
             OwnedWrite::Continued
         } else {
             OwnedWrite::First
         };
         let inline = match kind {
-            OwnedWrite::Continued => closer.session.try_write_owned(cx, &mut frame),
-            OwnedWrite::First => Ok(false),
+            OwnedWrite::First => Ok(lock(&closer.session.streams)
+                .register_data(closer.sid, &closer.flow)
+                .map_or(OwnedWriteTry::Stale, OwnedWriteTry::NotStarted)),
+            OwnedWrite::Continued => {
+                closer
+                    .session
+                    .try_write_owned(cx, closer.sid, &closer.flow, buffer)
+            }
         };
         match inline {
-            Ok(true) => {
+            Ok(OwnedWriteTry::Done) => {
                 self.sink.abort_send();
             }
-            Ok(false) => {
+            Ok(OwnedWriteTry::Stale) => {
+                let _ = buffer.consume(HEADER);
+                self.sink.abort_send();
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            Ok(OwnedWriteTry::NotStarted(ticket)) => self
+                .sink
+                .send_item(Out::Payload(Payload::OwnedFrame {
+                    frame: buffer.take_owned(),
+                    kind,
+                    ticket,
+                }))
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?,
+            Ok(OwnedWriteTry::Partial) => {
                 #[cfg(test)]
-                if frame.len() < length + HEADER {
-                    let pause = crate::util::lock(&closer.flow.after_partial_owned_write).take();
+                {
+                    let pause = lock(&closer.flow.after_partial_owned_write).take();
                     if let Some((entered, release)) = pause {
                         let _ = entered.send(());
                         let _ = release.recv_timeout(std::time::Duration::from_secs(5));
                     }
                 }
                 self.sink
-                    .send_item(Out::Payload(Payload::Owned { frame, kind }))
+                    .send_item(Out::Payload(Payload::OwnedTail(buffer.take_owned())))
                     .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
             }
             Err(err) => {
@@ -208,6 +233,7 @@ impl Outbox {
                 return Poll::Ready(Err(err));
             }
         }
+        closer.flow.wrote();
         self.wrote_since_read = true;
         Poll::Ready(Ok(length))
     }
@@ -228,15 +254,23 @@ impl AnyTlsStream {
         if session.peer_version() < 2 {
             return Ok(());
         }
+        let Some(ticket) =
+            lock(&session.streams).register_synack(self.closer.sid, &self.closer.flow)
+        else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
         let deadline = tokio::time::Instant::now() + super::session::CONTROL_WRITE_TIMEOUT;
-        if session
-            .send_control(
-                frame(super::frame::CMD_SYNACK, self.closer.sid, &[]),
-                ControlEnd::KeepOpen,
-                deadline,
-            )
-            .await
-        {
+        if matches!(
+            session
+                .send_control(
+                    frame(super::frame::CMD_SYNACK, self.closer.sid, &[]),
+                    ControlEnd::KeepOpen,
+                    Some(ticket),
+                    deadline,
+                )
+                .await,
+            Some(WriteOutcome::Sent)
+        ) {
             Ok(())
         } else {
             Err(io::ErrorKind::BrokenPipe.into())

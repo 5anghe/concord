@@ -599,15 +599,38 @@ mod tests {
 
         use tokio::io::AsyncReadExt;
 
-        use super::crypto::{BodyDecoder, Chunk};
+        use super::crypto::{BodyDecoder, Chunk, legacy_response_decryptor};
 
-        for security in [Security::None, Security::Aes128Gcm] {
+        let cases = [
+            ("none", RequestOptions::default()),
+            ("zero", RequestOptions::default()),
+            ("aes-128-cfb", RequestOptions::default()),
+            ("aes-128-gcm", RequestOptions::default()),
+            ("chacha20-poly1305", RequestOptions::default()),
+            (
+                "aes-128-gcm",
+                RequestOptions {
+                    global_padding: true,
+                    authenticated_length: true,
+                },
+            ),
+            (
+                "chacha20-poly1305",
+                RequestOptions {
+                    global_padding: true,
+                    authenticated_length: true,
+                },
+            ),
+        ];
+
+        for (cipher, options) in cases {
+            let security = Security::parse(cipher).expect("valid vmess cipher");
             let (near, mut far) = tokio::io::duplex(64 * 1024);
             let cfg = Arc::new(VmessCfg::new(
                 "00000000-0000-0000-0000-000000000001",
                 0,
                 security,
-                RequestOptions::default(),
+                options,
                 Arc::new(SystemTime::now),
             ));
             let cmd_key = cfg.user;
@@ -618,27 +641,44 @@ mod tests {
             let tasks = crate::testing::test_tasks();
             let session = VmessPackets::new(stream, VmessPacketMode::Fixed(dst.clone()), &tasks);
 
-            // Empty Fixed datagram first, then non-empty datagram B; peer must still receive B.
+            // Empty Fixed datagram first: must emit the complete AEAD handshake header with zero
+            // body bytes before the second datagram is even submitted, then B must arrive intact.
             let mut empty = PacketBuf::take();
             poll_fn(|cx| session.poll_send(cx, &mut empty, &dst))
                 .await
                 .unwrap();
+            let mut first_buf = vec![0u8; 512];
+            let first_len = tokio::time::timeout(Duration::from_secs(2), far.read(&mut first_buf))
+                .await
+                .expect("empty fixed datagram must flush the handshake header")
+                .unwrap();
+            let first_wire = &first_buf[..first_len];
+            assert!(
+                !first_wire.is_empty(),
+                "handshake header must be emitted on the initial empty datagram for {cipher}"
+            );
+            assert!(
+                stream::tests::strip_aead_handshake(&cmd_key, first_wire).is_empty(),
+                "initial empty fixed datagram must emit only the handshake header for {cipher}"
+            );
+
             let mut pkt_b = PacketBuf::from_slice(b"after-empty");
             poll_fn(|cx| session.poll_send(cx, &mut pkt_b, &dst))
                 .await
                 .unwrap();
             drop(session);
 
-            let mut wire = Vec::new();
-            tokio::time::timeout(Duration::from_secs(2), far.read_to_end(&mut wire))
+            let mut body = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), far.read_to_end(&mut body))
                 .await
                 .expect("wire read timed out")
                 .unwrap();
-            let body = stream::tests::strip_aead_handshake(&cmd_key, &wire);
-            assert!(
-                wire.len() > body.len(),
-                "handshake header must still be sent"
-            );
+            if security == Security::Legacy {
+                legacy_response_decryptor(&request.key, &request.nonce)
+                    .unwrap()
+                    .decrypt(&mut body)
+                    .unwrap();
+            }
             let mut decoder = BodyDecoder::new(&request, &request.key, &request.nonce).unwrap();
             let mut cursor = 0;
             let mut received = Vec::new();
@@ -654,7 +694,11 @@ mod tests {
                     Chunk::Data(range) => received.push(sealed[range].to_vec()),
                 }
             }
-            assert_eq!(received, vec![b"after-empty".to_vec()]);
+            assert_eq!(
+                received,
+                vec![b"after-empty".to_vec()],
+                "unexpected packets for cipher={cipher} options={options:?}"
+            );
         }
     }
 

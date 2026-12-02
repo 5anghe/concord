@@ -41,6 +41,7 @@ pub(super) fn data_frames(sid: u32, data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[derive(Clone)]
 pub(super) struct Framer {
     pub(super) buffering: bool,
     pub(super) buffer: Vec<u8>,
