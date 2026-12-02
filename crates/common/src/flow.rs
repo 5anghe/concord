@@ -26,6 +26,20 @@ pub trait FlowHandler: Send + Sync + 'static {
     fn udp_round(&self, round: &mut dyn FnMut()) {
         round();
     }
+
+    /// Opens an explicit UDP association handle whose flows and sessions are torn down
+    /// immediately on [`UdpAssoc::close`]. Handlers that do not track associations return `None`.
+    fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
+        None
+    }
+}
+
+/// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
+/// ASSOCIATE). Closing it synchronously revokes admission for new work and signals active
+/// flows and outbound sessions to stop.
+pub trait UdpAssoc: Send + Sync + 'static {
+    fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
+    fn close(&self);
 }
 
 /// Puts the echo reply for one request on the device.
@@ -46,6 +60,8 @@ pub trait UdpReply: Send + Sync + 'static {
     /// Hands the receiving side of the session behind this reply to whoever writes its
     /// replies, which then polls `source` instead of the session running a receive task.
     /// `Err` gives `source` back for the session to receive itself.
+    ///
+    /// Implementations must not synchronously close the owning [`UdpAssoc`] during `adopt`.
     fn adopt(&self, source: Arc<dyn ReplySource>) -> Result<(), Arc<dyn ReplySource>> {
         Err(source)
     }

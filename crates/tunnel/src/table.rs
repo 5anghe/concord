@@ -100,6 +100,7 @@ impl RateCursor {
 pub struct Tracked {
     pub record: Arc<ConnRecord>,
     listed: AtomicBool,
+    closed_announced: AtomicBool,
     dirty: AtomicBool,
     table: Arc<ConnTable>,
 }
@@ -153,9 +154,9 @@ impl Drop for Registration {
         self.tracked.record.close();
         self.tracked.table.remove_open(&self.tracked.record);
         self.tracked.table.remember_closed(&self.tracked.record);
-        if self.tracked.listed.load(Ordering::Acquire) && self.tracked.table.events.enabled() {
-            let _announcing = lock(&self.tracked.table.announcing);
-            self.tracked.table.events.closed(&self.tracked.record);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.tracked.listed.load(Ordering::Acquire) {
+            self.tracked.table.emit_closed_once(&self.tracked);
         }
     }
 }
@@ -220,21 +221,29 @@ impl ConnTable {
         record: Arc<ConnRecord>,
         closes: u64,
     ) -> Option<Registration> {
+        let reg = self.register_since_deferred(record, closes)?;
+        self.announce_listed(reg.tracked());
+        Some(reg)
+    }
+
+    pub fn register_since_deferred(
+        self: &Arc<Self>,
+        record: Arc<ConnRecord>,
+        closes: u64,
+    ) -> Option<Registration> {
         if self.closes() != closes {
             return None;
         }
-        let registration = self.prepare(record, 0);
+        let reg = self.prepare(record, 0);
         #[cfg(test)]
         if let Some(hook) = tests::ON_REGISTER_SINCE_PREPARE.with(std::cell::Cell::take) {
             hook(self);
         }
-        // `close_all` counts before it walks the table, so either it finds this entry or the
-        // count read here has moved.
         if self.closes() != closes {
             return None;
         }
-        self.list(registration.tracked());
-        Some(registration)
+        self.insert_open(reg.tracked());
+        Some(reg)
     }
 
     /// `initial_upload` is what went out with the handshake, which the record starts
@@ -259,32 +268,46 @@ impl ConnTable {
             tracked: Arc::new(Tracked {
                 record,
                 listed: AtomicBool::new(false),
+                closed_announced: AtomicBool::new(false),
                 dirty: AtomicBool::new(false),
                 table: self.clone(),
             }),
         }
     }
 
-    /// A registration dropped meanwhile closed the record first and removed it after,
-    /// so whichever way the two interleave the entry does not stay behind.
-    pub fn list(&self, tracked: &Arc<Tracked>) {
+    fn insert_open(&self, tracked: &Arc<Tracked>) {
+        self.by_seq
+            .insert(tracked.record.seq, tracked.record.clone());
+        self.open
+            .insert(tracked.record.id.clone(), tracked.record.clone());
+    }
+
+    fn emit_closed_once(&self, tracked: &Tracked) {
+        if !tracked.closed_announced.swap(true, Ordering::AcqRel) && self.events.enabled() {
+            let _announcing = lock(&self.announcing);
+            self.events.closed(&tracked.record);
+        }
+    }
+
+    pub fn announce_listed(&self, tracked: &Arc<Tracked>) {
         let record = &tracked.record;
-        self.by_seq.insert(record.seq, record.clone());
-        self.open.insert(record.id.clone(), record.clone());
-        tracked.listed.store(true, Ordering::Release);
         if self.events.enabled() {
             self.events.publish(CoreEvent::Request(record.clone()));
         }
+        tracked.listed.store(true, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
         if record.is_closed() {
             self.remove_open(record);
             self.remember_closed(record);
-            if self.events.enabled() {
-                let _announcing = lock(&self.announcing);
-                self.events.closed(record);
-            }
+            self.emit_closed_once(tracked);
         } else {
             tracked.mark_dirty();
         }
+    }
+
+    pub fn list(&self, tracked: &Arc<Tracked>) {
+        self.insert_open(tracked);
+        self.announce_listed(tracked);
     }
 
     fn remove_open(&self, record: &ConnRecord) {

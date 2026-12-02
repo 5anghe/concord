@@ -505,6 +505,10 @@ impl FlowHandler for Tunnel {
         let _round = crate::udp::BatchRound::begin(&self.inner);
         round();
     }
+
+    fn open_udp_assoc(&self) -> Option<Arc<dyn concord_common::UdpAssoc>> {
+        Some(crate::udp::open_assoc(&self.inner))
+    }
 }
 
 use std::future::Future;

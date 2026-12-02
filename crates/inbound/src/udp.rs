@@ -240,21 +240,9 @@ fn deliver(
     packet: PacketBuf,
     reply: &Arc<dyn UdpReply>,
 ) {
-    deliver_unmapped(ctx, inbound, unmap_addr(from), conn, dst, packet, reply);
-}
-
-pub(crate) fn deliver_unmapped(
-    ctx: &ListenCtx,
-    inbound: &InboundInfo,
-    src: SocketAddr,
-    conn: u64,
-    dst: Address,
-    packet: PacketBuf,
-    reply: &Arc<dyn UdpReply>,
-) {
     let flow = UdpFlow {
         inbound,
-        src,
+        src: unmap_addr(from),
         conn,
         dst,
         dscp: 0,

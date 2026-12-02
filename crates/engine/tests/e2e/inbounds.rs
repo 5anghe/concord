@@ -2085,3 +2085,144 @@ async fn socks5_udp_associations_isolate_tunnel_nat_and_in_user_routing() {
 
     rig.engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socks5_udp_control_close_immediately_tears_down_tunnel_session() {
+    let echo = udp_echo().await;
+    let SocketAddr::V4(echo_v4) = echo else {
+        panic!("IPv4 echo expected");
+    };
+    let rig = Rig::new();
+    rig.apply("authentication:\n  - alice:apw\nrules:\n  - MATCH,DIRECT\n")
+        .await
+        .unwrap();
+    rig.engine.start_listeners().await;
+
+    let mut packet = vec![0, 0, 0, 1];
+    packet.extend_from_slice(&echo_v4.ip().octets());
+    packet.extend_from_slice(&echo_v4.port().to_be_bytes());
+    packet.extend_from_slice(b"hello-assoc");
+
+    let (control, relay) =
+        socks5_auth_associate(rig.mixed, "alice", "apw", "0.0.0.0:0".parse().unwrap()).await;
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    client.send_to(&packet, relay).await.unwrap();
+
+    let mut buf = [0u8; 64];
+    let (len, _) = timeout(PATIENCE, client.recv_from(&mut buf))
+        .await
+        .expect("UDP echo timed out")
+        .unwrap();
+    assert!(buf[..len].ends_with(b"hello-assoc"));
+
+    let active_before = rig
+        .engine
+        .connections()
+        .into_iter()
+        .filter(|c| c.meta.network == concord_common::Network::Udp)
+        .count();
+    assert_eq!(active_before, 1, "expected 1 active UDP tunnel session");
+
+    // Closing the SOCKS5 TCP control channel must tear down the tunnel UDP
+    // session immediately, well before the 60 s UDP NAT idle timeout.
+    drop(control);
+    let closed_in_time = timeout(Duration::from_secs(2), async {
+        loop {
+            let active = rig
+                .engine
+                .connections()
+                .into_iter()
+                .filter(|c| c.meta.network == concord_common::Network::Udp)
+                .count();
+            if active == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        closed_in_time.is_ok(),
+        "SOCKS5 UDP control close must tear down the tunnel UDP session immediately"
+    );
+
+    // Cross-association isolation: closing assoc1 tears down only assoc1 while assoc2 stays active.
+    let (ctrl1, relay1) =
+        socks5_auth_associate(rig.mixed, "alice", "apw", "0.0.0.0:0".parse().unwrap()).await;
+    let (ctrl2, relay2) =
+        socks5_auth_associate(rig.mixed, "alice", "apw", "0.0.0.0:0".parse().unwrap()).await;
+    let c1 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let c2 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    c1.send_to(&packet, relay1).await.unwrap();
+    c2.send_to(&packet, relay2).await.unwrap();
+    let (len1, _) = timeout(PATIENCE, c1.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (len2, _) = timeout(PATIENCE, c2.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(buf[..len1].ends_with(b"hello-assoc"));
+    assert!(buf[..len2].ends_with(b"hello-assoc"));
+    assert_eq!(
+        rig.engine
+            .connections()
+            .into_iter()
+            .filter(|c| c.meta.network == concord_common::Network::Udp)
+            .count(),
+        2
+    );
+
+    drop(ctrl1);
+    let dropped_to_one = timeout(Duration::from_secs(2), async {
+        loop {
+            let active = rig
+                .engine
+                .connections()
+                .into_iter()
+                .filter(|c| c.meta.network == concord_common::Network::Udp)
+                .count();
+            if active == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        dropped_to_one.is_ok(),
+        "closing assoc1 must tear down only assoc1's tunnel session"
+    );
+
+    // assoc2 continues echoing cleanly.
+    c2.send_to(&packet, relay2).await.unwrap();
+    let (len2, _) = timeout(PATIENCE, c2.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(buf[..len2].ends_with(b"hello-assoc"));
+
+    drop(ctrl2);
+    let dropped_to_zero = timeout(Duration::from_secs(2), async {
+        loop {
+            let active = rig
+                .engine
+                .connections()
+                .into_iter()
+                .filter(|c| c.meta.network == concord_common::Network::Udp)
+                .count();
+            if active == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        dropped_to_zero.is_ok(),
+        "closing assoc2 must tear down the remaining tunnel session"
+    );
+
+    rig.engine.shutdown().await;
+}

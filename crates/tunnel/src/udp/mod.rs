@@ -25,23 +25,24 @@ use tokio::sync::{Notify, OnceCell};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+use self::assoc::TunnelAssoc;
+pub(crate) use self::assoc::open_assoc;
 pub(crate) use self::batch::BatchRound;
 use self::batch::{
     batch_target, flush_batch, forget_round_flow, is_staged, stage, take_round_flow,
 };
 pub(crate) use self::nat::{UdpNat, handle};
 use self::recv::{adopt, receive_loop};
-use self::session::{
-    end_session, enqueue, idle, is_gone, poll_inline, send, send_failed, session_for,
-};
+use self::session::{end_session, enqueue, idle, is_gone, poll_inline, send_failed, session_for};
 use self::sweep::start_scanner;
 use crate::flow::{FlowState, pre_handle};
 use crate::route::{Decision, not_again, route};
 use crate::runtime::{Inner, Runtime};
-use crate::sniff::{QUIC_WAIT, QuicSniffer, SniffOutcome};
+use crate::sniff::{QUIC_WAIT, QuicPlan, QuicSniffer, SniffOutcome};
 use crate::table::{Registration, Tracked};
 use crate::tcp::{failed_record, new_record, server_host};
 
+mod assoc;
 mod batch;
 mod nat;
 mod recv;
@@ -236,7 +237,13 @@ impl Flow {
     }
 }
 
+pub(super) enum SessionOwner {
+    Plain,
+    Assoc(Weak<TunnelAssoc>),
+}
+
 struct Session {
+    owner: SessionOwner,
     key: SessionKey,
     inner: Arc<dyn PacketSession>,
     registration: Registration,
@@ -315,7 +322,6 @@ mod tests {
 
     use super::batch::{BATCH, BATCH_DATAGRAMS};
     use super::nat::deliver;
-    use super::session::drain_overflow;
     use super::session::retire;
     use super::*;
     use crate::runtime::Tunnel;
@@ -625,6 +631,7 @@ mod tests {
             dst: None,
         };
         let session = Arc::new(Session {
+            owner: SessionOwner::Plain,
             key: key.clone(),
             inner: wire,
             registration: inner.table.register(record, 0),
@@ -708,6 +715,14 @@ mod tests {
         assert!(inner.nat.flows.is_empty());
         assert!(session.registration.tracked().record.is_closed());
         assert!(wire.closed.load(Ordering::Relaxed));
+    }
+
+    fn send(inner: &Arc<Inner>, session: &Arc<Session>, payload: UdpPayload<'_>, target: &Address) {
+        session::send_plain(inner, session, payload, target);
+    }
+
+    async fn drain_overflow(inner: Arc<Inner>, session: Arc<Session>) {
+        session::drain_overflow_mode(inner, session, session::SendMode::Plain).await;
     }
 
     #[tokio::test]
@@ -1192,7 +1207,7 @@ mod tests {
         let session = session(&inner, wire.clone(), Arc::default(), 1);
         session.update_reply(&client);
         let owners = Arc::strong_count(&client);
-        let flow = ready_flow(&session);
+        let flow = nat::PlainFlow::from_test(ready_flow(&session));
 
         let round = BatchRound::begin(&inner);
         for payload in [b"a", b"b"] {

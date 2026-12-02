@@ -2,7 +2,13 @@ use std::pin::pin;
 
 use concord_net::LoopbackGuard;
 
+use super::assoc::{AssocAdmit, AssocGate};
 use super::*;
+
+pub(super) enum SendMode {
+    Plain,
+    Assoc(Arc<AssocGate>),
+}
 
 pub(super) struct SessionSpec<'a> {
     pub(super) state: &'a FlowState,
@@ -13,11 +19,11 @@ pub(super) struct SessionSpec<'a> {
     pub(super) closes: u64,
 }
 
-pub(super) async fn session_for(
-    inner: &Arc<Inner>,
-    runtime: &Arc<Runtime>,
-    spec: &SessionSpec<'_>,
-) -> io::Result<Arc<Session>> {
+pub(super) fn aborted() -> io::Error {
+    io::ErrorKind::ConnectionAborted.into()
+}
+
+pub(super) fn session_key(spec: &SessionSpec<'_>) -> SessionKey {
     let (state, conn, decision) = (spec.state, spec.conn, spec.decision);
     let multi = decision.leaf.multi_destination_udp();
     let v6 = if decision.leaf.info().kind.is_direct() {
@@ -25,13 +31,21 @@ pub(super) async fn session_for(
     } else {
         None
     };
-    let key = SessionKey {
+    SessionKey {
         src: nat_src(state.meta.src, conn),
         conn,
         outbound: Arc::as_ptr(&decision.leaf).cast::<()>() as usize,
         v6,
         dst: (!multi).then(|| state.meta.dst.clone()),
-    };
+    }
+}
+
+pub(super) async fn session_for(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    spec: &SessionSpec<'_>,
+) -> io::Result<Arc<Session>> {
+    let key = session_key(spec);
     let slot = inner
         .nat
         .slots
@@ -65,24 +79,20 @@ impl Drop for Unfilled<'_> {
     }
 }
 
-pub(super) async fn new_session(
+pub(super) fn create_and_start_deferred(
     inner: &Arc<Inner>,
-    runtime: &Arc<Runtime>,
     spec: &SessionSpec<'_>,
     key: SessionKey,
-) -> io::Result<Arc<Session>> {
+    associated: Arc<dyn PacketSession>,
+    owner: SessionOwner,
+) -> Result<Arc<Session>, Arc<dyn PacketSession>> {
     let (state, decision, reply, hint) = (spec.state, spec.decision, spec.reply, spec.target);
     let leaf = &decision.leaf;
-    let associated = associate(inner, runtime, state, decision, hint).await?;
     tracing::info!("{}", decision.match_text(state, &inner.live()));
 
     let record = new_record(state, decision, server_host(&leaf.info().addr));
-    let Some(registration) = inner.table.register_since(record, spec.closes) else {
-        associated.close();
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            "every connection was closed while this one was set up",
-        ));
+    let Some(registration) = inner.table.register_since_deferred(record, spec.closes) else {
+        return Err(associated);
     };
     let first_target = match *hint {
         Address::Socket(addr) => addr,
@@ -92,6 +102,7 @@ pub(super) async fn new_session(
     };
     let now = inner.nat.now();
     let session = Arc::new(Session {
+        owner,
         key,
         inner: associated,
         registration,
@@ -107,15 +118,31 @@ pub(super) async fn new_session(
         ended: AtomicBool::new(false),
         replies: Mutex::new(None),
     });
-    if !adopt(inner, &session, reply)
-        && !inner
+    if !adopt(inner, &session, reply) {
+        let spawned = inner
             .tasks
-            .spawn_to_end(receive_loop(inner.clone(), session.clone()))
-    {
-        session.close();
-        end_session(inner, &session);
-        return Err(io::ErrorKind::ConnectionAborted.into());
+            .spawn_to_end(receive_loop(inner.clone(), session.clone()));
+        debug_assert!(spawned, "UDP session setup runs inside an active runtime");
     }
+    Ok(session)
+}
+
+pub(super) async fn new_session(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    spec: &SessionSpec<'_>,
+    key: SessionKey,
+) -> io::Result<Arc<Session>> {
+    let associated = associate(inner, runtime, spec.state, spec.decision, spec.target).await?;
+    let session = match create_and_start_deferred(inner, spec, key, associated, SessionOwner::Plain)
+    {
+        Ok(session) => session,
+        Err(socket) => {
+            socket.close();
+            return Err(aborted());
+        }
+    };
+    inner.table.announce_listed(session.registration.tracked());
     Ok(session)
 }
 
@@ -184,15 +211,21 @@ pub(super) async fn associate(
     }
 }
 
+enum SendTicket<'a> {
+    Plain,
+    Assoc(AssocAdmit<'a>),
+}
+
 /// The fast path polls inline with a waker nobody listens to: a socket that is
 /// ready costs no task, and one that is not hands the packet to `drain_overflow`,
 /// which polls with a real waker.
-pub(super) fn send(
+pub(super) fn send_plain(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
     payload: UdpPayload<'_>,
     target: &Address,
 ) {
+    debug_assert!(matches!(session.owner, SessionOwner::Plain));
     session
         .last_active
         .store(inner.nat.now(), Ordering::Relaxed);
@@ -205,23 +238,54 @@ pub(super) fn send(
     if is_staged(session) {
         flush_batch(inner);
     }
-    if !idle(session) {
-        enqueue(
-            inner,
-            session,
-            [(Queued::unsent(payload.as_slice()), target.clone())],
-        );
-        return;
-    }
-    let mut packet = payload.into_packet();
-    let bytes = packet.len() as u64;
-    match poll_inline(|cx| session.inner.poll_send(cx, &mut packet, target)) {
-        Poll::Ready(Ok(())) => session.registration.tracked().uploaded(bytes),
-        Poll::Ready(Err(err)) => {
-            send_failed(inner, session, target, &err);
+    send_unbatched(inner, session, payload, target, SendTicket::Plain);
+}
+
+pub(super) fn send_assoc(
+    inner: &Arc<Inner>,
+    session: &Arc<Session>,
+    payload: UdpPayload<'_>,
+    target: &Address,
+    admit: AssocAdmit<'_>,
+) {
+    debug_assert!(matches!(session.owner, SessionOwner::Assoc(_)));
+    session
+        .last_active
+        .store(inner.nat.now(), Ordering::Relaxed);
+    send_unbatched(inner, session, payload, target, SendTicket::Assoc(admit));
+}
+
+fn send_unbatched(
+    inner: &Arc<Inner>,
+    session: &Arc<Session>,
+    payload: UdpPayload<'_>,
+    target: &Address,
+    ticket: SendTicket<'_>,
+) {
+    let mode = match &ticket {
+        SendTicket::Plain => SendMode::Plain,
+        SendTicket::Assoc(admit) => SendMode::Assoc(admit.gate().clone()),
+    };
+    let queued = if !idle(session) {
+        Queued::unsent(payload.as_slice())
+    } else {
+        let mut packet = payload.into_packet();
+        let bytes = packet.len() as u64;
+        match poll_inline(|cx| session.inner.poll_send(cx, &mut packet, target)) {
+            Poll::Ready(Ok(())) => {
+                drop(ticket);
+                session.registration.tracked().uploaded(bytes);
+                return;
+            }
+            Poll::Ready(Err(err)) => {
+                drop(ticket);
+                send_failed(inner, session, target, &err);
+                return;
+            }
+            Poll::Pending => Queued::Polled(packet),
         }
-        Poll::Pending => enqueue(inner, session, [(Queued::Polled(packet), target.clone())]),
-    }
+    };
+    enqueue_mode(inner, session, mode, [(queued, target.clone())]);
 }
 
 /// Polls a send once from the reader's call, with no waker. Tokio's cooperative budget does not
@@ -244,6 +308,15 @@ pub(super) fn enqueue(
     session: &Arc<Session>,
     packets: impl IntoIterator<Item = (Queued, Address)>,
 ) {
+    enqueue_mode(inner, session, SendMode::Plain, packets);
+}
+
+fn enqueue_mode(
+    inner: &Arc<Inner>,
+    session: &Arc<Session>,
+    mode: SendMode,
+    packets: impl IntoIterator<Item = (Queued, Address)>,
+) {
     let mut overflow = lock(&session.overflow);
     let before = overflow.len();
     for packet in packets {
@@ -260,14 +333,20 @@ pub(super) fn enqueue(
         .store(overflow.len(), Ordering::Release);
     drop(overflow);
     if !session.sender_running.swap(true, Ordering::AcqRel) {
-        inner
-            .tasks
-            .spawn_to_end(drain_overflow(inner.clone(), session.clone()));
+        let task = drain_overflow_mode(inner.clone(), session.clone(), mode);
+        if !inner.tasks.spawn_to_end(task) {
+            clear_overflow(session);
+        }
     }
 }
 
-pub(super) async fn drain_overflow(inner: Arc<Inner>, session: Arc<Session>) {
+pub(super) async fn drain_overflow_mode(inner: Arc<Inner>, session: Arc<Session>, mode: SendMode) {
     loop {
+        if let SendMode::Assoc(gate) = &mode
+            && !gate.is_open()
+        {
+            return clear_overflow(&session);
+        }
         let next = {
             let mut overflow = lock(&session.overflow);
             let next = overflow.pop_front();
@@ -284,15 +363,28 @@ pub(super) async fn drain_overflow(inner: Arc<Inner>, session: Arc<Session>) {
         };
         let mut packet = queued.into_packet();
         let bytes = packet.len() as u64;
-        match send_packet(&*session.inner, &mut packet, &target).await {
-            Ok(()) => session.registration.tracked().uploaded(bytes),
-            Err(err) => {
-                if send_failed(&inner, &session, &target, &err) {
-                    return;
+        let sent = match &mode {
+            SendMode::Assoc(g) => {
+                match g.send_packet(&*session.inner, &mut packet, &target).await {
+                    Some(res) => res,
+                    None => return clear_overflow(&session),
                 }
             }
+            SendMode::Plain => send_packet(&*session.inner, &mut packet, &target).await,
+        };
+        match sent {
+            Ok(()) => session.registration.tracked().uploaded(bytes),
+            Err(err) if send_failed(&inner, &session, &target, &err) => return,
+            Err(_) => {}
         }
     }
+}
+
+fn clear_overflow(session: &Session) {
+    let mut overflow = lock(&session.overflow);
+    overflow.clear();
+    session.overflow_len.store(0, Ordering::Release);
+    session.sender_running.store(false, Ordering::Release);
 }
 
 /// Logs a failed send and retires the session when its socket is gone; true when it did.

@@ -275,3 +275,86 @@ async fn stop_listeners_releases_dns_udp_and_tcp_ports_before_returning() {
     drop((tcp, udp));
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_tunnel_assoc_handle_without_close_tears_down_session_and_counters() {
+    use concord_common::{
+        Address, FlowHandler, InboundInfo, InboundKind, UdpFlow, UdpPayload, UdpReply,
+    };
+    use tokio::sync::Notify;
+
+    struct EchoReply {
+        got: Notify,
+    }
+
+    impl UdpReply for EchoReply {
+        fn poll_write_back(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            _payload: &[u8],
+            _from: &Address,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.got.notify_waiters();
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let echo = concord_test_support::udp_echo().await;
+    let (engine, _port, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let assoc = engine
+        .shared
+        .tunnel
+        .open_udp_assoc()
+        .expect("Tunnel must provide UdpAssoc handle");
+    let reply_impl = Arc::new(EchoReply { got: Notify::new() });
+    let reply: Arc<dyn UdpReply> = reply_impl.clone();
+    let got = reply_impl.got.notified();
+    tokio::pin!(got);
+
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    assoc.handle(
+        UdpFlow {
+            inbound: &inbound,
+            src: SocketAddr::from(([127, 0, 0, 1], 45001)),
+            conn: 7001,
+            dst: Address::Socket(echo),
+            dscp: 0,
+        },
+        UdpPayload::Borrowed(b"drop-handle-ping"),
+        &reply,
+    );
+    timeout(PATIENCE, got)
+        .await
+        .expect("direct UDP echo via TunnelAssocHandle timed out");
+    assert_eq!(
+        engine
+            .connections()
+            .into_iter()
+            .filter(|c| c.meta.network == concord_common::Network::Udp)
+            .count(),
+        1
+    );
+
+    // Drop the external handle directly WITHOUT calling `assoc.close()`.
+    drop(assoc);
+
+    let torn_down = timeout(Duration::from_secs(2), async {
+        loop {
+            let active = engine
+                .connections()
+                .into_iter()
+                .filter(|c| c.meta.network == concord_common::Network::Udp)
+                .count();
+            if active == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        torn_down.is_ok(),
+        "dropping TunnelAssocHandle without close() must immediately tear down its UDP session"
+    );
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}

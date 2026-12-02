@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use concord_common::addr::unmap;
 use concord_common::sync::{lock, read, write};
-use concord_common::{Address, InboundInfo, InboundKind, PacketBuf, UdpReply, next_conn};
+use concord_common::{
+    Address, FlowHandler, InboundInfo, InboundKind, PacketBuf, UdpAssoc, UdpFlow, UdpPayload,
+    UdpReply, next_conn,
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -24,7 +27,7 @@ use crate::socks5::{
     REP_NOT_ALLOWED, UdpBindTarget, Writer, addr_len, decode_udp, write_addr,
 };
 use crate::spec::{Authenticated, Policy};
-use crate::udp::{DRAIN_BATCH, deliver_unmapped, poll_try_send, queue_waker, wake_all};
+use crate::udp::{DRAIN_BATCH, poll_try_send, queue_waker, wake_all};
 
 pub(crate) const ASSOC_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_ASSOCS: usize = 16_384;
@@ -88,6 +91,25 @@ impl RelaySocket for UdpSocket {
     }
 }
 
+/// Adapter pinning one relay to a single generation of a `FlowHandler` that does not implement
+/// [`FlowHandler::open_udp_assoc`]; `close()` is a no-op because that handler has no association
+/// teardown hook.
+struct BoundHandler(Arc<dyn FlowHandler>);
+
+impl UdpAssoc for BoundHandler {
+    fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        self.0.handle_udp(flow, payload, reply);
+    }
+
+    fn close(&self) {}
+}
+
+fn open_assoc(handler: Arc<dyn FlowHandler>) -> Arc<dyn UdpAssoc> {
+    handler
+        .open_udp_assoc()
+        .unwrap_or_else(|| Arc::new(BoundHandler(handler)))
+}
+
 enum RelayState<S> {
     Open(Weak<S>),
     Closed,
@@ -100,19 +122,22 @@ struct RelayOut<S = UdpSocket> {
     waiters: Mutex<Vec<Waker>>,
     want_write: Notify,
     done: CancellationToken,
+    tunnel_assoc: Arc<dyn UdpAssoc>,
 }
 
 impl<S: DatagramSend> RelayOut<S> {
-    fn new(socket: &Arc<S>) -> Arc<Self> {
+    fn new(socket: &Arc<S>, tunnel_assoc: Arc<dyn UdpAssoc>) -> Arc<Self> {
         Arc::new(RelayOut {
             state: RwLock::new(RelayState::Open(Arc::downgrade(socket))),
             waiters: Mutex::new(Vec::new()),
             want_write: Notify::new(),
             done: CancellationToken::new(),
+            tunnel_assoc,
         })
     }
 
-    /// Revokes admission before cancellation is observable; cancellation and wakes run outside locks.
+    /// Revokes write-back admission and tunnel association admission before cancellation is
+    /// observable externally; tunnel teardown, cancellation and wakes run outside locks.
     fn stop(&self) {
         {
             let mut state = write(&self.state);
@@ -121,6 +146,7 @@ impl<S: DatagramSend> RelayOut<S> {
             }
             *state = RelayState::Closed;
         }
+        self.tunnel_assoc.close();
         self.done.cancel();
         wake_all(&self.waiters);
     }
@@ -373,15 +399,15 @@ impl<S: DatagramSend + 'static> SocksAssoc<S> {
             reply
         });
         let reply: Arc<dyn UdpReply> = reply;
-        deliver_unmapped(
-            &self.ctx,
-            &self.inbound,
+        let flow = UdpFlow {
+            inbound: &self.inbound,
             src,
-            self.conn,
+            conn: self.conn,
             dst,
-            packet,
-            &reply,
-        );
+            dscp: 0,
+        };
+        out.tunnel_assoc
+            .handle(flow, UdpPayload::Owned(packet), &reply);
         deadline.renew(now);
         Ok(())
     }
@@ -442,29 +468,11 @@ enum StopReason {
     IdleExpired,
 }
 
-/// Polls `done.cancelled()` before `fut` on every poll (including resumes from `Pending`),
-/// without gating cancellation behind Tokio's cooperative budget.
-async fn until_stopped<F: std::future::Future>(
-    done: &CancellationToken,
-    fut: F,
-) -> Option<F::Output> {
-    let cancelled = done.cancelled();
-    tokio::pin!(cancelled);
-    tokio::pin!(fut);
-    std::future::poll_fn(|cx| {
-        if cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        fut.as_mut().poll(cx).map(Some)
-    })
-    .await
-}
-
 async fn run_until_stop<S: DatagramSend, F: std::future::Future<Output = StopReason>>(
     out: &RelayOut<S>,
     driver: F,
 ) {
-    if let Some(reason) = until_stopped(&out.done, driver).await {
+    if let Some(reason) = concord_common::task::until_cancelled(&out.done, driver).await {
         match reason {
             StopReason::ControlClosed | StopReason::IdleExpired => out.stop(),
         }
@@ -570,7 +578,8 @@ impl DedicatedRelay {
         let (socket, relay_local) =
             bind_udp_ephemeral(relay_target, live.mark).map_err(OpenAssocError::Bind)?;
         let socket = Arc::new(socket);
-        let out = RelayOut::new(&socket);
+        let tunnel_assoc = open_assoc(live.udp.shared.handler());
+        let out = RelayOut::new(&socket, tunnel_assoc);
         Ok(DedicatedRelay {
             assoc: SocksAssoc {
                 conn: next_conn(),
@@ -601,7 +610,10 @@ impl<S: RelaySocket> DedicatedRelay<S> {
             let (out, socket, assoc) = (&self.out, &*self.socket, &mut self.assoc);
             let mut deadline = IdleDeadline::start(clock);
             let watch_control = run_until_stop(out, watch_control_until_closed(&mut control));
-            let drive_writable = until_stopped(&out.done, drive_writable_forever(out, socket));
+            let drive_writable = concord_common::task::until_cancelled(
+                &out.done,
+                drive_writable_forever(out, socket),
+            );
             let drive_recv = run_until_stop(out, async {
                 let Err(reason) = drive_recv_loop(assoc, out, socket, &mut deadline).await;
                 reason
@@ -671,9 +683,21 @@ mod tests {
         }
     }
 
+    struct NoopAssoc;
+
+    impl UdpAssoc for NoopAssoc {
+        fn handle(&self, _flow: UdpFlow<'_>, _payload: UdpPayload<'_>, _reply: &Arc<dyn UdpReply>) {
+        }
+        fn close(&self) {}
+    }
+
+    fn test_relay_out<S: DatagramSend>(socket: &Arc<S>) -> Arc<RelayOut<S>> {
+        RelayOut::new(socket, Arc::new(NoopAssoc))
+    }
+
     async fn relay_out_pair() -> (Arc<UdpSocket>, Arc<RelayOut>) {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let out = RelayOut::new(&socket);
+        let out = test_relay_out(&socket);
         (socket, out)
     }
 
@@ -1285,7 +1309,7 @@ mod tests {
         let socket = Arc::new(WouldBlockSendSocket(
             UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         ));
-        let out = RelayOut::new(&socket);
+        let out = test_relay_out(&socket);
         let driver = tokio::spawn({
             let out = out.clone();
             let socket = socket.clone();
@@ -1337,7 +1361,7 @@ mod tests {
 
         // Case 1: in-flight production poll_send holds the real state read lock while stop() blocks on write lock.
         let (socket, entered_rx, release_tx) = BlockingSocket::new(false);
-        let out = RelayOut::new(&socket);
+        let out = test_relay_out(&socket);
         assert_eq!(Arc::strong_count(&socket), 1);
         let parked = Arc::new(Counter::default());
         queue_waker(&mut lock(&out.waiters), &Waker::from(parked.clone()));
@@ -1393,7 +1417,7 @@ mod tests {
 
         // Case 2: WouldBlock in-flight poll_send holds the state read lock across try_send_to and waiter parking.
         let (socket, entered_rx, release_tx) = BlockingSocket::new(true);
-        let out = RelayOut::new(&socket);
+        let out = test_relay_out(&socket);
         let send_wake = Arc::new(Counter::default());
         let sender = std::thread::spawn({
             let out = out.clone();
@@ -1442,7 +1466,7 @@ mod tests {
 
         // Case 3: poll_send after stop() observes Closed under the same state lock and never queues a waiter.
         let (socket, _entered_rx, _release_tx) = BlockingSocket::new(true);
-        let out = RelayOut::new(&socket);
+        let out = test_relay_out(&socket);
         out.stop();
         assert!(lock(&out.waiters).is_empty());
         let late_wake = Arc::new(Counter::default());
@@ -1517,7 +1541,7 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = ControlledRelaySocket::new(raw_udp);
-        let out = RelayOut::new(&socket);
+        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1613,7 +1637,7 @@ mod tests {
         raw_socket.writable().await.unwrap();
         let relay_addr = raw_socket.local_addr().unwrap();
         let socket = ControlledRelaySocket::new(raw_socket);
-        let out = RelayOut::new(&socket);
+        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1712,7 +1736,7 @@ mod tests {
             local: "127.0.0.1:7890".parse().unwrap(),
         };
         let socket = ControlledRecvSocket::new("127.0.0.1:45000".parse().unwrap());
-        let out = RelayOut::new(&socket);
+        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1778,7 +1802,7 @@ mod tests {
         };
         let socket = ControlledRecvSocket::new("127.0.0.1:45000".parse().unwrap());
         socket.open_readable();
-        let out = RelayOut::new(&socket);
+        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1894,7 +1918,7 @@ mod tests {
             send_attempts: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
         });
-        let out = RelayOut::new(&socket);
+        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -2151,7 +2175,7 @@ mod tests {
         let socket = Arc::new(WouldBlockSendSocket(
             UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         ));
-        let out = RelayOut::new(&socket);
+        let out = test_relay_out(&socket);
         tokio::time::pause();
 
         let counter = Arc::new(Counter::default());
@@ -2184,7 +2208,7 @@ mod tests {
                 BackoffStep::Packet,
             ],
         );
-        let recv_out = RelayOut::new(&scripted);
+        let recv_out = RelayOut::new(&scripted, open_assoc(live.udp.shared.handler()));
         let mut assoc = SocksAssoc {
             conn: next_conn(),
             ctx: live.udp.clone(),
@@ -2454,7 +2478,7 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = CountingRecvSocket::new(raw_udp);
-        let out = RelayOut::new(&socket);
+        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -2529,7 +2553,7 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = CountingRecvSocket::new(raw_udp);
-        let out = RelayOut::new(&socket);
+        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -2817,6 +2841,73 @@ mod tests {
                 ip: "192.168.1.20".parse().unwrap(),
                 port: 5353,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_out_stop_closes_tunnel_assoc_before_done_becomes_visible() {
+        struct OrderProbe {
+            closed: AtomicBool,
+            close_calls: AtomicUsize,
+            done_was_cancelled_during_close: AtomicBool,
+            done: Mutex<Option<CancellationToken>>,
+        }
+
+        impl UdpAssoc for OrderProbe {
+            fn handle(
+                &self,
+                _flow: UdpFlow<'_>,
+                _payload: UdpPayload<'_>,
+                _reply: &Arc<dyn UdpReply>,
+            ) {
+            }
+
+            fn close(&self) {
+                self.close_calls.fetch_add(1, Ordering::SeqCst);
+                let cancelled = lock(&self.done)
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled);
+                self.done_was_cancelled_during_close
+                    .store(cancelled, Ordering::SeqCst);
+                self.closed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let probe = Arc::new(OrderProbe {
+            closed: AtomicBool::new(false),
+            close_calls: AtomicUsize::new(0),
+            done_was_cancelled_during_close: AtomicBool::new(false),
+            done: Mutex::new(None),
+        });
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let out = RelayOut::new(&socket, probe.clone());
+        *lock(&probe.done) = Some(out.done.clone());
+
+        let seen_closed_at_done = Arc::new(AtomicBool::new(false));
+        let watcher = tokio::spawn({
+            let done = out.done.clone();
+            let probe = probe.clone();
+            let seen = seen_closed_at_done.clone();
+            async move {
+                done.cancelled().await;
+                seen.store(probe.closed.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+        });
+        tokio::task::yield_now().await;
+
+        out.stop();
+        // Repeated stop() calls are idempotent and must not close twice.
+        out.stop();
+        watcher.await.unwrap();
+
+        assert_eq!(probe.close_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !probe.done_was_cancelled_during_close.load(Ordering::SeqCst),
+            "tunnel_assoc.close() must run before done.cancel()"
+        );
+        assert!(
+            seen_closed_at_done.load(Ordering::SeqCst),
+            "external done wakeup must observe tunnel_assoc already closed"
         );
     }
 }
