@@ -104,6 +104,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
         runtime: None,
         events: Arc::new(concord_common::NullSink),
         tasks: concord_common::Tasks::default(),
+        android: false,
     });
     mitm.generate_certificate().unwrap();
     mitm.set_running(true);

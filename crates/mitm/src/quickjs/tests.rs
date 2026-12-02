@@ -118,7 +118,7 @@ async fn run(
     let program = rig
         .runtime
         .compile("test.js", source.as_bytes())
-        .map_err(|err| ScriptError(err.0))?;
+        .map_err(|err| ScriptError(err.to_string()))?;
     tokio::time::timeout(Duration::from_secs(10), program.run(invocation))
         .await
         .expect("the script did not finish")
@@ -427,7 +427,7 @@ async fn failures_name_what_went_wrong() {
         assert!(err.0.contains(want), "{source}: {}", err.0);
     }
     let err = rig.runtime.compile("bad.js", b"function (").err().unwrap();
-    assert!(err.0.contains("SyntaxError"), "{err}");
+    assert!(err.to_string().contains("SyntaxError"), "{err}");
     assert!(
         run(&rig, "throw 1; $done({})", request_invocation())
             .await
@@ -868,12 +868,12 @@ async fn run_phases() {
             }),
         ),
     ];
-    let compiled = super::bytecode::prelude(false);
+    let compiled = super::bytecode::prelude(false, 16 << 20).unwrap();
     let from_bytecode = timed(rounds, || {
         let context = Context::full(&shared).unwrap();
         context.with(|ctx| {
             eval(&ctx, &natives);
-            super::bytecode::run(&ctx, compiled).unwrap();
+            super::bytecode::run(&ctx, &compiled).unwrap();
         });
     });
     let fresh_runtime_bytecode = timed(rounds, || {
@@ -881,7 +881,7 @@ async fn run_phases() {
         let context = Context::full(&runtime).unwrap();
         context.with(|ctx| {
             eval(&ctx, &natives);
-            super::bytecode::run(&ctx, compiled).unwrap();
+            super::bytecode::run(&ctx, &compiled).unwrap();
         });
     });
     println!("MM-PHASE bytecode size: {} bytes", compiled.len());
@@ -957,24 +957,33 @@ async fn batch_compile_matches_single_compile_and_isolates_scripts() {
         ("e.js", "const X = 3; $done({body: 'ok'});"),
         ("f.js", "invalid *** syntax"),
     ];
+    let singles: Vec<Result<(), String>> = scripts
+        .iter()
+        .map(|(name, source)| {
+            rig.runtime
+                .compile(name, source.as_bytes())
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        })
+        .collect();
     let mut batch = rig
         .runtime
         .batch()
         .expect("QuickJs provides a compile batch");
     let mut compiled_b = None;
-    for (name, source) in scripts {
-        let single = rig.runtime.compile(name, source.as_bytes());
+    for ((name, source), single) in scripts.into_iter().zip(singles) {
         let batched = batch.compile(name, source.as_bytes());
         match (single, batched) {
-            (Ok(_), Ok(prog)) => {
+            (Ok(()), Ok(prog)) => {
                 if name == "b.js" {
                     compiled_b = Some(prog);
                 }
             }
-            (Err(a), Err(b)) => assert_eq!(a.0, b.0, "{name}"),
+            (Err(a), Err(b)) => assert_eq!(a, b.to_string(), "{name}"),
             (a, b) => panic!("{name}: single={} batch={}", a.is_ok(), b.is_ok()),
         }
     }
+    drop(batch);
     let result = compiled_b.unwrap().run(request_invocation()).await.unwrap();
     assert_eq!(result.body.as_deref(), Some(&b"undefined"[..]));
 }
@@ -1183,4 +1192,118 @@ async fn http_client_cross_origin_redirect_strips_credentials_and_custom_headers
         }
         assert!(lower.contains("user-agent: scheme-ua"), "{hop}");
     }
+}
+
+#[test]
+fn quickjs_syntax_check_serializes_outside_pool_and_enforces_candidate_memory_limit() {
+    use crate::limits::ScriptPool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let trust = Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new())));
+    let js = QuickJs::new(home, trust);
+
+    // Syntax check with tight candidate single-slot limit fails OOM rather than running unbounded.
+    let big_src = format!("const s = \"{}\"; $done({{}});", "a".repeat(256 * 1024));
+    let mut tiny_batch = js.batch_with_limit(16 * 1024).unwrap();
+    assert!(
+        tiny_batch.compile("big.js", big_src.as_bytes()).is_err(),
+        "syntax check must enforce candidate single-slot memory limit"
+    );
+    drop(tiny_batch);
+
+    // Cold-cache bytecode compilation enforces `memory_limit` (removing set_memory_limit makes
+    // this fail immediately).
+    assert!(
+        super::bytecode::compile(&big_src, 32 * 1024).is_err(),
+        "cold bytecode compile must fail under tight 32 KiB limit"
+    );
+    assert!(
+        super::bytecode::compile(&big_src, 16 << 20).is_ok(),
+        "cold bytecode compile succeeds with 16 MiB limit"
+    );
+
+    // Compile gate is outside the live execution ScriptPool: holding every execution slot does
+    // not block config-time syntax checks.
+    let pool = ScriptPool::new(16 << 20, 1);
+    let held = pool.try_enter().expect("acquire sole slot");
+    let mut batch1 = js.batch_with_limit(16 << 20).unwrap();
+    assert!(batch1.compile("ok.js", b"$done({});").is_ok());
+
+    // A second concurrent syntax-check batch serializes on the dedicated compile mutex until
+    // batch1 is dropped.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let js2 = js.clone();
+    let waiter = std::thread::spawn(move || {
+        let mut batch2 = js2.batch_with_limit(16 << 20).unwrap();
+        let res = batch2.compile("ok2.js", b"$done({});").is_ok();
+        let _ = done_tx.send(res);
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "second compile must wait while first compile holds the compile mutex"
+    );
+    drop(batch1);
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "second compile proceeds once first batch releases the compile mutex"
+    );
+    waiter.join().unwrap();
+    drop(held);
+    assert_eq!(pool.in_flight_bytes(), 0);
+}
+
+#[tokio::test]
+async fn quickjs_cancel_holds_script_permit_until_runtime_thread_exits() {
+    use crate::limits::ScriptPool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = ScriptPool::new(16 << 20, 1);
+    let js = QuickJs::new(
+        Arc::new(HomeDir::new(dir.path())),
+        Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new()))),
+    );
+    let program = js
+        .compile("hold.js", b"console.log('hold'); $done({});")
+        .unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let permit = pool.enter(Duration::from_secs(1)).await.unwrap();
+    let mut inv = request_invocation();
+    inv.memory_limit = permit.memory_limit();
+    inv.permit = Some(permit);
+    inv.console = Some(Arc::new({
+        let entered = entered.clone();
+        let release_rx = release_rx.clone();
+        move |_line| {
+            entered.notify_one();
+            if let Some(rx) = concord_common::sync::lock(&release_rx).take() {
+                let _ = rx.recv();
+            }
+        }
+    }));
+
+    // Run real `quickjs::run::execute` and abort the caller future while the OS thread is inside
+    // `console.log(...)`.
+    let handle = tokio::spawn(async move { program.run(inv).await });
+    entered.notified().await;
+    handle.abort();
+    let _ = handle.await;
+
+    // The permit MUST remain held until the real QuickJS OS thread exits and drops its Runtime.
+    assert!(
+        pool.enter(Duration::from_millis(50)).await.is_none(),
+        "real QuickJS cancel must keep ScriptPermit occupied until OS thread exits"
+    );
+
+    release_tx.send(()).unwrap();
+    let next = pool
+        .enter(Duration::from_secs(2))
+        .await
+        .expect("next script admitted once QuickJS OS thread exits");
+    assert_eq!(next.memory_limit(), 16 << 20);
+    drop(next);
+    assert_eq!(pool.in_flight_bytes(), 0);
 }

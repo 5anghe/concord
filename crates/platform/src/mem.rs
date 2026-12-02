@@ -392,6 +392,35 @@ fn purge_jemalloc() -> libc::c_int {
     }
 }
 
+#[cfg(feature = "testing")]
+pub fn current_thread_stack_size() -> Option<usize> {
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: `pthread_self` returns the calling thread handle, which is always valid.
+        let size = unsafe { libc::pthread_get_stacksize_np(libc::pthread_self()) };
+        Some(size)
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: `pthread_attr_t` is initialized by `pthread_getattr_np` and destroyed before return.
+        unsafe {
+            let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+            if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let mut attr = attr.assume_init();
+            let mut size: libc::size_t = 0;
+            let ok = libc::pthread_attr_getstacksize(&attr, &mut size) == 0;
+            libc::pthread_attr_destroy(&mut attr);
+            ok.then_some(size)
+        }
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
 pub fn release_free_memory() {
     #[cfg(target_vendor = "apple")]
     {

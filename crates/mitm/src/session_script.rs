@@ -7,9 +7,8 @@ use http::{HeaderMap, StatusCode};
 use crate::body::{Body, Buffered, buffer_body, empty, failing, full_with};
 use crate::capture::{AnsweredBy, PHASE_REQUEST, PHASE_RESPONSE};
 use crate::exchange::{
-    Answer, OutRequest, RULE_SCRIPT, ReplyError, Sent, Target, has_response_body, set_length,
+    Answer, OutRequest, RULE_SCRIPT, ReplyError, Sent, Target, has_response_body,
 };
-use crate::forward::PreBuffered;
 use crate::headers::{from_list, is_grpc, script_header, to_list, with_host};
 use crate::limits::PRESSURE_NO_SCRIPTS;
 use crate::script::{Script, ScriptInvocation, ScriptRequest, ScriptResponse, ScriptResult};
@@ -25,7 +24,7 @@ struct ScriptBody {
 struct ScriptBodyInput {
     body: Body,
     length: Option<u64>,
-    pre: Option<PreBuffered>,
+    handoff: crate::rewrite::ScriptBodyHandoff,
 }
 
 fn non_empty(data: &Bytes) -> Option<Bytes> {
@@ -47,6 +46,12 @@ fn script_answer(answer: ScriptResponse) -> Answer {
     }
 }
 
+pub(crate) struct ResponseScriptState<'a> {
+    pub(crate) head: &'a mut http::response::Parts,
+    pub(crate) body: &'a mut Body,
+    pub(crate) meta: &'a mut crate::rewrite::OutboundBodyMeta,
+}
+
 impl Session {
     fn scripts_paused(&self) -> bool {
         self.core.shared.pressure.level() >= PRESSURE_NO_SCRIPTS
@@ -63,11 +68,7 @@ impl Session {
         let dial = Arc::new(SessionDial {
             session: self.clone(),
         });
-        match self
-            .core
-            .invoke(&self.core.session_gate, script, invocation, dial)
-            .await
-        {
+        match self.core.invoke(script, invocation, dial).await {
             Ok(result) => Some(result),
             Err(err) => {
                 tracing::warn!("[MITM] script {} on {address}: {err}", script.name);
@@ -93,7 +94,7 @@ impl Session {
         out: &mut OutRequest,
         target: &mut Target,
         script: &Arc<Script>,
-        pre: Option<PreBuffered>,
+        handoff: crate::rewrite::ScriptBodyHandoff,
     ) {
         if target.http1 || self.scripts_paused() {
             return;
@@ -115,10 +116,11 @@ impl Session {
                     script,
                     &address,
                     &mut out.headers,
+                    &mut out.body_meta,
                     ScriptBodyInput {
                         body,
                         length: out.length,
-                        pre,
+                        handoff,
                     },
                 )
                 .await;
@@ -176,15 +178,15 @@ impl Session {
             }
             out.headers = header;
             changed = true;
-            if let Some(length) = out.length {
-                set_length(&mut out.headers, Some(length));
-            }
+            out.body_meta.set_preserved_length_if_unset(out.length);
         }
         if let Some(trailers) = buffered
             && let Some(data) = result.body
         {
-            let length = data.len() as u64;
-            out.set_body(full_with(data, trailers), Some(length));
+            out.body_meta
+                .set_known_body(data.len() as u64, trailers.as_ref());
+            let length = out.body_meta.exact_length();
+            out.set_body(full_with(data, trailers), length);
             changed = true;
         }
         if changed {
@@ -197,13 +199,13 @@ impl Session {
 
     pub(crate) async fn run_response_script(
         self: &Arc<Self>,
-        head: &mut http::response::Parts,
-        body: &mut Body,
+        state: ResponseScriptState<'_>,
         sent: &Sent,
         target: &mut Target,
         script: &Arc<Script>,
-        pre: Option<PreBuffered>,
+        handoff: crate::rewrite::ScriptBodyHandoff,
     ) -> Result<(), ReplyError> {
+        let ResponseScriptState { head, body, meta } = state;
         if self.scripts_paused() {
             return Ok(());
         }
@@ -219,21 +221,21 @@ impl Session {
         let mut data_seen = None;
         if script.requires_body && has_response_body(&sent.method, head.status) {
             let source = std::mem::replace(body, empty());
-            let (replaced, length, data) = self
+            let (replaced, _length, data) = self
                 .buffer_for_script(
                     target,
                     script,
                     &address,
                     &mut head.headers,
+                    meta,
                     ScriptBodyInput {
                         body: source,
                         length,
-                        pre,
+                        handoff,
                     },
                 )
                 .await;
             *body = replaced;
-            set_length(&mut head.headers, length);
             if data.is_none() {
                 return Ok(());
             }
@@ -259,54 +261,7 @@ impl Session {
             &script.name,
             script.module.as_deref(),
         );
-        if result.abort {
-            tracing::info!(
-                "[MITM] script {} aborted the response of {address}",
-                script.name
-            );
-            return Err(ReplyError::Abort);
-        }
-        let mut changed = false;
-        if result.status != 0 {
-            match StatusCode::from_u16(result.status).ok() {
-                Some(status) => {
-                    head.status = status;
-                    changed = true;
-                }
-                None => tracing::warn!(
-                    "[MITM] script {} gave status {} for {address}",
-                    script.name,
-                    result.status
-                ),
-            }
-        }
-        if let Some(list) = &result.header {
-            head.headers = script_header(list);
-            changed = true;
-            if let Some(length) = hyper::body::Body::size_hint(body).exact() {
-                set_length(&mut head.headers, Some(length));
-            }
-        }
-        if let Some(read) = data_seen
-            && (result.body.is_some() || result.trailers.is_some())
-        {
-            let data = result.body.map(Bytes::from).unwrap_or(read.data);
-            let trailers = match &result.trailers {
-                Some(list) => Some(from_list(list)).filter(|map| !map.is_empty()),
-                None => read.trailers,
-            };
-            let length = data.len() as u64;
-            *body = full_with(data, trailers);
-            set_length(&mut head.headers, Some(length));
-            changed = true;
-        }
-        if changed {
-            tracing::info!(
-                "[MITM] script {} rewrote the response of {address}",
-                script.name
-            );
-        }
-        Ok(())
+        apply_response_script_result(head, body, &address, script, data_seen, result, meta)
     }
 
     /// Reads the body for a script that requires it, or leaves it to stream on
@@ -318,15 +273,21 @@ impl Session {
         script: &Script,
         address: &str,
         headers: &mut HeaderMap,
+        meta: &mut crate::rewrite::OutboundBodyMeta,
         input: ScriptBodyInput,
     ) -> (Body, Option<u64>, Option<ScriptBody>) {
-        let ScriptBodyInput { body, length, pre } = input;
+        let ScriptBodyInput {
+            body,
+            length,
+            handoff,
+        } = input;
         if is_grpc(headers) && !script.binary_body {
             return (body, length, None);
         }
         let limit = script.body_limit(&self.core.config.limits);
-        let buffered = match pre {
-            Some(pre) => {
+        let buffered = match handoff {
+            crate::rewrite::ScriptBodyHandoff::Bypass => return (body, length, None),
+            crate::rewrite::ScriptBodyHandoff::PreBuffered(pre) => {
                 let cap = u64::try_from(limit).unwrap_or(0);
                 let size = pre.data.len() as u64;
                 if size > cap {
@@ -344,7 +305,7 @@ impl Session {
                     Buffered::Whole(pre.data, pre.trailers)
                 }
             }
-            None => {
+            crate::rewrite::ScriptBodyHandoff::Read => {
                 if self
                     .reserve_body(target, address, headers, length, limit)
                     .await
@@ -367,13 +328,70 @@ impl Session {
                 (body, length, None)
             }
             Buffered::Whole(data, trailers) => {
-                let size = data.len() as u64;
+                meta.set_known_body(data.len() as u64, trailers.as_ref());
+                let size = meta.exact_length();
                 let body = full_with(data.clone(), trailers.clone());
                 if !script.binary_body && std::str::from_utf8(&data).is_err() {
-                    return (body, Some(size), None);
+                    return (body, size, None);
                 }
-                (body, Some(size), Some(ScriptBody { data, trailers }))
+                (body, size, Some(ScriptBody { data, trailers }))
             }
         }
     }
+}
+
+fn apply_response_script_result(
+    head: &mut http::response::Parts,
+    body: &mut Body,
+    address: &str,
+    script: &Script,
+    data_seen: Option<ScriptBody>,
+    result: crate::script::ScriptResult,
+    meta: &mut crate::rewrite::OutboundBodyMeta,
+) -> Result<(), ReplyError> {
+    if result.abort {
+        tracing::info!(
+            "[MITM] script {} aborted the response of {address}",
+            script.name
+        );
+        return Err(ReplyError::Abort);
+    }
+    let mut changed = false;
+    if result.status != 0 {
+        match StatusCode::from_u16(result.status).ok() {
+            Some(status) => {
+                head.status = status;
+                changed = true;
+            }
+            None => tracing::warn!(
+                "[MITM] script {} gave status {} for {address}",
+                script.name,
+                result.status
+            ),
+        }
+    }
+    if let Some(list) = &result.header {
+        head.headers = script_header(list);
+        changed = true;
+        meta.set_preserved_length_if_unset(hyper::body::Body::size_hint(body).exact());
+    }
+    if let Some(read) = data_seen
+        && (result.body.is_some() || result.trailers.is_some())
+    {
+        let data = result.body.map(Bytes::from).unwrap_or(read.data);
+        let trailers = match &result.trailers {
+            Some(list) => Some(from_list(list)).filter(|map| !map.is_empty()),
+            None => read.trailers,
+        };
+        meta.set_known_body(data.len() as u64, trailers.as_ref());
+        *body = full_with(data, trailers);
+        changed = true;
+    }
+    if changed {
+        tracing::info!(
+            "[MITM] script {} rewrote the response of {address}",
+            script.name
+        );
+    }
+    Ok(())
 }

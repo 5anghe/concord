@@ -2,8 +2,9 @@
 //! source again. Every run still gets its own runtime and context: only the compiled form is
 //! shared, never a value.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
+use concord_common::sync::lock;
 use rquickjs::{Ctx, Runtime, Value, qjs};
 
 /// What QuickJS threw while compiling or running, or why it could not start.
@@ -21,14 +22,17 @@ fn failed(err: impl std::fmt::Display) -> Thrown {
     Thrown(err.to_string())
 }
 
-/// The global-script bytecode of `source`, or the compile error.
+/// The global-script bytecode of `source`, compiled within `memory_limit` (when non-zero).
 #[allow(
     unsafe_code,
     reason = "rquickjs 0.14 has no safe call for compiling a script to bytecode"
 )]
-pub(super) fn compile(source: &str) -> Result<Vec<u8>, Thrown> {
+pub(super) fn compile(source: &str, memory_limit: usize) -> Result<Vec<u8>, Thrown> {
     let text = std::ffi::CString::new(source).map_err(failed)?;
     let runtime = Runtime::new().map_err(failed)?;
+    if memory_limit > 0 {
+        runtime.set_memory_limit(memory_limit);
+    }
     let context = rquickjs::Context::full(&runtime).map_err(failed)?;
     context.with(|ctx| {
         let raw = ctx.as_raw().as_ptr();
@@ -98,16 +102,21 @@ fn thrown(ctx: &Ctx<'_>) -> Thrown {
 }
 
 /// The polyfill and prelude every run evaluates first, with the Quantumult X layer or without.
-pub(super) fn prelude(quantumult: bool) -> &'static [u8] {
-    static PLAIN: OnceLock<Vec<u8>> = OnceLock::new();
-    static QUANTUMULT: OnceLock<Vec<u8>> = OnceLock::new();
+/// Compiled under the caller's `memory_limit` and cached only on success so a tight-budget OOM
+/// does not poison later runs.
+pub(super) fn prelude(quantumult: bool, memory_limit: usize) -> Result<Arc<[u8]>, Thrown> {
+    static PLAIN: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
+    static QUANTUMULT: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
     let slot = if quantumult { &QUANTUMULT } else { &PLAIN };
-    slot.get_or_init(|| {
-        let mut source = format!("{}\n{}", super::run::POLYFILL, super::run::PRELUDE);
-        if quantumult {
-            source.push('\n');
-            source.push_str(super::run::QUANTUMULT);
-        }
-        compile(&source).unwrap_or_default()
-    })
+    if let Some(cached) = lock(slot).clone() {
+        return Ok(cached);
+    }
+    let mut source = format!("{}\n{}", super::run::POLYFILL, super::run::PRELUDE);
+    if quantumult {
+        source.push('\n');
+        source.push_str(super::run::QUANTUMULT);
+    }
+    let compiled: Arc<[u8]> = compile(&source, memory_limit)?.into();
+    let mut guard = lock(slot);
+    Ok(guard.get_or_insert_with(|| Arc::clone(&compiled)).clone())
 }

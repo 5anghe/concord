@@ -14,11 +14,11 @@ use concord_config::mitm::MitmDef;
 use concord_config::mitm::module::ModuleInput;
 
 use crate::config::{
-    Applied, Config, ParseEnv, RawConfig, Validation, check, normalize_fingerprint,
+    Applied, Config, ParseEnv, RawConfig, Validation, check_def_for, normalize_fingerprint,
 };
 use crate::cron::LocalClock;
 use crate::engine::{MitmEngine, Shared};
-use crate::limits::Pressure;
+use crate::limits::{JqSlots, Limits, LimitsProfile, Pressure, ScriptPool};
 use crate::module_view::{ModuleView, view_module};
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
 use crate::task::{ScriptOutput, ScriptRunError};
@@ -33,6 +33,8 @@ pub struct MitmEnv {
     pub events: Arc<dyn EventSink>,
     /// Where the engines of the sections applied before the next `apply_section` run.
     pub tasks: Tasks,
+    /// Selects the Android MITM memory budget profile instead of the desktop default.
+    pub android: bool,
 }
 
 #[derive(Default)]
@@ -45,6 +47,7 @@ pub struct Mitm {
     #[cfg(feature = "script")]
     quickjs: Option<Arc<crate::quickjs::QuickJs>>,
     shared: Arc<Shared>,
+    profile: LimitsProfile,
     tasks: Mutex<Tasks>,
     state: Mutex<State>,
     current: Arc<ArcSwapOption<MitmEngine>>,
@@ -91,9 +94,11 @@ impl Mitm {
         #[cfg(not(feature = "script"))]
         let runtime = env.runtime;
         let pressure = Arc::new(Pressure::default());
+        let profile = LimitsProfile::from_android(env.android);
+        let defaults = Limits::defaults_for(profile);
         let shared = Arc::new(Shared {
             authority: Arc::new(Authority::new(env.home)),
-            captures: CaptureStore::new(pressure.clone()),
+            captures: CaptureStore::new_for(pressure.clone(), profile),
             pressure,
             trust,
             dialer: env.dialer,
@@ -101,11 +106,17 @@ impl Mitm {
             clock: env.clock,
             events: env.events,
             trusted_ca: ArcSwapOption::empty(),
+            script_pool: ScriptPool::new(
+                defaults.script_memory as usize,
+                defaults.script_concurrency,
+            ),
+            jq_slots: JqSlots::new(defaults.script_concurrency),
         });
         Mitm {
             #[cfg(feature = "script")]
             quickjs,
             shared,
+            profile,
             tasks: Mutex::new(env.tasks),
             state: Mutex::default(),
             current: Arc::new(ArcSwapOption::empty()),
@@ -156,7 +167,7 @@ impl Mitm {
     }
 
     pub fn validate(&self, raw: &RawConfig) -> Validation {
-        check(raw, &self.parse_env())
+        check_def_for(&MitmDef::read(raw), &self.parse_env(), self.profile)
     }
 
     pub fn read_module(
@@ -184,9 +195,16 @@ impl Mitm {
     }
 
     fn apply_def(&self, def: Option<MitmDef>, unread: bool) -> Vec<String> {
+        let def = def.filter(|def| def.enable);
+        let prepared_ca = def
+            .as_ref()
+            .filter(|def| def.decrypt_tls.unwrap_or(true))
+            .map(|def| normalize_fingerprint(&def.ca_fingerprint))
+            .filter(|fp| !fp.is_empty())
+            .and_then(|fp| self.shared.authority.prepare_ca_for(&fp));
         let mut state = lock(&self.state);
         let previous = self.current.load_full();
-        let Some(def) = def.filter(|def| def.enable) else {
+        let Some(def) = def else {
             state.applied = None;
             self.current.store(None);
             self.shared.captures.clear();
@@ -204,16 +222,18 @@ impl Mitm {
             && let Some(applied) = &state.applied
             && applied.compiles_from(&def, &env)
         {
+            self.shared.authority.install_prepared(prepared_ca);
             if state.running {
                 previous.notify(EVENT_PROFILE_RELOADED);
             }
             return applied.errors(unread);
         }
-        let (config, applied) = Config::compile_applied(def, &env);
+        let (config, applied) = Config::compile_applied_for(def, self.profile, &env);
         let errors = applied.errors(unread);
         if let Some(previous) = kept
             && previous.config().same(&config)
         {
+            self.shared.authority.install_prepared(prepared_ca);
             state.applied = Some(applied);
             if state.running {
                 previous.notify(EVENT_PROFILE_RELOADED);
@@ -224,6 +244,7 @@ impl Mitm {
         let engine = Arc::new(MitmEngine::new(
             config,
             self.shared.clone(),
+            prepared_ca,
             concord_common::sync::lock(&self.tasks).clone(),
         ));
         self.current.store(Some(engine.clone()));

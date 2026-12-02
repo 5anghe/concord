@@ -3,6 +3,15 @@ use std::sync::OnceLock;
 use concord_config::mitm::{IssueKind, LineError, parses, regex_source};
 use fancy_regex::{Captures, Regex};
 
+use crate::body::{BodyLease, BoundedText};
+
+pub(crate) enum ReplaceOutcome {
+    Unchanged,
+    Replaced(String),
+    Overflow,
+    Failed,
+}
+
 /// A backtracking regex, as Surge's and Loon's patterns need. fancy-regex's default step
 /// limit stands in for a match timeout; a pattern that exceeds it matches nothing.
 #[derive(Debug, thiserror::Error)]
@@ -88,24 +97,71 @@ impl Pattern {
         template: &str,
         all: bool,
     ) -> Option<Option<String>> {
-        let regex = self.regex()?;
-        let mut out: Option<String> = None;
+        match self.replace_if_matched_bounded(text, template, all, usize::MAX, None) {
+            ReplaceOutcome::Unchanged => Some(None),
+            ReplaceOutcome::Replaced(out) => Some(Some(out)),
+            ReplaceOutcome::Overflow | ReplaceOutcome::Failed => None,
+        }
+    }
+
+    /// Like [`Self::replace_if_matched`], clamping output length and buffer capacity to
+    /// `max_bytes` and charging `lease` before capacity growth; distinguishes `Overflow` from
+    /// `Unchanged` and regex runtime failure.
+    pub(crate) fn replace_if_matched_bounded(
+        &self,
+        text: &str,
+        template: &str,
+        all: bool,
+        max_bytes: usize,
+        mut lease: Option<&mut BodyLease>,
+    ) -> ReplaceOutcome {
+        let Some(regex) = self.regex() else {
+            return ReplaceOutcome::Failed;
+        };
+        let mut out: Option<BoundedText<'_>> = None;
         let mut last = 0;
         for caps in regex.captures_iter(text) {
-            let caps = caps.ok()?;
-            let whole = caps.get(0)?;
-            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buf.push_str(text.get(last..whole.start())?);
-            Self::expand(regex, &caps, template, text, buf);
+            let Ok(caps) = caps else {
+                return ReplaceOutcome::Failed;
+            };
+            let Some(whole) = caps.get(0) else {
+                return ReplaceOutcome::Failed;
+            };
+            if out.is_none() {
+                match BoundedText::new(text.len(), max_bytes, lease.take()) {
+                    Ok(buf) => out = Some(buf),
+                    Err(()) => return ReplaceOutcome::Overflow,
+                }
+            }
+            let Some(buf) = out.as_mut() else {
+                return ReplaceOutcome::Failed;
+            };
+            let Some(prefix) = text.get(last..whole.start()) else {
+                return ReplaceOutcome::Failed;
+            };
+            if buf.push_str(prefix).is_err() {
+                return ReplaceOutcome::Overflow;
+            }
+            if Self::expand(regex, &caps, template, text, buf).is_err() {
+                return ReplaceOutcome::Overflow;
+            }
             last = whole.end();
             if !all {
                 break;
             }
         }
         if let Some(buf) = &mut out {
-            buf.push_str(text.get(last..)?);
+            let Some(tail) = text.get(last..) else {
+                return ReplaceOutcome::Failed;
+            };
+            if buf.push_str(tail).is_err() {
+                return ReplaceOutcome::Overflow;
+            }
         }
-        Some(out)
+        match out {
+            Some(buf) => ReplaceOutcome::Replaced(buf.into_string()),
+            None => ReplaceOutcome::Unchanged,
+        }
     }
 
     /// .NET replacement syntax: `$1`, `${name}`, `$&`, `` $` ``, `$'`, `$_`, `$$`.
@@ -114,8 +170,8 @@ impl Pattern {
         caps: &Captures<'_, str>,
         template: &str,
         input: &str,
-        out: &mut String,
-    ) {
+        out: &mut BoundedText<'_>,
+    ) -> Result<(), ()> {
         let bytes = template.as_bytes();
         let mut i = 0;
         while let Some(&c) = bytes.get(i) {
@@ -124,35 +180,35 @@ impl Pattern {
                     .get(i..)
                     .and_then(|rest| rest.find('$'))
                     .map_or(template.len(), |at| i + at);
-                out.push_str(template.get(i..end).unwrap_or_default());
+                out.push_str(template.get(i..end).unwrap_or_default())?;
                 i = end;
                 continue;
             }
             let Some(&next) = bytes.get(i + 1) else {
-                out.push('$');
+                out.push('$')?;
                 break;
             };
             match next {
                 b'$' => {
-                    out.push('$');
+                    out.push('$')?;
                     i += 2;
                 }
                 b'&' => {
-                    push_group(caps, 0, out);
+                    push_group(caps, 0, out)?;
                     i += 2;
                 }
                 b'`' => {
                     let start = caps.get(0).map_or(0, |m| m.start());
-                    out.push_str(input.get(..start).unwrap_or_default());
+                    out.push_str(input.get(..start).unwrap_or_default())?;
                     i += 2;
                 }
                 b'\'' => {
                     let end = caps.get(0).map_or(0, |m| m.end());
-                    out.push_str(input.get(end..).unwrap_or_default());
+                    out.push_str(input.get(end..).unwrap_or_default())?;
                     i += 2;
                 }
                 b'_' => {
-                    out.push_str(input);
+                    out.push_str(input)?;
                     i += 2;
                 }
                 b'{' => {
@@ -160,13 +216,13 @@ impl Pattern {
                     match close {
                         Some(len) => {
                             let name = template.get(i + 2..i + 2 + len).unwrap_or_default();
-                            if !Self::push_named(regex, caps, name, out) {
-                                out.push_str(template.get(i..i + 3 + len).unwrap_or_default());
+                            if !Self::push_named(regex, caps, name, out)? {
+                                out.push_str(template.get(i..i + 3 + len).unwrap_or_default())?;
                             }
                             i += 3 + len;
                         }
                         None => {
-                            out.push('$');
+                            out.push('$')?;
                             i += 1;
                         }
                     }
@@ -188,45 +244,52 @@ impl Pattern {
                     };
                     match number {
                         Some(n) => {
-                            push_group(caps, n, out);
+                            push_group(caps, n, out)?;
                             i += 1 + taken;
                         }
                         None => {
-                            out.push('$');
+                            out.push('$')?;
                             i += 1;
                         }
                     }
                 }
                 _ => {
-                    out.push('$');
+                    out.push('$')?;
                     i += 1;
                 }
             }
         }
+        Ok(())
     }
 
-    fn push_named(regex: &Regex, caps: &Captures<'_, str>, name: &str, out: &mut String) -> bool {
+    fn push_named(
+        regex: &Regex,
+        caps: &Captures<'_, str>,
+        name: &str,
+        out: &mut BoundedText<'_>,
+    ) -> Result<bool, ()> {
         if let Ok(n) = name.parse::<usize>() {
             if n >= caps.len() {
-                return false;
+                return Ok(false);
             }
-            push_group(caps, n, out);
-            return true;
+            push_group(caps, n, out)?;
+            return Ok(true);
         }
         match caps.name(name) {
             Some(group) => {
-                out.push_str(group.as_str());
-                true
+                out.push_str(group.as_str())?;
+                Ok(true)
             }
-            None => regex.capture_names().flatten().any(|known| known == name),
+            None => Ok(regex.capture_names().flatten().any(|known| known == name)),
         }
     }
 }
 
-fn push_group(caps: &Captures<'_, str>, n: usize, out: &mut String) {
+fn push_group(caps: &Captures<'_, str>, n: usize, out: &mut BoundedText<'_>) -> Result<(), ()> {
     if let Some(group) = caps.get(n) {
-        out.push_str(group.as_str());
+        out.push_str(group.as_str())?;
     }
+    Ok(())
 }
 
 /// Built here only when [parses] refuses it, for fancy-regex's own message.

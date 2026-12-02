@@ -915,7 +915,9 @@ async fn a_script_line_asks_for_full_header_mode() {
 
 #[tokio::test]
 async fn max_size_minus_one_reads_a_body_past_the_engine_limit_for_one() {
-    let big = vec![b'a'; 5 << 20];
+    let default_body =
+        crate::limits::Limits::defaults_for(crate::limits::LimitsProfile::Desktop).max_body_size;
+    let big = vec![b'a'; usize::try_from(default_body).unwrap() + (1 << 20)];
     let handler: Handler = {
         let big = big.clone();
         Arc::new(move |_| Reply {
@@ -1297,15 +1299,28 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
     );
     assert_eq!(bodies.available_permits(), 256);
 
+    // With only 56 permits free, expanding 21 B -> 84 B overflows the body lease so the rewrite
+    // discards the expansion and bypasses further body processing in this direction (downstream
+    // requires-body scripts do not re-buffer), forwarding the original 21 B body untouched.
     let taken = bodies.clone().try_acquire_many_owned(200).unwrap();
     let count_before = lock(&seen).len();
     let req = client.request("POST", "/grow", &[], "X");
     let reply = client.send(req).await.unwrap();
     assert_eq!(
         reply.text(),
-        expected_grown,
-        "extra permit timeout skips script and keeps rewritten body"
+        "example.test|/grow||X",
+        "over-budget body expansion overflows cleanly back to original bytes and bypasses downstream scripts"
     );
+    assert_eq!(lock(&seen).len(), count_before);
+    drop(taken);
+    assert_eq!(bodies.available_permits(), 256);
+
+    // With only 10 permits free (< 21 B response), both rewrite and script pass through untouched.
+    let taken = bodies.clone().try_acquire_many_owned(246).unwrap();
+    let count_before = lock(&seen).len();
+    let req = client.request("POST", "/grow", &[], "X");
+    let reply = client.send(req).await.unwrap();
+    assert_eq!(reply.text(), "example.test|/grow||X");
     assert_eq!(lock(&seen).len(), count_before);
     drop(taken);
     assert_eq!(bodies.available_permits(), 256);

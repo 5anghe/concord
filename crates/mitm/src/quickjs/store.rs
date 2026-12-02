@@ -7,6 +7,8 @@ use concord_platform::{HomeDir, StringMapFile};
 
 use crate::ca::AUTHORITY_DIR;
 
+/// Surge manual (`$persistentStore.write`): 4 MB on iOS, 32 MB on Mac; Concord uses 4 MiB on
+/// both platforms.
 const MAX_VALUE: usize = 4 << 20;
 const MAX_SIZE: usize = 8 << 20;
 const FLUSH_DELAY: Duration = Duration::from_millis(10);

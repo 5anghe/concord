@@ -116,3 +116,44 @@ and yacd connect as they do to other Clash cores. [compatibility.md](compatibili
 An application can run Concord as a child process on desktop or load `libconcord.so` on Android, and drive it through
 the JSON-RPC 2.0 API described in [`schema/api.json`](../schema/api.json): configuration, connections, traffic, logs
 and DNS queries, with cancellation and live streams.
+
+## MITM Resource Limits
+
+When `mitm.enable` is true, Concord selects platform defaults internally (`LimitsProfile::Desktop` vs
+`LimitsProfile::Android`) from a single total memory budget and Surge's concurrency/body defaults. Any field set to a
+positive value under `mitm.limits` overrides the default; omitting `memory-budget` uses the platform default (or accepts
+a legacy explicit `capture-bytes` without a budget), whereas an explicit `memory-budget <= 0` or a budget smaller than
+fixed allocations (plus any explicit `capture-bytes`) is rejected. Omitting `capture-bytes` derives it as the residual
+of the effective budget after fixed allocations.
+
+| Setting | Desktop default | Android default | Notes |
+| --- | --- | --- | --- |
+| `memory-budget` | `486 MiB` (`509,607,936 B`) | `97,021,184 B` (~92.53 MiB) | Total MITM memory budget; Android budget is sized so residual `capture-bytes` stays `16 MiB` |
+| `script-concurrency` | `2` | `2` | Engine-wide script concurrency shared by HTTP, task, and hook scripts (Surge JSC limit) |
+| `max-body-size` (`B`) | `10 MiB` | `1 MiB` | Surge macOS / iOS `max-size` defaults; responses over `max-size` pass through untouched (original encoding and bytes) unless a module sets `max-size` |
+| `body-buffer` | `40 MiB` (`2 * C * B`) | `4 MiB` (`2 * C * B`) | Shared request/response body permit pool |
+| `script-memory` | `240 MiB` (`12 * C * B`) | `24 MiB` (`12 * C * B`) | Total live QuickJS heap pool; per-slot runtime limit is `script-memory / script-concurrency` (`12 * B` multiplier: `120 MiB` desktop, `12 MiB` Android). Config-time syntax checks run outside this pool under a dedicated compile mutex (at most one transient runtime capped at the candidate single-slot size, from trusted user-installed modules) |
+| `capture-entries` | `2000` | `500` | Maximum retained HTTP capture records |
+| `capture-bytes` | `43,928,576 B` (~41.89 MiB) | `16 MiB` (`16,777,216 B`) | Residual capture body byte cap after fixed allocations |
+| `certificate-cache` | `1024` | `256` | Forged leaf certificate LRU capacity (Android sizes 1:1 with `max-sessions`) |
+| `max-sessions` | `0` (unbounded) | `256` | Maximum concurrent decrypted TLS sessions |
+
+Fixed MITM script and UI product limits across both platforms:
+
+- Persistent script store total cap (`$persistentStore`): `8 MiB` on disk and in memory.
+- Persistent script store per-value cap (`$persistentStore.write`): `4 MiB` on both desktop and Android (Surge documents `4 MB` on iOS and `32 MB` on Mac).
+- Maximum per-request/response script timeout: `60 s` (default `5 s`).
+- Maximum cron/event/generic task script timeout: `3600 s`.
+- Maximum `console.log` lines retained for manual script run output: `200`.
+
+Budget accounting reserves used to derive residual `capture-bytes` from `memory-budget`:
+
+- Body buffering/rewrite budget reserve (`3 * body-buffer`): the budget formula reserves `3x` `body-buffer` across raw wire frames (`<= 1x`, sharing zero-copy `Bytes` slices with `ChunkQueue` and zero-allocation RFC 1952 gzip header skipping), decoded text (`<= 1x`), and bounded replacement output (`<= 1x`). At runtime, the body semaphore capacity is `body-buffer` (`2 * C * B`); each admitted body reserves `Content-Length` (when known and unencoded) or `max-body-size` at admission and tops up incrementally via `BodyLease::ensure` to the largest single phase. Any rule overflow discards partial rewrites, bypasses downstream body processing in that direction, and forwards the original raw frames, `Content-Encoding`, framing, and trailers untouched. This `3x` factor is a budget-formula planning reserve rather than a strict worst-case upper bound; exact capacity-based charging, permit handoff with retained fallback/script copies (`Resumed`, overflow fallback, `clone_unencoded_bytes`), in-rule text release across multi-replacement rules, and cross-reload body-pool overlap are tracked for a follow-up body-accounting hardening pass.
+- jq evaluation note (outside the `3 * body-buffer` reserve):
+  - Remote JSON nesting depth is pre-scanned in `O(n)` time and `O(1)` stack on every JSON parse entry point (outer body input and native `fromjson`), matching `serde_json`'s default depth boundary (`128`: up to `127` nested containers accepted, `128` rejected). Native `fromjson` streams lazily and stops on the first parse error.
+  - jq runs on a dedicated `"mitm-jq"` thread with an explicit `8 MiB` stack (analogue to the Linux/macOS default main-thread stack) so Tokio worker stack configuration cannot cause recursion overflow. Concurrent jq threads (including timed-out evaluations still unwinding) are bounded engine-wide to `script-concurrency` (`C`); requests unable to acquire a slot within the body wait window bypass untouched.
+  - Untrusted remote JSON input is bounded by `max-body-size` (`B`, matching Surge's `body-json-jq` over full `max-size`), with no separate jq input cap; the process memory watchdog provides the backstop. Single-input AST expansion (`jaq-json 2.0.3` with `Val = 16 B`, `Map = 64 B` on 64-bit / `40 B` on 32-bit), lazy serialization (currently pre-pushing `Vec<FmtItem>` and collecting `BigInt` limbs on accepted values), and allocator-size-class / full-concurrency whole-process bounds are tracked alongside the follow-up body-accounting hardening pass.
+  - Filter-constructed intermediates come from trusted user-installed module configurations (`jaq-core 3.1.2` provides no memory hook). The rewrite timeout (`5 s`) only abandons waiting and forwards the original body immediately; the evaluation thread runs to completion and holds both its `BodyLease` permits and its `jq` concurrency slot until it exits.
+- Active decrypted TLS/HTTP session reserve: `96 KiB` per session (product planning reserve, not a worst-case mechanism bound; `rustls` lazily allocates up to `16 KiB` plaintext + `64 KiB` send buffers per side and `hyper` H1/H2 lazily allocates read/window buffers under backpressure).
+- Per-entry capture container/index reserve: `2 KiB` per `capture-entries` record (product planning reserve for typical ~20-header exchanges covering `BTreeMap`/`Vec` containers, store indices, and allocator rounding beyond `Exchange::footprint()`).
+- Forged leaf certificate cache reserve: `2253 B` (~2.2 KiB) per `certificate-cache` entry (product planning reserve for typical 1–2 SAN P-256 leaves covering two DER copies plus `Leaf`/`CertifiedKey`/`HashMap` metadata, sharing one P-256 keypair).

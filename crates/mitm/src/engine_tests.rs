@@ -332,6 +332,37 @@ async fn map_local_and_request_body_mocks_read_the_request_head() {
 }
 
 #[tokio::test]
+async fn request_body_mock_exceeding_rewrite_cap_preserves_mock_content_length() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+        let big_mock = "0123456789abcdefghijklmn"; // 24 bytes > max-body-size 16
+        let errors = rig.config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "limits": { "max-body-size": 16 },
+            "request-body-mock": [
+                format!(r#"^https://example\.test/over data-type=text data="{big_mock}""#),
+            ],
+            "body-rewrite": [r"http-request ^https://example\.test/over never matched"],
+        }));
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+            .await
+            .unwrap();
+        // Original Content-Length is 4 ("orig"), mock is 24 bytes (> cap 16) and rewrite hits Rest.
+        let request = client.request("POST", "/over", &[], "orig");
+        assert_eq!(
+            client.send(request).await.unwrap().text(),
+            format!("example.test|/over||{big_mock}"),
+            "bypassed rewrite step must preserve incoming mock Content-Length (24, not stale 4)"
+        );
+    })
+    .await
+    .expect("request_body_mock_exceeding_rewrite_cap_preserves_mock_content_length timed out");
+}
+
+#[tokio::test]
 async fn a_map_local_file_larger_than_a_piece_is_read_from_disk_at_each_answer() {
     let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     let resources = rig.resources();

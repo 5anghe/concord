@@ -89,6 +89,7 @@ pub(crate) struct OutRequest {
     pub body: Body,
     pub has_body: bool,
     pub length: Option<u64>,
+    pub body_meta: crate::rewrite::OutboundBodyMeta,
 }
 
 impl OutRequest {
@@ -101,7 +102,6 @@ impl OutRequest {
     pub fn set_body(&mut self, body: Body, length: Option<u64>) {
         self.body = body;
         self.length = length;
-        set_length(&mut self.headers, length);
     }
 }
 
@@ -605,6 +605,7 @@ impl Session {
             body,
             has_body,
             length,
+            body_meta: crate::rewrite::OutboundBodyMeta::default(),
         };
         let mut scan = self.core.config.rules.scan_request(&out.url.raw);
         if let Some((status, headers, data)) = self.rewrite_head(&mut out, &mut target, &mut scan) {
@@ -616,12 +617,17 @@ impl Session {
             return Err(aborted(&cap, "aborted by a script"));
         }
         let sent = Sent::of(&out, resp_plan.needs_sent_headers);
-        let (mut head, body, upstream_upgrade) = match target.answer.take() {
+        let (mut head, body, upstream_upgrade, resp_meta) = match target.answer.take() {
             Some(answer) => {
                 let mut head = Response::new(()).into_parts().0;
                 head.status = answer.status;
                 head.headers = answer.headers;
-                (head, full(answer.body), None)
+                (
+                    head,
+                    full(answer.body),
+                    None,
+                    crate::rewrite::OutboundBodyMeta::default(),
+                )
             }
             None => {
                 let (response, upgrade) = match self.round_trip(out, &target).await {
@@ -630,17 +636,17 @@ impl Session {
                 };
                 let (mut head, incoming) = response.into_parts();
                 let mut body = from_incoming(incoming);
-                match self
+                let meta = match self
                     .rewrite_response(&mut head, &mut body, &sent, &mut target, &resp_plan)
                     .await
                 {
-                    Ok(()) => {}
+                    Ok(meta) => meta,
                     Err(ReplyError::Abort) => return Err(aborted(&cap, "aborted by a script")),
                     Err(ReplyError::Failed(message)) => {
                         return self.proxy_error(&cap, &message, guard);
                     }
-                }
-                (head, body, upgrade)
+                };
+                (head, body, upgrade, meta)
             }
         };
         let mut body = body;
@@ -652,6 +658,7 @@ impl Session {
             body = empty();
         } else {
             remove_hop_by_hop(&mut head.headers, false);
+            crate::rewrite::finalize_outbound_headers(&mut head.headers, &resp_meta);
         }
         head.version = Version::HTTP_11;
         head.extensions = Extensions::new();

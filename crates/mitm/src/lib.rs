@@ -13,6 +13,7 @@ mod engine_tests;
 mod exchange;
 mod facade;
 mod forward;
+mod gzip;
 mod headers;
 mod heads;
 mod hooks;
@@ -27,6 +28,7 @@ mod pattern;
 mod quickjs;
 #[cfg(test)]
 mod reload_tests;
+mod rewrite;
 #[cfg(test)]
 mod routing_tests;
 mod rules;
@@ -55,7 +57,8 @@ pub use cron::{LocalClock, UtcClock};
 pub use engine::MitmEngine;
 pub use facade::{Mitm, MitmEnv};
 pub use limits::{
-    PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY, RawLimits,
+    LimitError, Limits, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY,
+    RawLimits, default_limits, resolve_limits,
 };
 pub use module_view::{IgnoredView, ModuleView, RuleView};
 #[cfg(feature = "script")]

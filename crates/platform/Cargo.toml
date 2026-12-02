@@ -13,6 +13,7 @@ doctest = false
 
 [features]
 jemalloc = ["dep:tikv-jemalloc-sys"]
+testing = []
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }

@@ -17,12 +17,12 @@ use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::ca::{Authority, Ca};
+use crate::ca::{Authority, Ca, PreparedCa};
 use crate::capture::CaptureStore;
 use crate::clienthello::{ClientHello, Peeker, RECORD_TYPE_HANDSHAKE, peek_client_hello};
 use crate::config::Config;
 use crate::cron::LocalClock;
-use crate::limits::{PRESSURE_RELAY, Pressure, ScriptGate};
+use crate::limits::{JqSlots, PRESSURE_RELAY, Pressure, ScriptPool};
 use crate::script::{Script, ScriptDial, ScriptError, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
@@ -35,10 +35,6 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIC_MEMORY: Duration = Duration::from_secs(60);
 const QUIC_CACHE_SIZE: usize = 4096;
-const TASK_CONCURRENCY: usize = 2;
-/// Surge's overview, "Performance Constraints": at most 2 JSC sessions run at once, the
-/// engine it recommends for `rule` and `dns` scripts.
-const HOOK_CONCURRENCY: usize = 2;
 const HTTP_METHODS: [&[u8]; 8] = [
     b"GET ",
     b"POST ",
@@ -65,6 +61,9 @@ pub(crate) struct Shared {
     pub clock: Arc<dyn LocalClock>,
     pub events: Arc<dyn EventSink>,
     pub trusted_ca: ArcSwapOption<String>,
+    pub script_pool: ScriptPool,
+    /// Cross-reload concurrency gate for dedicated `"mitm-jq"` OS threads.
+    pub jq_slots: Arc<JqSlots>,
 }
 
 #[derive(Default)]
@@ -95,9 +94,6 @@ pub(crate) struct Core {
     pub config: Config,
     pub shared: Arc<Shared>,
     pub bodies: Arc<Semaphore>,
-    pub session_gate: ScriptGate,
-    pub task_gate: ScriptGate,
-    pub hook_gate: ScriptGate,
     /// Where this section's sessions, scripts and schedule run; the engine stops them.
     pub tasks: concord_common::Tasks,
     /// Cancelled once another section's engine takes over or MITM is turned off: each
@@ -321,13 +317,12 @@ impl Core {
 
     pub async fn invoke(
         &self,
-        gate: &ScriptGate,
         script: &Script,
         mut invocation: ScriptInvocation,
         dial: Arc<dyn ScriptDial>,
     ) -> Result<ScriptResult, ScriptError> {
         let deadline = tokio::time::Instant::now() + script.timeout;
-        let Some(_slot) = gate.enter(script.timeout).await else {
+        let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
             return Err(ScriptError("every script slot stayed taken".to_string()));
         };
         invocation.name.clone_from(&script.name);
@@ -337,8 +332,10 @@ impl Core {
         invocation.binary_body = script.binary_body;
         invocation.full_header = script.full_header;
         invocation.max_body_size = self.config.limits.max_body_size;
-        invocation.memory_limit = self.config.limits.script_memory;
+        invocation.memory_limit = slot.memory_limit();
         invocation.dial = dial;
+        invocation.permit = Some(slot);
+        invocation.trust = Some(self.trust.clone());
         let events = self.shared.events.clone();
         let (connection, exchange) = (invocation.connection, invocation.exchange);
         invocation.notify = Some(Arc::new(move |mut notice: ScriptNotification| {
@@ -367,17 +364,10 @@ impl MitmEngine {
     pub(crate) fn new(
         config: Config,
         shared: Arc<Shared>,
+        prepared_ca: Option<PreparedCa>,
         tasks: concord_common::Tasks,
     ) -> MitmEngine {
-        if config.enable && config.decrypt_tls && !config.ca_fingerprint.is_empty() {
-            let stale = shared
-                .authority
-                .available()
-                .is_none_or(|ca| ca.fingerprint() != config.ca_fingerprint);
-            if stale && let Err(err) = shared.authority.reload() {
-                tracing::warn!("[MITM] reading the CA again: {err}");
-            }
-        }
+        shared.authority.install_prepared(prepared_ca);
         shared
             .authority
             .set_cache_size(config.limits.certificate_cache);
@@ -388,6 +378,10 @@ impl MitmEngine {
         );
         let limits = config.limits;
         let trust = shared.trust.load_full();
+        shared
+            .script_pool
+            .configure(limits.script_memory as usize, limits.script_concurrency);
+        shared.jq_slots.set_limit(limits.script_concurrency);
         let core = Arc::new(Core {
             config,
             shared,
@@ -395,9 +389,6 @@ impl MitmEngine {
             bodies: Arc::new(Semaphore::new(
                 usize::try_from(limits.body_buffer).unwrap_or(1),
             )),
-            session_gate: ScriptGate::new(limits.script_concurrency),
-            task_gate: ScriptGate::new(TASK_CONCURRENCY),
-            hook_gate: ScriptGate::new(HOOK_CONCURRENCY),
             tasks,
             replaced: CancellationToken::new(),
             sessions: AtomicUsize::new(0),

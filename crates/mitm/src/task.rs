@@ -293,7 +293,7 @@ async fn run_task(
     };
     tracing::info!("[MITM] running script {}", script.name);
     let dial = Arc::new(TaskDial { core: core.clone() });
-    let result = core.invoke(&core.task_gate, script, invocation, dial).await;
+    let result = core.invoke(script, invocation, dial).await;
     if let Err(err) = &result {
         tracing::warn!("[MITM] script {}: {err}", script.name);
     }

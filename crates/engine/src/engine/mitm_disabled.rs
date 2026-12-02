@@ -15,6 +15,7 @@ impl MitmService {
         _table: Arc<ConnTable>,
         _fetcher: Arc<dyn concord_group::Fetcher>,
         _events: Arc<dyn concord_common::EventSink>,
+        _android: bool,
     ) -> Self {
         MitmService
     }

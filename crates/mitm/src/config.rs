@@ -8,7 +8,7 @@ use concord_config::mitm::{HostEntryDef, IssueKind, Items, LineError, MitmDef, M
 use serde::Serialize;
 
 use crate::hostlist::{HostList, hosts_view};
-use crate::limits::{Limits, Resolve};
+use crate::limits::{Limits, LimitsProfile, Resolve, script_slot_bytes};
 use crate::rules::{
     FileRecord, ResourceDir, Rules, compile_body_rewrite, compile_header_rewrite,
     compile_map_local, compile_url_rewrite,
@@ -154,7 +154,7 @@ fn read_hosts(list: &mut HostList, read: &Items<HostEntryDef>) -> LineRead {
 }
 
 impl Config {
-    fn empty(def: &MitmDef) -> Config {
+    fn from_limits(def: &MitmDef, limits: Limits) -> Config {
         Config {
             enable: def.enable,
             decrypt_tls: def.decrypt_tls.unwrap_or(true),
@@ -165,7 +165,7 @@ impl Config {
             sources: SourceList::default(),
             auto_quic_block: def.auto_quic_block.unwrap_or(true),
             h2: def.h2,
-            limits: def.limits.resolve(),
+            limits,
             rules: Rules::default(),
             plain_http: false,
             def: Arc::default(),
@@ -281,7 +281,11 @@ impl Config {
                 )
             },
         );
-        let mut script_batch = None;
+        let compile_slot = script_slot_bytes(
+            self.limits.script_memory as usize,
+            self.limits.script_concurrency,
+        );
+        let mut script_batch = env.scripts.batch_with_limit(compile_slot);
         each("script", &def.script, visit, |read, module| {
             compiled(
                 read,
@@ -312,7 +316,27 @@ impl Config {
 
     /// The section in force and the applied snapshot of its spelling, resources, and errors.
     pub(crate) fn compile_applied(def: MitmDef, env: &ParseEnv) -> (Config, Applied) {
-        let mut config = Config::empty(&def);
+        Self::compile_applied_for(def, LimitsProfile::current(), env)
+    }
+
+    pub(crate) fn compile_applied_for(
+        def: MitmDef,
+        profile: LimitsProfile,
+        env: &ParseEnv,
+    ) -> (Config, Applied) {
+        let limits = match def.limits.resolve_for(profile) {
+            Ok(limits) => limits,
+            Err(err) => {
+                tracing::warn!(
+                    section = "mitm.limits",
+                    profile = ?profile,
+                    error = %err,
+                    "[MITM] invalid mitm.limits ({err}); falling back to platform defaults"
+                );
+                Limits::defaults_for(profile)
+            }
+        };
+        let mut config = Config::from_limits(&def, limits);
         let mut errors = Vec::new();
         let resources = Arc::new(
             config.add_lines(&def, env, &mut |key, _, text, origin, read| {
@@ -379,13 +403,33 @@ pub struct LineEntry {
     pub view: LineView,
 }
 
+#[cfg(test)]
 pub fn check(raw: &RawConfig, env: &ParseEnv) -> Validation {
-    check_def(&MitmDef::read(raw), env)
+    check_def_for(&MitmDef::read(raw), env, LimitsProfile::current())
 }
 
 pub(crate) fn check_def(def: &MitmDef, env: &ParseEnv) -> Validation {
+    check_def_for(def, env, LimitsProfile::current())
+}
+
+pub(crate) fn check_def_for(def: &MitmDef, env: &ParseEnv, profile: LimitsProfile) -> Validation {
     let mut validation = Validation::default();
-    let mut scratch = Config::empty(&MitmDef::default());
+    let limits = match def.limits.resolve_for(profile) {
+        Ok(limits) => limits,
+        Err(err) => {
+            validation
+                .issues
+                .entry("limits".to_string())
+                .or_default()
+                .push(Issue {
+                    index: 0,
+                    kind: IssueKind::Syntax,
+                    message: err.to_string(),
+                });
+            Limits::defaults_for(profile)
+        }
+    };
+    let mut scratch = Config::from_limits(&MitmDef::default(), limits);
     scratch.add_lines(def, env, &mut |key, index, _, _, read| {
         if let Some(err) = read.error {
             let issue = Issue {
@@ -744,5 +788,77 @@ mod tests {
         assert!(!reordered.still_matches(&env));
         std::fs::write(res_dir.join("small.txt"), small).unwrap();
         assert!(reordered.still_matches(&env));
+    }
+
+    #[test]
+    fn invalid_limits_fallback_emits_warn_log_with_section_actual_and_budget() {
+        use std::sync::Mutex;
+
+        struct WarnCapture(Arc<Mutex<Vec<String>>>);
+        struct MsgVisitor(String);
+        impl tracing::field::Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_string();
+                }
+            }
+        }
+        impl tracing::Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut v = MsgVisitor(String::new());
+                    event.record(&mut v);
+                    concord_common::sync::lock(&self.0).push(v.0);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let (_home, env) = env();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(WarnCapture(captured.clone()));
+
+        let mut raw = RawConfig {
+            enable: true,
+            ..RawConfig::default()
+        };
+        raw.limits.memory_budget = Some(1 << 20);
+        let expected_err = raw
+            .limits
+            .resolve_for(LimitsProfile::Desktop)
+            .expect_err("1 MiB budget must exceed fixed desktop allocations");
+        let expected_text = expected_err.to_string();
+
+        let (config, applied) =
+            Config::compile_applied_for(MitmDef::read(&raw), LimitsProfile::Desktop, &env);
+        assert!(
+            applied.errors(true).is_empty(),
+            "apply semantics must stay unchanged without returning an error"
+        );
+        assert_eq!(config.limits, Limits::defaults_for(LimitsProfile::Desktop));
+
+        let warnings = concord_common::sync::lock(&captured);
+        assert!(
+            warnings.iter().any(|msg| {
+                msg.contains("mitm.limits")
+                    && msg.contains("1048576")
+                    && msg.contains(&expected_text)
+            }),
+            "expected warn log naming mitm.limits, actual required bytes, and budget; got {warnings:?}"
+        );
     }
 }

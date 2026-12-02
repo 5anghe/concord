@@ -250,7 +250,7 @@ impl Ca {
 
     fn cache_leaf(&self, host: String, leaf: Arc<Leaf>) {
         let size = match self.cache_size.load(Ordering::Relaxed) {
-            0 => crate::limits::DEFAULT_CERTIFICATE_CACHE as usize,
+            0 => crate::limits::DESKTOP_CERTIFICATE_CACHE as usize,
             size => size,
         };
         lock(&self.leaves).insert(host, leaf, size);
@@ -442,7 +442,7 @@ fn parse_ca(cert_pem: &str, key_pem: &str) -> Result<Ca, CaError> {
         },
         leaves: Mutex::default(),
         inflight: Mutex::default(),
-        cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
+        cache_size: AtomicUsize::new(crate::limits::DESKTOP_CERTIFICATE_CACHE as usize),
         retired: CancellationToken::new(),
         #[cfg(test)]
         issue_count: AtomicUsize::new(0),
@@ -513,14 +513,26 @@ struct AuthorityState {
     error: Option<Arc<str>>,
 }
 
+#[cfg(test)]
+pub(crate) type CaReadHook = Arc<dyn Fn(std::thread::ThreadId) + Send + Sync>;
+
+/// Pre-loaded CA data produced on a blocking prepare thread and installed without file I/O during
+/// [`crate::Mitm::commit`].
+pub(crate) struct PreparedCa {
+    observed_version: u64,
+    next: Result<Ca, CaError>,
+}
+
 /// The CA of a home directory. A missing CA is remembered too, because the
 /// engine asks for it on every connection.
 pub struct Authority {
     home: Arc<HomeDir>,
     state: ArcSwap<AuthorityState>,
     loaded: std::sync::atomic::AtomicBool,
-    load_lock: Mutex<()>,
+    state_lock: Mutex<u64>,
     cache_size: AtomicUsize,
+    #[cfg(test)]
+    ca_read_hook: Mutex<Option<CaReadHook>>,
 }
 
 impl Authority {
@@ -532,9 +544,16 @@ impl Authority {
                 error: None,
             }),
             loaded: std::sync::atomic::AtomicBool::new(false),
-            load_lock: Mutex::new(()),
-            cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
+            state_lock: Mutex::new(0),
+            cache_size: AtomicUsize::new(crate::limits::DESKTOP_CERTIFICATE_CACHE as usize),
+            #[cfg(test)]
+            ca_read_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ca_read_hook(&self, hook: Option<CaReadHook>) {
+        *lock(&self.ca_read_hook) = hook;
     }
 
     /// Sizes the leaf cache of the CA in use and of every one read or made after it.
@@ -561,12 +580,21 @@ impl Authority {
         &self.home
     }
 
+    fn read_ca_disk(&self) -> Result<Ca, CaError> {
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.ca_read_hook).clone() {
+            hook(std::thread::current().id());
+        }
+        load_ca(&self.home)
+    }
+
     /// `Err(CaError::Missing)` while none has been generated.
     pub fn current(&self) -> Result<Arc<Ca>, CaError> {
         if !self.loaded.load(Ordering::Acquire) {
-            let _guard = lock(&self.load_lock);
+            let mut version = lock(&self.state_lock);
             if !self.loaded.load(Ordering::Acquire) {
-                self.replace(load_ca(&self.home));
+                let next = self.read_ca_disk();
+                self.replace_locked(&mut version, next);
             }
         }
         let state = self.state.load();
@@ -591,20 +619,73 @@ impl Authority {
     }
 
     pub fn renew(&self) -> Result<Arc<Ca>, CaError> {
+        let mut version = lock(&self.state_lock);
         let ca = generate_ca(&self.home)?;
-        self.replace(Ok(ca));
+        self.replace_locked(&mut version, Ok(ca));
+        drop(version);
         self.current()
+    }
+
+    /// Reads the CA from disk off-runtime during `Mitm::prepare` whenever the expected
+    /// fingerprint does not match the currently loaded CA (or nothing is loaded yet).
+    pub(crate) fn prepare_ca_for(&self, expected_fingerprint: &str) -> Option<PreparedCa> {
+        if expected_fingerprint.is_empty() {
+            return None;
+        }
+        let observed_version = {
+            let version = lock(&self.state_lock);
+            let matches_loaded = self.loaded.load(Ordering::Acquire)
+                && self
+                    .state
+                    .load()
+                    .ca
+                    .as_ref()
+                    .is_some_and(|ca| ca.fingerprint == expected_fingerprint);
+            if matches_loaded {
+                return None;
+            }
+            *version
+        };
+        let next = self.read_ca_disk();
+        Some(PreparedCa {
+            observed_version,
+            next,
+        })
+    }
+
+    /// Installs CA data previously loaded in `Mitm::prepare` without any disk I/O, discarding
+    /// stale candidates if a concurrent `renew` or `reload` changed the authority version.
+    pub(crate) fn install_prepared(&self, prepared: Option<PreparedCa>) {
+        let Some(PreparedCa {
+            observed_version,
+            next,
+        }) = prepared
+        else {
+            return;
+        };
+        let mut version = lock(&self.state_lock);
+        if *version != observed_version {
+            return;
+        }
+        if let Err(err) = &next {
+            tracing::warn!("[MITM] reading the CA again: {err}");
+        }
+        self.replace_locked(&mut version, next);
     }
 
     /// Reads the CA from disk again, for one another process wrote.
     pub fn reload(&self) -> Result<Arc<Ca>, CaError> {
-        self.replace(load_ca(&self.home));
+        let mut version = lock(&self.state_lock);
+        let next = self.read_ca_disk();
+        self.replace_locked(&mut version, next);
+        drop(version);
         self.current()
     }
 
     /// Ends the decrypted connections of a CA that is no longer the one in use;
     /// the same CA read again keeps serving them.
-    fn replace(&self, next: Result<Ca, CaError>) {
+    fn replace_locked(&self, version: &mut u64, next: Result<Ca, CaError>) {
+        *version = version.wrapping_add(1);
         let previous = self.state.load_full();
         let state = match next {
             Ok(ca) => match &previous.ca {
@@ -805,7 +886,7 @@ mod tests {
         assert_eq!(ca.cached_leaves(), 1);
 
         let authority = Authority::new(home);
-        concord_test_support::poison(&authority.load_lock);
+        concord_test_support::poison(&authority.state_lock);
         assert_eq!(
             authority.current().unwrap().info().fingerprint,
             ca.info().fingerprint
@@ -960,5 +1041,54 @@ mod tests {
 
         let inside_window = issued.expires - Duration::minutes(39);
         assert!(cache.get("renew-boundary.test", inside_window).is_none());
+    }
+
+    #[test]
+    fn prepared_ca_install_is_versioned_and_performs_no_disk_io() {
+        let (_dir, home) = home();
+        let authority = Authority::new(home.clone());
+        let ca_a = authority.renew().unwrap();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        authority.set_ca_read_hook(Some({
+            let reads = Arc::clone(&reads);
+            Arc::new(move |tid| lock(&reads).push(tid))
+        }));
+
+        // Prepare captures CA A at pre-rotation version when expected fingerprint differs.
+        let stale = authority.prepare_ca_for("00:00");
+        assert!(stale.is_some());
+        assert_eq!(lock(&reads).len(), 1);
+
+        // Concurrent renew rotates CA A -> CA B and bumps Authority version.
+        let ca_b = authority.renew().unwrap();
+        assert_ne!(ca_a.fingerprint(), ca_b.fingerprint());
+
+        // Installing stale PreparedCa(A) performs zero disk I/O and keeps CA B live and unretired.
+        lock(&reads).clear();
+        authority.install_prepared(stale);
+        assert!(
+            lock(&reads).is_empty(),
+            "install_prepared must do zero disk I/O"
+        );
+        assert_eq!(
+            authority.current().unwrap().fingerprint(),
+            ca_b.fingerprint()
+        );
+        assert!(!ca_b.retired().is_cancelled());
+
+        // Fresh prepare at current version installs an externally written CA C with zero I/O on install.
+        let external = generate_ca(&home).unwrap();
+        assert_ne!(external.fingerprint(), ca_b.fingerprint());
+        let fresh = authority.prepare_ca_for(external.fingerprint());
+        assert!(fresh.is_some());
+        assert_eq!(lock(&reads).len(), 1);
+        lock(&reads).clear();
+        authority.install_prepared(fresh);
+        assert!(lock(&reads).is_empty());
+        assert_eq!(
+            authority.current().unwrap().fingerprint(),
+            external.fingerprint()
+        );
+        assert!(ca_b.retired().is_cancelled());
     }
 }

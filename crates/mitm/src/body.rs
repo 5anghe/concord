@@ -5,13 +5,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use concord_platform::HomeDir;
 use http::HeaderMap;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 
+use crate::gzip::GzipDecoder;
+pub(crate) use crate::rewrite::{BodyLease, BoundedText, BufferedWork, RewriteWork};
 use crate::rules::LOCAL_PIECE;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
@@ -89,7 +91,67 @@ impl HttpBody for WithTrailers {
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.data.as_ref().map_or(0, |data| data.len() as u64))
+        if self.trailers.is_some() {
+            SizeHint::default()
+        } else {
+            SizeHint::with_exact(self.data.as_ref().map_or(0, |data| data.len() as u64))
+        }
+    }
+}
+
+/// Streams already-collected raw wire frames followed by any trailers, preserving exact framing
+/// (chunked when `trailers.is_some()` or `length.is_none()`, fixed-length otherwise).
+pub(crate) fn raw_frames(
+    frames: VecDeque<Bytes>,
+    trailers: Option<HeaderMap>,
+    length: Option<u64>,
+) -> Body {
+    RawFrames {
+        frames,
+        trailers,
+        length,
+    }
+    .boxed_unsync()
+}
+
+struct RawFrames {
+    frames: VecDeque<Bytes>,
+    trailers: Option<HeaderMap>,
+    length: Option<u64>,
+}
+
+impl HttpBody for RawFrames {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        while let Some(chunk) = self.frames.pop_front() {
+            if !chunk.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(chunk))));
+            }
+        }
+        Poll::Ready(
+            self.trailers
+                .take()
+                .map(|trailers| Ok(Frame::trailers(trailers))),
+        )
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.frames.iter().all(Bytes::is_empty) && self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        if self.trailers.is_some() {
+            SizeHint::default()
+        } else if let Some(len) = self.length {
+            SizeHint::with_exact(len)
+        } else {
+            SizeHint::default()
+        }
     }
 }
 
@@ -97,58 +159,83 @@ pub(crate) fn from_incoming(body: Incoming) -> Body {
     body.map_err(io::Error::other).boxed_unsync()
 }
 
-struct ChunkQueue {
-    buf: VecDeque<u8>,
-    eof: bool,
+pub(crate) struct ChunkQueue {
+    chunks: VecDeque<Bytes>,
+    pub(crate) eof: bool,
+    #[cfg(test)]
+    pub(crate) fed_bytes: usize,
 }
 
 impl ChunkQueue {
     fn new() -> Self {
         ChunkQueue {
-            buf: VecDeque::new(),
+            chunks: VecDeque::new(),
             eof: false,
+            #[cfg(test)]
+            fed_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if !chunk.is_empty() {
+            #[cfg(test)]
+            {
+                self.fed_bytes += chunk.len();
+            }
+            self.chunks.push_back(chunk);
         }
     }
 }
 
 impl Read for ChunkQueue {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.buf.is_empty() {
-            return if self.eof {
-                Ok(0)
-            } else {
-                Err(io::Error::from(io::ErrorKind::WouldBlock))
-            };
+        let src = self.fill_buf()?;
+        if src.is_empty() {
+            return Ok(0);
         }
-        self.buf.read(out)
+        let n = src.len().min(out.len());
+        if let (Some(dst), Some(slice)) = (out.get_mut(..n), src.get(..n)) {
+            dst.copy_from_slice(slice);
+        }
+        self.consume(n);
+        Ok(n)
     }
 }
 
 impl BufRead for ChunkQueue {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        let (front, _) = self.buf.as_slices();
-        if front.is_empty() && !self.eof {
-            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        while self.chunks.front().is_some_and(Bytes::is_empty) {
+            self.chunks.pop_front();
         }
-        Ok(front)
+        if let Some(front) = self.chunks.front() {
+            return Ok(front.as_ref());
+        }
+        if self.eof {
+            Ok(&[])
+        } else {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
     }
 
     fn consume(&mut self, amt: usize) {
-        drop(self.buf.drain(..amt));
+        if let Some(front) = self.chunks.front_mut() {
+            front.advance(amt);
+            if front.is_empty() {
+                self.chunks.pop_front();
+            }
+        }
     }
 }
 
 enum Decoder {
-    Gzip(flate2::bufread::MultiGzDecoder<ChunkQueue>),
+    Gzip(GzipDecoder),
     Zlib(flate2::bufread::ZlibDecoder<ChunkQueue>),
 }
 
 impl Decoder {
     fn for_coding(coding: &str) -> Option<Decoder> {
         match coding {
-            "gzip" | "x-gzip" => Some(Decoder::Gzip(flate2::bufread::MultiGzDecoder::new(
-                ChunkQueue::new(),
-            ))),
+            "gzip" | "x-gzip" => Some(Decoder::Gzip(GzipDecoder::new(ChunkQueue::new()))),
             "deflate" => Some(Decoder::Zlib(flate2::bufread::ZlibDecoder::new(
                 ChunkQueue::new(),
             ))),
@@ -156,49 +243,76 @@ impl Decoder {
         }
     }
 
-    fn feed(&mut self, chunk: &[u8]) {
+    fn feed(&mut self, chunk: Bytes) {
         match self {
-            Decoder::Gzip(decoder) => decoder.get_mut().buf.extend(chunk),
-            Decoder::Zlib(decoder) => decoder.get_mut().buf.extend(chunk),
+            Decoder::Gzip(decoder) => decoder.queue_mut().push(chunk),
+            Decoder::Zlib(decoder) => decoder.get_mut().push(chunk),
+        }
+    }
+
+    #[cfg(test)]
+    fn fed_bytes(&self) -> usize {
+        match self {
+            Decoder::Gzip(decoder) => decoder.queue_ref().fed_bytes,
+            Decoder::Zlib(decoder) => decoder.get_ref().fed_bytes,
         }
     }
 
     fn mark_eof(&mut self) {
         match self {
-            Decoder::Gzip(decoder) => decoder.get_mut().eof = true,
+            Decoder::Gzip(decoder) => decoder.queue_mut().eof = true,
             Decoder::Zlib(decoder) => decoder.get_mut().eof = true,
         }
     }
 
-    fn pull_into(&mut self, out: &mut Vec<u8>, max_total: usize) -> io::Result<usize> {
+    /// Pulls decoded bytes into `out`, charging `lease` before growing `out`'s capacity and
+    /// stopping immediately if decoded length exceeds `cap` or `lease` cannot cover the growth.
+    /// Returns `Ok(true)` if decoding overflowed `cap` or permit budget.
+    fn pull_bounded(
+        &mut self,
+        out: &mut Vec<u8>,
+        cap: usize,
+        mut lease: Option<&mut BodyLease>,
+    ) -> io::Result<bool> {
         let mut scratch = [0u8; 8192];
-        let mut added = 0usize;
-        while out.len() < max_total {
-            let want = (max_total - out.len()).min(scratch.len());
+        loop {
+            let room = cap.saturating_sub(out.len());
+            // Read up to `room + 1` so we detect decoded overflow past `cap` without copying more.
+            let want = room.saturating_add(1).min(scratch.len());
             let res = match self {
-                Decoder::Gzip(decoder) => decoder.read(&mut scratch[..want]),
+                Decoder::Gzip(decoder) => decoder.read_chunk(&mut scratch[..want]),
                 Decoder::Zlib(decoder) => decoder.read(&mut scratch[..want]),
             };
             match res {
-                Ok(0) => break,
+                Ok(0) => return Ok(false),
                 Ok(n) => {
+                    let next = out.len().saturating_add(n);
+                    if next > cap {
+                        return Ok(true);
+                    }
+                    if next > out.capacity() {
+                        let target = out.capacity().saturating_mul(2).max(next).min(cap);
+                        if let Some(l) = lease.as_deref_mut()
+                            && !l.ensure(target)
+                        {
+                            return Ok(true);
+                        }
+                        out.reserve_exact(target - out.len());
+                    }
                     out.extend_from_slice(&scratch[..n]);
-                    added += n;
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(err) => return Err(err),
             }
         }
-        Ok(added)
     }
 }
 
-/// A body whose first bytes were already read, followed by the rest of it,
-/// decoded as it goes when a decoder is set.
+/// A body whose first raw wire frames were already read, followed by the rest of the untouched
+/// upstream stream and any trailers.
 struct Resumed {
-    head: Option<Bytes>,
+    head: VecDeque<Bytes>,
     body: Body,
-    decoder: Option<Decoder>,
     trailers: Option<HeaderMap>,
     done: bool,
 }
@@ -211,25 +325,12 @@ impl HttpBody for Resumed {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        if let Some(head) = self.head.take()
-            && !head.is_empty()
-        {
-            return Poll::Ready(Some(Ok(Frame::data(head))));
+        while let Some(head) = self.head.pop_front() {
+            if !head.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(head))));
+            }
         }
         loop {
-            if let Some(decoder) = self.decoder.as_mut() {
-                let mut piece = Vec::new();
-                match decoder.pull_into(&mut piece, LOCAL_PIECE) {
-                    Ok(n) if n > 0 => {
-                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(piece)))));
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        self.done = true;
-                        return Poll::Ready(Some(Err(err)));
-                    }
-                }
-            }
             if self.done {
                 return Poll::Ready(
                     self.trailers
@@ -239,16 +340,10 @@ impl HttpBody for Resumed {
             }
             match ready!(Pin::new(&mut self.body).poll_frame(cx)) {
                 Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => match self.decoder.as_mut() {
-                        None => return Poll::Ready(Some(Ok(Frame::data(data)))),
-                        Some(decoder) => decoder.feed(&data),
-                    },
+                    Ok(data) => return Poll::Ready(Some(Ok(Frame::data(data)))),
                     Err(frame) => {
                         if let Ok(more) = frame.into_trailers() {
                             self.trailers.get_or_insert_default().extend(more);
-                        }
-                        if let Some(decoder) = self.decoder.as_mut() {
-                            decoder.mark_eof();
                         }
                     }
                 },
@@ -258,9 +353,6 @@ impl HttpBody for Resumed {
                 }
                 None => {
                     self.done = true;
-                    if let Some(decoder) = self.decoder.as_mut() {
-                        decoder.mark_eof();
-                    }
                 }
             }
         }
@@ -274,22 +366,46 @@ impl HttpBody for Resumed {
 pub(crate) enum Buffered {
     /// The data, and the trailers that followed it.
     Whole(Bytes, Option<HeaderMap>),
-    /// Larger than the limit or in an encoding with no decoder: to send on as it
-    /// came, already decoded if decoding had begun.
+    /// Larger than the limit or in an encoding with no decoder: passed through untouched with its
+    /// original `Content-Encoding`, `Content-Length`, and raw wire bytes intact.
     Rest { body: Body, length: Option<u64> },
 }
 
-/// Reads a body whole and decoded. A gzip or deflate coding is removed from
-/// `header`, and the length it left is unknown.
-pub(crate) async fn buffer_body(
-    header: &mut HeaderMap,
-    body: Body,
+enum Collected {
+    Whole {
+        raw: VecDeque<Bytes>,
+        decoded: Option<Vec<u8>>,
+        trailers: Option<HeaderMap>,
+        was_encoded: bool,
+    },
+    Rest {
+        body: Body,
+        length: Option<u64>,
+    },
+}
+
+fn concat_exact(raw: &VecDeque<Bytes>, total_len: usize) -> Option<Vec<u8>> {
+    if raw.len() <= 1 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(total_len);
+    for chunk in raw {
+        buf.extend_from_slice(chunk);
+    }
+    Some(buf)
+}
+
+async fn collect_body(
+    header: &HeaderMap,
+    mut body: Body,
     length: Option<u64>,
     limit: i64,
-) -> io::Result<Buffered> {
+    mut lease: Option<&mut BodyLease>,
+    #[cfg(test)] observed_fed: Option<&mut usize>,
+) -> io::Result<Collected> {
     let cap = usize::try_from(limit).unwrap_or(0);
     if length.is_some_and(|length| length > cap as u64) {
-        return Ok(Buffered::Rest { body, length });
+        return Ok(Collected::Rest { body, length });
     }
     let encoding = header
         .get(http::header::CONTENT_ENCODING)
@@ -298,20 +414,16 @@ pub(crate) async fn buffer_body(
         .trim()
         .to_ascii_lowercase();
     let mut decoder = None;
-    let mut length = length;
     match encoding.as_str() {
         "" | "identity" => {}
         coding => match Decoder::for_coding(coding) {
-            Some(found) => {
-                decoder = Some(found);
-                header.remove(http::header::CONTENT_ENCODING);
-                length = None;
-            }
-            None => return Ok(Buffered::Rest { body, length }),
+            Some(found) => decoder = Some(found),
+            None => return Ok(Collected::Rest { body, length }),
         },
     }
-    let mut body = body;
-    let mut out: Vec<u8> = Vec::new();
+    let mut decoded: Vec<u8> = Vec::new();
+    let mut raw: VecDeque<Bytes> = VecDeque::new();
+    let mut raw_len: usize = 0;
     let mut trailers: Option<HeaderMap> = None;
     while let Some(frame) = body.frame().await {
         let data = match frame?.into_data() {
@@ -323,47 +435,164 @@ pub(crate) async fn buffer_body(
                 continue;
             }
         };
-        let max_total = cap.saturating_add(1);
-        match decoder.as_mut() {
-            Some(active) => {
-                active.feed(&data);
-                active.pull_into(&mut out, max_total)?;
+        let next_raw = raw_len.saturating_add(data.len());
+        let fits_lease = lease.as_deref_mut().is_none_or(|l| l.ensure(next_raw));
+        if next_raw > cap || !fits_lease {
+            #[cfg(test)]
+            if let (Some(slot), Some(active)) = (observed_fed, decoder.as_ref()) {
+                *slot = active.fed_bytes();
             }
-            None => out.extend_from_slice(&data),
-        }
-        if out.len() > cap {
-            let rest = Resumed {
-                head: Some(Bytes::from(out)),
-                body,
-                decoder,
-                trailers,
-                done: false,
-            };
-            return Ok(Buffered::Rest {
-                body: rest.boxed_unsync(),
+            raw.push_back(data);
+            return Ok(Collected::Rest {
+                body: Resumed {
+                    head: raw,
+                    body,
+                    trailers,
+                    done: false,
+                }
+                .boxed_unsync(),
                 length,
             });
+        }
+        raw_len = next_raw;
+        raw.push_back(data.clone());
+        if let Some(active) = decoder.as_mut() {
+            active.feed(data);
+            if active.pull_bounded(&mut decoded, cap, lease.as_deref_mut())? {
+                #[cfg(test)]
+                if let Some(slot) = observed_fed {
+                    *slot = active.fed_bytes();
+                }
+                return Ok(Collected::Rest {
+                    body: Resumed {
+                        head: raw,
+                        body,
+                        trailers,
+                        done: false,
+                    }
+                    .boxed_unsync(),
+                    length,
+                });
+            }
         }
     }
     if let Some(mut active) = decoder {
         active.mark_eof();
-        let max_total = cap.saturating_add(1);
-        active.pull_into(&mut out, max_total)?;
-        if out.len() > cap {
-            let rest = Resumed {
-                head: Some(Bytes::from(out)),
-                body: empty(),
-                decoder: Some(active),
-                trailers,
-                done: true,
-            };
-            return Ok(Buffered::Rest {
-                body: rest.boxed_unsync(),
-                length: None,
+        let overflowed = active.pull_bounded(&mut decoded, cap, lease)?;
+        #[cfg(test)]
+        if let Some(slot) = observed_fed {
+            *slot = active.fed_bytes();
+        }
+        if overflowed {
+            return Ok(Collected::Rest {
+                body: Resumed {
+                    head: raw,
+                    body: empty(),
+                    trailers,
+                    done: true,
+                }
+                .boxed_unsync(),
+                length,
             });
         }
+        return Ok(Collected::Whole {
+            raw,
+            decoded: Some(decoded),
+            trailers,
+            was_encoded: true,
+        });
     }
-    Ok(Buffered::Whole(Bytes::from(out), trailers))
+    let decoded = concat_exact(&raw, raw_len);
+    Ok(Collected::Whole {
+        raw,
+        decoded,
+        trailers,
+        was_encoded: false,
+    })
+}
+
+/// Buffers and decodes a body into a single-owner [`RewriteWork`] while leaving `header`
+/// untouched so `Unchanged`, `Overflow`, and timeout can forward the exact original wire bytes,
+/// `Content-Encoding`, and trailers.
+pub(crate) async fn buffer_for_rewrite(
+    header: &HeaderMap,
+    body: Body,
+    length: Option<u64>,
+    limit: i64,
+    mut lease: BodyLease,
+) -> io::Result<BufferedWork> {
+    let cap = usize::try_from(limit).unwrap_or(0);
+    #[cfg(test)]
+    let collected = collect_body(header, body, length, limit, Some(&mut lease), None).await?;
+    #[cfg(not(test))]
+    let collected = collect_body(header, body, length, limit, Some(&mut lease)).await?;
+    match collected {
+        Collected::Rest { body, length } => Ok(BufferedWork::Rest { body, length }),
+        Collected::Whole {
+            raw,
+            decoded,
+            trailers,
+            was_encoded,
+        } => Ok(BufferedWork::Ready(RewriteWork {
+            lease,
+            raw,
+            decoded,
+            trailers,
+            was_encoded,
+            orig_length: length,
+            max_bytes: cap,
+        })),
+    }
+}
+
+/// Reads a body whole and decoded when both wire and decoded sizes fit within `limit`. Only when
+/// the full body fits is a gzip or deflate `Content-Encoding` removed from `header`; otherwise the
+/// original encoding, length, and raw wire bytes pass through unchanged.
+pub(crate) async fn buffer_body(
+    header: &mut HeaderMap,
+    body: Body,
+    length: Option<u64>,
+    limit: i64,
+) -> io::Result<Buffered> {
+    #[cfg(test)]
+    {
+        buffer_body_inner(header, body, length, limit, None).await
+    }
+    #[cfg(not(test))]
+    {
+        buffer_body_inner(header, body, length, limit).await
+    }
+}
+
+async fn buffer_body_inner(
+    header: &mut HeaderMap,
+    body: Body,
+    length: Option<u64>,
+    limit: i64,
+    #[cfg(test)] observed_fed: Option<&mut usize>,
+) -> io::Result<Buffered> {
+    #[cfg(test)]
+    let collected = collect_body(header, body, length, limit, None, observed_fed).await?;
+    #[cfg(not(test))]
+    let collected = collect_body(header, body, length, limit, None).await?;
+    match collected {
+        Collected::Rest { body, length } => Ok(Buffered::Rest { body, length }),
+        Collected::Whole {
+            mut raw,
+            decoded,
+            trailers,
+            was_encoded,
+        } => {
+            if was_encoded {
+                header.remove(http::header::CONTENT_ENCODING);
+            }
+            let data = match decoded {
+                Some(buf) => Bytes::from(buf),
+                None => raw.pop_front().unwrap_or_default(),
+            };
+            Ok(Buffered::Whole(data, trailers))
+        }
+    }
 }
 
 pub(crate) type DataHook = Box<dyn FnMut(&Bytes) + Send>;
@@ -532,18 +761,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_decoded_body_over_the_limit_continues_decoded() {
+    async fn compressed_bodies_over_the_limit_pass_through_raw_with_encoding_intact() {
         let text = b"0123456789".repeat(1000);
-        let mut map = header("gzip");
-        let got = buffer_body(&mut map, full(gzip(&text)), None, 100)
-            .await
-            .unwrap();
-        match got {
-            Buffered::Rest { body, length } => {
-                assert_eq!(length, None);
-                assert_eq!(drain(body).await, text);
+        for (coding, encoded) in [("gzip", gzip(&text)), ("deflate", deflate(&text))] {
+            for known_length in [Some(encoded.len() as u64), None] {
+                let mut map = header(coding);
+                // Split into multiple chunks so both prefix retention and remaining stream pass-through
+                // are exercised.
+                let mid = encoded.len() / 2;
+                let frames = vec![
+                    Ok::<_, io::Error>(Frame::data(Bytes::copy_from_slice(&encoded[..mid]))),
+                    Ok::<_, io::Error>(Frame::data(Bytes::copy_from_slice(&encoded[mid..]))),
+                ];
+                let body = http_body_util::StreamBody::new(futures_util::stream::iter(frames))
+                    .boxed_unsync();
+                let got = buffer_body(&mut map, body, known_length, 100)
+                    .await
+                    .unwrap();
+                match got {
+                    Buffered::Rest { body, length } => {
+                        assert_eq!(length, known_length);
+                        assert_eq!(
+                            map.get(http::header::CONTENT_ENCODING)
+                                .and_then(|v| v.to_str().ok()),
+                            Some(coding)
+                        );
+                        assert_eq!(drain(body).await, encoded);
+                    }
+                    Buffered::Whole(..) => panic!("expected raw passthrough for {coding}"),
+                }
             }
-            Buffered::Whole(..) => panic!("buffered"),
         }
     }
 
@@ -558,9 +805,12 @@ mod tests {
     }
 
     /// Buffers a deflate body that ends in trailers past `cap`; returns whether the
-    /// trailers were read before `buffer_body` returned, the data it then yields, and
-    /// its trailers, which must come last.
-    async fn fallback_with_trailers(text: &[u8], cap: i64) -> (bool, Vec<u8>, HeaderMap) {
+    /// trailers were read before `buffer_body` returned, the raw wire bytes it then yields,
+    /// its headers, and its trailers, which must come last.
+    async fn fallback_with_trailers(
+        text: &[u8],
+        cap: i64,
+    ) -> (bool, Vec<u8>, HeaderMap, HeaderMap) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -577,43 +827,125 @@ mod tests {
             Ok::<_, io::Error>(frame)
         });
         let body = http_body_util::StreamBody::new(stream).boxed_unsync();
-        let Buffered::Rest { mut body, .. } = buffer_body(&mut header("deflate"), body, None, cap)
-            .await
-            .unwrap()
+        let mut headers = header("deflate");
+        let Buffered::Rest { mut body, .. } =
+            buffer_body(&mut headers, body, None, cap).await.unwrap()
         else {
             panic!("expected a fallback");
         };
         let read_early = read.load(Ordering::SeqCst);
-        let mut decoded = Vec::new();
+        let mut raw = Vec::new();
         let mut trailers = None;
         while let Some(frame) = body.frame().await {
             match frame.unwrap().into_data() {
                 Ok(data) => {
                     assert!(trailers.is_none(), "data after the trailers");
-                    decoded.extend_from_slice(&data);
+                    raw.extend_from_slice(&data);
                 }
                 Err(frame) => trailers = frame.into_trailers().ok(),
             }
         }
-        (read_early, decoded, trailers.expect("no trailers"))
+        (read_early, raw, headers, trailers.expect("no trailers"))
     }
 
     #[tokio::test]
-    async fn streaming_fallback_sends_trailers_after_the_decoded_data() {
+    async fn streaming_fallback_sends_trailers_after_the_raw_data() {
         let text = b"0123456789".repeat(6000);
-        let (read_early, decoded, trailers) = fallback_with_trailers(&text, 100).await;
+        let (read_early, raw, headers, trailers) = fallback_with_trailers(&text, 100).await;
         assert!(!read_early);
-        assert_eq!(decoded, text);
+        assert_eq!(headers[http::header::CONTENT_ENCODING], "deflate");
+        assert_eq!(raw, deflate(&text));
         assert_eq!(trailers["x-trailer"], "kept");
     }
 
     #[tokio::test]
     async fn eof_fallback_keeps_the_collected_trailers() {
         let text = b"abcdefghij".repeat(2000);
-        let (read_early, decoded, trailers) = fallback_with_trailers(&text, 8192).await;
+        let (read_early, raw, headers, trailers) = fallback_with_trailers(&text, 8192).await;
         assert!(read_early);
-        assert_eq!(decoded, text);
+        assert_eq!(headers[http::header::CONTENT_ENCODING], "deflate");
+        assert_eq!(raw, deflate(&text));
         assert_eq!(trailers["x-trailer"], "kept");
+    }
+
+    #[tokio::test]
+    async fn unknown_length_compressed_body_over_wire_limit_passes_through_without_feeding_overflow_frame()
+     {
+        use flate2::{Compression, GzBuilder};
+        use std::io::Write;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut enc = GzBuilder::new()
+            .comment(vec![b'x'; 300])
+            .write(Vec::new(), Compression::default());
+        enc.write_all(b"ok").unwrap();
+        let wire = enc.finish().unwrap();
+        assert!(wire.len() > 300);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        let mut trailer_map = HeaderMap::new();
+        trailer_map.insert("x-trailer", "wire-limit".parse().unwrap());
+
+        // Frame 1 (60 B) fits within limit=100; Frame 2 (80 B) crosses limit; Frame 3 + trailers
+        // must remain unread until passthrough consumes Buffered::Rest.
+        let f1 = Bytes::copy_from_slice(&wire[..60]);
+        let f2 = Bytes::copy_from_slice(&wire[60..140]);
+        let f3 = Bytes::copy_from_slice(&wire[140..]);
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let pulled_stream = pulled.clone();
+        let frames = vec![
+            Ok(Frame::data(f1.clone())),
+            Ok(Frame::data(f2)),
+            Ok(Frame::data(f3)),
+            Ok(Frame::trailers(trailer_map)),
+        ];
+        let stream = futures_util::stream::iter(frames).inspect(move |_| {
+            pulled_stream.fetch_add(1, Ordering::SeqCst);
+        });
+        let body: Body = http_body_util::StreamBody::new(stream).boxed_unsync();
+
+        let mut decoder_fed = 0usize;
+        let buffered = buffer_body_inner(&mut headers, body, None, 100, Some(&mut decoder_fed))
+            .await
+            .unwrap();
+        let Buffered::Rest {
+            body: mut rest,
+            length,
+        } = buffered
+        else {
+            panic!("wire bytes exceeding limit must pass through as Rest");
+        };
+        assert_eq!(length, None);
+        assert_eq!(headers[http::header::CONTENT_ENCODING], "gzip");
+        assert_eq!(
+            decoder_fed,
+            f1.len(),
+            "overflowing frame 2 must not be fed into the decoder queue"
+        );
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            2,
+            "frame 3 must not be polled from upstream until passthrough"
+        );
+
+        let mut got_raw = Vec::new();
+        let mut got_trailers = HeaderMap::new();
+        while let Some(frame) = rest.frame().await {
+            let frame = frame.unwrap();
+            match frame.into_data() {
+                Ok(data) => got_raw.extend_from_slice(&data),
+                Err(frame) => {
+                    if let Ok(tr) = frame.into_trailers() {
+                        got_trailers.extend(tr);
+                    }
+                }
+            }
+        }
+        assert_eq!(pulled.load(Ordering::SeqCst), 4);
+        assert_eq!(got_raw, wire);
+        assert_eq!(got_trailers["x-trailer"], "wire-limit");
     }
 
     #[tokio::test]
@@ -677,5 +1009,100 @@ mod tests {
             panic!("symlink-parent file_body must be rejected");
         };
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn zero_copy_gzip_skips_header_fields_and_multi_member_and_irregular_chunks_cap_exact() {
+        use flate2::Compression;
+        use flate2::GzBuilder;
+        use std::io::Write;
+
+        let mut gz = Vec::new();
+        {
+            let mut enc = GzBuilder::new()
+                .extra(vec![0xAA; 1024])
+                .filename("ignored-long-filename.bin")
+                .comment("ignored-long-comment-field")
+                .write(&mut gz, Compression::default());
+            enc.write_all(b"member-one-").unwrap();
+            enc.finish().unwrap();
+        }
+        {
+            let mut enc = GzBuilder::new()
+                .extra(b"xy".to_vec())
+                .write(&mut gz, Compression::default());
+            enc.write_all(b"member-two").unwrap();
+            enc.finish().unwrap();
+        }
+        let chunks: Vec<Bytes> = gz.chunks(7).map(Bytes::copy_from_slice).collect();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            http::HeaderValue::from_static("gzip"),
+        );
+        let pool = Arc::new(tokio::sync::Semaphore::new(4096));
+        let lease = BodyLease::new(pool.clone(), None, 0);
+        let work = match buffer_for_rewrite(&headers, stream_chunks(chunks), None, 4096, lease)
+            .await
+            .unwrap()
+        {
+            BufferedWork::Ready(work) => work,
+            BufferedWork::Rest { .. } => panic!("expected Ready"),
+        };
+        assert_eq!(work.input_bytes(), b"member-one-member-two");
+        assert!(work.was_encoded);
+        assert!(headers.contains_key(http::header::CONTENT_ENCODING));
+        drop(work);
+        assert_eq!(pool.available_permits(), 4096);
+
+        // Irregular uncompressed chunks concatenate with exact capacity (no 2x Vec growth past len).
+        let odd_chunks = vec![
+            Bytes::from(vec![b'a'; 17]),
+            Bytes::from(vec![b'b'; 31]),
+            Bytes::from(vec![b'c'; 19]),
+            Bytes::from(vec![b'd'; 23]),
+        ];
+        let plain_headers = HeaderMap::new();
+        let lease = BodyLease::new(pool.clone(), None, 0);
+        let work =
+            match buffer_for_rewrite(&plain_headers, stream_chunks(odd_chunks), None, 256, lease)
+                .await
+                .unwrap()
+            {
+                BufferedWork::Ready(work) => work,
+                BufferedWork::Rest { .. } => panic!("expected Ready"),
+            };
+        let decoded = work.decoded.as_ref().expect("multi-chunk exact concat");
+        assert_eq!(decoded.len(), 90);
+        assert_eq!(decoded.capacity(), 90);
+        assert_eq!(work.lease.accounted(), 90);
+        drop(work);
+        assert_eq!(pool.available_permits(), 4096);
+
+        // Single-frame uncompressed body avoids allocating `decoded`.
+        let lease = BodyLease::new(pool.clone(), None, 0);
+        let work = match buffer_for_rewrite(
+            &plain_headers,
+            full(Bytes::from_static(b"single-frame")),
+            Some(12),
+            256,
+            lease,
+        )
+        .await
+        .unwrap()
+        {
+            BufferedWork::Ready(work) => work,
+            BufferedWork::Rest { .. } => panic!("expected Ready"),
+        };
+        assert!(work.decoded.is_none());
+        assert_eq!(work.input_bytes(), b"single-frame");
+    }
+
+    fn stream_chunks(chunks: Vec<Bytes>) -> Body {
+        use futures_util::stream;
+        let frames = chunks
+            .into_iter()
+            .map(|c| Ok::<Frame<Bytes>, io::Error>(Frame::data(c)));
+        http_body_util::StreamBody::new(stream::iter(frames)).boxed_unsync()
     }
 }

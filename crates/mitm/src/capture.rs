@@ -8,10 +8,7 @@ use concord_common::intercept::{ConnTag, RuleLabel};
 use concord_common::sync::lock;
 use time::OffsetDateTime;
 
-use crate::limits::{
-    DEFAULT_CAPTURE_BYTES, DEFAULT_CAPTURE_ENTRIES, DEFAULT_MAX_BODY_SIZE, PRESSURE_NO_BODIES,
-    Pressure,
-};
+use crate::limits::{Limits, LimitsProfile, PRESSURE_NO_BODIES, Pressure};
 use crate::script::HeaderList;
 
 mod query;
@@ -76,7 +73,13 @@ pub struct CaptureStore {
 }
 
 impl CaptureStore {
+    #[cfg(test)]
     pub fn new(pressure: Arc<Pressure>) -> Arc<CaptureStore> {
+        Self::new_for(pressure, LimitsProfile::current())
+    }
+
+    pub fn new_for(pressure: Arc<Pressure>, profile: LimitsProfile) -> Arc<CaptureStore> {
+        let defaults = Limits::defaults_for(profile);
         Arc::new(CaptureStore {
             on: AtomicBool::new(false),
             inner: Mutex::new(StoreInner {
@@ -87,9 +90,9 @@ impl CaptureStore {
                 by_id: HashMap::new(),
                 by_connection: HashMap::new(),
                 bytes: 0,
-                max_entries: DEFAULT_CAPTURE_ENTRIES as usize,
-                max_bytes: DEFAULT_CAPTURE_BYTES,
-                max_body: DEFAULT_MAX_BODY_SIZE,
+                max_entries: defaults.capture_entries,
+                max_bytes: defaults.capture_bytes,
+                max_body: defaults.max_body_size,
             }),
             pressure,
         })
@@ -726,8 +729,9 @@ mod tests {
 
     #[test]
     fn the_oldest_goes_first_past_the_entry_limit() {
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
         let (_, store) = store();
-        store.limit(2, DEFAULT_CAPTURE_BYTES, DEFAULT_MAX_BODY_SIZE);
+        store.limit(2, defaults.capture_bytes, defaults.max_body_size);
         let caps: Vec<Cap> = (0..3)
             .map(|i| begin(&store, &format!("https://a.test/{i}")))
             .collect();
@@ -747,8 +751,9 @@ mod tests {
 
     #[test]
     fn bodies_are_kept_up_to_the_limit_and_never_resume() {
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
         let (_, store) = store();
-        store.limit(10, DEFAULT_CAPTURE_BYTES, 8);
+        store.limit(10, defaults.capture_bytes, 8);
         let cap = begin(&store, "https://a.test/");
         cap.keep_response(b"12345");
         cap.keep_response(b"6789ab");
@@ -795,8 +800,9 @@ mod tests {
 
     #[test]
     fn the_byte_limit_drops_the_oldest() {
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
         let (_, store) = store();
-        store.limit(100, 3 * EXCHANGE_OVERHEAD, DEFAULT_MAX_BODY_SIZE);
+        store.limit(100, 3 * EXCHANGE_OVERHEAD, defaults.max_body_size);
         let first = begin(&store, "https://a.test/1");
         for i in 0..4 {
             begin(&store, &format!("https://a.test/{i}"));
@@ -889,7 +895,8 @@ mod tests {
         let first = begin(&evict_store, "https://a.test/first");
         let second = begin(&evict_store, "https://a.test/second");
         let combined = first.held_bytes() + second.held_bytes();
-        evict_store.limit(100, combined + 64, DEFAULT_MAX_BODY_SIZE);
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        evict_store.limit(100, combined + 64, defaults.max_body_size);
         assert!(evict_store.find(first.id().unwrap()).is_some());
         second.note(
             "header-rewrite",

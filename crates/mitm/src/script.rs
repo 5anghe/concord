@@ -105,6 +105,11 @@ pub struct ScriptInvocation {
     /// connection, and the captured exchange.
     pub connection: Option<u64>,
     pub exchange: Option<i64>,
+    /// Slot permit from the shared script pool; held by the execution thread until its QuickJS
+    /// runtime has been dropped and exited.
+    pub(crate) permit: Option<crate::limits::ScriptPermit>,
+    /// Trust store snapshot belonging to the `MitmEngine` that dispatched this invocation.
+    pub(crate) trust: Option<Arc<concord_tls::TrustStore>>,
 }
 
 impl ScriptInvocation {
@@ -130,6 +135,8 @@ impl ScriptInvocation {
             domain: None,
             connection: None,
             exchange: None,
+            permit: None,
+            trust: None,
         }
     }
 }
@@ -163,6 +170,12 @@ pub trait ScriptRuntime: Send + Sync {
     /// A short-lived compile session reused across one config load and dropped when it finishes.
     fn batch(&self) -> Option<Box<dyn ScriptBatch>> {
         None
+    }
+
+    /// Like [`ScriptRuntime::batch`], capping the compile runtime to the candidate single-slot
+    /// memory limit outside the live execution pool.
+    fn batch_with_limit(&self, _memory_limit: usize) -> Option<Box<dyn ScriptBatch>> {
+        self.batch()
     }
 }
 
@@ -207,6 +220,11 @@ impl ScriptHost {
             programs.clear();
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn batch_with_limit(&self, memory_limit: usize) -> Option<Box<dyn ScriptBatch>> {
+        let runtime = lock(&self.runtime).clone()?;
+        runtime.batch_with_limit(memory_limit)
     }
 
     fn compile(
@@ -703,7 +721,7 @@ mod tests {
         let limits = Limits {
             max_body_size: 4 << 20,
             body_buffer: 32 << 20,
-            ..RawLimits::default().resolve()
+            ..RawLimits::default().resolve().unwrap()
         };
         let limit = |size: &str| {
             let line =

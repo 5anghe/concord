@@ -3,9 +3,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Read;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -242,7 +242,7 @@ pub(super) fn build_input(invocation: &ScriptInvocation) -> String {
 pub(super) struct Compiled {
     source: String,
     pub(super) quantumult: bool,
-    bytecode: OnceLock<Result<Vec<u8>, Thrown>>,
+    bytecode: std::sync::Mutex<Option<Arc<[u8]>>>,
 }
 
 impl Compiled {
@@ -250,13 +250,17 @@ impl Compiled {
         Compiled {
             source,
             quantumult,
-            bytecode: OnceLock::new(),
+            bytecode: std::sync::Mutex::new(None),
         }
     }
 
-    fn bytecode(&self) -> &Result<Vec<u8>, Thrown> {
-        self.bytecode
-            .get_or_init(|| super::bytecode::compile(&self.source))
+    fn bytecode(&self, memory_limit: usize) -> Result<Arc<[u8]>, Thrown> {
+        if let Some(cached) = concord_common::sync::lock(&self.bytecode).clone() {
+            return Ok(cached);
+        }
+        let compiled: Arc<[u8]> = super::bytecode::compile(&self.source, memory_limit)?.into();
+        let mut guard = concord_common::sync::lock(&self.bytecode);
+        Ok(guard.get_or_insert_with(|| Arc::clone(&compiled)).clone())
     }
 }
 
@@ -264,8 +268,9 @@ pub(super) async fn execute(
     program: Arc<Compiled>,
     store: Arc<Store>,
     trust: Arc<TrustStore>,
-    invocation: ScriptInvocation,
+    mut invocation: ScriptInvocation,
 ) -> Result<ScriptResult, ScriptError> {
+    let permit = invocation.permit.take();
     let (jobs, mut requests): (UnboundedSender<HttpJob>, UnboundedReceiver<HttpJob>) =
         unbounded_channel();
     let (wake, inbox) = mpsc::channel();
@@ -291,7 +296,10 @@ pub(super) async fn execute(
     std::thread::Builder::new()
         .name("mitm-script".to_string())
         .spawn(move || {
-            let _ = finished.send(run_thread(setup));
+            let result = run_thread(setup);
+            // Release the concurrency permit only after the QuickJS runtime has been dropped.
+            drop(permit);
+            let _ = finished.send(result);
         })
         .map_err(|err| ScriptError(err.to_string()))?;
     let run = invocation.dial.tasks();
@@ -538,10 +546,15 @@ fn call(ctx: &Ctx<'_>, name: &str, id: u32, json: Option<&str>) -> Result<(), St
 
 fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
     let fail = |message: String| ScriptError(message);
+    let limit = usize::try_from(setup.memory_limit).unwrap_or(0);
+    // Compile bytecode before constructing the execution runtime so two runtimes never coexist
+    // inside one concurrency slot, and enforce the same per-slot memory limit during compile.
+    let prelude =
+        super::bytecode::prelude(setup.program.quantumult, limit).map_err(|e| fail(e.into()))?;
+    let program = setup.program.bytecode(limit).map_err(|e| fail(e.into()))?;
+
     let runtime = Runtime::new().map_err(|err| fail(err.to_string()))?;
-    if let Ok(limit) = usize::try_from(setup.memory_limit)
-        && limit > 0
-    {
+    if limit > 0 {
         runtime.set_memory_limit(limit);
     }
     let flag = setup.cancel.clone();
@@ -557,9 +570,8 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
 
     let started = context.with(|ctx| -> Result<(), String> {
         install(&ctx, &state, &setup, input).map_err(|err| err.to_string())?;
-        super::bytecode::run(&ctx, super::bytecode::prelude(setup.program.quantumult))?;
-        let program = setup.program.bytecode().as_ref().map_err(Clone::clone)?;
-        match super::bytecode::run(&ctx, program) {
+        super::bytecode::run(&ctx, &prelude)?;
+        match super::bytecode::run(&ctx, &program) {
             Err(thrown) if state.done.borrow().is_none() => Err(thrown.into()),
             _ => Ok(()),
         }

@@ -44,6 +44,7 @@ pub struct MitmService {
     fetcher: Arc<dyn Fetcher>,
     events: Arc<dyn EventSink>,
     modules: ArcSwapOption<Modules>,
+    android: bool,
 }
 
 /// What the latest apply put in force, kept to compose again when a module's file arrives.
@@ -160,6 +161,7 @@ impl MitmService {
         table: Arc<ConnTable>,
         fetcher: Arc<dyn Fetcher>,
         events: Arc<dyn EventSink>,
+        android: bool,
     ) -> Self {
         MitmService {
             capture: AtomicBool::new(false),
@@ -169,6 +171,7 @@ impl MitmService {
             fetcher,
             events,
             modules: ArcSwapOption::empty(),
+            android,
         }
     }
 
@@ -196,6 +199,7 @@ impl MitmService {
             runtime: None,
             events: self.events.clone(),
             tasks,
+            android: self.android,
         }));
         mitm.set_capture(self.capture.load(Ordering::Relaxed));
         mitm.set_trusted_ca(self.trusted_ca.load_full().as_deref().cloned());
@@ -539,6 +543,7 @@ mod tests {
             runtime: None,
             events: events.clone(),
             tasks: tasks.clone(),
+            android: false,
         });
         let mut module = AppliedModule {
             spec: ModuleSpec {

@@ -116,14 +116,13 @@ pub(crate) fn is_grpc(map: &HeaderMap) -> bool {
         .starts_with("application/grpc")
 }
 
-const HOP_BY_HOP: [&str; 8] = [
+const HOP_BY_HOP: [&str; 7] = [
     "connection",
     "proxy-connection",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
     "te",
-    "trailer",
     "transfer-encoding",
 ];
 

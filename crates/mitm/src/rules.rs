@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 #[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
@@ -286,30 +285,60 @@ pub(crate) fn compile_body_rewrite(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RuleRewrite {
+    Unchanged,
+    Rewritten(String),
+    Overflow,
+}
+
 impl BodyRewrite {
-    pub(crate) fn apply<'a>(&self, body: Cow<'a, str>) -> Cow<'a, str> {
+    pub(crate) fn uses_jq(&self) -> bool {
+        matches!(self.action, BodyAction::Jq(_))
+    }
+
+    pub(crate) fn apply(
+        &self,
+        body: &str,
+        max_bytes: usize,
+        mut lease: Option<&mut crate::body::BodyLease>,
+    ) -> RuleRewrite {
         match &self.action {
             BodyAction::Replace(replacements) => {
-                replacements.iter().fold(body, |body, replacement| {
-                    match replacement
-                        .pattern
-                        .replace_if_matched(&body, &replacement.with, true)
-                    {
-                        Some(Some(replaced)) => Cow::Owned(replaced),
-                        Some(None) | None => body,
+                let mut current: Option<String> = None;
+                for replacement in replacements {
+                    let input = current.as_deref().unwrap_or(body);
+                    match replacement.pattern.replace_if_matched_bounded(
+                        input,
+                        &replacement.with,
+                        true,
+                        max_bytes,
+                        lease.as_deref_mut(),
+                    ) {
+                        crate::pattern::ReplaceOutcome::Replaced(replaced) => {
+                            current = Some(replaced);
+                        }
+                        crate::pattern::ReplaceOutcome::Unchanged
+                        | crate::pattern::ReplaceOutcome::Failed => {}
+                        crate::pattern::ReplaceOutcome::Overflow => return RuleRewrite::Overflow,
                     }
-                })
+                }
+                match current {
+                    Some(out) => RuleRewrite::Rewritten(out),
+                    None => RuleRewrite::Unchanged,
+                }
             }
-            BodyAction::Jq(jq) => match jq.run(&body) {
-                JqOutcome::Rewritten(rewritten) => Cow::Owned(rewritten),
+            BodyAction::Jq(jq) => match jq.run_bounded(body, max_bytes, lease) {
+                JqOutcome::Rewritten(rewritten) => RuleRewrite::Rewritten(rewritten),
+                JqOutcome::Overflow => RuleRewrite::Overflow,
                 JqOutcome::NotJson => {
                     tracing::debug!("[MITM] jq rewrite skipped: the body is not JSON");
-                    body
+                    RuleRewrite::Unchanged
                 }
-                JqOutcome::Empty => body,
+                JqOutcome::Empty => RuleRewrite::Unchanged,
                 JqOutcome::Failed(err) => {
                     tracing::warn!("[MITM] jq rewrite failed: {err}");
-                    body
+                    RuleRewrite::Unchanged
                 }
             },
         }
@@ -954,7 +983,10 @@ mod tests {
         )
         .unwrap();
         assert!(jq.conditions.response.is_some() && jq.conditions.request.is_some());
-        assert_eq!(jq.apply(Cow::Borrowed(r#"{"ad":true}"#)), r#"{"ad":false}"#);
+        assert_eq!(
+            jq.apply(r#"{"ad":true}"#, 1024, None),
+            RuleRewrite::Rewritten(r#"{"ad":false}"#.to_string())
+        );
         for line in [
             r"http-request ^a response-head x a b",
             r"http-response ^a request-head x",
@@ -1015,8 +1047,11 @@ mod tests {
             r#"http-response ^https://a\.test "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
         )
         .unwrap();
-        let got = rule.apply(Cow::Borrowed("{\"ad\":true}\nline\nkeep line"));
-        assert_eq!(got, "{\"ad\":false}\nreplaced\nkeep line");
+        let got = rule.apply("{\"ad\":true}\nline\nkeep line", 1024, None);
+        assert_eq!(
+            got,
+            RuleRewrite::Rewritten("{\"ad\":false}\nreplaced\nkeep line".to_string())
+        );
         for line in [
             "http-response ^a only",
             "http-response-jq ^a '.a ='",

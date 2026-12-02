@@ -421,7 +421,7 @@ mod tests {
 
     use super::QueryAnswer;
     use crate::capture::{Cap, CaptureStore};
-    use crate::limits::{DEFAULT_CAPTURE_BYTES, DEFAULT_MAX_BODY_SIZE, Pressure};
+    use crate::limits::{Limits, LimitsProfile, Pressure};
     use crate::script::HeaderList;
 
     fn store() -> Arc<CaptureStore> {
@@ -781,8 +781,9 @@ mod tests {
 
     #[test]
     fn past_the_limit_the_oldest_go_and_the_answer_says_where_the_capture_now_starts() {
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
         let store = store();
-        store.limit(3, DEFAULT_CAPTURE_BYTES, DEFAULT_MAX_BODY_SIZE);
+        store.limit(3, defaults.capture_bytes, defaults.max_body_size);
         let first = exchange(&store, "GET", "https://a.test/0", 200, "text/html");
         first.attach(Some(&app(1, "chrome")));
         let page = query(
@@ -847,8 +848,9 @@ mod tests {
 
     #[test]
     fn a_page_whose_exchanges_were_dropped_meanwhile_goes_on_from_what_is_left() {
+        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
         let store = store();
-        store.limit(5, DEFAULT_CAPTURE_BYTES, DEFAULT_MAX_BODY_SIZE);
+        store.limit(5, defaults.capture_bytes, defaults.max_body_size);
         fill(&store, 0..5);
         let first = paged(&store, None, None);
         assert_eq!(urls(&first), ["/4", "/3"]);

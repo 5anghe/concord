@@ -224,6 +224,7 @@ impl Engine {
             table.clone(),
             fetcher.clone(),
             events.clone(),
+            config.android,
         ));
         let pressure = Arc::new(PressureArbiter::new(mitm.clone(), own.clone()));
         let watchdog = MemoryWatchdog::for_engine(

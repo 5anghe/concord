@@ -120,10 +120,14 @@ pub struct MitmSection {
     pub module_language: String,
 }
 
-/// Budgets as written; zero or less keeps the engine's default.
+/// Budgets as written; zero or less keeps the engine's default, except `memory-budget`
+/// where omitting the key keeps the platform default (or legacy explicit `capture-bytes`)
+/// and an explicit `<= 0` value is rejected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct MitmLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_budget: Option<i64>,
     #[serde(skip_serializing_if = "is_zero")]
     pub max_body_size: i64,
     #[serde(skip_serializing_if = "is_zero")]

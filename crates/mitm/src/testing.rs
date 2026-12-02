@@ -364,6 +364,7 @@ pub(crate) fn rig_without_ca(server: &TestServer, runtime: Option<Arc<dyn Script
         runtime,
         events: notices.clone(),
         tasks: concord_common::Tasks::default(),
+        android: false,
     });
     Rig {
         mitm,
