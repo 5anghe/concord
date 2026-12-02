@@ -12,7 +12,6 @@ use crate::dialer::{Connector, Cx};
 use crate::shared_dial::SharedDial;
 
 const ALPN: &str = "doq";
-const MAX_RESPONSE: usize = 65_535;
 
 type Session = (quinn::Endpoint, quinn::Connection);
 
@@ -82,14 +81,20 @@ impl DoqClient {
         frame.extend_from_slice(query);
         send.write_all(&frame).await.map_err(io::Error::other)?;
         send.finish().map_err(io::Error::other)?;
-        let body = recv
-            .read_to_end(MAX_RESPONSE + 2)
+        let mut head = [0u8; 2];
+        recv.read_exact(&mut head).await.map_err(io::Error::other)?;
+        let resp_len = usize::from(u16::from_be_bytes(head));
+        if resp_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty DoQ response",
+            ));
+        }
+        let mut payload = vec![0u8; resp_len];
+        recv.read_exact(&mut payload)
             .await
             .map_err(io::Error::other)?;
-        let payload = body
-            .get(2..)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DoQ response"))?;
-        decode(payload)
+        decode(&payload)
     }
 }
 
@@ -118,7 +123,7 @@ impl Client for DoqClient {
                         return Ok(resp);
                     }
                     Err(err) => {
-                        close(self.session.take());
+                        close(self.session.take_if_id(session.id));
                         if !reused {
                             return Err(err);
                         }

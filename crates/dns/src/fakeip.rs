@@ -131,10 +131,12 @@ impl FakeIpPool {
             state.by_ip.get(&ip);
             return Some(ip);
         }
-        state.offset += 1;
-        if state.offset >= self.last {
-            state.cycle = true;
-            state.offset = self.first;
+        match state.offset.checked_add(1) {
+            Some(next) if next < self.last => state.offset = next,
+            _ => {
+                state.cycle = true;
+                state.offset = self.first;
+            }
         }
         let ip = from_bits(state.offset, self.v6);
         insert_mapping(&mut state, ip, host.clone());
@@ -322,6 +324,10 @@ impl FakeIpPool {
         Some(consumed)
     }
 
+    fn valid_cursor(&self, offset: u128) -> bool {
+        offset >= self.first - 1 && offset < self.last
+    }
+
     fn parse_snapshot_body(&self, mut rest: &[u8]) -> Option<Snapshot> {
         let mut bits = || -> Option<u128> {
             let (head, tail) = rest.split_first_chunk::<16>()?;
@@ -329,7 +335,7 @@ impl FakeIpPool {
             Some(u128::from_le_bytes(*head))
         };
         let (first, last, offset) = (bits()?, bits()?, bits()?);
-        if first != self.first || last != self.last || offset < first - 1 || offset > last {
+        if first != self.first || last != self.last || !self.valid_cursor(offset) {
             return None;
         }
         let (&cycle, rest) = rest.split_first()?;
@@ -347,7 +353,7 @@ impl FakeIpPool {
         };
         let (offset, rest) = rest.split_first_chunk::<16>()?;
         let offset = u128::from_le_bytes(*offset);
-        if offset < self.first - 1 || offset > self.last {
+        if !self.valid_cursor(offset) {
             return None;
         }
         let (&cycle, rest) = rest.split_first()?;
@@ -632,5 +638,41 @@ mod tests {
         new.adopt(&old);
         assert_eq!(new.lookup("a.com"), Some(a));
         assert_eq!(new.lookup("b.com"), Some(ip("198.18.0.5")));
+    }
+
+    #[test]
+    fn ipv6_pool_at_u128_max_wraps_without_overflow_and_rejects_last_cursor() {
+        // ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff8/125 has last == u128::MAX
+        let pool = pool("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff8/125");
+        assert_eq!(
+            pool.broadcast(),
+            ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+        );
+        let first = pool.lookup("a.test").unwrap();
+        let second = pool.lookup("b.test").unwrap();
+        let third = pool.lookup("c.test").unwrap();
+        let fourth = pool.lookup("d.test").unwrap();
+        assert_eq!(first, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc"));
+        assert_eq!(second, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffd"));
+        assert_eq!(third, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"));
+        assert_eq!(fourth, first);
+
+        // Even if internal offset were equal to u128::MAX, lookup must wrap to first without panic.
+        lock(&pool.state).offset = u128::MAX;
+        assert_eq!(pool.lookup("e.test"), Some(first));
+
+        // Corrupted snapshot/delta frames claiming offset == last (u128::MAX) must be rejected.
+        let mut bad_snapshot = vec![FRAME_SNAPSHOT];
+        for bits in [pool.first, pool.last, pool.last] {
+            bad_snapshot.extend_from_slice(&bits.to_le_bytes());
+        }
+        bad_snapshot.push(0);
+        assert!(pool.restore_frames(&[bad_snapshot]).is_none());
+
+        let (_, good_snapshot) = pool.pending_snapshot();
+        let mut bad_delta = vec![FRAME_DELTA];
+        bad_delta.extend_from_slice(&pool.last.to_le_bytes());
+        bad_delta.push(0);
+        assert_eq!(pool.restore_frames(&[good_snapshot, bad_delta]), Some(1));
     }
 }

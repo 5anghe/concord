@@ -1,13 +1,20 @@
 use std::fmt;
+use std::io;
 use std::net::IpAddr;
 
 use concord_common::addr::unmap;
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::ProtoError;
+use hickory_proto::op::{
+    Edns, Header, HeaderCounts, Message, MessageType, OpCode, Query, ResponseCode,
+};
 use hickory_proto::rr::rdata::svcb::{SvcParamKey, SvcParamValue};
 use hickory_proto::rr::rdata::{A, AAAA, CNAME};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
+use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder};
 
 pub const SERVER_FAILURE_TTL: u32 = 5;
+const HEADER_BYTES: usize = 12;
+const MIN_QUESTION_BYTES: usize = 5;
 
 pub fn qtype_code(rt: RecordType) -> u16 {
     u16::from(rt)
@@ -306,9 +313,48 @@ pub enum Admission {
     Reply(Vec<u8>),
 }
 
+fn invalid_dns<E: Into<Box<dyn std::error::Error + Send + Sync>>>(err: E) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, err)
+}
+
+pub fn decode(bytes: &[u8]) -> io::Result<Message> {
+    let mut decoder = BinDecoder::new(bytes);
+    let Header {
+        mut metadata,
+        counts,
+    } = Header::read(&mut decoder).map_err(invalid_dns)?;
+    if usize::from(counts.queries) > (bytes.len() - HEADER_BYTES) / MIN_QUESTION_BYTES {
+        return Err(invalid_dns("dns question count exceeds message length"));
+    }
+    let op = metadata.op_code;
+    let queries =
+        Message::read_queries(&mut decoder, usize::from(counts.queries)).map_err(invalid_dns)?;
+    let (answers, _, _) =
+        Message::read_records(&mut decoder, usize::from(counts.answers), false, op)
+            .map_err(invalid_dns)?;
+    let (authorities, _, _) =
+        Message::read_records(&mut decoder, usize::from(counts.authorities), false, op)
+            .map_err(invalid_dns)?;
+    let (additionals, edns, signature) =
+        Message::read_records(&mut decoder, usize::from(counts.additionals), true, op)
+            .map_err(invalid_dns)?;
+    if let Some(edns) = &edns {
+        metadata.merge_response_code(edns.rcode_high());
+    }
+    let mut message = Message::query();
+    message.metadata = metadata;
+    message.queries = queries;
+    message.answers = answers;
+    message.authorities = authorities;
+    message.additionals = additionals;
+    message.signature = signature;
+    message.edns = edns;
+    Ok(message)
+}
+
 /// What a DNS server does with a packet before resolving it, as miekg/dns does by default.
 pub fn admit(query: &[u8]) -> Admission {
-    let Some([id0, id1, flags, low, qd0, qd1, ..]) = query.first_chunk::<12>() else {
+    let Some([id0, id1, flags, low, qd0, qd1, ..]) = query.first_chunk::<HEADER_BYTES>() else {
         return Admission::Accept;
     };
     if flags & 0x80 != 0 {
@@ -327,7 +373,7 @@ pub fn admit(query: &[u8]) -> Admission {
     resp.metadata.checking_disabled = low & 0x10 != 0;
     resp.metadata.response_code = rcode;
     if rcode == ResponseCode::NotImp
-        && let Ok(req) = Message::from_vec(query)
+        && let Ok(req) = decode(query)
     {
         resp.queries = req.queries;
     }
@@ -359,26 +405,106 @@ pub fn encode(msg: &Message) -> Option<Vec<u8>> {
     msg.to_vec().ok()
 }
 
-pub fn fit_udp(mut resp: Message, limit: usize) -> Option<Vec<u8>> {
-    let bytes = encode(&resp)?;
-    if bytes.len() <= limit {
-        return Some(bytes);
-    }
-    resp.additionals.clear();
-    let bytes = encode(&resp)?;
-    if bytes.len() <= limit {
-        return Some(bytes);
-    }
-    resp.authorities.clear();
-    resp.metadata.truncation = true;
-    while !resp.answers.is_empty() {
-        let bytes = encode(&resp)?;
-        if bytes.len() <= limit {
-            return Some(bytes);
+enum OptPlan {
+    None,
+    Keep(Record, usize),
+    Downgraded(Record, usize),
+    Omitted,
+}
+
+impl OptPlan {
+    fn fit(resp: &Message, remaining: usize) -> Self {
+        let Some(edns) = &resp.edns else {
+            return Self::None;
+        };
+        let try_fit = |edns: &Edns| {
+            let record = Record::from(edns);
+            let mut scratch = Vec::new();
+            let mut encoder = BinEncoder::new(&mut scratch);
+            record.emit(&mut encoder).ok()?;
+            (scratch.len() <= remaining).then_some((record, scratch.len()))
+        };
+        let mut full = edns.clone();
+        full.set_rcode_high(resp.metadata.response_code.high());
+        if let Some((record, size)) = try_fit(&full) {
+            return Self::Keep(record, size);
         }
-        resp.answers.pop();
+        let mut bare = Edns::new();
+        bare.set_max_payload(edns.max_payload());
+        bare.set_dnssec_ok(edns.flags().dnssec_ok);
+        bare.set_rcode_high(resp.metadata.response_code.high());
+        match try_fit(&bare) {
+            Some((record, size)) => Self::Downgraded(record, size),
+            None => Self::Omitted,
+        }
     }
-    encode(&resp)
+}
+
+fn emit_section(encoder: &mut BinEncoder<'_>, records: &[Record]) -> Option<(u16, bool)> {
+    match encoder.emit_all(records.iter()) {
+        Ok(count) => Some((u16::try_from(count).ok()?, false)),
+        Err(ProtoError::NotAllRecordsWritten { count, .. }) => {
+            Some((u16::try_from(count).ok()?, true))
+        }
+        Err(_) => None,
+    }
+}
+
+pub fn fit_udp(resp: Message, limit: usize) -> Option<Vec<u8>> {
+    let limit = limit.min(usize::from(u16::MAX));
+    if limit < HEADER_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(limit.min(512));
+    let mut encoder = BinEncoder::new(&mut buf);
+    encoder.set_max_size(limit as u16);
+    let place = encoder.place::<Header>().ok()?;
+    let query_count = u16::try_from(encoder.emit_all(resp.queries.iter()).ok()?).ok()?;
+    let (opt_record, opt_size, opt_truncated) =
+        match OptPlan::fit(&resp, limit.saturating_sub(encoder.offset())) {
+            OptPlan::None => (None, 0, false),
+            OptPlan::Keep(record, size) => (Some(record), size, false),
+            OptPlan::Downgraded(record, size) => (Some(record), size, true),
+            OptPlan::Omitted => (None, 0, true),
+        };
+    let mut truncated = resp.metadata.truncation || opt_truncated;
+    let mut section_truncated = false;
+    encoder.set_max_size((limit - opt_size) as u16);
+    let mut counts = [0u16; 3];
+    for (slot, records) in
+        counts
+            .iter_mut()
+            .zip([&resp.answers, &resp.authorities, &resp.additionals])
+    {
+        if section_truncated {
+            break;
+        }
+        let (written, cut) = emit_section(&mut encoder, records)?;
+        *slot = written;
+        section_truncated = cut;
+        truncated |= cut;
+    }
+    // BinEncoder's rollback resets offset without truncating the backing Vec.
+    encoder.trim();
+    let [ans_count, ns_count, mut add_count] = counts;
+    if let Some(record) = &opt_record {
+        encoder.set_max_size(limit as u16);
+        record.emit(&mut encoder).ok()?;
+        add_count = add_count.checked_add(1)?;
+    }
+    let mut metadata = resp.metadata;
+    metadata.truncation = truncated;
+    let header = Header {
+        metadata,
+        counts: HeaderCounts {
+            queries: query_count,
+            answers: ans_count,
+            authorities: ns_count,
+            additionals: add_count,
+        },
+    };
+    place.replace(&mut encoder, header).ok()?;
+    Some(buf)
 }
 
 pub fn a_record(name: &Name, ttl: u32, ip: std::net::Ipv4Addr) -> Record {
@@ -491,6 +617,17 @@ mod tests {
         assert!(msg.answers.iter().all(|r| r.ttl >= 1));
     }
 
+    #[test]
+    fn ttl_update_matches_mihomo_wrapping_clamp() {
+        let name = Name::from_ascii("a.test.").unwrap();
+        let mut msg = Message::response(1, OpCode::Query);
+        msg.add_answer(a_record(&name, 2, "1.1.1.1".parse().unwrap()));
+        msg.add_answer(a_record(&name, u32::MAX, "1.1.1.2".parse().unwrap()));
+        update_msg_ttl(&mut msg, SERVER_FAILURE_TTL);
+        let ttls: Vec<u32> = msg.answers.iter().map(|r| r.ttl).collect();
+        assert_eq!(ttls, vec![2, 2]);
+    }
+
     fn raw_query(flags: [u8; 2], qdcount: u8) -> Vec<u8> {
         let mut bytes = vec![0x12, 0x34, flags[0], flags[1], 0, qdcount, 0, 0, 0, 0, 0, 0];
         bytes.extend_from_slice(b"\x01a\x04test\x00\x00\x01\x00\x01");
@@ -536,8 +673,69 @@ mod tests {
         }
         let bytes = fit_udp(msg, 512).unwrap();
         assert!(bytes.len() <= 512);
-        let parsed = Message::from_vec(&bytes).unwrap();
+        let parsed = decode(&bytes).unwrap();
         assert!(parsed.metadata.truncation);
         assert!(!parsed.answers.is_empty() && parsed.answers.len() < 100);
+    }
+
+    #[test]
+    fn fit_udp_sets_tc_when_only_additionals_are_dropped() {
+        let name = Name::from_ascii("add.test.").unwrap();
+        let mut msg = Message::response(2, OpCode::Query);
+        msg.add_query(Query::query(name.clone(), RecordType::A));
+        msg.add_answer(a_record(&name, 60, std::net::Ipv4Addr::new(10, 0, 0, 1)));
+        for i in 0..40u8 {
+            msg.add_additional(a_record(&name, 60, std::net::Ipv4Addr::new(10, 0, 1, i)));
+        }
+        let bytes = fit_udp(msg, 512).unwrap();
+        assert!(bytes.len() <= 512);
+        let parsed = decode(&bytes).unwrap();
+        assert!(parsed.metadata.truncation);
+        assert_eq!(parsed.answers.len(), 1);
+        assert!(parsed.additionals.len() < 40);
+    }
+
+    #[test]
+    fn fit_udp_downgrades_oversized_opt_to_stay_within_limit() {
+        use hickory_proto::rr::rdata::opt::EdnsOption;
+
+        let name = Name::from_ascii("opt.test.").unwrap();
+        let mut msg = Message::response(3, OpCode::Query);
+        msg.metadata.response_code = ResponseCode::BADCOOKIE;
+        msg.add_query(Query::query(name.clone(), RecordType::A));
+        msg.add_answer(a_record(&name, 60, std::net::Ipv4Addr::new(10, 0, 0, 1)));
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        edns.set_dnssec_ok(true);
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(65001, vec![0xaa; 600]));
+        msg.edns = Some(edns);
+
+        let bytes = fit_udp(msg.clone(), 512).unwrap();
+        assert!(bytes.len() <= 512, "got {} bytes", bytes.len());
+        let parsed = decode(&bytes).unwrap();
+        assert!(parsed.metadata.truncation);
+        assert_eq!(parsed.metadata.response_code, ResponseCode::BADCOOKIE);
+        let parsed_edns = parsed.edns.expect("bare OPT preserved when it fits");
+        assert!(parsed_edns.flags().dnssec_ok);
+
+        // When even a bare 11-byte OPT cannot fit after the question, OPT is omitted with TC set.
+        let tiny_limit = 12 + 10 + 4 + 4; // header + "opt.test." + QTYPE/QCLASS + 4 bytes (< 11)
+        let omitted = fit_udp(msg, tiny_limit).unwrap();
+        assert!(omitted.len() <= tiny_limit, "got {} bytes", omitted.len());
+        let parsed_omitted = decode(&omitted).unwrap();
+        assert!(parsed_omitted.metadata.truncation);
+        assert!(parsed_omitted.edns.is_none());
+        assert!(parsed_omitted.answers.is_empty());
+    }
+
+    #[test]
+    fn decode_rejects_impossible_qdcount_without_panicking() {
+        let header_only = [0x12, 0x34, 0x01, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
+        assert!(decode(&header_only).is_err());
+        let notimp = [0x12, 0x34, 0x20, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
+        let reply = reply_of(admit(&notimp));
+        assert_eq!(reply.metadata.response_code, ResponseCode::NotImp);
+        assert!(reply.queries.is_empty());
     }
 }

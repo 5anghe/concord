@@ -1,4 +1,5 @@
 mod alloc;
+mod hardening;
 mod mesh;
 mod scripts;
 mod shared_dial;

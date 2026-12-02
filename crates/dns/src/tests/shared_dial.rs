@@ -107,8 +107,9 @@ async fn cancelling_the_dial_releases_waiters_and_allows_another_dial() {
         waiter.await.err().unwrap().kind(),
         io::ErrorKind::Interrupted
     );
-    assert_eq!(pair(slot.get(live, async { Ok(1) }).await), (1, false));
-    assert_eq!(slot.take(), Some(1));
+    let got = slot.get(live, async { Ok(1) }).await.unwrap();
+    assert_eq!((got.value, got.reused), (1, false));
+    assert_eq!(slot.take_if_id(got.id), Some(1));
     assert_eq!(pair(slot.get(live, async { Ok(2) }).await), (2, false));
 }
 
@@ -116,11 +117,9 @@ async fn cancelling_the_dial_releases_waiters_and_allows_another_dial() {
 async fn a_dead_session_is_dropped_and_dialled_again() {
     let slot = SharedDial::new();
     assert_eq!(pair(slot.get(live, async { Ok(1) }).await), (1, false));
-    assert_eq!(
-        pair(slot.get(|n| *n != 1, async { Ok(2) }).await),
-        (2, false)
-    );
-    assert_eq!(slot.take(), Some(2));
+    let got = slot.get(|n| *n != 1, async { Ok(2) }).await.unwrap();
+    assert_eq!((got.value, got.reused), (2, false));
+    assert_eq!(slot.take_if_id(got.id), Some(2));
 }
 
 #[tokio::test]
@@ -168,8 +167,36 @@ async fn a_dial_that_completes_after_a_reset_is_not_cached() {
         first.await.err().unwrap().kind(),
         io::ErrorKind::ConnectionAborted
     );
-    assert_eq!(pair(waiter.await), (2, false));
-    assert_eq!(slot.take(), Some(2));
+    let got = waiter.await.unwrap();
+    assert_eq!((got.value, got.reused), (2, false));
+    assert_eq!(slot.take_if_id(got.id), Some(2));
+}
+
+#[tokio::test]
+async fn late_failure_on_old_session_does_not_evict_replacement_session() {
+    let slot = SharedDial::new();
+    let first = slot.get(live, async { Ok(10) }).await.unwrap();
+    let shared = slot
+        .get(live, async { panic!("must reuse session 10") })
+        .await
+        .unwrap();
+    assert_eq!(first.id, shared.id);
+
+    // Caller 1 fails on session 10, evicts it, and dials replacement session 20.
+    assert_eq!(slot.take_if_id(first.id), Some(10));
+    let replacement = slot.get(live, async { Ok(20) }).await.unwrap();
+    assert_ne!(replacement.id, first.id);
+
+    // Caller 2's late failure on old session 10 must NOT evict replacement session 20.
+    assert_eq!(slot.take_if_id(shared.id), None);
+    let reused = slot
+        .get(live, async { panic!("must still reuse session 20") })
+        .await
+        .unwrap();
+    assert_eq!(
+        (reused.id, reused.value, reused.reused),
+        (replacement.id, 20, true)
+    );
 }
 
 struct CountingDialer {

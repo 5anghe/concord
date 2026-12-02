@@ -258,3 +258,124 @@ async fn kept_answer_lookup_time_among_5000_others() {
         times[10_000], times[18_000]
     );
 }
+
+struct GatedScript {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    stall_first: std::sync::atomic::AtomicBool,
+    runs: AtomicUsize,
+    answer: DnsScriptAnswer,
+}
+
+#[async_trait]
+impl ScriptHooks for GatedScript {
+    async fn rule(&self, _name: &str, _request: &RuleScriptRequest) -> bool {
+        false
+    }
+
+    async fn dns(&self, _name: &str, _domain: &str) -> DnsScriptAnswer {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        if self.stall_first.swap(false, Ordering::SeqCst) {
+            self.entered.notify_waiters();
+            self.release.notified().await;
+        }
+        self.answer.clone()
+    }
+
+    fn generation(&self) -> u64 {
+        0
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_running_script_releases_its_slot_and_allows_retry() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let hooks = Arc::new(GatedScript {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        stall_first: std::sync::atomic::AtomicBool::new(true),
+        runs: AtomicUsize::new(0),
+        answer: DnsScriptAnswer::Addresses {
+            ips: vec![ip("192.0.2.42")],
+            ttl: Some(Duration::from_secs(60)),
+        },
+    });
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "+.picked.test".into(),
+            value: HostValue::Script("pick".into()),
+        }],
+    };
+    let mut deps = deps(&Arc::new(Sink::default()));
+    deps.scripts = hooks.clone();
+    let mut config = config(&[upstream.udp_url()]);
+    config.use_hosts = true;
+    let resolver = Resolver::new(&config, &hosts, deps).unwrap();
+
+    let entered = hooks.entered.notified();
+    let cancelled = tokio::spawn({
+        let resolver = resolver.clone();
+        async move {
+            let _ = resolver
+                .lookup("cancel.picked.test", IpVersion::Ipv4, Initiator::App)
+                .await;
+        }
+    });
+    entered.await;
+    assert_eq!(resolver.scripts.counts(), (1, 0, 0));
+
+    cancelled.abort();
+    let _ = cancelled.await;
+    assert_eq!(
+        resolver.scripts.counts(),
+        (0, 0, 0),
+        "aborted caller must release its Running slot"
+    );
+
+    assert_eq!(
+        v4(&resolver, "cancel.picked.test").await,
+        vec![ip("192.0.2.42")]
+    );
+    assert_eq!(hooks.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(resolver.scripts.counts(), (0, 1, 0));
+}
+
+#[tokio::test]
+async fn scripted_answers_and_replies_are_bounded_at_4096_distinct_domains() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let answer = DnsScriptAnswer::Addresses {
+        ips: vec![ip("192.0.2.55")],
+        ttl: Some(Duration::from_secs(600)),
+    };
+    let hooks = Arc::new(GatedScript {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        stall_first: std::sync::atomic::AtomicBool::new(false),
+        runs: AtomicUsize::new(0),
+        answer,
+    });
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "+.picked.test".into(),
+            value: HostValue::Script("pick".into()),
+        }],
+    };
+    let mut deps = deps(&Arc::new(Sink::default()));
+    deps.scripts = hooks;
+    let mut config = config(&[upstream.udp_url()]);
+    config.use_hosts = true;
+    let resolver = Resolver::new(&config, &hosts, deps).unwrap();
+
+    let script: Arc<str> = Arc::from("pick");
+    for n in 0..4200 {
+        let host = format!("d{n}.picked.test");
+        let _ = resolver.scripts.answer(&script, &host).await;
+        let query = crate::msg::build_query(&host, RecordType::A).unwrap();
+        let reply = answer_with(Ipv4Addr::new(10, 0, 0, 2))(&query).unwrap();
+        resolver.scripts.keep_reply(&script, &host, 0, &reply);
+    }
+    let (running, answers, replies) = resolver.scripts.counts();
+    assert_eq!(running, 0);
+    assert_eq!(answers, 4096);
+    assert_eq!(replies, 4096);
+}

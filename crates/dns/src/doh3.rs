@@ -10,7 +10,7 @@ use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
 use crate::client::{
-    Client, ClientRef, Params, checked, decode, encode, with_random_id, with_timeout,
+    Client, ClientRef, Params, checked_with_id, decode, encode, with_random_id, with_timeout,
 };
 use crate::dialer::{Connector, Cx};
 use crate::doh::DohTarget;
@@ -139,14 +139,14 @@ impl Client for Doh3Client {
                 let answer = self
                     .round_trip(session.value.requests, &bytes)
                     .await
-                    .and_then(|resp| checked(&query, resp));
+                    .and_then(|resp| checked_with_id(&query, resp));
                 match answer {
                     Ok(mut resp) => {
                         resp.metadata.id = original;
                         return Ok(resp);
                     }
                     Err(err) => {
-                        close(self.session.take());
+                        close(self.session.take_if_id(session.id));
                         if !reused {
                             return Err(err);
                         }
@@ -174,11 +174,17 @@ fn close(session: Option<Session>) {
 }
 
 /// `prefer-h3`: the first answer decides, as mihomo's probe of QUIC against TLS does.
-/// A later failure of HTTP/3 falls back to the other transport for that query.
+/// A later failure of HTTP/3 falls back to the other transport and clears the cached choice;
+/// a network reset clears the choice so the next query probes again.
 pub(crate) struct PreferH3Client {
     h3: ClientRef,
     h2: ClientRef,
-    chosen: Mutex<Option<Choice>>,
+    state: Mutex<PreferState>,
+}
+
+struct PreferState {
+    chosen: Option<Choice>,
+    version: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,18 +198,31 @@ impl PreferH3Client {
         PreferH3Client {
             h3,
             h2,
-            chosen: Mutex::new(None),
+            state: Mutex::new(PreferState {
+                chosen: None,
+                version: 0,
+            }),
         }
     }
 
-    fn chosen(&self) -> Option<Choice> {
-        *lock(&self.chosen)
+    fn snapshot(&self) -> (Option<Choice>, u64) {
+        let state = lock(&self.state);
+        (state.chosen, state.version)
     }
 
-    fn choose(&self, choice: Choice) {
-        {
-            let mut slot = lock(&self.chosen);
-            slot.get_or_insert(choice);
+    fn choose(&self, observed: u64, choice: Choice) {
+        let mut state = lock(&self.state);
+        if state.version == observed && state.chosen.is_none() {
+            state.chosen = Some(choice);
+            state.version = state.version.wrapping_add(1);
+        }
+    }
+
+    fn clear_h3(&self, observed: u64) {
+        let mut state = lock(&self.state);
+        if state.version == observed && state.chosen == Some(Choice::H3) {
+            state.chosen = None;
+            state.version = state.version.wrapping_add(1);
         }
     }
 }
@@ -211,11 +230,13 @@ impl PreferH3Client {
 #[async_trait]
 impl Client for PreferH3Client {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
-        match self.chosen() {
+        let (chosen, version) = self.snapshot();
+        match chosen {
             Some(Choice::H2) => self.h2.exchange(req, cx).await,
             Some(Choice::H3) => match self.h3.exchange(req, cx).await {
                 Ok(resp) => Ok(resp),
                 Err(err) => {
+                    self.clear_h3(version);
                     tracing::debug!("{} fell back to HTTP/2 after {err}", self.h3.address());
                     self.h2.exchange(req, cx).await
                 }
@@ -224,30 +245,18 @@ impl Client for PreferH3Client {
                 let h3 = self.h3.exchange(req, cx);
                 let h2 = self.h2.exchange(req, cx);
                 tokio::pin!(h3, h2);
-                tokio::select! {
+                let (choice, resp) = tokio::select! {
                     first = &mut h3 => match first {
-                        Ok(resp) => {
-                            self.choose(Choice::H3);
-                            Ok(resp)
-                        }
-                        Err(_) => {
-                            let resp = h2.await?;
-                            self.choose(Choice::H2);
-                            Ok(resp)
-                        }
+                        Ok(resp) => (Choice::H3, resp),
+                        Err(_) => (Choice::H2, h2.await?),
                     },
                     first = &mut h2 => match first {
-                        Ok(resp) => {
-                            self.choose(Choice::H2);
-                            Ok(resp)
-                        }
-                        Err(_) => {
-                            let resp = h3.await?;
-                            self.choose(Choice::H3);
-                            Ok(resp)
-                        }
+                        Ok(resp) => (Choice::H2, resp),
+                        Err(_) => (Choice::H3, h3.await?),
                     },
-                }
+                };
+                self.choose(version, choice);
+                Ok(resp)
             }
         }
     }
@@ -257,7 +266,10 @@ impl Client for PreferH3Client {
     }
 
     fn reset(&self) {
+        let mut state = lock(&self.state);
         self.h3.reset();
         self.h2.reset();
+        state.chosen = None;
+        state.version = state.version.wrapping_add(1);
     }
 }

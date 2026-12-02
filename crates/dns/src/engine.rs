@@ -187,7 +187,7 @@ impl Resolver {
     /// mapping the way the DNS server of mihomo does, for TUN `dns-hijack` over
     /// TCP. `None` only when the bytes are not a DNS message.
     pub async fn handle_query(&self, query: &[u8], initiator: Initiator) -> Option<Vec<u8>> {
-        let req = Message::from_vec(query).ok()?;
+        let req = msg::decode(query).ok()?;
         let resp = self.answer(&req, initiator).await;
         msg::encode(&resp)
     }
@@ -195,7 +195,7 @@ impl Resolver {
     /// As `handle_query`, cut to what a UDP reply may carry: the size the client
     /// advertised, at most `SAFE_UDP_PACKET_SIZE` bytes.
     pub async fn handle_query_udp(&self, query: &[u8], initiator: Initiator) -> Option<Vec<u8>> {
-        let req = Message::from_vec(query).ok()?;
+        let req = msg::decode(query).ok()?;
         let resp = self.answer(&req, initiator).await;
         msg::fit_udp(resp, msg::request_udp_size(&req).min(SAFE_UDP_PACKET_SIZE))
     }
@@ -208,10 +208,10 @@ impl Resolver {
     }
 
     pub fn clear_cache(&self) {
+        self.system.flush();
         for group in self.groups() {
             group.clear_cache();
         }
-        self.system.flush();
         if let Some(own) = &self.own {
             own.clear_cache();
         }
@@ -228,13 +228,13 @@ impl Resolver {
     }
 
     pub fn reset_connections_and_clear_cache(&self) {
+        self.system.flush();
         for client in &self.clients {
             client.reset();
         }
         for group in self.groups() {
             group.clear_cache();
         }
-        self.system.flush();
         if let Some(own) = &self.own {
             own.reset_connections_and_clear_cache();
         }

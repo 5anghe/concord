@@ -14,9 +14,12 @@ use tokio::sync::OnceCell;
 use crate::client::ClientRef;
 use crate::dialer::{Connector, Cx, Via};
 use crate::engine::Resolver;
+use crate::lru::LruCache;
 use crate::msg;
 use crate::plain::{PlainClient, Transport};
 use crate::resolver::batch_exchange;
+
+const SCRIPT_CACHE_SIZE: usize = 4096;
 
 /// The `dns` scripts' answers: concurrent queries for one domain share a run, and an answer
 /// with a `ttl` is kept that long, as Surge adds it to its cache; any other is not kept.
@@ -28,49 +31,109 @@ pub(crate) struct ScriptAnswers {
     kept: Mutex<Kept>,
 }
 
-#[derive(Default)]
+struct RunningSlot {
+    cell: Arc<OnceCell<DnsScriptAnswer>>,
+    waiters: usize,
+}
+
 struct Kept {
     generation: u64,
-    slots: HashMap<(Arc<str>, String), Slot>,
-    replies: HashMap<(Arc<str>, String, RecordType), (Message, Instant)>,
+    running: HashMap<(Arc<str>, String), RunningSlot>,
+    answers: LruCache<(Arc<str>, String), (DnsScriptAnswer, Instant)>,
+    replies: LruCache<(Arc<str>, String, RecordType), (Message, Instant)>,
 }
 
 impl Kept {
-    /// Forgets everything once the scripts are no longer `generation`.
-    fn follow(&mut self, generation: u64) {
-        if self.generation != generation {
-            *self = Kept {
-                generation,
-                ..Kept::default()
-            };
+    fn new(generation: u64) -> Self {
+        Kept {
+            generation,
+            running: HashMap::new(),
+            answers: LruCache::new(SCRIPT_CACHE_SIZE),
+            replies: LruCache::new(SCRIPT_CACHE_SIZE),
         }
     }
 
-    /// Drops what has run out. Only a write calls it: a lookup checks the one entry it finds,
-    /// so a query costs the same however many domains are kept.
-    fn prune(&mut self) {
-        let now = Instant::now();
-        self.slots
-            .retain(|_, slot| !matches!(slot, Slot::Kept(_, until) if *until <= now));
-        self.replies.retain(|_, (_, until)| *until > now);
+    /// Forgets everything once the scripts are no longer `generation`.
+    fn follow(&mut self, generation: u64) {
+        if self.generation != generation {
+            *self = Kept::new(generation);
+        }
+    }
+
+    fn finish_running(
+        &mut self,
+        generation: u64,
+        key: &(Arc<str>, String),
+        cell: &Arc<OnceCell<DnsScriptAnswer>>,
+        answer: Option<&DnsScriptAnswer>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        let remove = match self.running.get_mut(key) {
+            Some(slot) if Arc::ptr_eq(&slot.cell, cell) => match answer {
+                Some(_) => true,
+                None => {
+                    slot.waiters = slot.waiters.saturating_sub(1);
+                    slot.waiters == 0
+                }
+            },
+            _ => false,
+        };
+        if remove {
+            self.running.remove(key);
+            if let Some(answer @ DnsScriptAnswer::Addresses { ttl: Some(ttl), .. }) = answer
+                && !ttl.is_zero()
+            {
+                let until = Instant::now() + *ttl;
+                self.answers.insert(key.clone(), (answer.clone(), until));
+            }
+        }
     }
 }
 
-enum Slot {
-    Running(Arc<OnceCell<DnsScriptAnswer>>),
-    Kept(DnsScriptAnswer, Instant),
+struct RunningGuard<'a> {
+    kept: &'a Mutex<Kept>,
+    generation: u64,
+    key: &'a (Arc<str>, String),
+    cell: &'a Arc<OnceCell<DnsScriptAnswer>>,
+    active: bool,
+}
+
+impl RunningGuard<'_> {
+    fn complete(mut self, current_generation: u64, answer: &DnsScriptAnswer) {
+        self.active = false;
+        let mut kept = lock(self.kept);
+        kept.follow(current_generation);
+        kept.finish_running(self.generation, self.key, self.cell, Some(answer));
+    }
+}
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        lock(self.kept).finish_running(self.generation, self.key, self.cell, None);
+    }
 }
 
 impl ScriptAnswers {
     pub(crate) fn new(hooks: Arc<dyn ScriptHooks>) -> Self {
         ScriptAnswers {
             hooks,
-            kept: Mutex::default(),
+            kept: Mutex::new(Kept::new(0)),
         }
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.hooks.generation()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        let kept = lock(&self.kept);
+        (kept.running.len(), kept.answers.len(), kept.replies.len())
     }
 
     /// The reply `script`'s servers gave for `domain` and `qtype`, while its TTL lasts.
@@ -86,16 +149,31 @@ impl ScriptAnswers {
             return None;
         }
         let key = (script.clone(), domain.to_ascii_lowercase(), qtype);
-        let (reply, until) = kept.replies.get(&key)?;
-        let left = until.checked_duration_since(Instant::now())?.as_secs();
-        let mut reply = reply.clone();
+        let now = Instant::now();
+        let (reply, left) = match kept.replies.get(&key) {
+            Some((reply, until)) if *until > now => {
+                (reply.clone(), until.duration_since(now).as_secs())
+            }
+            Some(_) => {
+                kept.replies.remove(&key);
+                return None;
+            }
+            None => return None,
+        };
+        let mut reply = reply;
         msg::update_msg_ttl(&mut reply, u32::try_from(left).unwrap_or(u32::MAX).max(1));
         Some(reply)
     }
 
     /// Keeps `reply` to a question about `domain` from `script`'s servers, unless it is an
     /// error, has no record with a TTL to keep it by, or the scripts changed since `generation`.
-    fn keep_reply(&self, script: &Arc<str>, domain: &str, generation: u64, reply: &Message) {
+    pub(crate) fn keep_reply(
+        &self,
+        script: &Arc<str>,
+        domain: &str,
+        generation: u64,
+        reply: &Message,
+    ) {
         let Some(qtype) = reply.queries.first().map(|query| query.query_type) else {
             return;
         };
@@ -108,7 +186,6 @@ impl ScriptAnswers {
         if kept.generation != generation {
             return;
         }
-        kept.prune();
         let until = Instant::now() + Duration::from_secs(u64::from(ttl));
         let key = (script.clone(), domain.to_ascii_lowercase(), qtype);
         kept.replies.insert(key, (reply.clone(), until));
@@ -116,40 +193,47 @@ impl ScriptAnswers {
 
     pub(crate) async fn answer(&self, script: &Arc<str>, domain: &str) -> DnsScriptAnswer {
         let key = (script.clone(), domain.to_ascii_lowercase());
-        let cell = {
+        let (generation, cell) = {
             let mut kept = lock(&self.kept);
             kept.follow(self.hooks.generation());
-            let slots = &mut kept.slots;
-            match slots.get(&key) {
-                Some(Slot::Kept(answer, until)) if *until > Instant::now() => {
+            let now = Instant::now();
+            if let Some((answer, until)) = kept.answers.get(&key) {
+                if *until > now {
                     return answer.clone();
                 }
-                Some(Slot::Running(cell)) => cell.clone(),
-                _ => {
+                kept.answers.remove(&key);
+            }
+            let cell = match kept.running.get_mut(&key) {
+                Some(slot) => {
+                    slot.waiters += 1;
+                    slot.cell.clone()
+                }
+                None => {
                     let cell = Arc::new(OnceCell::new());
-                    slots.insert(key.clone(), Slot::Running(cell.clone()));
+                    kept.running.insert(
+                        key.clone(),
+                        RunningSlot {
+                            cell: cell.clone(),
+                            waiters: 1,
+                        },
+                    );
                     cell
                 }
-            }
+            };
+            (kept.generation, cell)
+        };
+        let guard = RunningGuard {
+            kept: &self.kept,
+            generation,
+            key: &key,
+            cell: &cell,
+            active: true,
         };
         let answer = cell
             .get_or_init(|| self.hooks.dns(script, domain))
             .await
             .clone();
-        let mut kept = lock(&self.kept);
-        if matches!(kept.slots.get(&key), Some(Slot::Running(running)) if Arc::ptr_eq(running, &cell))
-        {
-            match &answer {
-                DnsScriptAnswer::Addresses { ttl: Some(ttl), .. } => {
-                    kept.prune();
-                    let until = Instant::now() + *ttl;
-                    kept.slots.insert(key, Slot::Kept(answer.clone(), until));
-                }
-                _ => {
-                    kept.slots.remove(&key);
-                }
-            }
-        }
+        guard.complete(self.hooks.generation(), &answer);
         answer
     }
 }

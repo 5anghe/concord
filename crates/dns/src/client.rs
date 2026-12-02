@@ -47,9 +47,7 @@ pub(crate) fn with_random_id(req: &Message) -> Message {
     copy
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> io::Result<Message> {
-    Message::from_vec(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
+pub(crate) use crate::msg::decode;
 
 pub(crate) fn encode(msg: &Message) -> io::Result<Vec<u8>> {
     msg.to_vec()
@@ -86,6 +84,17 @@ pub(crate) fn checked(req: &Message, resp: Message) -> io::Result<Message> {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "dns response does not match its query",
+        ))
+    }
+}
+
+pub(crate) fn checked_with_id(req: &Message, resp: Message) -> io::Result<Message> {
+    if resp.metadata.id == req.metadata.id {
+        checked(req, resp)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dns response id does not match its query",
         ))
     }
 }

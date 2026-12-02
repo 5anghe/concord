@@ -25,12 +25,19 @@ pub(crate) struct SharedDial<T> {
     state: Mutex<State<T>>,
 }
 
+enum Slot<T> {
+    Empty,
+    Connecting(Arc<Flight>),
+    Ready { id: u64, value: T },
+}
+
 struct State<T> {
-    cached: Option<T>,
-    connecting: Option<Arc<Flight>>,
+    next_id: u64,
+    slot: Slot<T>,
 }
 
 pub(crate) struct Got<T> {
+    pub(crate) id: u64,
     pub(crate) value: T,
     /// The session was cached before this caller asked, so a failure on it may
     /// only mean the server dropped an idle connection.
@@ -53,24 +60,34 @@ impl<T> SharedDial<T> {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(State {
-                cached: None,
-                connecting: None,
+                next_id: 0,
+                slot: Slot::Empty,
             }),
         }
     }
 
-    pub(crate) fn take(&self) -> Option<T> {
-        lock(&self.state).cached.take()
+    pub(crate) fn take_if_id(&self, id: u64) -> Option<T> {
+        let mut state = lock(&self.state);
+        if matches!(&state.slot, Slot::Ready { id: current, .. } if *current == id)
+            && let Slot::Ready { value, .. } = std::mem::replace(&mut state.slot, Slot::Empty)
+        {
+            return Some(value);
+        }
+        None
     }
 
-    /// `take` after a network change, which also overtakes the dial in
-    /// progress, as sing-box's DNS `ConnPool.Reset` cancels it.
+    /// Evicts the cached session after a network change and overtakes any dial
+    /// in progress, as sing-box's DNS `ConnPool.Reset` cancels it.
     pub(crate) fn reset(&self) -> Option<T> {
         let mut state = lock(&self.state);
-        if let Some(flight) = state.connecting.take() {
-            flight.send_replace(Outcome::Overtaken);
+        match std::mem::replace(&mut state.slot, Slot::Empty) {
+            Slot::Empty => None,
+            Slot::Connecting(flight) => {
+                flight.send_replace(Outcome::Overtaken);
+                None
+            }
+            Slot::Ready { value, .. } => Some(value),
         }
-        state.cached.take()
     }
 }
 
@@ -90,8 +107,9 @@ impl<T: Clone> SharedDial<T> {
             _ = reset.wait_for(|outcome| matches!(outcome, Outcome::Overtaken)) => Err(overtaken()),
             dialled = dial => match dialled {
                 Ok(value) => {
-                    if turn.publish(value.clone()) {
+                    if let Some(id) = turn.publish(value.clone()) {
                         Ok(Got {
+                            id,
                             value,
                             reused: false,
                         })
@@ -109,19 +127,24 @@ impl<T: Clone> SharedDial<T> {
         loop {
             let mut outcome = {
                 let mut state = lock(&self.state);
-                state.cached.take_if(|session| !live(session));
-                if let Some(session) = &state.cached {
-                    return Ok(Join::Ready(Got {
-                        value: session.clone(),
-                        reused,
-                    }));
+                if matches!(&state.slot, Slot::Ready { value, .. } if !live(value)) {
+                    state.slot = Slot::Empty;
                 }
-                reused = false;
-                match &state.connecting {
-                    Some(flight) => flight.subscribe(),
-                    None => {
+                match &state.slot {
+                    Slot::Ready { id, value } => {
+                        return Ok(Join::Ready(Got {
+                            id: *id,
+                            value: value.clone(),
+                            reused,
+                        }));
+                    }
+                    Slot::Connecting(flight) => {
+                        reused = false;
+                        flight.subscribe()
+                    }
+                    Slot::Empty => {
                         let flight = Arc::new(watch::Sender::new(Outcome::Pending));
-                        state.connecting = Some(Arc::clone(&flight));
+                        state.slot = Slot::Connecting(Arc::clone(&flight));
                         return Ok(Join::Dial(Turn { slot: self, flight }));
                     }
                 }
@@ -139,49 +162,44 @@ impl<T: Clone> SharedDial<T> {
 }
 
 impl<T> Turn<'_, T> {
-    /// Caches `session`, or returns false when a reset overtook this dial.
-    fn publish(self, session: T) -> bool {
-        self.finish(Some(session), Ok(()))
+    /// Caches `session` and returns its identity, or `None` when a reset overtook this dial.
+    fn publish(self, session: T) -> Option<u64> {
+        let mut state = lock(&self.slot.state);
+        if !self.current(&state) {
+            return None;
+        }
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        state.slot = Slot::Ready { id, value: session };
+        self.flight.send_replace(Outcome::Done(Ok(())));
+        Some(id)
     }
 
     fn fail(self, err: io::Error) -> io::Error {
         let err = Arc::new(err);
-        self.finish(None, Err(Arc::clone(&err)));
+        self.finish_err(Arc::clone(&err));
         shared(err)
     }
 
-    fn finish(&self, session: Option<T>, result: Result<(), Arc<io::Error>>) -> bool {
+    fn finish_err(&self, err: Arc<io::Error>) {
         let mut state = lock(&self.slot.state);
-        if !self.current(&state) {
-            return false;
+        if self.current(&state) {
+            state.slot = Slot::Empty;
+            self.flight.send_replace(Outcome::Done(Err(err)));
         }
-        if let Some(session) = session {
-            state.cached = Some(session);
-        }
-        state.connecting = None;
-        self.flight.send_replace(Outcome::Done(result));
-        true
     }
 
     fn current(&self, state: &State<T>) -> bool {
-        state
-            .connecting
-            .as_ref()
-            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
+        matches!(&state.slot, Slot::Connecting(flight) if Arc::ptr_eq(flight, &self.flight))
     }
 }
 
 impl<T> Drop for Turn<'_, T> {
     fn drop(&mut self) {
-        let mut state = lock(&self.slot.state);
-        if self.current(&state) {
-            state.connecting = None;
-            self.flight
-                .send_replace(Outcome::Done(Err(Arc::new(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "DNS session dial cancelled",
-                )))));
-        }
+        self.finish_err(Arc::new(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "DNS session dial cancelled",
+        )));
     }
 }
 

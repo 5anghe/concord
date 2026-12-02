@@ -6,9 +6,9 @@ const PRESSURE_DENOMINATOR: u64 = 4;
 const DARWIN_OPEN_MAX: u64 = 10_240;
 
 #[cfg(unix)]
-pub use unix::{FdPressure, fd_limit, open_fd_count, raise_fd_limit};
+pub use unix::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
 #[cfg(windows)]
-pub use windows::{FdPressure, fd_limit, open_fd_count, raise_fd_limit};
+pub use windows::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
 
 #[cfg(unix)]
 mod unix {
@@ -34,6 +34,14 @@ mod unix {
     pub fn fd_limit() -> Option<u64> {
         let soft = u64::from(read_rlimit()?.rlim_cur).min(platform_cap());
         (soft > 0).then_some(soft)
+    }
+
+    fn pressure_ceiling_for(limit: u64) -> u64 {
+        limit / super::PRESSURE_DENOMINATOR * super::PRESSURE_NUMERATOR
+    }
+
+    pub fn fd_pressure_ceiling() -> Option<u64> {
+        fd_limit().map(pressure_ceiling_for)
     }
 
     #[cfg(target_os = "macos")]
@@ -196,8 +204,7 @@ mod unix {
         }
 
         fn refresh_ceiling(&self) -> u64 {
-            let limit = (self.limit)().unwrap_or(u64::MAX);
-            let ceiling = limit / super::PRESSURE_DENOMINATOR * super::PRESSURE_NUMERATOR;
+            let ceiling = pressure_ceiling_for((self.limit)().unwrap_or(u64::MAX));
             self.ceiling.store(ceiling, Ordering::Relaxed);
             ceiling
         }
@@ -312,6 +319,10 @@ mod windows {
         reason = "rlim_t is 32-bit on armv7 Android"
     )]
     pub fn fd_limit() -> Option<u64> {
+        None
+    }
+
+    pub fn fd_pressure_ceiling() -> Option<u64> {
         None
     }
 

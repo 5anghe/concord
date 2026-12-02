@@ -130,7 +130,7 @@ pub(crate) enum UdpLink {
     Socket(UdpSocket),
     Session {
         session: Arc<dyn PacketSession>,
-        peer: Address,
+        peer: SocketAddr,
     },
 }
 
@@ -141,7 +141,7 @@ impl UdpLink {
             UdpLink::Session { session, peer } => {
                 let mut packet = PacketBuf::with_headroom(session.headroom());
                 packet.extend_from_slice(data);
-                send_packet(session.as_ref(), &mut packet, peer).await
+                send_packet(session.as_ref(), &mut packet, &Address::Socket(*peer)).await
             }
         }
     }
@@ -149,17 +149,30 @@ impl UdpLink {
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             UdpLink::Socket(sock) => sock.recv(buf).await,
-            UdpLink::Session { session, .. } => {
-                let (packet, _) = recv_packet(session.as_ref()).await?;
+            UdpLink::Session { session, peer } => loop {
+                let (packet, src) = recv_packet(session.as_ref()).await?;
+                if !same_peer(&src, *peer) {
+                    continue;
+                }
                 let data = packet.as_slice();
                 let n = data.len().min(buf.len());
                 if let (Some(out), Some(src)) = (buf.get_mut(..n), data.get(..n)) {
                     out.copy_from_slice(src);
                 }
-                Ok(n)
-            }
+                return Ok(n);
+            },
         }
     }
+}
+
+fn same_peer(got: &Address, expected: SocketAddr) -> bool {
+    matches!(
+        got,
+        Address::Socket(addr)
+            if concord_common::addr::unmap(addr.ip())
+                == concord_common::addr::unmap(expected.ip())
+                && addr.port() == expected.port()
+    )
 }
 
 /// Opens the sockets of one upstream: directly, bound to an interface, or
@@ -312,8 +325,8 @@ impl Connector {
         let ips = self.resolve(host, cx).await?;
         let peer = SocketAddr::new(first_ip(&ips)?, port);
         if let Some((dialer, name)) = self.tunnel(&dialer, Some(peer))? {
-            let peer = Address::Socket(peer);
-            let session = passing(&name, dialer.bind_udp(&name, &peer)).await?;
+            let dest = Address::Socket(peer);
+            let session = passing(&name, dialer.bind_udp(&name, &dest)).await?;
             return Ok(UdpLink::Session { session, peer });
         }
         let sock = self.shared.sockets.bind_udp(peer.ip(), &self.opts())?;

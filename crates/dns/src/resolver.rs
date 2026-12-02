@@ -241,19 +241,27 @@ pub(crate) struct GroupParts {
     pub tasks: Tasks,
 }
 
+struct GroupState {
+    epoch: u64,
+    cache: Cache,
+    flights: HashMap<String, Flight>,
+}
+
 /// One of the resolvers mihomo builds: its servers, its policy, its own cache.
 pub(crate) struct Group {
     parts: GroupParts,
-    cache: Mutex<Cache>,
-    flights: Mutex<HashMap<String, Flight>>,
+    state: Mutex<GroupState>,
     events: Arc<dyn EventSink>,
 }
 
 impl Group {
     pub(crate) fn new(parts: GroupParts, events: Arc<dyn EventSink>) -> Arc<Self> {
         Arc::new(Group {
-            cache: Mutex::new(Cache::new(parts.cache_algorithm, parts.cache_size)),
-            flights: Mutex::new(HashMap::new()),
+            state: Mutex::new(GroupState {
+                epoch: 0,
+                cache: Cache::new(parts.cache_algorithm, parts.cache_size),
+                flights: HashMap::new(),
+            }),
             parts,
             events,
         })
@@ -263,25 +271,31 @@ impl Group {
         Arc::clone(&self.parts.policy)
     }
 
+    #[cfg(test)]
+    pub(crate) fn epoch(&self) -> u64 {
+        lock(&self.state).epoch
+    }
+
     pub(crate) fn clear_cache(&self) {
-        {
-            let mut cache = lock(&self.cache);
-            cache.clear();
-        }
+        let mut state = lock(&self.state);
+        state.epoch = state.epoch.wrapping_add(1);
+        state.flights.clear();
+        state.cache.clear();
     }
 
     fn cached(
         &self,
         query: &hickory_proto::op::Query,
     ) -> Option<(Arc<Message>, Instant, Arc<str>)> {
-        msg::with_cache_key(query, |key| lock(&self.cache).get(key))
+        msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
     }
 
-    pub(crate) fn store(
+    pub(crate) fn store_at(
         &self,
         query: &hickory_proto::op::Query,
         message: &Message,
         upstream: &str,
+        expected_epoch: u64,
     ) {
         if msg::is_acme_challenge(query) {
             return;
@@ -293,18 +307,19 @@ impl Group {
             return;
         }
         let expire = Instant::now() + Duration::from_secs(u64::from(ttl));
-        {
-            let mut cache = lock(&self.cache);
-            let upstream = Arc::from(upstream);
-            cache.put(
-                msg::cache_key(query),
-                Entry {
-                    msg: Arc::new(copy),
-                    expire,
-                    upstream,
-                },
-            );
+        let mut state = lock(&self.state);
+        if state.epoch != expected_epoch {
+            return;
         }
+        let upstream = Arc::from(upstream);
+        state.cache.put(
+            msg::cache_key(query),
+            Entry {
+                msg: Arc::new(copy),
+                expire,
+                upstream,
+            },
+        );
     }
 
     fn matched_clients(&self, req: &Message) -> Option<Vec<ClientRef>> {
@@ -382,6 +397,7 @@ impl Group {
         &self,
         req: &Message,
         initiator: Initiator,
+        epoch: u64,
     ) -> (io::Result<Message>, Option<u64>) {
         let Some(query) = msg::first_query(req).cloned() else {
             return (
@@ -408,7 +424,7 @@ impl Group {
         match result {
             Ok(batch) => {
                 if batch.cache {
-                    self.store(&query, &batch.msg, &batch.upstream);
+                    self.store_at(&query, &batch.msg, &batch.upstream, epoch);
                 }
                 let id = trace.emit(self.events.as_ref(), Ok(&batch.msg), &batch.upstream, false);
                 (Ok(batch.msg), id)
@@ -418,6 +434,41 @@ impl Group {
                 (Err(err), id)
             }
         }
+    }
+
+    fn spawn_flight(
+        self: &Arc<Self>,
+        key: String,
+        request: Message,
+        initiator: Initiator,
+        epoch: u64,
+        tx: watch::Sender<Option<Outcome>>,
+        retry: bool,
+    ) {
+        let group = Arc::clone(self);
+        dialer::spawn(&self.parts.tasks, async move {
+            let (result, id) = group.run_query(&request, initiator, epoch).await;
+            let failed = result.is_err();
+            let successor = {
+                let mut state = lock(&group.state);
+                if state.epoch == epoch {
+                    state.flights.remove(&key);
+                    if failed && retry {
+                        let (next_tx, next_rx) = watch::channel(None);
+                        state.flights.insert(key.clone(), next_rx);
+                        Some(next_tx)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            tx.send_replace(Some((result.map(Arc::new).map_err(Arc::new), id)));
+            if let Some(next_tx) = successor {
+                group.spawn_flight(key, request, initiator, epoch, next_tx, false);
+            }
+        });
     }
 
     fn join_flight(self: &Arc<Self>, req: &Message, initiator: Initiator, retry: bool) -> Flight {
@@ -434,27 +485,16 @@ impl Group {
             key.push('\t');
             key.push_str(via);
         }
-        let mut flights = lock(&self.flights);
-        if let Some(rx) = flights.get(&key) {
-            return rx.clone();
-        }
-        let (tx, rx) = watch::channel(None);
-        flights.insert(key.clone(), rx.clone());
-        drop(flights);
-        let group = Arc::clone(self);
-        let request = req.clone();
-        dialer::spawn(&self.parts.tasks, async move {
-            let (result, id) = group.run_query(&request, initiator).await;
-            {
-                let mut flights = lock(&group.flights);
-                flights.remove(&key);
+        let (epoch, tx, rx) = {
+            let mut state = lock(&self.state);
+            if let Some(rx) = state.flights.get(&key) {
+                return rx.clone();
             }
-            let failed = result.is_err();
-            tx.send_replace(Some((result.map(Arc::new).map_err(Arc::new), id)));
-            if failed && retry {
-                group.join_flight(&request, initiator, false);
-            }
-        });
+            let (tx, rx) = watch::channel(None);
+            state.flights.insert(key.clone(), rx.clone());
+            (state.epoch, tx, rx)
+        };
+        self.spawn_flight(key, req.clone(), initiator, epoch, tx, retry);
         rx
     }
 

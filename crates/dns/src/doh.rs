@@ -16,11 +16,12 @@ use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioIo, TokioTimer};
 
-use crate::client::{Client, Params, checked, decode, encode, with_random_id, with_timeout};
+use crate::client::{
+    Client, Params, checked_with_id, decode, encode, with_random_id, with_timeout,
+};
 use crate::dialer::{Connector, Cx};
 use crate::dot::tls_connector;
 use crate::resets::{Resets, Ticket, overtaken};
-use crate::shared_dial::Got;
 
 const MAX_BODY: usize = 65_535;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -80,6 +81,12 @@ impl DohTarget {
 
 pub(crate) type Body = Full<Bytes>;
 
+#[derive(Default)]
+struct H2Slot {
+    next_id: u64,
+    current: Option<(u64, http2::SendRequest<Body>)>,
+}
+
 /// `https://` and `http://` upstreams over HTTP/2, or HTTP/1.1 when the server
 /// does not negotiate h2. The connection is dialed through the `Connector`, so
 /// it is protected and can go through a proxy.
@@ -87,13 +94,21 @@ pub(crate) struct DohClient {
     target: DohTarget,
     connector: Arc<Connector>,
     tls: Option<TlsConnector>,
-    h2: Mutex<Option<http2::SendRequest<Body>>>,
+    h2: Mutex<H2Slot>,
     h1: Mutex<Vec<http1::SendRequest<Body>>>,
     resets: Resets,
 }
 
-enum Sender {
+enum Dialed {
     H2(http2::SendRequest<Body>),
+    H1(http1::SendRequest<Body>),
+}
+
+enum Sender {
+    H2 {
+        id: u64,
+        sender: http2::SendRequest<Body>,
+    },
     H1(http1::SendRequest<Body>),
 }
 
@@ -112,56 +127,64 @@ impl DohClient {
             target,
             connector,
             tls,
-            h2: Mutex::new(None),
+            h2: Mutex::new(H2Slot::default()),
             h1: Mutex::new(Vec::new()),
             resets: Resets::new(),
         })
     }
 
-    async fn sender(&self, cx: Cx, ticket: Ticket) -> io::Result<Got<Sender>> {
+    async fn sender(&self, cx: Cx, ticket: Ticket) -> io::Result<(Sender, bool)> {
         if let Some(idle) = self.idle_h1().await {
-            return Ok(idle);
+            return Ok((idle, true));
         }
         {
             let mut cached = lock(&self.h2);
-            cached.take_if(|sender| sender.is_closed());
-            if let Some(sender) = &*cached {
-                return Ok(Got {
-                    value: Sender::H2(sender.clone()),
-                    reused: true,
-                });
+            cached.current.take_if(|(_, sender)| sender.is_closed());
+            if let Some((id, sender)) = &cached.current {
+                return Ok((
+                    Sender::H2 {
+                        id: *id,
+                        sender: sender.clone(),
+                    },
+                    true,
+                ));
             }
         }
-        let mut sender = self.resets.dial(ticket, self.dial(cx)).await?;
-        if let Sender::H2(connected) = &mut sender {
-            let mut cached = lock(&self.h2);
-            if !self.resets.none_since(ticket) {
-                return Err(overtaken());
+        let sender = match self.resets.dial(ticket, self.dial(cx)).await? {
+            Dialed::H2(mut sender) => {
+                let mut cached = lock(&self.h2);
+                if !self.resets.none_since(ticket) {
+                    return Err(overtaken());
+                }
+                let id = match cached.current.as_ref().filter(|(_, s)| !s.is_closed()) {
+                    Some((cur_id, current)) => {
+                        sender = current.clone();
+                        *cur_id
+                    }
+                    None => {
+                        cached.next_id = cached.next_id.wrapping_add(1);
+                        let id = cached.next_id;
+                        cached.current = Some((id, sender.clone()));
+                        id
+                    }
+                };
+                Sender::H2 { id, sender }
             }
-            match cached.as_ref().filter(|sender| !sender.is_closed()) {
-                Some(current) => *connected = current.clone(),
-                None => *cached = Some(connected.clone()),
-            }
-        }
-        Ok(Got {
-            value: sender,
-            reused: false,
-        })
+            Dialed::H1(sender) => Sender::H1(sender),
+        };
+        Ok((sender, false))
     }
 
-    async fn idle_h1(&self) -> Option<Got<Sender>> {
+    async fn idle_h1(&self) -> Option<Sender> {
         loop {
             let mut sender = lock(&self.h1).pop()?;
             if sender.ready().await.is_ok() {
-                return Some(Got {
-                    value: Sender::H1(sender),
-                    reused: true,
-                });
+                return Some(Sender::H1(sender));
             }
         }
     }
 
-    async fn dial(&self, cx: Cx) -> io::Result<Sender> {
+    async fn dial(&self, cx: Cx) -> io::Result<Dialed> {
         let dial = async {
             let tcp = self
                 .connector
@@ -188,7 +211,7 @@ impl DohClient {
             self.connector.tasks().spawn(async move {
                 let _ = conn.await;
             });
-            Ok(Sender::H2(sender))
+            Ok(Dialed::H2(sender))
         } else {
             let (sender, conn) = http1::handshake(TokioIo::new(io))
                 .await
@@ -196,16 +219,20 @@ impl DohClient {
             self.connector.tasks().spawn(async move {
                 let _ = conn.await;
             });
-            Ok(Sender::H1(sender))
+            Ok(Dialed::H1(sender))
         }
     }
 
     fn drop_connections(&self) {
-        lock(&self.h2).take();
+        lock(&self.h2).current.take();
         {
             let mut idle = lock(&self.h1);
             idle.clear();
         }
+    }
+
+    fn evict_h2(&self, id: u64) {
+        lock(&self.h2).current.take_if(|(cur_id, _)| *cur_id == id);
     }
 
     fn request(&self, query: &[u8], h2: bool) -> io::Result<Request<Body>> {
@@ -219,7 +246,7 @@ impl DohClient {
         ticket: Ticket,
     ) -> io::Result<Message> {
         let (response, keep) = match sender {
-            Sender::H2(mut sender) => {
+            Sender::H2 { mut sender, .. } => {
                 let response = sender
                     .send_request(self.request(query, true)?)
                     .await
@@ -275,19 +302,25 @@ impl Client for DohClient {
             let mut reused = true;
             loop {
                 let ticket = self.resets.ticket();
-                let sender = self.sender(cx, ticket).await?;
-                reused &= sender.reused;
+                let (sender, from_pool) = self.sender(cx, ticket).await?;
+                reused &= from_pool;
+                let h2_id = match &sender {
+                    Sender::H2 { id, .. } => Some(*id),
+                    Sender::H1(_) => None,
+                };
                 let answer = self
-                    .round_trip(sender.value, &bytes, ticket)
+                    .round_trip(sender, &bytes, ticket)
                     .await
-                    .and_then(|resp| checked(&query, resp));
+                    .and_then(|resp| checked_with_id(&query, resp));
                 match answer {
                     Ok(mut resp) => {
                         resp.metadata.id = original;
                         return Ok(resp);
                     }
                     Err(err) => {
-                        self.drop_connections();
+                        if let Some(id) = h2_id {
+                            self.evict_h2(id);
+                        }
                         if !reused {
                             return Err(err);
                         }

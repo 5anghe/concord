@@ -114,7 +114,7 @@ async fn a_cache_hit_reads_the_shared_message() {
     let mut req = Message::query();
     req.add_query(Query::query(name.clone(), RecordType::A));
     let query = req.queries.first().unwrap().clone();
-    group.store(&query, &answer(&name), "upstream");
+    group.store_at(&query, &answer(&name), "upstream", group.epoch());
 
     let hit = group.exchange_with(&req, Initiator::Other, msg::answer_ips);
     start();
@@ -158,4 +158,96 @@ fn an_empty_trie_answers_without_allocating() {
     let (allocs, bytes) = stop();
     assert_eq!(found, (None, false));
     assert_eq!(allocs, 0, "{bytes} bytes counted");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn inflated_qdcount_does_not_preallocate_question_vec() {
+    // 12-byte header claiming 65,535 questions: Hickory's Message::from_vec preallocates >2 MiB.
+    let short_packet = [0x12, 0x34, 0x01, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
+    start();
+    let err = msg::decode(&short_packet);
+    let (_, bytes) = stop();
+    assert!(err.is_err());
+    assert!(
+        bytes < 4096,
+        "msg::decode with QDCOUNT=65535 allocated {bytes} bytes"
+    );
+
+    // Client upstream decode entry.
+    start();
+    let client_err = crate::client::decode(&short_packet);
+    let (_, client_bytes) = stop();
+    assert!(client_err.is_err());
+    assert!(
+        client_bytes < 4096,
+        "client::decode with QDCOUNT=65535 allocated {client_bytes} bytes"
+    );
+
+    // NOTIMP branch in admit also decodes via msg::decode.
+    let notimp_packet = [0x12, 0x34, 0x20, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
+    start();
+    let admitted = msg::admit(&notimp_packet);
+    let (_, notimp_bytes) = stop();
+    assert!(matches!(admitted, msg::Admission::Reply(_)));
+    assert!(
+        notimp_bytes < 4096,
+        "NOTIMP with QDCOUNT=65535 allocated {notimp_bytes} bytes"
+    );
+
+    // TCP/TUN-TCP (`handle_query`) and UDP/TUN-UDP (`handle_query_udp`) entries.
+    let (resolver, _) = crate::tests::support::build(&crate::tests::support::config(&[]));
+    start();
+    let tcp_out = resolver.handle_query(&short_packet, Initiator::App).await;
+    let (_, tcp_bytes) = stop();
+    assert!(tcp_out.is_none());
+    assert!(
+        tcp_bytes < 4096,
+        "handle_query with QDCOUNT=65535 allocated {tcp_bytes} bytes"
+    );
+
+    start();
+    let udp_out = resolver
+        .handle_query_udp(&short_packet, Initiator::App)
+        .await;
+    let (_, udp_bytes) = stop();
+    assert!(udp_out.is_none());
+    assert!(
+        udp_bytes < 4096,
+        "handle_query_udp with QDCOUNT=65535 allocated {udp_bytes} bytes"
+    );
+
+    // Large malformed packet whose body could hold 12,000 root questions: read_queries caps prealloc at 8.
+    let mut wide = vec![0xffu8; 12 + 12_000 * 5];
+    wide[..12].copy_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x2e, 0xe0, 0, 0, 0, 0, 0, 0]);
+    start();
+    let wide_err = msg::decode(&wide);
+    let (_, wide_bytes) = stop();
+    assert!(wide_err.is_err());
+    assert!(
+        wide_bytes < 16 * 1024,
+        "malformed body with QDCOUNT=12000 allocated {wide_bytes} bytes"
+    );
+}
+
+#[test]
+fn fit_udp_truncates_large_answer_in_one_pass() {
+    let name = Name::from_ascii("many.test.").unwrap();
+    let mut resp = Message::response(9, hickory_proto::op::OpCode::Query);
+    resp.add_query(Query::query(name.clone(), RecordType::A));
+    for i in 0..3000u32 {
+        let ip = Ipv4Addr::from(0x0a00_0000u32 + i);
+        resp.add_answer(msg::a_record(&name, 60, ip));
+    }
+    start();
+    let wire = msg::fit_udp(resp, 512).unwrap();
+    let (allocs, bytes) = stop();
+    assert!(wire.len() <= 512);
+    let parsed = msg::decode(&wire).unwrap();
+    assert!(parsed.metadata.truncation);
+    assert!(!parsed.answers.is_empty());
+    // Quadratic pop-and-reencode allocated ~3000 Vecs (>100 MiB). Single-pass stays under 64 KiB.
+    assert!(
+        bytes < 64 * 1024,
+        "fit_udp allocated {bytes} bytes across {allocs} allocations"
+    );
 }
