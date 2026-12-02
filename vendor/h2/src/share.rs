@@ -10,6 +10,21 @@ use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+// Concord: a stream's owner cancels it while another task holds the SendStream.
+/// Resets the stream of the [`SendStream`] it came from, from wherever it is held.
+#[derive(Debug)]
+pub struct ResetHandle<B> {
+    inner: proto::StreamRef<B>,
+}
+
+impl<B: Buf> ResetHandle<B> {
+    /// Resets the stream as [`SendStream::send_reset`] does, also after the stream has sent
+    /// END_STREAM; a stream already reset stays as it is.
+    pub fn send_reset(&mut self, reason: Reason) {
+        self.inner.send_reset(reason)
+    }
+}
+
 /// Sends the body stream and trailers to the remote peer.
 ///
 /// # Overview
@@ -222,6 +237,15 @@ pub struct Pong {
 // ===== impl SendStream =====
 
 impl<B: Buf> SendStream<B> {
+    // Concord: a stream's owner cancels it while another task holds the SendStream.
+    /// A handle that resets this stream as [`send_reset`](Self::send_reset) does, held apart
+    /// from this `SendStream`. It keeps the stream's state alive until it is dropped.
+    pub fn reset_handle(&self) -> ResetHandle<B> {
+        ResetHandle {
+            inner: self.inner.clone(),
+        }
+    }
+
     pub(crate) fn new(inner: proto::StreamRef<B>) -> Self {
         SendStream {
             inner,

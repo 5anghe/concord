@@ -67,7 +67,8 @@ struct Entry {
 
 struct Core {
     streams: Mutex<HashMap<u32, Arc<Entry>>>,
-    next_id: AtomicU32,
+    /// The id of the stream opened last, as sagernet/smux keeps it (`session.go:169-185`).
+    last_id: AtomicU32,
     writer: Arc<FrameWriter>,
     closed: AtomicBool,
     bucket: AtomicI64,
@@ -148,7 +149,7 @@ impl SmuxSession {
         let (read, write) = Box::new(io).into_split();
         let core = Arc::new(Core {
             streams: Mutex::new(HashMap::new()),
-            next_id: AtomicU32::new(first_id),
+            last_id: AtomicU32::new(first_id - 2),
             writer: FrameWriter::new(write),
             closed: AtomicBool::new(false),
             bucket: AtomicI64::new(MAX_RECEIVE_BUFFER),
@@ -286,7 +287,13 @@ impl MuxSession for SmuxSession {
             if self.core.closed.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            let id = self.core.next_id.fetch_add(2, Ordering::Relaxed);
+            let id = self
+                .core
+                .last_id
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, next_id)
+                .ok()
+                .and_then(next_id)
+                .ok_or_else(|| io::Error::other("smux: streams exhausted"))?;
             let entry = Arc::new(Entry {
                 inbox: Inbox::default(),
                 remote_fin: AtomicBool::new(false),
@@ -316,6 +323,15 @@ impl MuxSession for SmuxSession {
         }
         self.core.writer.close();
     }
+
+    fn can_take_new_request(&self) -> bool {
+        next_id(self.core.last_id.load(Ordering::Relaxed)).is_some()
+    }
+}
+
+/// The id after `last`, none past the last one.
+fn next_id(last: u32) -> Option<u32> {
+    last.checked_add(2)
 }
 
 struct Shared {
@@ -548,6 +564,21 @@ mod tests {
         let _second = session.open().await.unwrap();
         far.read_exact(&mut header).await.unwrap();
         assert_eq!(header, [1, 0, 0, 0, 5, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn opening_past_the_last_id_fails_without_reusing_one() {
+        let (near, mut far) = duplex(128);
+        let session = SmuxSession::new(Box::new(near), &Default::default());
+        session.core.last_id.store(u32::MAX - 2, Ordering::Relaxed);
+        assert!(session.can_take_new_request());
+        let _last = session.open().await.unwrap();
+        assert_eq!(next_frame(&mut far).await, (CMD_SYN, u32::MAX));
+        for _ in 0..2 {
+            assert!(session.open().await.is_err());
+        }
+        assert_eq!(session.streams(), 1);
+        assert!(!session.can_take_new_request());
     }
 
     async fn psh_frames(far: &mut (impl AsyncRead + Unpin), count: usize) -> Vec<u32> {

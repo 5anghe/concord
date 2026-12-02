@@ -136,7 +136,10 @@ mod share;
 pub mod fuzz_bridge;
 
 pub use crate::error::{Error, Reason};
-pub use crate::share::{FlowControl, Ping, PingPong, Pong, RecvStream, SendStream, StreamId};
+// Concord: `ResetHandle` re-exported.
+pub use crate::share::{
+    FlowControl, Ping, PingPong, Pong, RecvStream, ResetHandle, SendStream, StreamId,
+};
 
 #[cfg(feature = "unstable")]
 pub use codec::{Codec, SendError, UserError};

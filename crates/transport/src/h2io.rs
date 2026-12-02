@@ -1,30 +1,29 @@
-use std::io;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, ready};
-use std::time::Duration;
-
 use bytes::{Buf, Bytes};
 use concord_common::stream_buffer::StreamBuffer;
-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, Tasks};
+use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
 use h2::client::ResponseFuture;
 use h2::{RecvStream, SendStream};
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::{Instant, Sleep, sleep};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, Sleep, sleep, sleep_until};
 
 use crate::ended::Ended;
 
 mod checked;
+mod drive;
+mod opening;
 mod slot;
 pub use checked::checked_handshake;
+pub(crate) use drive::spawn_checked_connection;
+pub use drive::{Activity, spawn_connection};
 pub(crate) use slot::{ClientSlot, SafeSender, StreamGuard, reserve_stream};
 #[cfg(test)]
 use slot::{Live, sender_max_streams};
 
-const PING_TIMEOUT: Duration = Duration::from_secs(15);
-const AT_RISK: Duration = Duration::from_secs(10);
-const HUNG: Duration = Duration::from_secs(10);
 /// Least and most padding of the empty END_STREAM DATA frame ahead of the reset, as Chromium's
 /// `SpdySession::EnqueueResetStreamFrame` picks it.
 const END_PADDING_LEAST: u8 = 26;
@@ -83,182 +82,48 @@ pub async fn handshake_split(
         .map_err(h2_io_error)
 }
 
-/// Last time anything arrived on a connection, so a ping goes out only when it
-/// has been quiet.
-pub struct Activity {
-    base: Instant,
-    last_ms: AtomicU64,
-    ended: AtomicBool,
-    closing: AtomicBool,
-    signal: tokio::sync::Notify,
-}
-
-impl Activity {
-    pub fn new() -> Arc<Activity> {
-        Arc::new(Activity {
-            base: Instant::now(),
-            last_ms: AtomicU64::new(0),
-            ended: AtomicBool::new(false),
-            closing: AtomicBool::new(false),
-            signal: tokio::sync::Notify::new(),
-        })
-    }
-
-    pub fn ended(&self) -> bool {
-        self.ended.load(Ordering::Acquire)
-    }
-
-    /// For a connection from [`checked_handshake`]: a stream about to open on a
-    /// connection quiet past Chromium's at-risk threshold sends a PING ahead of it.
-    pub fn before_stream(&self) {
-        if self.idle() >= AT_RISK {
-            self.signal.notify_one();
-        }
-    }
-
-    /// Drops a connection from [`checked_handshake`] and every stream on it.
-    pub fn close(&self) {
-        self.closing.store(true, Ordering::Relaxed);
-        self.signal.notify_one();
-    }
-
-    pub fn touch(&self) {
-        let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_ms.store(ms, Ordering::Relaxed);
-    }
-
-    fn idle(&self) -> Duration {
-        self.base.elapsed().saturating_sub(self.since_base())
-    }
-
-    fn last_read(&self) -> Instant {
-        self.base + self.since_base()
-    }
-
-    fn since_base(&self) -> Duration {
-        Duration::from_millis(self.last_ms.load(Ordering::Relaxed))
-    }
-}
-
-struct EndOnDrop(Arc<Activity>);
-
-impl Drop for EndOnDrop {
-    fn drop(&mut self) {
-        self.0.ended.store(true, Ordering::Release);
-    }
-}
-
-pub fn spawn_connection(
-    tasks: &Tasks,
-    conn: h2::client::SplitConnection<BoxRead, Bytes>,
-    ping_interval: Option<Duration>,
-    activity: Arc<Activity>,
-) {
-    tasks.spawn(async move {
-        let _end = EndOnDrop(activity.clone());
-        drive(conn, ping_interval, &activity).await;
-    });
-}
-
-/// Chromium's liveness check in place of periodic PINGs: a PING goes out only ahead of a
-/// stream (see [`Activity::before_stream`]), and the connection is dropped when nothing has
-/// been read for the hung interval after it.
-pub(crate) fn spawn_checked_connection(
-    tasks: &Tasks,
-    conn: h2::client::SplitConnection<BoxRead, Bytes>,
-    activity: Arc<Activity>,
-) {
-    activity.touch();
-    tasks.spawn(async move {
-        drive_checked(conn, &activity).await;
-        activity.ended.store(true, Ordering::Relaxed);
-    });
-}
-
-async fn drive_checked(conn: h2::client::SplitConnection<BoxRead, Bytes>, activity: &Activity) {
-    let mut conn = Box::pin(conn);
-    let mut pings = conn.ping_pong();
-    loop {
-        tokio::select! {
-            _ = conn.as_mut() => return,
-            () = activity.signal.notified() => {}
-        }
-        if activity.closing.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(pings) = pings.as_mut() else {
-            continue;
-        };
-        let ping = pings.ping(h2::Ping::opaque());
-        tokio::pin!(ping);
-        // Chromium's CheckPingStatus: the session is dead once nothing has been read for the hung
-        // interval, or since the previous check; streams opening meanwhile do not move the deadline.
-        let mut last_check = Instant::now();
-        let check = tokio::time::sleep_until(last_check + HUNG);
-        tokio::pin!(check);
-        loop {
-            tokio::select! {
-                _ = conn.as_mut() => return,
-                answered = &mut ping => {
-                    if answered.is_err() {
-                        return;
-                    }
-                    activity.touch();
-                    break;
-                }
-                () = &mut check => {
-                    let (now, last_read) = (Instant::now(), activity.last_read());
-                    if now >= last_read + HUNG || last_read < last_check {
-                        return;
-                    }
-                    last_check = now;
-                    check.as_mut().reset(last_read + HUNG);
-                }
-                () = activity.signal.notified() => if activity.closing.load(Ordering::Relaxed) {
-                    return;
-                },
-            }
-        }
-    }
-}
-
-async fn drive(
-    conn: h2::client::SplitConnection<BoxRead, Bytes>,
-    ping_interval: Option<Duration>,
-    activity: &Activity,
-) {
-    let mut conn = Box::pin(conn);
-    let Some(interval) = ping_interval.filter(|d| !d.is_zero()) else {
-        let _ = conn.await;
-        return;
-    };
-    let Some(mut pings) = conn.ping_pong() else {
-        let _ = conn.await;
-        return;
-    };
-    loop {
-        tokio::select! {
-            _ = conn.as_mut() => return,
-            () = tokio::time::sleep(interval) => {}
-        }
-        if activity.idle() < interval {
-            continue;
-        }
-        let ping = tokio::time::timeout(PING_TIMEOUT, pings.ping(h2::Ping::opaque()));
-        tokio::select! {
-            _ = conn.as_mut() => return,
-            answered = ping => match answered {
-                Ok(Ok(_)) => activity.touch(),
-                _ => return,
-            },
-        }
-    }
-}
-
 pub enum Incoming {
     Response(ResponseFuture),
+    /// A CONNECT's body, from the task that owns its open.
+    Opening(Opening),
     Body(RecvStream),
     Done,
+}
+
+/// A CONNECT's body as the task that owns its open hands it over, or why the open failed.
+pub struct Opening(oneshot::Receiver<io::Result<RecvStream>>);
+
+impl Opening {
+    fn poll_body(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<RecvStream>> {
+        Poll::Ready(ready!(Pin::new(&mut self.0).poll(cx)).unwrap_or_else(|_| Err(stopped())))
+    }
+}
+
+/// A CONNECT's open as its write half sees it; until it is decided, the write half's waker.
+enum Open {
+    Waiting(Option<Waker>),
+    Opened,
+    Failed(io::ErrorKind, String),
+}
+
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the stream's open was stopped")
+}
+
+/// `future`'s output if it is ready before `deadline`; the deadline wins a tie and a late poll.
+pub(crate) async fn by_deadline<F: Future>(deadline: Instant, future: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        () = sleep_until(deadline) => None,
+        output = future => (Instant::now() < deadline).then_some(output),
+    }
+}
+
+pub(crate) fn open_timed_out(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("no {what} before the open timeout"),
+    )
 }
 
 /// Judges a response's head in place of the default non-2xx rejection.
@@ -303,6 +168,30 @@ impl H2Reader {
         {
             let _ = recv.flow_control().release_capacity(unread);
         }
+    }
+
+    /// The response's body once its head has passed the check; none once the tunnel has ended.
+    fn take_response(
+        &mut self,
+        cx: &Context<'_>,
+        response: Result<http::Response<RecvStream>, h2::Error>,
+    ) -> io::Result<Option<RecvStream>> {
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => return self.read_error(cx, err).map_or(Ok(None), Err),
+        };
+        let (head, body) = response.into_parts();
+        match self.check.take() {
+            Some(check) => check(&head)?,
+            None if head.status.is_success() => {}
+            None => {
+                return Err(io::Error::other(format!(
+                    "unexpected HTTP status {}",
+                    head.status
+                )));
+            }
+        }
+        Ok(Some(body))
     }
 
     fn finish_read(&mut self, released: usize, saw_data: bool) {
@@ -368,29 +257,20 @@ impl AsyncRead for H2Reader {
             match &mut this.incoming {
                 Incoming::Done => break,
                 Incoming::Response(future) => {
-                    let response = match Pin::new(future).poll(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Ok(response)) => response,
-                        Poll::Ready(Err(err)) => {
-                            this.incoming = Incoming::Done;
-                            return Poll::Ready(this.read_error(cx, err).map_or(Ok(()), Err));
-                        }
+                    let response = ready!(Pin::new(future).poll(cx));
+                    this.incoming = Incoming::Done;
+                    let Some(body) = this.take_response(cx, response)? else {
+                        return Poll::Ready(Ok(()));
                     };
-                    let (head, body) = response.into_parts();
-                    let checked = match this.check.take() {
-                        Some(check) => check(&head),
-                        None if head.status.is_success() => Ok(()),
-                        None => Err(io::Error::other(format!(
-                            "unexpected HTTP status {}",
-                            head.status
-                        ))),
-                    };
-                    if let Err(err) = checked {
+                    this.incoming = Incoming::Body(body);
+                }
+                Incoming::Opening(opening) => match ready!(opening.poll_body(cx)) {
+                    Ok(body) => this.incoming = Incoming::Body(body),
+                    Err(err) => {
                         this.incoming = Incoming::Done;
                         return Poll::Ready(Err(err));
                     }
-                    this.incoming = Incoming::Body(body);
-                }
+                },
                 Incoming::Body(recv) => match recv.poll_data(cx) {
                     Poll::Pending => {
                         if copied > 0 {
@@ -449,6 +329,8 @@ pub(crate) struct H2Writer {
     ended: bool,
     end: Option<Arc<Ended>>,
     drain: Option<Pin<Box<Sleep>>>,
+    /// A CONNECT's open while it may still fail, which the writer reports in place of writing.
+    opening: Option<Arc<Mutex<Open>>>,
 }
 
 struct OwnedData(StreamBuffer);
@@ -467,7 +349,38 @@ impl H2Writer {
             ended: false,
             end: None,
             drain: None,
+            opening: None,
         }
+    }
+
+    /// Runs a write step, failing it with the open's own error once the open has failed, also
+    /// when the failure lands while the step is in h2.
+    fn while_open<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        step: impl FnOnce(&mut Self, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        self.poll_opened(cx)?;
+        match step(self, cx) {
+            Poll::Ready(Err(err)) => Poll::Ready(Err(self.poll_opened(cx).err().unwrap_or(err))),
+            polled => polled,
+        }
+    }
+
+    fn poll_opened(&mut self, cx: &Context<'_>) -> io::Result<()> {
+        let Some(open) = &self.opening else {
+            return Ok(());
+        };
+        match &mut *concord_common::sync::lock(open) {
+            Open::Waiting(waker) => {
+                *waker = Some(cx.waker().clone());
+                return Ok(());
+            }
+            Open::Failed(kind, text) => return Err(io::Error::new(*kind, text.clone())),
+            Open::Opened => {}
+        }
+        self.opening = None;
+        Ok(())
     }
 
     pub(crate) fn poll_reset(
@@ -485,6 +398,14 @@ impl H2Writer {
     }
 
     fn poll_owned_data(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        self.while_open(cx, |this, cx| this.write_owned(cx, buffer))
+    }
+
+    fn write_owned(
         &mut self,
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
@@ -561,96 +482,104 @@ impl AsyncWrite for H2Writer {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.ended || this.ending {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if this.send.has_direct_writer() {
+        this.while_open(cx, |this, cx| {
+            if this.ended || this.ending {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if this.send.has_direct_writer() {
+                if data.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                let written = ready!(this.send.poll_write_direct(cx, data.len(), false, |take| {
+                    Bytes::copy_from_slice(data.get(..take).unwrap_or(&[]))
+                }))
+                .map_err(h2_io_error)?;
+                return Poll::Ready(Ok(written));
+            }
             if data.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let written = ready!(this.send.poll_write_direct(cx, data.len(), false, |take| {
-                Bytes::copy_from_slice(data.get(..take).unwrap_or(&[]))
-            }))
-            .map_err(h2_io_error)?;
-            return Poll::Ready(Ok(written));
-        }
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        this.send.reserve_capacity(data.len());
-        match ready!(this.send.poll_capacity(cx)) {
-            None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Some(Err(err)) => Poll::Ready(Err(h2_io_error(err))),
-            Some(Ok(capacity)) => {
-                let take = capacity.min(data.len());
-                let Some(chunk) = data.get(..take) else {
-                    return Poll::Ready(Ok(0));
-                };
-                this.send
-                    .send_data(Bytes::copy_from_slice(chunk), false)
-                    .map_err(h2_io_error)?;
-                Poll::Ready(Ok(take))
+            this.send.reserve_capacity(data.len());
+            match ready!(this.send.poll_capacity(cx)) {
+                None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                Some(Err(err)) => Poll::Ready(Err(h2_io_error(err))),
+                Some(Ok(capacity)) => {
+                    let take = capacity.min(data.len());
+                    let Some(chunk) = data.get(..take) else {
+                        return Poll::Ready(Ok(0));
+                    };
+                    this.send
+                        .send_data(Bytes::copy_from_slice(chunk), false)
+                        .map_err(h2_io_error)?;
+                    Poll::Ready(Ok(take))
+                }
             }
-        }
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.send.has_direct_writer() {
-            ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
-        }
-        Poll::Ready(Ok(()))
+        this.while_open(cx, |this, cx| {
+            if this.send.has_direct_writer() {
+                ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
+            }
+            Poll::Ready(Ok(()))
+        })
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.ended {
-            return Poll::Ready(Ok(()));
-        }
-        if let Some(end) = &this.end {
-            if this.send.has_direct_writer() {
-                ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
+        this.while_open(cx, |this, cx| {
+            if this.ended {
+                return Poll::Ready(Ok(()));
             }
-            if this.send.poll_drained(cx).is_pending() {
-                let deadline = this
-                    .drain
-                    .get_or_insert_with(|| Box::pin(sleep(crate::RESET_DRAIN)));
-                if deadline.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
+            if let Some(end) = &this.end {
+                if this.send.has_direct_writer() {
+                    ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
                 }
+                if this.send.poll_drained(cx).is_pending() {
+                    let deadline = this
+                        .drain
+                        .get_or_insert_with(|| Box::pin(sleep(crate::RESET_DRAIN)));
+                    if deadline.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                }
+                // Ended before the reset, so a reader that sees the reset as an error also sees it ended.
+                end.end();
+                this.send
+                    .send_reset_padded(h2::Reason::CANCEL, end_padding());
+                this.ended = true;
+                return Poll::Ready(Ok(()));
             }
-            // Ended before the reset, so a reader that sees the reset as an error also sees it ended.
-            end.end();
-            this.send
-                .send_reset_padded(h2::Reason::CANCEL, end_padding());
-            this.ended = true;
-            return Poll::Ready(Ok(()));
-        }
-        if this.send.has_direct_writer() {
-            if !this.ending {
+            if this.send.has_direct_writer() {
+                if !this.ending {
+                    ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
+                    ready!(this.send.poll_write_direct(cx, 0, true, |_| Bytes::new()))
+                        .map_err(h2_io_error)?;
+                    this.ending = true;
+                }
                 ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
-                ready!(this.send.poll_write_direct(cx, 0, true, |_| Bytes::new()))
-                    .map_err(h2_io_error)?;
-                this.ending = true;
+                this.ended = true;
+                return Poll::Ready(Ok(()));
             }
-            ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
             this.ended = true;
-            return Poll::Ready(Ok(()));
-        }
-        this.ended = true;
-        this.send
-            .send_data(Bytes::new(), true)
-            .map_err(h2_io_error)?;
-        Poll::Ready(Ok(()))
+            this.send
+                .send_data(Bytes::new(), true)
+                .map_err(h2_io_error)?;
+            Poll::Ready(Ok(()))
+        })
     }
 }
 
-struct DropHook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+/// Hooks run in the order they were set; a whole body owns them alone and shares them only
+/// once it splits.
+#[derive(Default)]
+struct DropHook(Vec<Box<dyn FnOnce() + Send>>);
 
 impl Drop for DropHook {
     fn drop(&mut self) {
-        let slot = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if let Some(hook) = slot.take() {
+        for hook in self.0.drain(..) {
             hook();
         }
     }
@@ -660,7 +589,7 @@ impl Drop for DropHook {
 pub struct H2Body {
     reader: H2Reader,
     writer: H2Writer,
-    hook: Arc<DropHook>,
+    hook: DropHook,
 }
 
 impl H2Body {
@@ -668,7 +597,7 @@ impl H2Body {
         H2Body {
             reader: H2Reader::new(incoming),
             writer: H2Writer::new(send),
-            hook: Arc::new(DropHook(Mutex::new(None))),
+            hook: DropHook::default(),
         }
     }
 
@@ -692,8 +621,9 @@ impl H2Body {
         self
     }
 
+    /// Runs `hook` once both halves are gone, after any hook set before.
     pub fn on_drop(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
-        self.hook = Arc::new(DropHook(Mutex::new(Some(Box::new(hook)))));
+        self.hook.0.push(Box::new(hook));
         self
     }
 }
@@ -744,6 +674,7 @@ impl Stream for H2Body {
             writer,
             hook,
         } = *self;
+        let hook = Arc::new(Mutex::new(hook));
         (
             Box::new(Held {
                 io: reader,
@@ -760,7 +691,7 @@ impl Stream for H2Body {
 /// A half that keeps the drop hook alive, so it runs once both halves are gone.
 struct Held<T> {
     io: T,
-    _hook: Arc<DropHook>,
+    _hook: Arc<Mutex<DropHook>>,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Held<T> {

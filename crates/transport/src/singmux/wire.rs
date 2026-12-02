@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::padding::Passthrough;
 use crate::http1::invalid;
 use crate::outgoing::Outgoing;
+use crate::read_byte::poll_byte;
 
 const FLAG_UDP: u16 = 1;
 const FLAG_ADDR: u16 = 2;
@@ -62,9 +63,122 @@ pub(super) fn encode_stream_request(kind: Kind, destination: &Address) -> io::Re
 
 enum Response {
     Status,
-    Length { value: u64, shift: u32 },
-    Message { buf: Vec<u8>, left: usize },
+    Error(ErrorMessage),
     Done,
+}
+
+/// The most of an error message kept for its text; the rest is read and dropped.
+const MAX_ERROR_TEXT: usize = super::SING_BUFFER as usize;
+
+/// An error message as sing's `varbin.ReadSlice` reads one (`common/varbin/slices.go:13-33`):
+/// a length as `binary.ReadUvarint` takes it (`common/binary/varint.go:132-153`), then that
+/// many bytes, all of them.
+pub(super) enum ErrorMessage {
+    Length {
+        value: u64,
+        bytes: u32,
+    },
+    Body {
+        left: u64,
+        text: Vec<u8>,
+    },
+    /// Read, or failed to be: polled again, it gives the same error without reading.
+    Read(io::ErrorKind, String),
+}
+
+impl Default for ErrorMessage {
+    fn default() -> Self {
+        ErrorMessage::Length { value: 0, bytes: 0 }
+    }
+}
+
+impl ErrorMessage {
+    /// The remote error the message carries, or why it could not be read.
+    pub fn poll_read<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        io: &mut R,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Error> {
+        loop {
+            let read = match self {
+                ErrorMessage::Read(kind, text) => {
+                    return Poll::Ready(io::Error::new(*kind, text.clone()));
+                }
+                ErrorMessage::Length { value, bytes } => {
+                    match ready!(poll_byte(io, cx)).and_then(|byte| push_length(value, bytes, byte))
+                    {
+                        Ok(None) => continue,
+                        Ok(Some(left)) => {
+                            *self = ErrorMessage::Body {
+                                left,
+                                text: Vec::new(),
+                            };
+                            continue;
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                ErrorMessage::Body { left: 0, text } => Ok(error_text(text)),
+                ErrorMessage::Body { left, text } => match ready!(poll_body(io, cx, left, text)) {
+                    Ok(()) => continue,
+                    Err(err) => Err(err),
+                },
+            };
+            let err = read.map_or_else(
+                |err| err,
+                |text| io::Error::other(format!("remote error: {text}")),
+            );
+            *self = ErrorMessage::Read(err.kind(), err.to_string());
+            return Poll::Ready(err);
+        }
+    }
+}
+
+/// Reads more of the body, keeping what fits in [`MAX_ERROR_TEXT`].
+fn poll_body<R: AsyncRead + Unpin + ?Sized>(
+    io: &mut R,
+    cx: &mut Context<'_>,
+    left: &mut u64,
+    text: &mut Vec<u8>,
+) -> Poll<io::Result<()>> {
+    let mut chunk = [0u8; 4096];
+    let want = usize::try_from(*left)
+        .unwrap_or(usize::MAX)
+        .min(chunk.len());
+    let mut window = ReadBuf::new(chunk.get_mut(..want).unwrap_or_default());
+    ready!(Pin::new(io).poll_read(cx, &mut window))?;
+    let got = window.filled();
+    if got.is_empty() {
+        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+    }
+    let room = MAX_ERROR_TEXT.saturating_sub(text.len());
+    text.extend_from_slice(got.get(..room.min(got.len())).unwrap_or_default());
+    *left -= got.len() as u64;
+    Poll::Ready(Ok(()))
+}
+
+/// One more byte of the length; the length once it is whole.
+fn push_length(value: &mut u64, bytes: &mut u32, byte: u8) -> io::Result<Option<u64>> {
+    let shift = 7 * *bytes;
+    *bytes += 1;
+    if byte < 0x80 {
+        if *bytes == 10 && byte > 1 {
+            return Err(invalid("error message length overflow"));
+        }
+        return Ok(Some(*value | u64::from(byte) << shift));
+    }
+    if *bytes == 10 {
+        return Err(invalid("error message length overflow"));
+    }
+    *value |= u64::from(byte & 0x7F) << shift;
+    Ok(None)
+}
+
+/// At most [`MAX_ERROR_TEXT`] bytes of text, cut at a character.
+fn error_text(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let end = text.floor_char_boundary(MAX_ERROR_TEXT);
+    text.get(..end).unwrap_or_default().to_owned()
 }
 
 /// A mux stream that sends the destination with its first write (alone, for a
@@ -141,51 +255,16 @@ impl ReadLayer for ServerStatus {
                 Response::Status => {
                     let status = ready!(poll_byte(io, cx))?;
                     this.response = if status == STATUS_ERROR {
-                        Response::Length { value: 0, shift: 0 }
+                        Response::Error(ErrorMessage::default())
                     } else {
                         Response::Done
                     };
                 }
-                Response::Length { value, shift } => {
-                    let byte = ready!(poll_byte(io, cx))?;
-                    if *shift > 63 {
-                        return Poll::Ready(Err(invalid("error message length overflow")));
-                    }
-                    *value |= u64::from(byte & 0x7F) << *shift;
-                    *shift += 7;
-                    if byte & 0x80 == 0 {
-                        let left = usize::try_from(*value)
-                            .map_err(|_| invalid("error message length overflow"))?;
-                        this.response = Response::Message {
-                            buf: Vec::new(),
-                            left,
-                        };
-                    }
-                }
-                Response::Message { buf: message, left } => {
-                    if *left == 0 {
-                        let text = String::from_utf8_lossy(message).into_owned();
-                        return Poll::Ready(Err(io::Error::other(format!("remote error: {text}"))));
-                    }
-                    let byte = ready!(poll_byte(io, cx))?;
-                    message.push(byte);
-                    *left -= 1;
+                Response::Error(message) => {
+                    return Poll::Ready(Err(ready!(message.poll_read(io, cx))));
                 }
             }
         }
-    }
-}
-
-fn poll_byte<R: AsyncRead + Unpin + ?Sized>(
-    inner: &mut R,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<u8>> {
-    let mut byte = [0u8; 1];
-    let mut window = ReadBuf::new(&mut byte);
-    ready!(Pin::new(inner).poll_read(cx, &mut window))?;
-    match window.filled().first() {
-        Some(value) => Poll::Ready(Ok(*value)),
-        None => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
     }
 }
 

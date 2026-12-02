@@ -17,7 +17,7 @@ mod events;
 mod maturity;
 
 #[derive(Clone)]
-struct WriteControl {
+pub(super) struct WriteControl {
     state: Arc<Mutex<WriteControlInner>>,
 }
 
@@ -71,7 +71,7 @@ impl WriteControl {
         rx
     }
 
-    fn set_flush_paused(&self, paused: bool) {
+    pub(super) fn set_flush_paused(&self, paused: bool) {
         let waker = {
             let mut s = lock(&self.state);
             s.flush_paused = paused;
@@ -82,7 +82,7 @@ impl WriteControl {
         }
     }
 
-    fn pause_flush_and_notify(&self) -> tokio::sync::oneshot::Receiver<()> {
+    pub(super) fn pause_flush_and_notify(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut s = lock(&self.state);
         s.flush_paused = true;
@@ -260,7 +260,7 @@ impl Stream for SplitPairStream {
     }
 }
 
-fn controlled_duplex(buf_size: usize) -> (BoxStream, DuplexStream, WriteControl) {
+pub(super) fn controlled_duplex(buf_size: usize) -> (BoxStream, DuplexStream, WriteControl) {
     let (near, far) = duplex(buf_size);
     let (read, write) = tokio::io::split(near);
     let ctrl = WriteControl::new();

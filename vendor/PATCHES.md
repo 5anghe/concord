@@ -46,6 +46,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | h2 | Huffman-code a string only when that is shorter | None as of 0.4.20 | PR to hyperium/h2 citing Go's hpack, Chromium's encoder and nghttp2, which all choose so |
 | h2 | `client::Builder::index_pseudo_headers` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | h2 | `SendStream::send_reset_padded` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
+| h2 | `SendStream::reset_handle` | None as of 0.4.20 | Propose to hyperium/h2 with the h2mux open-deadline tests: a request's owner cancels it while the body writer holds the `SendStream` |
 | mio | High-resolution timed waits on Windows | None | PR to tokio-rs/mio, citing Go's default poller path |
 | mio | Overlapped `ConnectEx` over `mio`'s IOCP on Windows | None | PR to tokio-rs/mio, citing Go 1.27.3 `net/fd_windows.go:122-139,167-180` |
 | mio | Avoid double `Arc::forget` on immediate `NamedPipe` continuation writes | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
@@ -170,6 +171,14 @@ The package archive checksum is `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c
   `v154.0.8037.49-5`), except that Chromium checks and charges only the connection window; padding counts against
   the stream's window too (RFC 9113 §6.9.1), so a stream without room for it gets only the reset. The DATA rides in
   the queued `Reset` frame so the two go out together. `send_reset` is unchanged. `h2io` tests check the frame, the 72-octet floor and the reset that follows.
+- `src/share.rs`, `src/lib.rs`: `SendStream::reset_handle` returns a `ResetHandle` that resets the stream as
+  `send_reset` does, held apart from the `SendStream`; it holds a reference to the stream, as the `SendStream` and
+  the `ResponseFuture` do. sing-mux's h2mux cancels a CONNECT whose response misses its deadline through the
+  request's context (sagernet/sing-mux `caf09fe3` `h2mux.go:203-235`) while the caller keeps writing on its pipe;
+  upstream h2 resets a stream only through the `SendStream`, which Concord's body writer holds, or by dropping every
+  reference to it. `singmux::h2mux` gives the handle to the task that owns the open, which resets the stream when the
+  open fails, also after the writer has sent END_STREAM. `singmux::h2mux` tests check that the peer sees the CANCEL
+  on a stream nobody polls, with and without its write half shut down.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
 Upstream tests run through `cargo xtask test-h2` (passing `--target-dir` explicitly so `vendor/h2/target`

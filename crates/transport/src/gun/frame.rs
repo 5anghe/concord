@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::invalid;
 use crate::outgoing::Outgoing;
+use crate::read_byte::poll_byte;
 
 const FRONT_HEADROOM: usize = 6 + 10;
 
@@ -28,11 +29,11 @@ enum Read {
     Tag {
         msg_len: u64,
     },
+    /// `left` is what remains of the message after the bytes read so far.
     Varint {
-        msg_len: u64,
+        left: u64,
         value: u64,
         shift: u32,
-        used: u64,
     },
     Payload {
         left: u64,
@@ -317,51 +318,35 @@ impl ReadLayer for Read {
                     }
                 }
                 Read::Tag { msg_len } => {
-                    let mut byte = [0u8; 1];
-                    let mut window = ReadBuf::new(&mut byte);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    if window.filled().is_empty() {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    if byte[0] != 0x0A {
+                    if ready!(poll_byte(io, cx))? != 0x0A {
                         return Poll::Ready(Err(invalid(
                             "unexpected protobuf tag in gRPC message",
                         )));
                     }
                     *self = Read::Varint {
-                        msg_len: *msg_len - 1,
+                        left: *msg_len - 1,
                         value: 0,
                         shift: 0,
-                        used: 1,
                     };
                 }
-                Read::Varint {
-                    msg_len,
-                    value,
-                    shift,
-                    used,
-                } => {
-                    let mut byte = [0u8; 1];
-                    let mut window = ReadBuf::new(&mut byte);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    if window.filled().is_empty() {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                Read::Varint { left, value, shift } => {
+                    if *left == 0 {
+                        return Poll::Ready(Err(invalid("gRPC message ends inside its length")));
                     }
+                    let byte = ready!(poll_byte(io, cx))?;
                     if *shift >= 63 {
                         return Poll::Ready(Err(invalid("invalid length")));
                     }
-                    *value |= u64::from(byte[0] & 0x7F) << *shift;
+                    *value |= u64::from(byte & 0x7F) << *shift;
                     *shift += 7;
-                    *used += 1;
-                    if byte[0] & 0x80 == 0 {
-                        let consumed = *used;
-                        let total = *msg_len + 1;
-                        if consumed > total || *value > total - consumed {
+                    *left -= 1;
+                    if byte & 0x80 == 0 {
+                        if *value > *left {
                             return Poll::Ready(Err(invalid("invalid length")));
                         }
                         *self = Read::Payload {
                             left: *value,
-                            trailing: total - consumed - *value,
+                            trailing: *left - *value,
                         };
                     }
                 }
@@ -678,6 +663,25 @@ mod tests {
             drop(b);
             let mut got = Vec::new();
             assert!(reader.read_to_end(&mut got).await.is_err(), "{wire:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_ends_inside_its_length_fails_without_waiting_for_the_next() {
+        for wire in [
+            vec![0u8, 0, 0, 0, 1, 0x0A],
+            vec![0, 0, 0, 0, 2, 0x0A, 0x80],
+            vec![0, 0, 0, 0, 3, 0x0A, 0x80, 0x80],
+        ] {
+            let (a, mut b) = duplex(64);
+            let mut reader = gun_framed(a);
+            b.write_all(&wire).await.unwrap();
+            let read = tokio::time::timeout(
+                tokio::time::Duration::from_secs(1),
+                reader.read(&mut [0u8; 8]),
+            )
+            .await;
+            assert!(matches!(read, Ok(Err(_))), "{wire:?}: {read:?}");
         }
     }
 

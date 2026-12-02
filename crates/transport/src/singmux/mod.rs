@@ -24,7 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use self::h2mux::H2MuxSession;
 use self::padding::{encode_request, padding_conn, protocol_conn};
 use self::smux::SmuxSession;
-use self::wire::{Kind, client_stream, client_stream_with_guard, mux_destination};
+use self::wire::{ErrorMessage, Kind, client_stream, client_stream_with_guard, mux_destination};
 use self::yamux::YamuxSession;
 use crate::h2io::StreamGuard;
 use crate::http1::invalid;
@@ -102,6 +102,9 @@ pub struct SingMuxOptions {
 }
 
 const DEFAULT_MIN_STREAMS: usize = 8;
+/// sing's `buf.BufferSize` (`common/buf/buffer_standard.go:6`), which sing-mux gives h2mux as
+/// its largest frame to read.
+const SING_BUFFER: u32 = 32 * 1024;
 const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Default for SingMuxOptions {
@@ -316,15 +319,20 @@ impl SingMuxClient {
                     true
                 }
             });
-            let pick = if self.opts.brutal.is_some()
-                && let Some(first) = pool.sessions.first()
-            {
-                PoolPick::Reuse(first.clone(), first.reserve())
-            } else if let Some(session) = self.pick_reusable_locked(&pool.sessions) {
-                let guard = session.reserve();
-                PoolPick::Reuse(session, guard)
+            let chosen = if self.opts.brutal.is_some() {
+                pool.sessions
+                    .iter()
+                    .find(|session| session.can_take_new_request())
+                    .cloned()
             } else {
-                PoolPick::NeedDial(pool.epoch)
+                self.pick_reusable_locked(&pool.sessions)
+            };
+            let pick = match chosen {
+                Some(session) => {
+                    let guard = session.reserve();
+                    PoolPick::Reuse(session, guard)
+                }
+                None => PoolPick::NeedDial(pool.epoch),
             };
             (pick, closed)
         };
@@ -380,7 +388,9 @@ impl SingMuxClient {
         let session: Arc<dyn MuxSession> = match self.opts.protocol {
             MuxProtocol::Smux => Arc::new(SmuxSession::new(conn, &self.tasks)),
             MuxProtocol::Yamux => Arc::new(YamuxSession::new(conn, &self.tasks)),
-            MuxProtocol::H2Mux => Arc::new(H2MuxSession::new(conn, &self.tasks).await?),
+            MuxProtocol::H2Mux => {
+                Arc::new(H2MuxSession::new(conn, &self.tasks, self.opts.tcp_timeout).await?)
+            }
         };
         if let Some(brutal) = self.opts.brutal
             && let Err(err) = brutal_exchange(session.as_ref(), brutal.receive_bps).await
@@ -404,20 +414,8 @@ async fn brutal_exchange(session: &dyn MuxSession, receive_bps: u64) -> io::Resu
     stream.write_all(&receive_bps.to_be_bytes()).await?;
     stream.flush().await?;
     let granted = if stream.read_u8().await? == 0 {
-        let mut length = 0u64;
-        for shift in (0..64).step_by(7) {
-            let byte = stream.read_u8().await?;
-            length |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-        }
-        let mut message = Vec::new();
-        (&mut stream).take(length).read_to_end(&mut message).await?;
-        return Err(io::Error::other(format!(
-            "remote error: {}",
-            String::from_utf8_lossy(&message)
-        )));
+        let mut message = ErrorMessage::default();
+        return Err(std::future::poll_fn(|cx| message.poll_read(&mut stream, cx)).await);
     } else {
         stream.read_u64().await?
     };
