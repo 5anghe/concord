@@ -548,4 +548,8 @@ impl JlsForwarder {
     pub(super) fn last_auth_closed_for_test(&self) -> Option<Instant> {
         lock(&self.state).last_auth_closed
     }
+
+    pub(super) fn has_close_permit(&self, client_scid: &[u8]) -> bool {
+        lock(&self.state).close_permits.contains_key(client_scid)
+    }
 }

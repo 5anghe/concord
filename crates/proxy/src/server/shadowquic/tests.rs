@@ -204,6 +204,14 @@ fn v1_initial(dcid: &[u8]) -> Vec<u8> {
     pkt
 }
 
+fn v1_initial_with_scid(dcid: &[u8], scid: &[u8]) -> Vec<u8> {
+    let mut pkt = v1_initial(dcid);
+    let scid_off = 6 + dcid.len();
+    pkt[scid_off] = scid.len() as u8;
+    pkt[scid_off + 1..scid_off + 1 + scid.len()].copy_from_slice(scid);
+    pkt
+}
+
 fn long_header_with_scid(dcid: &[u8], scid: &[u8; LOCAL_CID_LEN]) -> Vec<u8> {
     let mut pkt = vec![0xc3, 0, 0, 0, 1, dcid.len() as u8];
     pkt.extend_from_slice(dcid);
@@ -1581,4 +1589,140 @@ async fn install_flight_falls_back_on_missing_initial_scid_and_malformed_peer_tp
         assert_eq!(fwd.fallback_count(), idx + 1, "{label}");
     }
     stop.cancel();
+}
+
+fn send_initial_close(socket: &JlsUdpSocket, destination: SocketAddr, client_scid: &[u8]) {
+    let pkt = long_header_with_scid(client_scid, &[0xef; LOCAL_CID_LEN]);
+    let tx = Transmit {
+        destination,
+        ecn: None,
+        contents: &pkt,
+        segment_size: None,
+        src_ip: None,
+    };
+    socket.try_send(&tx).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_permit_cap_drops_excess_post_auth_close_packet() {
+    let (fwd, raw, _handler, stop) = make_forwarder(1);
+    // Stop the background sweeper so virtual clock advances test permit cap/refresh deterministically.
+    stop.cancel();
+    tokio::task::yield_now().await;
+    let jls_socket = JlsUdpSocket::new(raw.clone(), fwd.clone());
+
+    let make_id = |prefix: u8, idx: usize| -> [u8; 8] {
+        let mut id = [prefix; 8];
+        id[4..8].copy_from_slice(&(idx as u32).to_be_bytes());
+        id
+    };
+
+    for idx in 0..MAX_AUTHENTICATING_CONNS {
+        let peer = SocketAddr::from((
+            Ipv4Addr::new(10, 94, (idx / 16) as u8, (idx % 16 + 1) as u8),
+            45_000,
+        ));
+        let dcid = make_id(0xd0, idx);
+        let scid = make_id(0xc0, idx);
+        assert!(fwd.on_incoming(peer, &v1_initial_with_scid(&dcid, &scid)));
+        fwd.permit_rejected_close(&dcid);
+    }
+
+    // Refill global auth rate tokens well inside AUTH_CAPTURE_TTL so the 257th Initial enters.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let overflow_peer = SocketAddr::from((Ipv4Addr::new(10, 94, 99, 1), 45_001));
+    let overflow_dcid = make_id(0xd0, MAX_AUTHENTICATING_CONNS);
+    let overflow_scid = make_id(0xc0, MAX_AUTHENTICATING_CONNS);
+    assert!(fwd.on_incoming(
+        overflow_peer,
+        &v1_initial_with_scid(&overflow_dcid, &overflow_scid)
+    ));
+    fwd.permit_rejected_close(&overflow_dcid);
+    assert_eq!((fwd.authenticating_count(), fwd.fallback_count()), (0, 0));
+
+    // The 257th new SCID is rejected at cap and its close packet is silently dropped.
+    send_initial_close(&jls_socket, overflow_peer, &overflow_scid);
+    assert!(
+        raw.sent().is_empty(),
+        "close permit past MAX_AUTHENTICATING_CONNS cap must drop outgoing close"
+    );
+
+    // While the table is still full at 256 live entries, an existing SCID refreshes its deadline.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let first_scid = make_id(0xc0, 0);
+    let refresh_dcid = make_id(0xd1, 0);
+    let first_peer = SocketAddr::from((Ipv4Addr::new(10, 94, 0, 1), 45_000));
+    assert!(fwd.on_incoming(
+        first_peer,
+        &v1_initial_with_scid(&refresh_dcid, &first_scid)
+    ));
+    fwd.permit_rejected_close(&refresh_dcid);
+
+    // The 256th admitted permit still delivers within the original TTL.
+    send_initial_close(
+        &jls_socket,
+        SocketAddr::from((Ipv4Addr::new(10, 94, 15, 16), 45_000)),
+        &make_id(0xc0, MAX_AUTHENTICATING_CONNS - 1),
+    );
+    assert_eq!(raw.sent().len(), 1);
+
+    // Past the original 5 s TTL, the refreshed existing SCID still delivers once.
+    tokio::time::advance(AUTH_CAPTURE_TTL - Duration::from_secs(1)).await;
+    send_initial_close(&jls_socket, first_peer, &first_scid);
+    assert_eq!(
+        raw.sent().len(),
+        2,
+        "existing SCID refreshed at full cap must survive past original TTL"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_permit_expiry_drops_stale_post_auth_close_packet() {
+    let (fwd, raw, _handler, stop) = make_forwarder(1);
+    // Stop the background sweeper so virtual clock advances test permit expiry deterministically.
+    stop.cancel();
+    tokio::task::yield_now().await;
+    let jls_socket = JlsUdpSocket::new(raw.clone(), fwd.clone());
+
+    // Permit installed mid-window expires at the original started + AUTH_CAPTURE_TTL deadline.
+    let peer_a = SocketAddr::from((Ipv4Addr::new(10, 95, 0, 1), 46_001));
+    let (dcid_a, scid_a) = ([0xd1; 8], [0xc1; 8]);
+    assert!(fwd.on_incoming(peer_a, &v1_initial_with_scid(&dcid_a, &scid_a)));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    fwd.permit_rejected_close(&dcid_a);
+    tokio::time::advance(AUTH_CAPTURE_TTL - Duration::from_secs(2)).await;
+    send_initial_close(&jls_socket, peer_a, &scid_a);
+    assert!(
+        raw.sent().is_empty(),
+        "expired close permit must drop outgoing close packet"
+    );
+
+    // Capture rejected after started + AUTH_CAPTURE_TTL is never inserted into close_permits.
+    let peer_b = SocketAddr::from((Ipv4Addr::new(10, 95, 0, 2), 46_002));
+    let (dcid_b, scid_b) = ([0xd2; 8], [0xc2; 8]);
+    assert!(fwd.on_incoming(peer_b, &v1_initial_with_scid(&dcid_b, &scid_b)));
+    tokio::time::advance(AUTH_CAPTURE_TTL).await;
+    assert_eq!(
+        fwd.authenticating_count(),
+        1,
+        "capture must still be present before permit_rejected_close"
+    );
+    fwd.permit_rejected_close(&dcid_b);
+    assert!(
+        !fwd.has_close_permit(&scid_b),
+        "close permit past started + AUTH_CAPTURE_TTL must not be inserted into close_permits"
+    );
+    send_initial_close(&jls_socket, peer_b, &scid_b);
+    assert!(
+        raw.sent().is_empty(),
+        "close permit past started + AUTH_CAPTURE_TTL must not deliver a close packet"
+    );
+
+    // Positive control: a fresh permit sent immediately is delivered once.
+    let peer_c = SocketAddr::from((Ipv4Addr::new(10, 95, 0, 3), 46_003));
+    let (dcid_c, scid_c) = ([0xd3; 8], [0xc3; 8]);
+    assert!(fwd.on_incoming(peer_c, &v1_initial_with_scid(&dcid_c, &scid_c)));
+    fwd.permit_rejected_close(&dcid_c);
+    send_initial_close(&jls_socket, peer_c, &scid_c);
+    assert_eq!(raw.sent().len(), 1);
 }
