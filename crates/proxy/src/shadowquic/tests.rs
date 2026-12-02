@@ -269,7 +269,7 @@ fn client_link(
     let tls = concord_tls::quic_client_config(&options, TrustStore::new(b"", Vec::new()), &["h3"])
         .unwrap();
     QuicLink {
-        tasks: Default::default(),
+        tasks: crate::testing::test_tasks(),
         egress: Egress::new("sq", &Default::default()),
         server: Address::new("127.0.0.1", port),
         server_name: Some("localhost".to_string()),
@@ -585,7 +585,15 @@ fn built(extra: Value) -> Result<(), crate::ctx::BuildError> {
     let ProxyKind::ShadowQuic(opts) = &def.kind else {
         unreachable!()
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).map(drop)
+    super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
+    .map(drop)
 }
 
 #[test]
@@ -611,7 +619,15 @@ async fn a_server_that_cannot_prove_itself_is_refused() {
     let ProxyKind::ShadowQuic(opts) = &def.kind else {
         unreachable!()
     };
-    let node = super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap();
+    let node = super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
+    .unwrap();
     let env = test_env();
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let err = tokio::time::timeout(

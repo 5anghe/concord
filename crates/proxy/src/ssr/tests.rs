@@ -35,7 +35,10 @@ fn pattern(len: usize) -> Vec<u8> {
 }
 
 fn ctx() -> BuildCtx {
-    BuildCtx::new(TrustStore::new(b"", Vec::new()))
+    BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        crate::testing::test_tasks(),
+    )
 }
 
 #[derive(Clone)]

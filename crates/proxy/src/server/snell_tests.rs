@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use concord_common::{FlowHandler, PacketBuf, PacketSession, Tasks, UdpFlow, UdpPayload, UdpReply};
+use concord_common::{FlowHandler, PacketBuf, PacketSession, UdpFlow, UdpPayload, UdpReply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
@@ -66,7 +66,7 @@ fn test_cx(handler: Arc<dyn FlowHandler>) -> (Arc<InboundCx>, Peer) {
         name: "snell".into(),
         special: None,
         handler,
-        tasks: Tasks::default(),
+        tasks: crate::testing::test_tasks(),
     });
     let peer = Peer {
         src: "127.0.0.1:41000".parse().unwrap(),
@@ -302,7 +302,7 @@ async fn udp_round_trip_and_disabled_udp_rejection() {
     sealer.seal_chunk(&mut wire, &[PROTOCOL, UDP, 0]).unwrap();
     client.write_all(&wire).await.unwrap();
     client.flush().await.unwrap();
-    let tasks = concord_common::Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let packets = SnellPackets::new(Box::new(client), Scheme::V4, psk.as_bytes(), sealer, &tasks);
     packets.read_reply().await.unwrap();
 
@@ -630,7 +630,7 @@ async fn reuse_connection_closes_after_idle_timeout() {
         name: "snell".into(),
         special: None,
         handler: Arc::new(EchoHandler::default()),
-        tasks: Tasks::current(tracker.clone(), token.clone()),
+        tasks: concord_common::Tasks::current(tracker.clone(), token.clone()),
     });
     let peer = Peer {
         src: "127.0.0.1:41000".parse().unwrap(),
@@ -700,7 +700,7 @@ async fn reuse_connection_bounds_half_encrypted_frame_with_handshake_timeout() {
         name: "snell".into(),
         special: None,
         handler: Arc::new(EchoHandler::default()),
-        tasks: Tasks::current(tracker.clone(), token.clone()),
+        tasks: concord_common::Tasks::current(tracker.clone(), token.clone()),
     });
     let peer = Peer {
         src: "127.0.0.1:41000".parse().unwrap(),

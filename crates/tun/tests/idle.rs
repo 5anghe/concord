@@ -32,7 +32,10 @@ async fn ten_thousand_idle_flows() {
     let stop = CancellationToken::new();
     let options = StackOptions {
         max_tcp_flows: FLOWS + 10,
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     };
     let stats = Arc::clone(&options.stats);
     let task = tokio::spawn(NetStack::new(options).run(device, sink, stop.clone()));

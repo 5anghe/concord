@@ -220,7 +220,7 @@ mod tests {
                 let _ = concord_transport::serve_mux_session(
                     Box::new(far),
                     false,
-                    &Tasks::default(),
+                    &crate::testing::test_tasks(),
                     &on_stream,
                 )
                 .await;

@@ -185,14 +185,13 @@ mod tests {
     use std::sync::Arc;
 
     use arc_swap::ArcSwap;
-    use concord_common::Tasks;
 
     use super::*;
     use crate::anytls::padding::Padding;
 
     #[tokio::test]
     async fn reset_clears_idle_and_stale_release_never_reinserts() {
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let (near, _far) = tokio::io::duplex(4096);
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let ticket = pool.ticket();
@@ -207,7 +206,7 @@ mod tests {
 
     #[tokio::test]
     async fn register_rejects_session_closed_after_gone_ran() {
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let (near, _far) = tokio::io::duplex(4096);
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let ticket = pool.ticket();

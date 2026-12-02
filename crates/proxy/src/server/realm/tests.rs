@@ -35,7 +35,7 @@ async fn start_realm(
     let tmp = tempfile::tempdir().unwrap();
     let home = Arc::new(HomeDir::new(tmp.path().to_path_buf()));
     let stop = CancellationToken::new();
-    let tasks = Tasks::default().with_stop(stop.clone());
+    let tasks = crate::testing::test_tasks().with_stop(stop.clone());
     let carried = Carried::default();
     let clock = Arc::new(ClockOffset::default());
     let keep = Keep::Named("realm-test".into());
@@ -541,7 +541,7 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
     let tmp = tempfile::tempdir().unwrap();
     let home = Arc::new(HomeDir::new(tmp.path().to_path_buf()));
     let stop = CancellationToken::new();
-    let tasks = Tasks::default().with_stop(stop.clone());
+    let tasks = crate::testing::test_tasks().with_stop(stop.clone());
     let carried = Carried::default();
     let clock = Arc::new(ClockOffset::default());
     let keep = Keep::Named("realm-kept".into());

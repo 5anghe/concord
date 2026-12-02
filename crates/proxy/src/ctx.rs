@@ -21,13 +21,13 @@ pub struct BuildCtx {
 }
 
 impl BuildCtx {
-    pub fn new(trust: Arc<TrustStore>) -> Self {
+    pub fn new(trust: Arc<TrustStore>, tasks: Tasks) -> Self {
         BuildCtx {
             trust,
             loopback: None,
             clock: Arc::new(SystemTime::now),
             home: None,
-            tasks: Tasks::default(),
+            tasks,
         }
     }
 

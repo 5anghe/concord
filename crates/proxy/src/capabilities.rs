@@ -71,7 +71,10 @@ mod tests {
 
     #[test]
     fn every_advertised_type_gets_past_unsupported() {
-        let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+        let ctx = BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
         for kind in capabilities().proxy_types {
             let value = minimal(kind);
             let Some(map) = value.as_object() else {
@@ -89,7 +92,10 @@ mod tests {
 
     #[test]
     fn every_type_that_builds_is_advertised() {
-        let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+        let ctx = BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
         let advertised = capabilities().proxy_types;
         for kind in Capabilities::full().proxy_types {
             let value = minimal(kind);

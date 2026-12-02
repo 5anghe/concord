@@ -137,8 +137,8 @@ pub struct StackOptions {
     pub tasks: Tasks,
 }
 
-impl Default for StackOptions {
-    fn default() -> Self {
+impl StackOptions {
+    pub fn new(tasks: Tasks) -> Self {
         let stack = concord_netstack::StackConfig::default();
         StackOptions {
             mtu: 1500,
@@ -149,7 +149,7 @@ impl Default for StackOptions {
             congestion: Congestion::Cubic,
             dns: None,
             stats: Arc::default(),
-            tasks: Tasks::default(),
+            tasks,
         }
     }
 }
@@ -241,9 +241,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tcp_reports_the_destination_as_the_inbound_address_and_udp_none() {
-        let sink = HandlerSink::new(Arc::new(Idle), "tun", Tasks::default());
+    #[tokio::test]
+    async fn tcp_reports_the_destination_as_the_inbound_address_and_udp_none() {
+        let sink = HandlerSink::new(
+            Arc::new(Idle),
+            "tun",
+            Tasks::current(Default::default(), Default::default()),
+        );
         let tcp = sink.meta(&key(Network::Tcp));
         assert_eq!(tcp.inbound.addr, Some("1.1.1.1:443".parse().unwrap()));
         assert_eq!(sink.meta(&key(Network::Udp)).inbound.addr, None);

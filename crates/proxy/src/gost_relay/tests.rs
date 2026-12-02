@@ -215,7 +215,10 @@ async fn gost_relay_outbound_handshakes_before_payload_and_binds_udp_through_dia
         else {
             panic!("quarantined")
         };
-        let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+        let ctx = BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
         let outbound = crate::build_outbound(&def, &ctx).unwrap();
         assert!(!outbound.multi_destination_udp());
         let env = test_env_with(Arc::new(LoopbackHop::default()));

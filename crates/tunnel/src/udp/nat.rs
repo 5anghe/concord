@@ -111,7 +111,7 @@ impl UdpNat {
         if let SessionOwner::Assoc(weak) = &session.owner {
             assoc::drop_assoc_session(weak, session, flows);
             session.inner.close();
-            session.reply.load().session_ended();
+            session.reply.session_ended();
             return;
         }
         for (id, weak) in flows {
@@ -124,7 +124,7 @@ impl UdpNat {
                 .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), session))
         });
         session.inner.close();
-        session.reply.load().session_ended();
+        session.reply.session_ended();
     }
 
     pub(super) fn get_or_create_flow(

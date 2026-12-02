@@ -211,7 +211,6 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use concord_common::Tasks;
     use tokio::sync::Notify;
 
     use super::*;
@@ -296,7 +295,7 @@ mod tests {
             name: "quic-test".into(),
             special: None,
             handler: Arc::new(Flows::default()),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         })
     }
 

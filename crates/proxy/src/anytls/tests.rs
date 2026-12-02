@@ -47,7 +47,7 @@ async fn silent_server() -> (u16, Arc<AtomicUsize>) {
 }
 
 fn node(port: u16) -> Arc<AnyTls> {
-    node_with_tasks(port, Tasks::default())
+    node_with_tasks(port, crate::testing::test_tasks())
 }
 
 fn node_with_tasks(port: u16, tasks: Tasks) -> Arc<AnyTls> {
@@ -63,7 +63,10 @@ fn node_with_tasks(port: u16, tasks: Tasks) -> Arc<AnyTls> {
     let ProxyKind::AnyTls(opts) = &def.kind else {
         unreachable!()
     };
-    let mut ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let mut ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        crate::testing::test_tasks(),
+    );
     ctx.tasks = tasks;
     super::build_node(&def, opts, &ctx).unwrap()
 }

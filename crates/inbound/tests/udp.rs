@@ -511,7 +511,8 @@ async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
             &ListenSpec::default(),
             vec![named],
             fake.clone(),
-            concord_common::Tasks::default(),
+            None,
+            concord_common::Tasks::current(Default::default(), Default::default()),
         )
         .await;
     assert!(errors.is_empty(), "{errors:?}");

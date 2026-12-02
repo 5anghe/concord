@@ -97,7 +97,14 @@ async fn xhttp_h3_talks_to_xray_in_all_three_modes() {
         else {
             panic!("quarantined");
         };
-        let outbound = build_outbound(&def, &BuildCtx::new(TrustStore::new(b"", vec![]))).unwrap();
+        let outbound = build_outbound(
+            &def,
+            &BuildCtx::new(
+                TrustStore::new(b"", vec![]),
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            ),
+        )
+        .unwrap();
         let result = tcp_round_trip(&*outbound, &env(), echo).await;
         assert!(
             result.is_ok(),

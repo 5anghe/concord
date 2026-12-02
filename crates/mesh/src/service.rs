@@ -748,7 +748,10 @@ mod tests {
 
     #[tokio::test]
     async fn unset_hostname_leaves_config_hostname_empty_for_go_default() {
-        let mesh = Mesh::new(test_platform(), Tasks::default());
+        let mesh = Mesh::new(
+            test_platform(),
+            Tasks::current(Default::default(), Default::default()),
+        );
         let mut cfg = base_config(false);
         cfg.hostname.clear();
         let spec = stage_spec(
@@ -765,7 +768,10 @@ mod tests {
 
     #[tokio::test]
     async fn node_config_sets_netmap_and_explicit_booleans() {
-        let mesh = Mesh::new(test_platform(), Tasks::default());
+        let mesh = Mesh::new(
+            test_platform(),
+            Tasks::current(Default::default(), Default::default()),
+        );
         let value: Value =
             serde_json::from_str(&node_config(&sample_spec(&mesh, true).await)).unwrap();
         assert_eq!(value["netmap"], true);
@@ -779,7 +785,10 @@ mod tests {
 
     #[tokio::test]
     async fn same_node_ignores_env_and_sock_opts_changes() {
-        let mesh = Mesh::new(test_platform(), Tasks::default());
+        let mesh = Mesh::new(
+            test_platform(),
+            Tasks::current(Default::default(), Default::default()),
+        );
         let a = sample_spec(&mesh, false).await;
         let opts = SockOpts {
             routing_mark: Some(42),
@@ -871,7 +880,10 @@ mod tests {
 
     #[tokio::test]
     async fn mesh_reconcile_stopped_does_not_start_and_refuses_dials() {
-        let mesh = Mesh::new(test_platform(), Tasks::default());
+        let mesh = Mesh::new(
+            test_platform(),
+            Tasks::current(Default::default(), Default::default()),
+        );
         let spec = sample_spec(&mesh, true).await;
         assert_eq!(
             mesh.reconcile(ReconcileGoal::ConfigureStopped(spec)),
@@ -1397,7 +1409,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_library_with_aborts_queued_and_inflight_loads_on_cancel() {
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1422,7 +1434,7 @@ mod tests {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let tasks = Tasks::default();
+                let tasks = Tasks::current(Default::default(), Default::default());
                 let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
                 let occupied = Arc::new(Notify::new());
                 let occ = occupied.clone();
@@ -3371,7 +3383,7 @@ mod tests {
             }
         }
 
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let starter: NodeStarter = Arc::new(|start, tasks, _cancel| {
             Box::pin(async move {
                 Launch::spawn_with(start, &tasks, |_| {
@@ -3627,7 +3639,7 @@ mod tests {
     async fn ephemeral_and_persistent_same_dir_isolation_v5_10() {
         use crate::remembered::testing::MemoryFile;
 
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let starter: NodeStarter = Arc::new(|start, tasks, _cancel| {
             Box::pin(async move {
                 Launch::spawn_with(start, &tasks, |_| {
@@ -4221,7 +4233,10 @@ mod tests {
 
     #[tokio::test]
     async fn persistent_stage_without_state_file_is_rejected_f254() {
-        let mesh = Mesh::new(test_platform(), Tasks::default());
+        let mesh = Mesh::new(
+            test_platform(),
+            Tasks::current(Default::default(), Default::default()),
+        );
         let err = mesh
             .stage(
                 &base_config(false),

@@ -150,7 +150,10 @@ mod tests {
         };
         crate::build_outbound(
             &def,
-            &BuildCtx::new(concord_tls::TrustStore::new(b"", vec![])),
+            &BuildCtx::new(
+                concord_tls::TrustStore::new(b"", vec![]),
+                crate::testing::test_tasks(),
+            ),
         )
     }
 
@@ -201,7 +204,10 @@ mod tests {
         use concord_config::proxy::CommonOpts;
         use futures_util::FutureExt;
         let (endpoint, port) = crate::testing::quic_server(b"h3", |socket| socket);
-        let ctx = BuildCtx::new(concord_tls::TrustStore::new(b"", vec![]));
+        let ctx = BuildCtx::new(
+            concord_tls::TrustStore::new(b"", vec![]),
+            crate::testing::test_tasks(),
+        );
         let env = crate::testing::test_env();
         let cx = DialCx::new(&env, Initiator::Proxy, None);
         let scope = concord_transport::DialScope::from_cx(&cx);

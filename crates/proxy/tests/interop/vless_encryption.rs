@@ -128,7 +128,10 @@ async fn vless_encryption_1rtt_and_0rtt_interoperate_with_mihomo() {
     let echo = tcp_echo().await;
     let tls = tls_echo().await;
     let udp = udp_echo().await;
-    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     for case in cases {
         let sent = Arc::new(AtomicUsize::new(0));
         let mut env = env();
@@ -184,7 +187,10 @@ async fn rejected_vless_ticket_is_dropped_and_next_connection_uses_1rtt() {
     let binary = concord_test_support::peer("CONCORD_MIHOMO");
     let dir = tempfile::tempdir().unwrap();
     let echo = tcp_echo().await;
-    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     for mode in ["native", "xorpub", "random"] {
         let encryption = format!("mlkem768x25519plus.{mode}.0rtt.100-35-35.{REALITY_PUBLIC}");
         let decryption =

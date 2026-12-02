@@ -759,7 +759,10 @@ mod tests {
 
     fn build_node(node: Value, extra: Value) -> Result<(), String> {
         let def = def_of(node, extra)?;
-        let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+        let ctx = BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
         build_outbound(&def, &ctx)
             .map(drop)
             .map_err(|err| err.to_string())
@@ -781,7 +784,14 @@ mod tests {
             transport: &opts.transport,
             flavor: Flavor::Vmess,
         };
-        build_link(spec, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+        build_link(
+            spec,
+            &BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            ),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -922,7 +932,14 @@ mod tests {
         let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
             panic!("does not parse");
         };
-        build_outbound(&def, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+        build_outbound(
+            &def,
+            &BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            ),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1162,7 +1179,14 @@ mod tests {
         else {
             panic!("xhttp packet-up node did not parse");
         };
-        build_outbound(&def, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+        build_outbound(
+            &def,
+            &BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            ),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1378,8 +1402,14 @@ mod tests {
             else {
                 panic!("smux xhttp packet-up node did not parse");
             };
-            let outbound =
-                build_outbound(&def, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap();
+            let outbound = build_outbound(
+                &def,
+                &BuildCtx::new(
+                    TrustStore::new(b"", Vec::new()),
+                    crate::testing::test_tasks(),
+                ),
+            )
+            .unwrap();
 
             // Warm an ordinary flow through smux -> XHTTP packet-up while both sides are DIRECT.
             let ordinary = DialCx::new(&env, Initiator::Direct, None);
@@ -1541,7 +1571,11 @@ mod jls_tests {
                 panic!("quarantined {kind}");
             };
             assert!(
-                build_outbound(&def, &BuildCtx::new(TrustStore::new(b"", vec![]))).is_ok(),
+                build_outbound(
+                    &def,
+                    &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks())
+                )
+                .is_ok(),
                 "{kind}"
             );
         }

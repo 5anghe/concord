@@ -58,7 +58,7 @@ struct Harness {
 fn harness(opts: SingMuxOptions, server_padding: bool) -> Harness {
     let requests = Requests::default();
     let sessions = Arc::new(AtomicUsize::new(0));
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let dial: MuxDialFn = {
         let (requests, sessions) = (requests.clone(), sessions.clone());
         Arc::new(move |_| {
@@ -75,7 +75,11 @@ fn harness(opts: SingMuxOptions, server_padding: bool) -> Harness {
         })
     };
     Harness {
-        client: SingMuxClient::new(opts, dial, Tasks::default()),
+        client: SingMuxClient::new(
+            opts,
+            dial,
+            Tasks::current(Default::default(), Default::default()),
+        ),
         requests,
         sessions,
     }
@@ -237,7 +241,13 @@ async fn a_yamux_server_acknowledges_the_stream_a_client_opens() {
     let requests = Requests::default();
     let on_stream = echo(&requests);
     tokio::spawn(async move {
-        let _ = serve_mux_session(Box::new(far), false, &Tasks::default(), &on_stream).await;
+        let _ = serve_mux_session(
+            Box::new(far),
+            false,
+            &Tasks::current(Default::default(), Default::default()),
+            &on_stream,
+        )
+        .await;
     });
     near.write_all(&[0, 1]).await.unwrap();
     near.write_all(&yamux_header(1, 1, 1, 0)).await.unwrap();
@@ -254,7 +264,13 @@ async fn an_idle_h2mux_session_ends() {
     let requests = Requests::default();
     let on_stream = echo(&requests);
     let served = tokio::spawn(async move {
-        serve_mux_session(Box::new(far), false, &Tasks::default(), &on_stream).await
+        serve_mux_session(
+            Box::new(far),
+            false,
+            &Tasks::current(Default::default(), Default::default()),
+            &on_stream,
+        )
+        .await
     });
     near.write_all(&[0, 2]).await.unwrap();
     let (_send, connection) = h2::client::handshake(near).await.unwrap();

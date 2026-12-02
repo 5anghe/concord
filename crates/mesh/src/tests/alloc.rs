@@ -160,7 +160,7 @@ async fn wait_for_packet(sent: &Arc<Mutex<Vec<Vec<u8>>>>, pred: impl Fn(&[u8]) -
 
 #[tokio::test(flavor = "current_thread")]
 async fn production_bridge_readable_ring_rx_zero_alloc_and_fallback() {
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (start, _slot, _attempt, node_tasks) =
         test_start_fixture("inline-alloc-test", PathBuf::new(), &tasks);
     let (bridge, _desired) = Bridge::new(start, &node_tasks);

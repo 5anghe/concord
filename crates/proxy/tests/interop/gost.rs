@@ -49,7 +49,14 @@ pub(super) fn outbound(value: Value) -> Arc<dyn concord_common::Outbound> {
     else {
         panic!("quarantined")
     };
-    build_outbound(&def, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+    build_outbound(
+        &def,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            concord_common::Tasks::current(Default::default(), Default::default()),
+        ),
+    )
+    .unwrap()
 }
 
 #[tokio::test]

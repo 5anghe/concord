@@ -618,7 +618,10 @@ mod tests {
             }
         }
         let dropped = Arc::new(AtomicBool::new(false));
-        let result = crate::NetStack::new(crate::StackOptions::default()).prepare(
+        let result = crate::NetStack::new(crate::StackOptions::new(
+            concord_common::Tasks::current(Default::default(), Default::default()),
+        ))
+        .prepare(
             Failing(Arc::clone(&dropped)),
             Arc::new(Idle),
             tokio_util::sync::CancellationToken::new(),

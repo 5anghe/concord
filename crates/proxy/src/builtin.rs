@@ -6,8 +6,8 @@ use concord_net::LoopbackGuard;
 use crate::direct::{self, Direct};
 use crate::reject::Reject;
 
-pub fn direct(name: &str) -> Arc<dyn Outbound> {
-    direct_with(name, None, Tasks::default())
+pub fn direct(name: &str, tasks: Tasks) -> Arc<dyn Outbound> {
+    direct_with(name, None, tasks)
 }
 
 pub fn direct_with(
@@ -23,8 +23,8 @@ pub fn direct_with(
     ))
 }
 
-pub fn compatible() -> Arc<dyn Outbound> {
-    compatible_with(None, Tasks::default())
+pub fn compatible(tasks: Tasks) -> Arc<dyn Outbound> {
+    compatible_with(None, tasks)
 }
 
 pub fn compatible_with(loopback: Option<Arc<LoopbackGuard>>, tasks: Tasks) -> Arc<dyn Outbound> {

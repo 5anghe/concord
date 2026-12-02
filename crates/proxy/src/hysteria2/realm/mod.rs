@@ -284,7 +284,14 @@ mod tests {
             stun_servers: stun.iter().map(ToString::to_string).collect(),
             ..Default::default()
         };
-        Realm::new(&opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+        Realm::new(
+            &opts,
+            &BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            ),
+        )
+        .unwrap()
     }
 
     async fn stun_responder() -> SocketAddr {

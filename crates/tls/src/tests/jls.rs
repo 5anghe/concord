@@ -14,6 +14,10 @@ fn options() -> TlsOptions {
             username: "name".into(),
             password: "secret".into(),
         }),
+        tasks: Some(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )),
         ..TlsOptions::default()
     }
 }

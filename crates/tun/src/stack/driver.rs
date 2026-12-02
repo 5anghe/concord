@@ -420,7 +420,10 @@ mod owner_tests {
     #[tokio::test]
     async fn unused_receive_lifetimes_release_extended_rx_but_keep_single_frame_storage() {
         let mut driver = Driver::new(
-            StackOptions::default(),
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
             Silent,
             Arc::new(Idle),
             QueueRole::Single,
@@ -506,7 +509,10 @@ mod owner_tests {
             };
             let task = tokio::spawn(async move {
                 let driver = Driver::new(
-                    StackOptions::default(),
+                    StackOptions::new(concord_common::Tasks::current(
+                        Default::default(),
+                        Default::default(),
+                    )),
                     device,
                     Arc::new(Idle),
                     QueueRole::Single,
@@ -545,7 +551,10 @@ mod owner_tests {
         }
         let device = Queued(std::sync::atomic::AtomicUsize::new(5));
         let mut driver = Driver::new(
-            StackOptions::default(),
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
             device,
             Arc::new(Idle),
             QueueRole::Single,
@@ -578,7 +587,10 @@ mod owner_tests {
         }
         let device = Flood(std::sync::atomic::AtomicUsize::new(0));
         let mut driver = Driver::new(
-            StackOptions::default(),
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
             device,
             Arc::new(Idle),
             QueueRole::Single,
@@ -614,7 +626,10 @@ mod owner_tests {
             }
         }
         let mut driver = Driver::new(
-            StackOptions::default(),
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
             Busy::default(),
             Arc::new(Idle),
             QueueRole::Single,
@@ -652,7 +667,10 @@ mod owner_tests {
         }
         let device = Upload(std::sync::atomic::AtomicUsize::new(0));
         let mut driver = Driver::new(
-            StackOptions::default(),
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
             device,
             Arc::new(Idle),
             QueueRole::Single,
@@ -670,7 +688,10 @@ mod owner_tests {
     #[tokio::test]
     async fn dropping_the_driver_closes_outstanding_connections() {
         let mut driver = Driver::new(
-            StackOptions::default(),
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
             Silent,
             Arc::new(Idle),
             QueueRole::Single,

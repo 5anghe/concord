@@ -569,7 +569,7 @@ impl DedicatedRelay {
             declared,
             &auth,
             lan,
-            &live.tcp.shared.policy(),
+            &live.tcp.snapshot.policy,
         )?;
         let permit = live
             .assoc_gate
@@ -578,7 +578,7 @@ impl DedicatedRelay {
         let (socket, relay_local) =
             bind_udp_ephemeral(relay_target, live.mark).map_err(OpenAssocError::Bind)?;
         let socket = Arc::new(socket);
-        let tunnel_assoc = open_assoc(live.udp.shared.handler());
+        let tunnel_assoc = open_assoc(live.udp.snapshot.handler.clone());
         let out = RelayOut::new(&socket, tunnel_assoc);
         Ok(DedicatedRelay {
             assoc: SocksAssoc {
@@ -729,9 +729,15 @@ mod tests {
         gate: AssocGate,
     ) -> Live {
         let shared = Arc::new(crate::ctx::Shared::new(Policy::from_spec(spec)));
-        shared.update(handler, Policy::from_spec(spec));
+        shared.publish(Arc::new(crate::ctx::Snapshot {
+            handler,
+            policy: Arc::new(Policy::from_spec(spec)),
+            tls: None,
+        }));
+        let snapshot = shared.load();
         let ctx = Arc::new(ListenCtx {
             shared: shared.clone(),
+            snapshot: snapshot.clone(),
             name: Arc::from("test"),
             special: None,
         });
@@ -748,8 +754,8 @@ mod tests {
             cx: Arc::new(concord_common::serve::InboundCx {
                 name: Arc::from("test"),
                 special: None,
-                handler: shared.handler(),
-                tasks: Tasks::default(),
+                handler: snapshot.handler.clone(),
+                tasks: Tasks::current(Default::default(), Default::default()),
             }),
         }
     }
@@ -1541,7 +1547,7 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = ControlledRelaySocket::new(raw_udp);
-        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
+        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1637,7 +1643,7 @@ mod tests {
         raw_socket.writable().await.unwrap();
         let relay_addr = raw_socket.local_addr().unwrap();
         let socket = ControlledRelaySocket::new(raw_socket);
-        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
+        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1736,7 +1742,7 @@ mod tests {
             local: "127.0.0.1:7890".parse().unwrap(),
         };
         let socket = ControlledRecvSocket::new("127.0.0.1:45000".parse().unwrap());
-        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
+        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1802,7 +1808,7 @@ mod tests {
         };
         let socket = ControlledRecvSocket::new("127.0.0.1:45000".parse().unwrap());
         socket.open_readable();
-        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
+        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -1918,7 +1924,7 @@ mod tests {
             send_attempts: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
         });
-        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
+        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -2051,7 +2057,7 @@ mod tests {
         let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
         let stop = tokio_util::sync::CancellationToken::new();
-        let tasks = Tasks::default().with_stop(stop.clone());
+        let tasks = Tasks::current(Default::default(), Default::default()).with_stop(stop.clone());
         let handle = tasks.spawn(relay.run(ctrl_server));
         client_udp
             .send_to(&[0, 0, 0, 1, 8, 8, 8, 8, 0, 53, b'a'], relay_addr)
@@ -2208,7 +2214,7 @@ mod tests {
                 BackoffStep::Packet,
             ],
         );
-        let recv_out = RelayOut::new(&scripted, open_assoc(live.udp.shared.handler()));
+        let recv_out = RelayOut::new(&scripted, open_assoc(live.udp.snapshot.handler.clone()));
         let mut assoc = SocksAssoc {
             conn: next_conn(),
             ctx: live.udp.clone(),
@@ -2388,13 +2394,27 @@ mod tests {
         assert_eq!(source.raw_os_error(), inner.raw_os_error());
         assert_eq!(err.reply_code(), REP_GENERAL_FAILURE);
 
+        let test_permit = || {
+            Arc::new(concord_common::quota::Quota::new(1))
+                .try_acquire_owned(1)
+                .unwrap()
+        };
+
         // Protocol-level bind failure replies 0x01, closes TCP, and frees its permit.
         let (mut client, server) = concord_test_support::tcp_pair().await;
+        let permit = test_permit();
         let task = tokio::spawn({
             let live = live.clone();
             async move {
-                crate::socks::handle_socks5(&live, server, unbindable, unbindable.local, creds)
-                    .await
+                crate::socks::handle_socks5(
+                    &live,
+                    server,
+                    unbindable,
+                    unbindable.local,
+                    creds,
+                    permit,
+                )
+                .await
             }
         });
         client.write_all(&req).await.unwrap();
@@ -2412,9 +2432,12 @@ mod tests {
             local: "127.0.0.1:7890".parse().unwrap(),
         };
         let (mut ctrl1, srv1) = concord_test_support::tcp_pair().await;
+        let permit = test_permit();
         let task1 = tokio::spawn({
             let live = live.clone();
-            async move { crate::socks::handle_socks5(&live, srv1, peer, peer.local, creds).await }
+            async move {
+                crate::socks::handle_socks5(&live, srv1, peer, peer.local, creds, permit).await
+            }
         });
         ctrl1.write_all(&req).await.unwrap();
         let mut ok_head = [0u8; 12];
@@ -2433,9 +2456,12 @@ mod tests {
             Err(OpenAssocError::CapacityReached)
         ));
         let (mut ctrl2, srv2) = concord_test_support::tcp_pair().await;
+        let permit = test_permit();
         let task2 = tokio::spawn({
             let live = live.clone();
-            async move { crate::socks::handle_socks5(&live, srv2, peer, peer.local, creds).await }
+            async move {
+                crate::socks::handle_socks5(&live, srv2, peer, peer.local, creds, permit).await
+            }
         });
         ctrl2.write_all(&req).await.unwrap();
         let mut capped = Vec::new();
@@ -2450,9 +2476,12 @@ mod tests {
         drop(ctrl1);
         task1.await.unwrap();
         let (mut ctrl3, srv3) = concord_test_support::tcp_pair().await;
+        let permit = test_permit();
         let task3 = tokio::spawn({
             let live = live.clone();
-            async move { crate::socks::handle_socks5(&live, srv3, peer, peer.local, creds).await }
+            async move {
+                crate::socks::handle_socks5(&live, srv3, peer, peer.local, creds, permit).await
+            }
         });
         ctrl3.write_all(&req).await.unwrap();
         ctrl3.read_exact(&mut ok_head).await.unwrap();
@@ -2478,7 +2507,7 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = CountingRecvSocket::new(raw_udp);
-        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
+        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {
@@ -2553,7 +2582,7 @@ mod tests {
         let raw_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = raw_udp.local_addr().unwrap();
         let socket = CountingRecvSocket::new(raw_udp);
-        let out = RelayOut::new(&socket, open_assoc(live.udp.shared.handler()));
+        let out = RelayOut::new(&socket, open_assoc(live.udp.snapshot.handler.clone()));
         let permit = live.assoc_gate.try_acquire().unwrap();
         let relay = DedicatedRelay {
             assoc: SocksAssoc {

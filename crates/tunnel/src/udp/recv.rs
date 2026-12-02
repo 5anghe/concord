@@ -98,7 +98,7 @@ pub(super) fn take_batch(
             }
             Poll::Ready(Ok(())) => {}
         }
-        let reply = session.reply.load_full();
+        let reply = session.reply.load();
         let mut backlog = Vec::new();
         for (payload, from) in batch.iter() {
             if tracked.record.is_closed() {
@@ -170,7 +170,7 @@ pub(super) async fn write_back(
     packet: &PacketBuf,
     from: &Address,
 ) -> bool {
-    let reply = session.reply.load_full();
+    let reply = session.reply.load();
     let written = poll_fn(|cx| reply.poll_write_back(cx, packet.as_slice(), from));
     tokio::select! {
         biased;

@@ -478,7 +478,7 @@ mod tests {
     use std::future::poll_fn;
 
     use concord_common::packet::UdpPayload;
-    use concord_common::{FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpReply};
+    use concord_common::{FlowHandler, FlowMeta, InboundKind, UdpFlow, UdpReply};
     use tokio::io::DuplexStream;
 
     use super::*;
@@ -539,7 +539,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: Arc::new(echo.clone()),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),

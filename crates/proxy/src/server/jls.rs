@@ -92,7 +92,7 @@ impl JlsFront {
 mod tests {
     use std::time::Duration;
 
-    use concord_common::{InboundKind, Tasks};
+    use concord_common::InboundKind;
     use concord_config::listener::JlsUser;
     use concord_test_support::tcp_pair;
     use concord_tls::{ClientFingerprint, TlsConnector, TlsOptions, TrustStore};
@@ -125,7 +125,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: flows.clone(),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let front =
             JlsFront::new(&def(dest.local_addr().unwrap().to_string()), Arc::default()).unwrap();

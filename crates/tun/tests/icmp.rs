@@ -51,7 +51,10 @@ async fn a_forwarded_echo_is_answered_when_the_sink_says_so() {
     let stop = CancellationToken::new();
     let options = StackOptions {
         mtu: 1500,
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     };
     let task = tokio::spawn(NetStack::new(options).run(device, sink.clone(), stop.clone()));
     let (src, dst): (IpAddr, IpAddr) = ("10.0.0.2".parse().unwrap(), "1.1.1.1".parse().unwrap());
@@ -97,7 +100,10 @@ async fn disabled_forwarding_never_reaches_the_sink() {
     let options = StackOptions {
         mtu: 1500,
         disable_icmp_forwarding: true,
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     };
     let task = tokio::spawn(NetStack::new(options).run(device, sink.clone(), stop.clone()));
     let (src, dst): (IpAddr, IpAddr) = ("10.0.0.2".parse().unwrap(), "1.1.1.1".parse().unwrap());

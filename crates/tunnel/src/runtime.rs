@@ -571,8 +571,8 @@ mod status_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_waiter_resumes_on_the_status_change_and_not_before() {
-        let table = ConnTable::new(Arc::new(NullSink), Default::default());
-        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
         let waiter = tokio::spawn({
             let tunnel = tunnel.clone();
             async move {

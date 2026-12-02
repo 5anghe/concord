@@ -90,7 +90,8 @@ pub(crate) enum Udp {
     None,
     /// Bound beside the TCP port; failing to bind it fails the port.
     Plain,
-    /// A transparent socket, whose failure only warns, as mihomo's redirect and TProxy do.
+    /// A transparent socket; `Unsupported` degrades to TCP-only (e.g. macOS `redir-port`),
+    /// while bind or permission errors fail the port so reload can report and retry it.
     Transparent,
     /// Handed whole to a protocol; its running owner decides on reload whether the socket stays.
     Endpoint,

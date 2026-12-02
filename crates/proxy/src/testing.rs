@@ -48,6 +48,21 @@ impl HostResolver for IpOnly {
 
 const TEST_WAIT: Duration = Duration::from_secs(10);
 
+pub(crate) fn test_tasks() -> concord_common::Tasks {
+    let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+        .handle()
+        .clone()
+    });
+    concord_common::Tasks::new(Default::default(), Default::default(), handle)
+}
+
 /// Tasks registered with a tracker the test can stop and wait on, as the engine's are.
 pub(crate) struct Tracked {
     pub(crate) tasks: concord_common::Tasks,
@@ -72,9 +87,10 @@ impl Tracked {
     }
 
     pub(crate) fn ctx(&self) -> crate::ctx::BuildCtx {
-        let mut ctx = crate::ctx::BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new()));
-        ctx.tasks = self.tasks.clone();
-        ctx
+        crate::ctx::BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            self.tasks.clone(),
+        )
     }
 
     pub(crate) fn running(&self) -> usize {
@@ -675,7 +691,7 @@ pub(crate) async fn gun_window4_client(
         authority: "node.example.com:443".into(),
         ..GrpcOptions::default()
     };
-    let gun = GunClient::new(opts, dial, Default::default());
+    let gun = GunClient::new(opts, dial, crate::testing::test_tasks());
     let mut warmup = match gun.dial().await {
         Ok(stream) => stream,
         Err(err) => panic!("gun warmup dial failed: {err}"),

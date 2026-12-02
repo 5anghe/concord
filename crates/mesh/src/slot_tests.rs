@@ -2017,7 +2017,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
         tunnel
     }
 
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let slot_a = TailnetSlot::for_mesh(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/v5-8"),

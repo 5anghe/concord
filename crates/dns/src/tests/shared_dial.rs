@@ -315,7 +315,14 @@ async fn upstream_answering(
     barrier: Option<Arc<tokio::sync::Barrier>>,
     handler: Handler,
 ) -> (Arc<crate::Resolver>, Arc<CountingDialer>) {
-    upstream_on(protocol, fail, barrier, handler, Tasks::default()).await
+    upstream_on(
+        protocol,
+        fail,
+        barrier,
+        handler,
+        Tasks::current(Default::default(), Default::default()),
+    )
+    .await
 }
 
 async fn upstream_on(

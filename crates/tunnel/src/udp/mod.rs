@@ -273,12 +273,51 @@ pub(super) enum SessionOwner {
     Assoc(Weak<TunnelAssoc>),
 }
 
+enum SessionReply {
+    Shared(ArcSwap<Arc<dyn UdpReply>>),
+    Dedicated(Arc<dyn UdpReply>),
+}
+
+impl SessionReply {
+    fn open(reply: &Arc<dyn UdpReply>) -> (Self, Arc<dyn UdpReply>) {
+        match reply.open_session() {
+            Some(dedicated) => (Self::Dedicated(dedicated.clone()), dedicated),
+            None => (
+                Self::Shared(ArcSwap::from_pointee(reply.clone())),
+                reply.clone(),
+            ),
+        }
+    }
+
+    fn load(&self) -> Arc<dyn UdpReply> {
+        match self {
+            Self::Shared(slot) => Arc::clone(&slot.load()),
+            Self::Dedicated(reply) => reply.clone(),
+        }
+    }
+
+    fn update(&self, reply: &Arc<dyn UdpReply>) {
+        if let Self::Shared(slot) = self
+            && !Arc::ptr_eq(&**slot.load(), reply)
+        {
+            slot.store(Arc::new(reply.clone()));
+        }
+    }
+
+    fn session_ended(&self) {
+        match self {
+            Self::Shared(slot) => slot.load().session_ended(),
+            Self::Dedicated(reply) => reply.session_ended(),
+        }
+    }
+}
+
 struct Session {
     owner: SessionOwner,
     key: SessionKey,
     inner: Arc<dyn PacketSession>,
     registration: Registration,
-    reply: ArcSwap<Arc<dyn UdpReply>>,
+    reply: SessionReply,
     first_target: SocketAddr,
     restore: RwLock<HashMap<IpAddr, Vec<(IpAddr, usize)>>>,
     has_restore: AtomicBool,
@@ -295,9 +334,7 @@ struct Session {
 
 impl Session {
     fn update_reply(&self, reply: &Arc<dyn UdpReply>) {
-        if !Arc::ptr_eq(&**self.reply.load(), reply) {
-            self.reply.store(Arc::new(reply.clone()));
-        }
+        self.reply.update(reply);
     }
 
     fn map_target(&self, target: IpAddr, origin: IpAddr) -> bool {
@@ -420,7 +457,7 @@ mod tests {
             UdpPayload::Borrowed(b"x"),
             &moved,
         );
-        assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
+        assert!(Arc::ptr_eq(&session.reply.load(), &moved));
 
         let stranger: Arc<dyn UdpReply> = Arc::new(Client::default());
         handle(
@@ -429,7 +466,7 @@ mod tests {
             UdpPayload::Borrowed(b"y"),
             &stranger,
         );
-        assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
+        assert!(Arc::ptr_eq(&session.reply.load(), &moved));
     }
 
     #[derive(Default)]
@@ -648,8 +685,8 @@ mod tests {
     }
 
     fn inner() -> (Tunnel, Arc<Inner>) {
-        let table = ConnTable::new(Arc::new(NullSink), Default::default());
-        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
         let inner = tunnel.inner().clone();
         (tunnel, inner)
     }
@@ -697,7 +734,7 @@ mod tests {
             key: key.clone(),
             inner: wire,
             registration: inner.table.register(record, 0),
-            reply: ArcSwap::from_pointee(client),
+            reply: SessionReply::Shared(ArcSwap::from_pointee(client)),
             first_target: "1.1.1.1:53".parse().unwrap(),
             restore: RwLock::new(HashMap::new()),
             has_restore: AtomicBool::new(false),

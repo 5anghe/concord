@@ -101,7 +101,6 @@ impl ShadowFront {
 mod tests {
     use std::time::Duration;
 
-    use concord_common::Tasks;
     use concord_config::listener::{ShadowTlsHandshake, WildcardSni};
     use concord_test_support::tcp_pair;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -120,7 +119,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: flows,
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let front = ShadowFront::new(&ShadowTlsDef {
             version: 1,

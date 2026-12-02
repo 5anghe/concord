@@ -140,7 +140,12 @@ fn quic_node(port: u16) -> Arc<dyn Outbound> {
     let concord_config::proxy::ProxyKind::Naive(opts) = &def.kind else {
         unreachable!()
     };
-    build(&def, opts, &BuildCtx::new(TrustStore::new(b"", vec![]))).unwrap()
+    build(
+        &def,
+        opts,
+        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
+    )
+    .unwrap()
 }
 
 #[tokio::test]

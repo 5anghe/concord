@@ -507,7 +507,11 @@ mod elevated_tests {
 
         let meta = std::fs::metadata(dir.path()).unwrap();
         let home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
-        let ctx = BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new())).with_home(home);
+        let ctx = BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        )
+        .with_home(home);
 
         let opts_for = |path: &str| SshOpts {
             private_key: path.into(),

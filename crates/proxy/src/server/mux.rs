@@ -200,7 +200,7 @@ fn refused(message: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use concord_common::{InboundKind, Tasks};
+    use concord_common::InboundKind;
     use concord_config::listener::MuxBrutal;
     use concord_transport::{MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
 
@@ -214,7 +214,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: flows.clone(),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let mux = MuxServe::new(&mux);
         let dial: MuxDialFn = Arc::new(move |_| {
@@ -233,7 +233,7 @@ mod tests {
             ));
             Box::pin(async move { Ok(Box::new(near) as BoxStream) })
         });
-        SingMuxClient::new(options, dial, Tasks::default())
+        SingMuxClient::new(options, dial, crate::testing::test_tasks())
     }
 
     fn options(protocol: MuxProtocol, padding: bool) -> SingMuxOptions {
@@ -354,7 +354,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: Arc::new(Flows::default()),
-            tasks: Tasks::current(tracker.clone(), token.clone()),
+            tasks: concord_common::Tasks::current(tracker.clone(), token.clone()),
         });
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),

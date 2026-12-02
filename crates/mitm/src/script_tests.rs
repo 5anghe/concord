@@ -1778,7 +1778,7 @@ async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
         clock: Arc::new(UtcClock),
         runtime: Some(Arc::new(runtime)),
         events: Arc::new(Notices::default()),
-        tasks: concord_common::Tasks::default(),
+        tasks: concord_common::Tasks::current(Default::default(), Default::default()),
         android: true,
     });
     mitm.generate_certificate().unwrap();

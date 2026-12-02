@@ -283,7 +283,7 @@ mod tests {
         let settings = Settings::resolve(&opts).unwrap();
         let factory = Arc::new(RequestFactory::new(opts, settings, Browser::new()));
         let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
-        let tasks = concord_common::Tasks::default();
+        let tasks = concord_common::Tasks::current(Default::default(), Default::default());
         let transport = Lease::owned(Transport::new(false, dial, 0, tasks.clone()));
         PacketUp::start(
             factory,

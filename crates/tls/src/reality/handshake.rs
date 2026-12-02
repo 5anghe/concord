@@ -307,7 +307,7 @@ fn decompress_certificate(spec: &FingerprintSpec, body: &[u8]) -> io::Result<Vec
     Ok(out)
 }
 
-fn browser_for(spec: &'static FingerprintSpec, tasks: &Tasks) -> spider::Browser {
+fn browser_for(spec: &'static FingerprintSpec, tasks: &Option<Tasks>) -> spider::Browser {
     let user_agent = match spec.name {
         "firefox" => "Firefox",
         "safari" => "Safari",
@@ -498,7 +498,7 @@ impl RealityClient {
         fingerprint: Option<ClientFingerprint>,
         alpn: Vec<String>,
         trust: Arc<TrustStore>,
-        tasks: &Tasks,
+        tasks: &Option<Tasks>,
     ) -> Result<Self, TlsError> {
         let policy = Arc::new(CertPolicy::new(&TlsOptions::default(), trust)?);
         let core = HandshakeCore::build(fingerprint, alpn, policy)?;

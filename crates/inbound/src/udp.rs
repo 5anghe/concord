@@ -247,8 +247,8 @@ fn deliver(
         dst,
         dscp: 0,
     };
-    ctx.shared
-        .handler()
+    ctx.snapshot
+        .handler
         .handle_udp(flow, UdpPayload::Owned(packet), reply);
 }
 
@@ -274,7 +274,10 @@ mod tests {
 
     async fn out() -> Arc<UdpOut> {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        UdpOut::new(Arc::new(socket), Tasks::default())
+        UdpOut::new(
+            Arc::new(socket),
+            Tasks::current(Default::default(), Default::default()),
+        )
     }
 
     #[derive(Default)]
@@ -311,12 +314,17 @@ mod tests {
         let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
             &crate::spec::ListenSpec::default(),
         )));
-        shared.update(
-            count.clone(),
-            crate::spec::Policy::from_spec(&crate::spec::ListenSpec::default()),
-        );
+        shared.publish(Arc::new(crate::ctx::Snapshot {
+            handler: count.clone(),
+            policy: Arc::new(crate::spec::Policy::from_spec(
+                &crate::spec::ListenSpec::default(),
+            )),
+            tls: None,
+        }));
+        let snapshot = shared.load();
         let ctx = Arc::new(ListenCtx {
             shared: shared.clone(),
+            snapshot: snapshot.clone(),
             name: Arc::from("test"),
             special: None,
         });
@@ -334,14 +342,17 @@ mod tests {
             cx: Arc::new(concord_common::serve::InboundCx {
                 name: Arc::from("test"),
                 special: None,
-                handler: shared.handler(),
-                tasks: Tasks::default(),
+                handler: snapshot.handler.clone(),
+                tasks: Tasks::current(Default::default(), Default::default()),
             }),
         })));
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run(
             slot,
-            UdpOut::new(Arc::new(socket), Tasks::default()),
+            UdpOut::new(
+                Arc::new(socket),
+                Tasks::current(Default::default(), Default::default()),
+            ),
             cancel.clone(),
         ));
 
@@ -459,12 +470,17 @@ mod tests {
         let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
             &crate::spec::ListenSpec::default(),
         )));
-        shared.update(
-            notify_udp.clone(),
-            crate::spec::Policy::from_spec(&crate::spec::ListenSpec::default()),
-        );
+        shared.publish(Arc::new(crate::ctx::Snapshot {
+            handler: notify_udp.clone(),
+            policy: Arc::new(crate::spec::Policy::from_spec(
+                &crate::spec::ListenSpec::default(),
+            )),
+            tls: None,
+        }));
+        let snapshot = shared.load();
         let ctx = Arc::new(ListenCtx {
             shared: shared.clone(),
+            snapshot: snapshot.clone(),
             name: Arc::from("test"),
             special: None,
         });
@@ -482,8 +498,8 @@ mod tests {
             cx: Arc::new(concord_common::serve::InboundCx {
                 name: Arc::from("test"),
                 special: None,
-                handler: shared.handler(),
-                tasks: Tasks::default(),
+                handler: snapshot.handler.clone(),
+                tasks: Tasks::current(Default::default(), Default::default()),
             }),
         })));
 
@@ -500,7 +516,10 @@ mod tests {
         }));
         let udp_task = tokio::spawn(run(
             slot,
-            UdpOut::new(Arc::new(udp), Tasks::default()),
+            UdpOut::new(
+                Arc::new(udp),
+                Tasks::current(Default::default(), Default::default()),
+            ),
             cancel.clone(),
         ));
 

@@ -362,7 +362,7 @@ mod tests {
             LenPrefix,
             LenPrefix,
             remote(),
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let mut packet = PacketBuf::with_headroom(session.headroom());
         packet.extend_from_slice(b"hello");
@@ -390,7 +390,7 @@ mod tests {
             LenPrefix,
             LenPrefix,
             remote(),
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let target = remote();
         let mut sent = 0u32;
@@ -426,7 +426,7 @@ mod tests {
                 LenPrefix,
                 LenPrefix,
                 remote(),
-                &Default::default(),
+                &crate::testing::test_tasks(),
             );
             let mut packet = PacketBuf::with_headroom(2);
             packet.extend_from_slice(b"last");
@@ -457,7 +457,7 @@ mod tests {
             LenPrefix,
             LenPrefix,
             remote(),
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         for payload in [&b"one"[..], b"two"] {
             let mut packet = PacketBuf::with_headroom(2);
@@ -489,7 +489,7 @@ mod tests {
                 LenPrefix,
                 LenPrefix,
                 remote(),
-                &Default::default(),
+                &crate::testing::test_tasks(),
             ));
             fars.push(far);
         }
@@ -531,8 +531,13 @@ mod tests {
         let key = SsKey::new(kind, "secret").unwrap();
         let (near, far) = duplex(1 << 20);
         let carrier: BoxStream = Box::new(ClientStream::new(near, new_context(), &key, &remote()));
-        let session =
-            StreamSession::new(carrier, LenPrefix, LenPrefix, remote(), &Default::default());
+        let session = StreamSession::new(
+            carrier,
+            LenPrefix,
+            LenPrefix,
+            remote(),
+            &crate::testing::test_tasks(),
+        );
         let mut server = ProxyServerStream::from_stream(
             SsContext::new_shared(ServerType::Server),
             far,
@@ -564,7 +569,7 @@ mod tests {
             LenPrefix,
             LenPrefix,
             remote(),
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let mut packet = PacketBuf::with_headroom(session.headroom());
         packet.extend_from_slice(b"query");
@@ -698,7 +703,7 @@ mod tests {
         // Cover all three wake reasons: capacity freed, writer error, and explicit close.
         for reason in ["capacity", "error", "close"] {
             let (state, parked, _exited_rx) = make_gate();
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
 
             // Deterministically wait until writer has taken `seed` and parked in GateWrite.
@@ -789,7 +794,7 @@ mod tests {
         // The confirmed packet must drain before writer exits; any later send must fail without encoding.
         {
             let (state, parked, exited_rx) = make_gate();
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let outbox = Arc::new(StreamOutbox::new(
                 Box::new(GateWrite(state.clone())),
                 (),
@@ -845,7 +850,7 @@ mod tests {
         // after writer has exited. Neither send may encode or confirm Ok.
         {
             let (state, parked, exited_rx) = make_gate();
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
             seed_and_park(&outbox, &parked).await;
 
@@ -968,7 +973,7 @@ mod tests {
         // (c) Recorded write error keeps priority over WriterDropGuard's signal_close on exit.
         {
             let (state, parked, exited_rx) = make_gate();
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
             seed_and_park(&outbox, &parked).await;
             {
@@ -1004,7 +1009,7 @@ mod tests {
         // 1. Waker::noop() is never stored; duplicate wakers dedup; cancelled waiters clear on batch take.
         {
             let (state, parked, _exited_rx) = make_gate();
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
             seed_and_park(&outbox, &parked).await;
             fill_to_full(&outbox);
@@ -1074,7 +1079,7 @@ mod tests {
         // 2. Cancelled waiters are also cleared when outbox.close() is called while writer is parked.
         {
             let (state, parked, _exited_rx) = make_gate();
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let outbox = StreamOutbox::new(Box::new(GateWrite(state)), (), &tasks);
             seed_and_park(&outbox, &parked).await;
             fill_to_full(&outbox);

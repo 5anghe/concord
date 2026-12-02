@@ -184,7 +184,7 @@ mod tests {
                 mtu: 1400,
                 gso: false,
             },
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         wired.stack.serve_udp(ECHO, |data| Some(data.to_vec()));
         let (mut send, mut recv) = (wired.send, wired.recv);
@@ -325,7 +325,7 @@ mod tests {
                 mtu: 1400,
                 gso: false,
             },
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let probe = Arc::new(Probe::default());
         let session = Arc::new(session(&wired.stack, &probe));

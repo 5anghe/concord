@@ -85,20 +85,211 @@ async fn connect_keeps_its_user_agent_for_the_rules() {
 }
 
 #[tokio::test]
-async fn the_handshake_timeout_spares_an_idle_kept_alive_connection() {
+async fn keep_alive_honors_four_second_idle_timeout_and_bounds_partial_subsequent_head() {
+    use std::time::Duration;
+
     let (fake, _) = origin(|_, _| ok("x"));
     let run = start(http_only(), fake).await;
-    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+    let addr = run.addr(ListenerKind::Http).await;
     let get = request("http://origin.test/", "origin.test", KEEP);
+
+    // 1. Idle shorter than 4 s stays alive; idle past 4 s closes.
+    let mut stream = connect(addr).await;
     stream.write_all(get.as_bytes()).await.unwrap();
     assert_eq!(read_response(&mut stream).await.1, b"x");
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     tokio::time::pause();
-    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-    // A paused clock jumps to the read timeout whenever the runtime waits on loopback I/O.
+    tokio::time::advance(Duration::from_secs(2)).await;
     tokio::time::resume();
+
     stream.write_all(get.as_bytes()).await.unwrap();
     assert_eq!(read_response(&mut stream).await.1, b"x");
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+
+    let rest = tokio::time::timeout(Duration::from_secs(5), read_to_close(&mut stream))
+        .await
+        .expect("idle keep-alive connection must close after Keep-Alive: timeout=4");
+    assert!(rest.is_empty());
+
+    // 2. Partial subsequent request head stalls and closes after HANDSHAKE_TIMEOUT.
+    let mut partial = connect(addr).await;
+    partial.write_all(get.as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut partial).await.1, b"x");
+    partial
+        .write_all(b"GET http://origin.test/ HTTP/1.1\r\n")
+        .await
+        .unwrap();
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(concord_common::serve::HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    let rest = tokio::time::timeout(Duration::from_secs(5), read_to_close(&mut partial))
+        .await
+        .expect("stalled subsequent request head must close after HANDSHAKE_TIMEOUT");
+    assert!(rest.is_empty());
+}
+
+#[tokio::test]
+async fn idle_upstream_is_actively_evicted_during_long_in_flight_exchange_without_pool_ops() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let b_closed = Arc::new(Notify::new());
+    let a_entered = Arc::new(Notify::new());
+    let a_release = Arc::new(Notify::new());
+    let b_closed_c = b_closed.clone();
+    let a_entered_c = a_entered.clone();
+    let a_release_c = a_release.clone();
+
+    let fake = Fake::new(move |meta, stream| {
+        let is_b = meta.dst == Address::new("b.test", 80);
+        let b_closed = b_closed_c.clone();
+        let a_entered = a_entered_c.clone();
+        let a_release = a_release_c.clone();
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                buf.clear();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match rd.read(&mut chunk).await {
+                        Ok(0) | Err(_) => {
+                            if is_b {
+                                b_closed.notify_one();
+                            }
+                            return;
+                        }
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if !is_b {
+                    a_entered.notify_one();
+                    a_release.notified().await;
+                }
+                if wr.write_all(&ok("ok")).await.is_err() {
+                    return;
+                }
+            }
+        });
+    });
+    let run = start(http_only(), fake).await;
+    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+
+    // Warm b.test so it sits idle in the per-connection upstream pool.
+    stream
+        .write_all(request("http://b.test/", "b.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await.1, b"ok");
+
+    // Start a single long in-flight exchange on a.test (ZERO further pool operations).
+    stream
+        .write_all(request("http://a.test/", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    a_entered.notified().await;
+
+    // Advance virtual time past 90 s while a.test is still blocked mid-exchange;
+    // b.test must be actively closed without waiting for a.test to finish or another take/put.
+    let closed_wait = b_closed.notified();
+    tokio::pin!(closed_wait);
+    closed_wait.as_mut().enable();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(91)).await;
+    tokio::time::resume();
+
+    tokio::time::timeout(Duration::from_secs(2), closed_wait)
+        .await
+        .expect("idle b.test upstream must be evicted at 90 s during long a.test exchange");
+
+    a_release.notify_one();
+    assert_eq!(read_response(&mut stream).await.1, b"ok");
+}
+
+#[tokio::test]
+async fn repeated_407_respects_four_second_idle_and_total_handshake_deadline() {
+    use std::time::Duration;
+
+    let (fake, _) = origin(|_, _| ok("ok"));
+    let run = start(with_auth(http_only()), fake).await;
+    let addr = run.addr(ListenerKind::Http).await;
+
+    // Part 1: After first 407 on keep-alive, going idle for > 4 s closes the connection
+    // (must NOT stay on the 15 s initial-head timeout).
+    let mut s1 = connect(addr).await;
+    s1.write_all(request("http://a.test/1", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut s1).await;
+    assert!(head.starts_with("HTTP/1.1 407 "), "{head}");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), s1.read_to_end(&mut rest))
+        .await
+        .expect("idle connection after 407 must close after 4 s")
+        .unwrap();
+    assert!(rest.is_empty());
+
+    // Part 2: Repeated 407 retries every 3 s (< 4 s idle) must still hit total 15 s auth deadline.
+    let mut s2 = connect(addr).await;
+    let mut closed = false;
+    for i in 0..8 {
+        if s2
+            .write_all(request(&format!("http://a.test/r{i}"), "a.test", KEEP).as_bytes())
+            .await
+            .is_err()
+        {
+            closed = true;
+            break;
+        }
+        let mut peek = [0u8; 1];
+        let mut line = Vec::new();
+        match tokio::time::timeout(Duration::from_secs(2), s2.read(&mut peek)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                closed = true;
+                break;
+            }
+            Ok(Ok(1)) => {
+                line.push(peek[0]);
+                while !line.ends_with(b"\r\n\r\n") {
+                    let n = s2.read(&mut peek).await.unwrap_or(0);
+                    if n == 0 {
+                        closed = true;
+                        break;
+                    }
+                    line.push(peek[0]);
+                }
+                if closed {
+                    break;
+                }
+            }
+            _ => panic!("timed out waiting for 407 or close"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+    }
+    assert!(
+        closed,
+        "repeated 407 attempts must not extend unauthenticated handshake past 15 s"
+    );
 }
 
 #[tokio::test]
@@ -110,7 +301,7 @@ async fn a_plain_request_is_rewritten_and_the_response_relayed() {
         "{KEEP}Proxy-Authorization: Basic eDp5\r\nConnection: X-Secret\r\nX-Secret: 1\r\nAccept: */*\r\n"
     );
     stream
-        .write_all(request("http://origin.test/a?b=1", "ignored", &extra).as_bytes())
+        .write_all(request("http://origin.test/a?b=1", "origin.test", &extra).as_bytes())
         .await
         .unwrap();
     let (head, body) = read_response(&mut stream).await;
@@ -184,9 +375,12 @@ async fn port_80_is_dropped_from_the_host_header_and_other_ports_stay() {
     let (fake, seen) = origin(|_, _| ok("x"));
     let run = start(http_only(), fake).await;
     let mut stream = connect(run.addr(ListenerKind::Http).await).await;
-    for url in ["http://p.test:80/", "http://p.test:8080/"] {
+    for (url, host) in [
+        ("http://p.test:80/", "p.test:80"),
+        ("http://p.test:8080/", "p.test:8080"),
+    ] {
         stream
-            .write_all(request(url, "p.test", KEEP).as_bytes())
+            .write_all(request(url, host, KEEP).as_bytes())
             .await
             .unwrap();
         read_response(&mut stream).await;
@@ -215,13 +409,23 @@ async fn a_request_for_the_proxys_own_origin_form_path_is_a_400() {
 #[tokio::test]
 async fn https_urls_are_not_proxied_in_clear() {
     let run = start(http_only(), Fake::echo()).await;
-    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+    let addr = run.addr(ListenerKind::Http).await;
+    let mut stream = connect(addr).await;
     stream
         .write_all(request("https://a.test/", "a.test", KEEP).as_bytes())
         .await
         .unwrap();
     let (head, _) = read_response(&mut stream).await;
     assert!(head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{head}");
+
+    let mut ws = connect(addr).await;
+    ws.write_all(
+        b"GET wss://a.test/ws HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert!(read_to_close(&mut ws).await.is_empty());
+    assert_eq!(run.fake.flow_count(), 0);
 }
 
 #[tokio::test]
@@ -546,7 +750,7 @@ async fn an_idle_flow_the_origin_closed_is_redialed() {
 }
 
 #[tokio::test]
-async fn expect_continue_lets_the_origin_ask_for_the_body_first() {
+async fn interim_1xx_responses_are_consumed_without_forwarding() {
     let fake = Fake::new(|_, stream| {
         tokio::spawn(async move {
             let (mut rd, mut wr) = tokio::io::split(stream);
@@ -559,30 +763,22 @@ async fn expect_continue_lets_the_origin_ask_for_the_body_first() {
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
-            wr.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            wr.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
                 .await
                 .unwrap();
-            let mut body = [0u8; 4];
-            rd.read_exact(&mut body).await.unwrap();
-            wr.write_all(&ok(&String::from_utf8_lossy(&body)))
-                .await
-                .unwrap();
+            wr.write_all(&ok("final")).await.unwrap();
         });
     });
     let run = start(http_only(), fake).await;
     let mut stream = connect(run.addr(ListenerKind::Http).await).await;
     stream
-        .write_all(
-            format!("POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n{KEEP}Expect: 100-continue\r\nContent-Length: 4\r\n\r\n")
-                .as_bytes(),
-        )
+        .write_all(request("http://a.test/", "a.test", KEEP).as_bytes())
         .await
         .unwrap();
-    let interim = read_until(&mut stream, b"\r\n\r\n").await;
-    assert!(interim.starts_with(b"HTTP/1.1 100 Continue"));
-    stream.write_all(b"body").await.unwrap();
-    let (_, body) = read_response(&mut stream).await;
-    assert_eq!(body, b"body");
+    let (head, body) = read_response(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(!head.contains("103"), "{head}");
+    assert_eq!(body, b"final");
 }
 
 #[tokio::test]
@@ -1011,4 +1207,829 @@ async fn authenticated_request_with_conflicting_close_headers_keeps_dev_keep_ali
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert_eq!(body, second.as_bytes());
     }
+}
+
+#[tokio::test]
+async fn connection_listing_content_length_still_emits_canonical_framing() {
+    let (fake, seen) = origin(|_, body| {
+        format!(
+            "HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        )
+        .into_bytes()
+    });
+    let run = start(http_only(), fake).await;
+    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+    stream
+        .write_all(
+            format!(
+                "POST http://a.test/up HTTP/1.1\r\nHost: a.test\r\n{KEEP}Connection: Content-Length\r\nContent-Length: 5\r\n\r\nhello"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, body) = read_response(&mut stream).await;
+    assert!(head.contains("Content-Length: 5\r\n"), "{head}");
+    assert_eq!(body, b"hello");
+
+    let upstream = lock(&seen)[0].clone();
+    assert!(upstream.contains("Content-Length: 5\r\n"), "{upstream}");
+}
+
+#[tokio::test]
+async fn chunked_with_content_length_strips_content_length_and_compound_te_is_rejected() {
+    let (fake, seen) = origin(|_, body| ok(&String::from_utf8_lossy(body)));
+    let run = start(http_only(), fake).await;
+    let addr = run.addr(ListenerKind::Http).await;
+
+    // Valid CL + single TE: chunked -> strips CL, forwards only TE: chunked (matching Go).
+    let mut stream = connect(addr).await;
+    stream
+        .write_all(
+            format!(
+                "POST http://a.test/c HTTP/1.1\r\nHost: a.test\r\n{KEEP}Content-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (_, body) = read_response(&mut stream).await;
+    assert_eq!(body, b"3\r\nabc\r\n0\r\n\r\n");
+    let upstream = lock(&seen)[0].clone();
+    assert!(
+        upstream.contains("Transfer-Encoding: chunked\r\n"),
+        "{upstream}"
+    );
+    assert!(
+        !upstream.to_ascii_lowercase().contains("content-length:"),
+        "{upstream}"
+    );
+
+    // Compound Transfer-Encoding must be rejected without forwarding.
+    let mut bad = connect(addr).await;
+    bad.write_all(
+        b"POST http://a.test/bad HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert!(read_to_close(&mut bad).await.is_empty());
+    assert_eq!(run.fake.flow_count(), 1);
+}
+
+#[tokio::test]
+async fn non_idempotent_bodyless_request_is_not_replayed_while_idempotent_key_retries() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let posts = Arc::new(AtomicUsize::new(0));
+    let idems = Arc::new(AtomicUsize::new(0));
+    let stripped = Arc::new(AtomicUsize::new(0));
+    let after_1xx = Arc::new(AtomicUsize::new(0));
+    let posts_c = posts.clone();
+    let idems_c = idems.clone();
+    let stripped_c = stripped.clone();
+    let after_1xx_c = after_1xx.clone();
+
+    let fake = Fake::new(move |_, stream| {
+        let posts = posts_c.clone();
+        let idems = idems_c.clone();
+        let stripped = stripped_c.clone();
+        let after_1xx = after_1xx_c.clone();
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                buf.clear();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match rd.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                if head.starts_with("GET /warm ") {
+                    let _ = wr.write_all(&ok("warm")).await;
+                } else if head.starts_with("POST /charge ") {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    return; // received request, then dropped without responding
+                } else if head.starts_with("POST /stripped-idem ") {
+                    stripped.fetch_add(1, Ordering::SeqCst);
+                    return; // Idempotency-Key was stripped by Connection, must NOT replay
+                } else if head.starts_with("GET /after-1xx ") {
+                    after_1xx.fetch_add(1, Ordering::SeqCst);
+                    let _ = wr.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n").await;
+                    return; // sent 1xx then closed, must NOT replay
+                } else if head.starts_with("POST /idem ") {
+                    let n = idems.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return; // drop on reused conn; must retry on fresh conn
+                    }
+                    let _ = wr.write_all(&ok("retried")).await;
+                }
+            }
+        });
+    });
+
+    let run = start(http_only(), fake).await;
+    let addr = run.addr(ListenerKind::Http).await;
+    let mut stream = connect(addr).await;
+
+    stream
+        .write_all(request("http://a.test/warm", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await.1, b"warm");
+
+    // Non-idempotent bodyless POST on reused connection must NOT replay after origin read & dropped.
+    stream
+        .write_all(
+            format!("POST http://a.test/charge HTTP/1.1\r\nHost: a.test\r\n{KEEP}\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{head}");
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    assert_eq!(run.fake.flow_count(), 1);
+
+    // Warm again, then send POST whose Idempotency-Key is listed in Connection (stripped before send):
+    // must NOT replay because origin received no Idempotency-Key.
+    stream
+        .write_all(request("http://a.test/warm", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await.1, b"warm");
+    stream
+        .write_all(
+            format!(
+                "POST http://a.test/stripped-idem HTTP/1.1\r\nHost: a.test\r\n{KEEP}Connection: Idempotency-Key\r\nIdempotency-Key: k2\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{head}");
+    assert_eq!(stripped.load(Ordering::SeqCst), 1);
+
+    // Warm again, then send GET where origin sends 103 then EOF: must NOT replay after partial response.
+    stream
+        .write_all(request("http://a.test/warm", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await.1, b"warm");
+    stream
+        .write_all(request("http://a.test/after-1xx", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{head}");
+    assert_eq!(after_1xx.load(Ordering::SeqCst), 1);
+
+    // Warm again, then send POST with real Idempotency-Key -> retries once on fresh flow.
+    stream
+        .write_all(request("http://a.test/warm", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await.1, b"warm");
+
+    stream
+        .write_all(
+            format!(
+                "POST http://a.test/idem HTTP/1.1\r\nHost: a.test\r\n{KEEP}Idempotency-Key: k1\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, body) = read_response(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert_eq!(body, b"retried");
+    assert_eq!(idems.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn response_side_d1_strips_cl_on_chunked_and_rejects_mismatched_spelling_and_bad_101() {
+    let fake = Fake::new(|_, stream| {
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&buf);
+            if head.starts_with("GET /chunked-cl ") {
+                let _ = wr
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+                    )
+                    .await;
+            } else if head.starts_with("GET /dup-cl ") {
+                let _ = wr
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 05\r\nContent-Length: 5\r\n\r\nhello",
+                    )
+                    .await;
+            } else if head.starts_with("GET /bad-upgrade ") {
+                let _ = wr
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nTransfer-Encoding: gzip\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+    });
+    let run = start(http_only(), fake).await;
+    let addr = run.addr(ListenerKind::Http).await;
+
+    // 1. Response with TE: chunked + CL: 5 + Connection: close must strip CL and keep Connection: close.
+    let mut s1 = connect(addr).await;
+    s1.write_all(request("http://a.test/chunked-cl", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    let wire = String::from_utf8(read_to_close(&mut s1).await).unwrap();
+    assert!(wire.contains("Transfer-Encoding: chunked\r\n"), "{wire}");
+    assert!(
+        !wire.to_ascii_lowercase().contains("content-length:"),
+        "{wire}"
+    );
+    assert!(wire.contains("Connection: close\r\n"), "{wire}");
+    assert!(wire.ends_with("3\r\nabc\r\n0\r\n\r\n"), "{wire}");
+
+    // 2. Duplicate CL with different raw spelling ("05" vs "5") must be rejected with 502.
+    let mut s2 = connect(addr).await;
+    s2.write_all(request("http://a.test/dup-cl", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut s2).await;
+    assert!(head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{head}");
+
+    // 3. Upgrade 101 with invalid Transfer-Encoding must be rejected without forwarding 101.
+    let mut s3 = connect(addr).await;
+    s3.write_all(
+        b"GET http://a.test/bad-upgrade HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let wire = read_to_close(&mut s3).await;
+    assert!(
+        wire.is_empty(),
+        "invalid 101 must close without forwarding: {wire:?}"
+    );
+}
+
+#[tokio::test]
+async fn early_final_response_during_pending_upload_writes_connection_close_and_closes() {
+    let fake = Fake::new(|_, stream| {
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = wr
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nearly")
+                .await;
+        });
+    });
+    let run = start(http_only(), fake).await;
+    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+    stream
+        .write_all(
+            format!(
+                "POST http://a.test/up HTTP/1.1\r\nHost: a.test\r\n{KEEP}Content-Length: 100\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let wire = String::from_utf8(read_to_close(&mut stream).await).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+    assert!(wire.contains("Connection: close\r\n"), "{wire}");
+    assert!(!wire.contains("Connection: keep-alive\r\n"), "{wire}");
+    assert!(wire.ends_with("\r\n\r\nearly"), "{wire}");
+}
+
+#[tokio::test]
+async fn zero_content_length_request_reuses_keep_alive_and_upstream_without_upload_race() {
+    let (fake, _) = origin(|_, _| ok("done"));
+    let run = start(http_only(), fake).await;
+    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+    for path in ["/z1", "/z2"] {
+        stream
+            .write_all(
+                format!(
+                    "POST http://a.test{path} HTTP/1.1\r\nHost: a.test\r\n{KEEP}Content-Length: 0\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (head, body) = read_response(&mut stream).await;
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("Connection: keep-alive\r\n"), "{head}");
+        assert_eq!(body, b"done");
+    }
+    assert_eq!(run.fake.flow_count(), 1);
+}
+
+#[tokio::test]
+async fn absolute_https_forward_and_wss_upgrade_dial_port_443_through_tls_dialer() {
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingTls(Arc<Mutex<Vec<String>>>);
+
+    impl concord_inbound::TlsDialer for RecordingTls {
+        fn connect(
+            &self,
+            mut stream: concord_common::BoxStream,
+            server_name: String,
+        ) -> concord_inbound::TlsFuture {
+            let names = self.0.clone();
+            Box::pin(async move {
+                lock(&names).push(server_name);
+                stream.write_all(b"TLS:").await?;
+                Ok(stream)
+            })
+        }
+    }
+
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_c = seen.clone();
+    let fake = Fake::new(move |_, stream| {
+        let seen = seen_c.clone();
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                buf.clear();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match rd.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                lock(&seen).push(text.clone());
+                if text.contains("Upgrade: websocket") {
+                    let _ = wr
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                        )
+                        .await;
+                    let _ = tokio::io::copy(&mut rd, &mut wr).await;
+                    return;
+                }
+                let _ = wr.write_all(&ok("secure")).await;
+            }
+        });
+    });
+
+    let listeners = concord_inbound::Listeners::new();
+    assert!(
+        listeners
+            .reconcile_with(
+                &http_only(),
+                Vec::new(),
+                fake.clone(),
+                Some(Arc::new(RecordingTls(names.clone()))),
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
+            .await
+            .is_empty()
+    );
+    let addr = listeners.bound().await[0].addr;
+
+    // 1. Plain http://a.test:443/ and https://a.test/ must NOT share an upstream pool entry.
+    let mut stream = connect(addr).await;
+    stream
+        .write_all(request("http://a.test:443/plain", "a.test:443", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await.1, b"secure");
+    stream
+        .write_all(request("https://a.test/sec", "a.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await.1, b"secure");
+
+    assert_eq!(fake.flow_count(), 2);
+    assert_eq!(fake.flow(0).dst, Address::new("a.test", 443));
+    assert_eq!(fake.flow(1).dst, Address::new("a.test", 443));
+    assert_eq!(lock(&names).as_slice(), ["a.test"]);
+    let captured = lock(&seen).clone();
+    assert!(
+        captured[0].starts_with("GET /plain HTTP/1.1\r\n"),
+        "{}",
+        captured[0]
+    );
+    assert!(
+        captured[1].starts_with("TLS:GET /sec HTTP/1.1\r\n"),
+        "{}",
+        captured[1]
+    );
+
+    // 2. Upgrade wss://ws.test/chat omitting port must dial 443 via TlsDialer.
+    let mut ws = connect(addr).await;
+    ws.write_all(
+        b"GET wss://ws.test/chat HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let head = String::from_utf8(read_until(&mut ws, b"\r\n\r\n").await).unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "{head}"
+    );
+    assert_eq!(fake.flow_count(), 3);
+    assert_eq!(fake.flow(2).dst, Address::new("ws.test", 443));
+    assert_eq!(lock(&names).as_slice(), ["a.test", "ws.test"]);
+
+    listeners.stop_all().await;
+}
+
+#[tokio::test]
+async fn explicit_port_80_and_method_framing_match_mihomo_and_go() {
+    use std::sync::{Arc, Mutex};
+    struct NoopTls;
+    impl concord_inbound::TlsDialer for NoopTls {
+        fn connect(
+            &self,
+            stream: concord_common::BoxStream,
+            _server_name: String,
+        ) -> concord_inbound::TlsFuture {
+            Box::pin(async move { Ok(stream) })
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_bg = seen.clone();
+    let fake = Fake::new(move |_meta, stream| {
+        let seen = seen_bg.clone();
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = rd.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            lock(&seen).push(text.clone());
+            let resp = if text.starts_with("GET /304-chunk ")
+                || text.starts_with("POST /304-chunk ")
+            {
+                b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    .as_slice()
+            } else if text.starts_with("GET /304 ") || text.starts_with("POST /304 ") {
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 50\r\nConnection: close\r\n\r\n"
+                    .as_slice()
+            } else if text.starts_with("HEAD /meta ") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n".as_slice()
+            } else if text.starts_with("GET /trailers ") {
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: Trailer\r\nTrailer: x-b, x-a, X-A\r\n\r\n0002;ext=1\r\nhi\r\n0\r\nx-secret: drop\r\nx-b: 2\r\nx-a: 1\r\n\r\n"
+                    .as_slice()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice()
+            };
+            let _ = wr.write_all(resp).await;
+            let _ = wr.shutdown().await;
+        });
+    });
+
+    let listeners = concord_inbound::Listeners::new();
+    assert!(
+        listeners
+            .reconcile_with(
+                &http_only(),
+                Vec::new(),
+                fake.clone(),
+                Some(Arc::new(NoopTls)),
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
+            .await
+            .is_empty()
+    );
+    let addr = listeners.bound().await[0].addr;
+
+    // 1. https://a.test:80/ strips literal :80 for both Host and dial (443); :080 preserves raw
+    //    `:080` on Host while dialing 80; non-empty Host header overrides URL authority.
+    let mut s1 = connect(addr).await;
+    s1.write_all(b"GET https://a.test:80/lit HTTP/1.1\r\nHost: a.test:80\r\n\r\n")
+        .await
+        .unwrap();
+    let _ = read_response(&mut s1).await;
+    let mut s2 = connect(addr).await;
+    s2.write_all(b"GET https://a.test:080/nonlit HTTP/1.1\r\nHost: a.test:080\r\n\r\n")
+        .await
+        .unwrap();
+    let _ = read_response(&mut s2).await;
+    let mut s_override = connect(addr).await;
+    s_override
+        .write_all(b"GET http://url.test/override HTTP/1.1\r\nHost: host.test:8080\r\n\r\n")
+        .await
+        .unwrap();
+    let _ = read_response(&mut s_override).await;
+
+    assert_eq!(fake.flow(0).dst, Address::new("a.test", 443));
+    assert_eq!(fake.flow(1).dst, Address::new("a.test", 80));
+    assert_eq!(fake.flow(2).dst, Address::new("host.test", 8080));
+
+    // 2. Empty DELETE with CL:0 must NOT send Content-Length to origin.
+    let mut s3 = connect(addr).await;
+    s3.write_all(b"DELETE http://a.test/del HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    let _ = read_response(&mut s3).await;
+
+    // 3. GET 304 suppresses upstream CL/TE; POST 304 emits CL: 0 and never chunked; HEAD 200 keeps CL: 50.
+    let mut s4 = connect(addr).await;
+    s4.write_all(
+        b"GET http://a.test/304 HTTP/1.1\r\nHost: a.test\r\nProxy-Connection: keep-alive\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let get_304_head = String::from_utf8(read_until(&mut s4, b"\r\n\r\n").await).unwrap();
+    assert!(
+        !get_304_head
+            .to_ascii_lowercase()
+            .contains("content-length:"),
+        "GET 304 must not echo upstream positive CL: {get_304_head}"
+    );
+    assert!(
+        get_304_head
+            .to_ascii_lowercase()
+            .contains("connection: close"),
+        "GET 304 with upstream Connection: close must close: {get_304_head}"
+    );
+
+    let mut s4c = connect(addr).await;
+    s4c.write_all(b"GET http://a.test/304-chunk HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut get_304_chunk = Vec::new();
+    s4c.read_to_end(&mut get_304_chunk).await.unwrap();
+    let get_304_chunk = String::from_utf8(get_304_chunk).unwrap();
+    assert!(
+        !get_304_chunk
+            .to_ascii_lowercase()
+            .contains("transfer-encoding:"),
+        "GET 304 must never emit chunked TE: {get_304_chunk}"
+    );
+    assert!(
+        get_304_chunk.ends_with("\r\n\r\n"),
+        "GET 304 must carry no body bytes: {get_304_chunk}"
+    );
+
+    let mut s5 = connect(addr).await;
+    s5.write_all(b"POST http://a.test/304 HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let post_304_head = String::from_utf8(read_until(&mut s5, b"\r\n\r\n").await).unwrap();
+    assert!(
+        post_304_head.contains("Content-Length: 0\r\n"),
+        "POST 304 must emit Content-Length: 0 per Go: {post_304_head}"
+    );
+
+    let mut s5c = connect(addr).await;
+    s5c.write_all(b"POST http://a.test/304-chunk HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut post_304_chunk = Vec::new();
+    s5c.read_to_end(&mut post_304_chunk).await.unwrap();
+    let post_304_chunk = String::from_utf8(post_304_chunk).unwrap();
+    assert!(
+        !post_304_chunk
+            .to_ascii_lowercase()
+            .contains("transfer-encoding:")
+            && post_304_chunk.contains("Content-Length: 0\r\n")
+            && post_304_chunk.ends_with("\r\n\r\n"),
+        "POST 304 must emit CL: 0 and never chunked TE/body: {post_304_chunk}"
+    );
+
+    let mut s6 = connect(addr).await;
+    s6.write_all(b"HEAD http://a.test/meta HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let head_200 = String::from_utf8(read_until(&mut s6, b"\r\n\r\n").await).unwrap();
+    assert!(
+        head_200.contains("Content-Length: 50\r\n"),
+        "HEAD 200 must preserve representation CL: {head_200}"
+    );
+
+    // 4. Chunked trailers: canonical Trailer head survives Connection: Trailer; only declared
+    //    trailers are forwarded in canonical sorted order; undeclared trailers are dropped.
+    let mut s7 = connect(addr).await;
+    s7.write_all(b"GET http://a.test/trailers HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut trailer_resp = Vec::new();
+    s7.read_to_end(&mut trailer_resp).await.unwrap();
+    let trailer_resp = String::from_utf8(trailer_resp).unwrap();
+    assert!(
+        trailer_resp.contains("Trailer: X-A,X-B\r\n"),
+        "canonical Trailer head must be re-emitted: {trailer_resp}"
+    );
+    assert!(
+        trailer_resp.ends_with("\r\n2\r\nhi\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\n"),
+        "only declared canonical trailers must be forwarded: {trailer_resp}"
+    );
+    assert!(
+        !trailer_resp.to_ascii_lowercase().contains("x-secret"),
+        "undeclared trailer must be dropped: {trailer_resp}"
+    );
+
+    let captured = lock(&seen).clone();
+    assert!(captured[0].contains("Host: a.test\r\n"), "{}", captured[0]);
+    assert!(
+        captured[1].contains("Host: a.test:080\r\n"),
+        "{}",
+        captured[1]
+    );
+    assert!(
+        captured[2].contains("Host: host.test:8080\r\n"),
+        "{}",
+        captured[2]
+    );
+    assert!(
+        !captured[3].to_ascii_lowercase().contains("content-length:"),
+        "empty DELETE must not send CL: {}",
+        captured[3]
+    );
+
+    listeners.stop_all().await;
+}
+
+#[tokio::test]
+async fn idle_upstream_is_evicted_at_90s_during_long_upgrade_relay() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    let b_closed = Arc::new(tokio::sync::Notify::new());
+    let b_closed_bg = b_closed.clone();
+    let fake = Fake::new(move |meta, stream| {
+        let b_closed = b_closed_bg.clone();
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = [0u8; 512];
+            let n = rd.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            if meta.dst == Address::new("b.test", 80) {
+                let _ = wr.write_all(&ok("from-b")).await;
+                let _ = wr.flush().await;
+                let mut eof = [0u8; 8];
+                let _ = rd.read(&mut eof).await;
+                b_closed.notify_one();
+                return;
+            }
+            let _ = wr
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                )
+                .await;
+            let _ = wr.flush().await;
+            let _ = tokio::io::copy(&mut rd, &mut wr).await;
+        });
+    });
+
+    let listeners = concord_inbound::Listeners::new();
+    assert!(
+        open(&listeners, &http_only(), fake.clone())
+            .await
+            .is_empty()
+    );
+    let addr = listeners.bound().await[0].addr;
+
+    // 1. Leave upstream B idle in the client session's pool.
+    let mut client = connect(addr).await;
+    client
+        .write_all(request("http://b.test/warm", "b.test", KEEP).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut client).await.1, b"from-b");
+
+    // 2. Transition the same client connection into an Upgrade relay to A.
+    client
+        .write_all(
+            b"GET http://a.test/ws HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let head = String::from_utf8(read_until(&mut client, b"\r\n\r\n").await).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+
+    // 3. While Upgrade copy_bidirectional is active, advance past 90 s: B must be evicted!
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(91)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(2), b_closed.notified())
+        .await
+        .expect("idle upstream B must be evicted at 90s even during Upgrade relay");
+
+    // 4. The Upgrade relay on A remains open and functional.
+    client.write_all(b"still-alive").await.unwrap();
+    assert_eq!(read_exact(&mut client, 11).await, b"still-alive");
+
+    drop(client);
+    listeners.stop_all().await;
+}
+
+#[tokio::test]
+async fn duplicate_host_bad_connect_framing_and_early_413_on_closed_upstream_upload() {
+    let fake = Fake::new(|_meta, stream| {
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = [0u8; 512];
+            let _ = rd.read(&mut buf).await;
+            // Send final 413 and immediately drop read half so upload writes fail with BrokenPipe.
+            drop(rd);
+            let _ = wr
+                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 4\r\n\r\nfull")
+                .await;
+            let _ = wr.flush().await;
+            let _ = wr.shutdown().await;
+        });
+    });
+
+    let listeners = concord_inbound::Listeners::new();
+    assert!(
+        open(&listeners, &http_only(), fake.clone())
+            .await
+            .is_empty()
+    );
+    let addr = listeners.bound().await[0].addr;
+
+    // 1. Duplicate Host headers must be rejected with 400 without dialing upstream.
+    let mut s1 = connect(addr).await;
+    s1.write_all(b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n")
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut s1).await;
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+    assert_eq!(fake.flow_count(), 0);
+
+    // 2. CONNECT with conflicting Content-Length must be rejected before 200 / handoff.
+    let mut s2 = connect(addr).await;
+    s2.write_all(
+        b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert!(read_to_close(&mut s2).await.is_empty());
+    assert_eq!(fake.flow_count(), 0);
+
+    // 3. Early 413 must still reach client even if upstream drops its read half during upload.
+    let mut s3 = connect(addr).await;
+    let payload = vec![b'x'; 256 * 1024];
+    s3.write_all(
+        format!(
+            "POST http://a.test/upload HTTP/1.1\r\nHost: a.test\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let (mut crd, mut cwr) = tokio::io::split(s3);
+    let writer = tokio::spawn(async move {
+        let _ = cwr.write_all(&payload).await;
+    });
+    let mut resp = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !resp.ends_with(b"\r\n\r\nfull") {
+        let n = crd.read(&mut chunk).await.unwrap();
+        assert!(
+            n > 0,
+            "eof before full 413 response: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+        resp.extend_from_slice(&chunk[..n]);
+    }
+    let _ = writer.await;
+    let text = String::from_utf8(resp).unwrap();
+    assert!(
+        text.starts_with("HTTP/1.1 413 Payload Too Large\r\n")
+            && text.contains("Connection: close\r\n")
+            && text.ends_with("\r\n\r\nfull"),
+        "expected early 413 with Connection: close: {text}"
+    );
+
+    listeners.stop_all().await;
 }

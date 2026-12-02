@@ -177,7 +177,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let (server, client) = tls();
-        let tasks = concord_common::Tasks::default();
+        let tasks = concord_common::Tasks::current(Default::default(), Default::default());
         let (endpoint, released) =
             crate::server_endpoint(socket, server, &crate::ObfsSpec::None, &tasks).unwrap();
         let accepting = endpoint.clone();

@@ -822,7 +822,7 @@ async fn failure_retry_and_auto_system_dns_refresh_isolate_epochs() {
             cache_algorithm: Default::default(),
             cache_size: 16,
             ipv6_timeout: Duration::ZERO,
-            tasks: Default::default(),
+            tasks: concord_common::Tasks::current(Default::default(), Default::default()),
         },
         sink.clone(),
     );

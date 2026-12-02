@@ -490,7 +490,10 @@ mod tests {
         };
         crate::build_outbound(
             &def,
-            &BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new())),
+            &BuildCtx::new(
+                concord_tls::TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            ),
         )
     }
 
@@ -535,7 +538,10 @@ mod tests {
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
             panic!("not hysteria2");
         };
-        let ctx = BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new()));
+        let ctx = BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
         let built = build_hy2(&def, opts, &ctx).unwrap();
         let env = crate::testing::test_env();
         let soon = tokio::time::Instant::now() + Duration::from_millis(100);
@@ -676,7 +682,10 @@ mod tests {
             let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
                 panic!("not hysteria2");
             };
-            let ctx = BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new()));
+            let ctx = BuildCtx::new(
+                concord_tls::TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            );
             let built = build_hy2(&def, opts, &ctx).unwrap();
             let held = crate::testing::HeldLookup::new();
             let straddling = {
@@ -772,7 +781,10 @@ mod tests {
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
             panic!("not hysteria2");
         };
-        let ctx = BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new()));
+        let ctx = BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
         let built = build_hy2(&def, opts, &ctx).unwrap();
         let env = DialEnv {
             sockets: Arc::new(concord_net::Sockets::new(Arc::new(
@@ -801,7 +813,10 @@ mod tests {
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
             panic!("not hysteria2");
         };
-        let ctx = BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new()));
+        let ctx = BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
         build_hy2(&def, opts, &ctx).unwrap()
     }
 

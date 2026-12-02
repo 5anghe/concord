@@ -43,9 +43,13 @@ mod tests {
                 mux,
             };
             let task = tokio::spawn(async move {
-                let mut io = apply(Box::new(near), &options, &Default::default())
-                    .await
-                    .unwrap();
+                let mut io = apply(
+                    Box::new(near),
+                    &options,
+                    &concord_common::Tasks::current(Default::default(), Default::default()),
+                )
+                .await
+                .unwrap();
                 io.write_all(b"hello").await.unwrap();
                 let mut got = [0; 2];
                 io.read_exact(&mut got).await.unwrap();

@@ -591,7 +591,11 @@ async fn a_silent_peer_is_dropped_though_streams_keep_opening() {
         .await
         .unwrap();
     let activity = Activity::new();
-    spawn_checked_connection(&concord_common::Tasks::default(), conn, activity.clone());
+    spawn_checked_connection(
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+        conn,
+        activity.clone(),
+    );
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         activity.before_stream();
@@ -613,7 +617,11 @@ async fn a_peer_that_answers_pings_stays_up() {
         .await
         .unwrap();
     let activity = Activity::new();
-    spawn_checked_connection(&concord_common::Tasks::default(), conn, activity.clone());
+    spawn_checked_connection(
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+        conn,
+        activity.clone(),
+    );
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         activity.before_stream();
@@ -638,7 +646,7 @@ async fn a_peer_that_only_sends_window_updates_is_not_pinged_to_death() {
             }
         }
     });
-    let tasks = concord_common::Tasks::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let (_sender, activity) = checked_handshake(&client_builder(), Box::new(near), &tasks)
         .await
         .unwrap();

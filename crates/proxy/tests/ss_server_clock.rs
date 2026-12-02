@@ -63,7 +63,7 @@ fn server(offset: Duration) -> Protocol {
     });
     let env = ServerEnv {
         home: &Arc::new(HomeDir::new(std::env::temp_dir())),
-        tasks: &Tasks::default(),
+        tasks: &Tasks::current(Default::default(), Default::default()),
         keep: &Keep::Named("ss".into()),
         carried: &Carried::default(),
         clock: &clock,
@@ -113,7 +113,7 @@ async fn serves_stream(protocol: &Protocol, wire: &[u8]) -> bool {
         name: "ss".into(),
         special: None,
         handler: flows.clone(),
-        tasks: Tasks::default(),
+        tasks: Tasks::current(Default::default(), Default::default()),
     });
     let stream = protocol.stream.clone().unwrap();
     tokio::time::timeout(

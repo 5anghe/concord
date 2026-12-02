@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 
+use concord_common::quota::OwnedQuotaGuard;
 use concord_common::{InboundKind, PeekedStream};
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer};
 use crate::socks_udp::DedicatedRelay;
@@ -39,15 +40,14 @@ pub(crate) async fn handle_socks5(
     peer: Peer,
     bind_local: SocketAddr,
     creds: CredentialPolicy<'_>,
+    permit: OwnedQuotaGuard,
 ) {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     // The greeting and request arrive in one or two segments; reading them through a buffer takes one `recv`
     // per segment instead of one per field, as mihomo's bufio reader does.
     let mut buffered = BufReader::with_capacity(512, stream);
-    let Ok(Ok(request)) = timeout(
-        HANDSHAKE_TIMEOUT,
-        socks5::server_handshake(&mut buffered, creds),
-    )
-    .await
+    let Ok(Ok(request)) =
+        timeout_at(deadline, socks5::server_handshake(&mut buffered, creds)).await
     else {
         return;
     };
@@ -55,12 +55,13 @@ pub(crate) async fn handle_socks5(
     let mut stream = buffered.into_inner();
     match request.command {
         Command::Connect(target) => {
-            if socks5::reply_success(&mut stream, peer.local)
-                .await
-                .is_err()
-            {
+            if !matches!(
+                timeout_at(deadline, socks5::reply_success(&mut stream, peer.local)).await,
+                Ok(Ok(()))
+            ) {
                 return;
             }
+            drop(permit);
             let meta = live.tcp.tcp_meta(
                 InboundKind::Socks5,
                 &peer,
@@ -79,16 +80,23 @@ pub(crate) async fn handle_socks5(
             {
                 Ok(relay) => relay,
                 Err(err) => {
-                    let _ = socks5::reply_error(&mut stream, err.reply_code()).await;
+                    let _ =
+                        timeout_at(deadline, socks5::reply_error(&mut stream, err.reply_code()))
+                            .await;
                     return;
                 }
             };
-            if socks5::reply_success(&mut stream, relay.relay_local)
-                .await
-                .is_err()
-            {
+            if !matches!(
+                timeout_at(
+                    deadline,
+                    socks5::reply_success(&mut stream, relay.relay_local)
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 return;
             }
+            drop(permit);
             relay.run(stream).await;
         }
     }

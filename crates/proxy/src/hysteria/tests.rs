@@ -47,7 +47,7 @@ impl Default for Behavior {
 
 fn server_endpoint(behavior: &Behavior) -> (Endpoint, u16) {
     quic_server(b"hysteria", |socket| match &behavior.obfs {
-        Some(obfs) => wrap_socket(socket, obfs, None, &Default::default()),
+        Some(obfs) => wrap_socket(socket, obfs, None, &crate::testing::test_tasks()),
         None => socket,
     })
 }
@@ -235,7 +235,14 @@ fn client(port: u16, extra: Value) -> Result<Arc<dyn Outbound>, crate::ctx::Buil
     let ProxyKind::Hysteria(opts) = &def.kind else {
         unreachable!()
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new())))
+    super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
 }
 
 fn dst(addr: SocketAddr) -> Address {

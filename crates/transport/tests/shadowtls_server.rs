@@ -153,7 +153,10 @@ fn client(version: u8, password: &str, decoy: &Decoy) -> TransportStack {
         },
     };
     let client = ShadowTlsClient::new(options, decoy.trust()).unwrap();
-    TransportStack::new(vec![Layer::ShadowTls(Arc::new(client))], Default::default())
+    TransportStack::new(
+        vec![Layer::ShadowTls(Arc::new(client))],
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    )
 }
 
 async fn through(version: ShadowTlsVersion, client_version: u8, password: &str) -> Option<String> {

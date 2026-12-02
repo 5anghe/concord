@@ -422,7 +422,7 @@ mod tests {
             RequestTarget::Udp(dst.clone()),
         )
         .unwrap();
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let session = VmessPackets::new(stream, VmessPacketMode::PacketAddr, &tasks);
         let mut noop = Context::from_waker(Waker::noop());
 
@@ -615,7 +615,7 @@ mod tests {
             let stream =
                 BoxedVmess::new(Box::new(near), cfg, RequestTarget::Udp(dst.clone())).unwrap();
             let request = stream.test_request();
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let session = VmessPackets::new(stream, VmessPacketMode::Fixed(dst.clone()), &tasks);
 
             // Empty Fixed datagram first, then non-empty datagram B; peer must still receive B.
@@ -691,7 +691,7 @@ mod tests {
             .await;
 
             let dst = Address::new("1.1.1.1", 53);
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             for packet_addr in [false, true] {
                 let cfg = Arc::new(VmessCfg::new(
                     "00000000-0000-0000-0000-000000000001",

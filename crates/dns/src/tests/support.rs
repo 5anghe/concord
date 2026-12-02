@@ -253,6 +253,21 @@ pub fn config(nameservers: &[String]) -> DnsConfig {
     }
 }
 
+fn test_tasks() -> concord_common::Tasks {
+    let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+        .handle()
+        .clone()
+    });
+    concord_common::Tasks::new(Default::default(), Default::default(), handle)
+}
+
 pub fn deps(sink: &Arc<Sink>) -> ResolverDeps {
     let platform: Arc<NativePlatform> = Arc::new(NativePlatform::new());
     let dialer: Weak<dyn UpstreamTunnel> = Weak::<NoDialerImpl>::new();
@@ -266,7 +281,7 @@ pub fn deps(sink: &Arc<Sink>) -> ResolverDeps {
         sock_opts: SockOpts::default(),
         ipv6: true,
         store_fake_ip: false,
-        tasks: Default::default(),
+        tasks: test_tasks(),
         scripts: Arc::new(concord_common::scripts::ScriptSlot::default()),
         mesh: None,
         own_dialer: Weak::<NoDialerImpl>::new(),
@@ -429,7 +444,7 @@ impl UpstreamDialer for UdpDialer {
             Initiator::Other,
             IpVersion::Ipv4,
             false,
-            Default::default(),
+            concord_common::Tasks::current(Default::default(), Default::default()),
         )))
     }
 }

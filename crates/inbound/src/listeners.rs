@@ -3,8 +3,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::serve::{InboundCx, ReloadOutcome, RunningUdpEndpoint};
 use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
+use concord_platform::FdPressure;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -15,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 use crate::accept::accept_loop;
 use crate::bind::{BindHost, BindKey, bind_tcp, bind_udp, bind_udp_alone, resolve_host};
 use crate::ctx::{
-    Auth, Client, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Shared, Slot, unmap_addr,
+    Auth, Client, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Shared, Slot, Snapshot, TlsDialer,
+    unmap_addr,
 };
 use crate::listener::{ListenerId, NamedListener, ProxyAuth, Service, Sockets, Tcp, Udp};
 use crate::socks_udp::AssocGate;
@@ -50,19 +53,45 @@ struct Port {
 }
 
 impl Port {
-    /// Returns once the port's sockets are closed, so it can be bound again; dropping
-    /// `endpoint` stops the running UDP endpoint.
-    async fn stop(self) {
-        drop(self.endpoint);
+    fn begin_stop(&mut self) -> Vec<JoinHandle<()>> {
+        self.endpoint = None;
         self.cancel.cancel();
-        for handle in self.handles {
-            let _ = handle.await;
-        }
+        std::mem::take(&mut self.handles)
     }
 }
 
-async fn stop_ports(ports: Vec<Port>) {
-    futures_util::future::join_all(ports.into_iter().map(Port::stop)).await;
+impl Drop for Port {
+    fn drop(&mut self) {
+        let _ = self.begin_stop();
+    }
+}
+
+async fn drain_stops(ports: &mut Vec<Port>, handles: &mut Vec<JoinHandle<()>>) {
+    for mut port in ports.drain(..) {
+        handles.extend(port.begin_stop());
+    }
+    while let Some(handle) = handles.last_mut() {
+        let _ = handle.await;
+        handles.pop();
+    }
+}
+
+fn collect_wants(
+    spec: &ListenSpec,
+    named: Vec<NamedListener>,
+    errors: &mut Vec<ListenError>,
+) -> Vec<Want> {
+    let mut wants = global_wants(spec, errors);
+    wants.extend(named.into_iter().map(|listener| named_want(spec, listener)));
+    let mut ids = HashSet::new();
+    wants.retain(|want| {
+        let first = ids.insert(want.id.clone());
+        if !first {
+            tracing::warn!("{} is listed twice; the second is not started", want.label);
+        }
+        first
+    });
+    wants
 }
 
 /// One listener as this reload asks for it.
@@ -76,14 +105,121 @@ struct Want {
     binds: Vec<BindKey>,
 }
 
+fn default_handshake_quota() -> Arc<Quota> {
+    let ceiling = concord_platform::fd_limit()
+        .map(|limit| limit / 4 * 3)
+        .unwrap_or(u64::MAX);
+    Arc::new(Quota::new(ceiling))
+}
+
+struct ListenerRuntime {
+    shared: Arc<Shared>,
+    transparent: Option<Arc<dyn Transparent>>,
+    assoc_gate: AssocGate,
+    fd_pressure: Arc<FdPressure>,
+    handshake_quota: Arc<Quota>,
+}
+
+enum ReconcileStage {
+    StopRemoved {
+        dropped: Vec<Port>,
+        stopping: Vec<JoinHandle<()>>,
+    },
+    StopRebinds {
+        dropped: Vec<Port>,
+        stopping: Vec<JoinHandle<()>>,
+    },
+}
+
+type KeptItem = (Arc<Want>, Port, Arc<Live>);
+
+struct ReconcileTx {
+    runtime: Arc<ListenerRuntime>,
+    running: tokio::sync::OwnedMutexGuard<HashMap<ListenerId, Vec<Port>>>,
+    kept: Vec<KeptItem>,
+    pending: Vec<(Arc<Want>, PortKey)>,
+    stage: ReconcileStage,
+    snapshot: Arc<Snapshot>,
+    tasks: Tasks,
+    errors: Vec<ListenError>,
+}
+
+impl ReconcileTx {
+    async fn drive(&mut self) {
+        if let ReconcileStage::StopRemoved { dropped, stopping } = &mut self.stage {
+            drain_stops(dropped, stopping).await;
+            let mut rebinds = Vec::new();
+            let mut remaining = Vec::with_capacity(self.kept.len());
+            for (want, port, live) in std::mem::take(&mut self.kept) {
+                let keep = match (&port.endpoint, want.service.endpoint()) {
+                    (Some(ep), Some(svc)) => {
+                        ep.reload(svc, live.cx.clone()) == ReloadOutcome::Applied
+                    }
+                    _ => true,
+                };
+                if keep {
+                    remaining.push((want, port, live));
+                } else {
+                    self.pending.push((want, port.key));
+                    rebinds.push(port);
+                }
+            }
+            self.kept = remaining;
+            self.stage = ReconcileStage::StopRebinds {
+                dropped: rebinds,
+                stopping: Vec::new(),
+            };
+        }
+        if let ReconcileStage::StopRebinds { dropped, stopping } = &mut self.stage {
+            drain_stops(dropped, stopping).await;
+        }
+
+        let mut started: HashMap<ListenerId, Vec<Port>> = HashMap::new();
+        for (want, key) in std::mem::take(&mut self.pending) {
+            match self.runtime.start(&want, key, &self.tasks, &self.snapshot) {
+                Ok(port) => {
+                    tracing::info!("{} proxy listening at: {}", want.label, port.local);
+                    started.entry(want.id.clone()).or_default().push(port);
+                }
+                Err(err) => {
+                    let error =
+                        ListenError::new(want.id.clone(), &want.label, describe(&key.bind), err);
+                    tracing::error!("{error}");
+                    self.errors.push(error);
+                }
+            }
+        }
+
+        self.runtime.shared.publish(self.snapshot.clone());
+        for (want, port, live) in std::mem::take(&mut self.kept) {
+            port.slot.store(live);
+            self.running.entry(want.id.clone()).or_default().push(port);
+        }
+        for (id, ports) in started {
+            self.running.entry(id).or_default().extend(ports);
+        }
+        self.running.retain(|_, ports| !ports.is_empty());
+    }
+}
+
+/// On drop after teardown begins, finishes committing on the owner's runtime handle.
+struct CommitGuard(Option<ReconcileTx>);
+
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        if let Some(mut tx) = self.0.take() {
+            let runner = tx.tasks.clone();
+            let _ = runner.spawn_to_end(async move { tx.drive().await });
+        }
+    }
+}
+
 /// Owns the accept tasks. Connections already accepted outlive their listener,
 /// as they do when the Go core closes one, and end when the `Tasks` of the reconcile that
 /// started the listener stop.
 pub struct Listeners {
-    shared: Arc<Shared>,
-    transparent: Option<Arc<dyn Transparent>>,
-    running: Mutex<HashMap<ListenerId, Vec<Port>>>,
-    assoc_gate: AssocGate,
+    runtime: Arc<ListenerRuntime>,
+    running: Arc<Mutex<HashMap<ListenerId, Vec<Port>>>>,
 }
 
 impl Default for Listeners {
@@ -94,12 +230,7 @@ impl Default for Listeners {
 
 impl Listeners {
     pub fn new() -> Self {
-        Listeners {
-            shared: Arc::new(Shared::new(Policy::from_spec(&ListenSpec::default()))),
-            transparent: None,
-            running: Mutex::new(HashMap::new()),
-            assoc_gate: AssocGate::default(),
-        }
+        Self::from_parts(None, default_handshake_quota())
     }
 
     pub fn native() -> Self {
@@ -107,9 +238,24 @@ impl Listeners {
     }
 
     pub fn with_transparent(transparent: Arc<dyn Transparent>) -> Self {
+        Self::from_parts(Some(transparent), default_handshake_quota())
+    }
+
+    #[cfg(test)]
+    fn with_handshake_limit(limit: u64) -> Self {
+        Self::from_parts(None, Arc::new(Quota::new(limit)))
+    }
+
+    fn from_parts(transparent: Option<Arc<dyn Transparent>>, handshake_quota: Arc<Quota>) -> Self {
         Listeners {
-            transparent: Some(transparent),
-            ..Self::new()
+            runtime: Arc::new(ListenerRuntime {
+                shared: Arc::new(Shared::new(Policy::from_spec(&ListenSpec::default()))),
+                transparent,
+                assoc_gate: AssocGate::default(),
+                fd_pressure: Arc::new(FdPressure::new()),
+                handshake_quota,
+            }),
+            running: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -120,43 +266,42 @@ impl Listeners {
         handler: Arc<dyn FlowHandler>,
         tasks: Tasks,
     ) -> Vec<ListenError> {
-        self.reconcile_with(spec, Vec::new(), handler, tasks).await
+        self.reconcile_with(spec, Vec::new(), handler, None, tasks)
+            .await
     }
 
-    /// Brings the listeners in line with `spec` and `named`. A port whose bind address and
-    /// sockets are unchanged keeps its socket and its connections and serves what it is
-    /// now asked to; a changed one is closed first and then bound again; a port that
-    /// cannot be bound is reported, leaves the others as they are and is tried again on
-    /// the next reload. Auth, the allow and deny lists and the handler apply to every
-    /// listener at once.
+    /// Brings the listeners in line with `spec` and `named`. Updates are per-port atomic
+    /// rather than whole-set atomic: a port whose bind address and sockets are unchanged keeps
+    /// its socket and serves the new generation; a changed port closes before rebinding; a port
+    /// that fails to bind is omitted from the published listening set, reported in the returned
+    /// errors, and retried on the next reload (matching mihomo `listener/listener.go`).
+    /// Auth, LAN ACL, handler and client TLS dialer apply as one snapshot; cancellation before
+    /// acquiring the lock leaves the previous set untouched, and cancellation after entering
+    /// teardown finishes committing the active ports on the pinned runtime handle.
     pub async fn reconcile_with(
         &self,
         spec: &ListenSpec,
         named: Vec<NamedListener>,
         handler: Arc<dyn FlowHandler>,
+        tls: Option<Arc<dyn TlsDialer>>,
         tasks: Tasks,
     ) -> Vec<ListenError> {
-        let mut running = self.running.lock().await;
-        self.shared.update(handler, Policy::from_spec(spec));
-        let mut errors = Vec::new();
-        let mut wants = global_wants(spec, &mut errors);
-        wants.extend(named.into_iter().map(|listener| named_want(spec, listener)));
-        let mut ids = HashSet::new();
-        wants.retain(|want| {
-            let first = ids.insert(want.id.clone());
-            if !first {
-                tracing::warn!("{} is listed twice; the second is not started", want.label);
-            }
-            first
+        let mut running = self.running.clone().lock_owned().await;
+        let snapshot = Arc::new(Snapshot {
+            handler,
+            policy: Arc::new(Policy::from_spec(spec)),
+            tls,
         });
+        let mut errors = Vec::new();
+        let wants = collect_wants(spec, named, &mut errors);
 
         let mut old = std::mem::take(&mut *running);
+        let mut kept = Vec::new();
         let mut pending = Vec::new();
         let mut dropped = Vec::new();
-        for (index, want) in wants.iter().enumerate() {
+        for want in wants.into_iter().map(Arc::new) {
             let mut previous = old.remove(&want.id).unwrap_or_default();
             let sockets = want.service.sockets();
-            let mut kept = Vec::new();
             for bind in &want.binds {
                 let key = PortKey {
                     bind: *bind,
@@ -165,59 +310,44 @@ impl Listeners {
                 match previous.iter().position(|port| port.key == key) {
                     Some(at) => {
                         let port = previous.swap_remove(at);
-                        let live = self.live(want, key.bind.mark, &port.tasks);
-                        let keep = match (&port.endpoint, want.service.endpoint()) {
-                            (Some(running), Some(service)) => {
-                                running.reload(service, live.cx.clone()) == ReloadOutcome::Applied
-                            }
-                            _ => true,
-                        };
-                        if keep {
-                            port.slot.store(live);
-                            kept.push(port);
-                        } else {
-                            dropped.push(port);
-                            pending.push((index, key));
-                        }
+                        let live = self
+                            .runtime
+                            .live(&want, key.bind.mark, &port.tasks, &snapshot);
+                        kept.push((want.clone(), port, live));
                     }
-                    None => pending.push((index, key)),
+                    None => pending.push((want.clone(), key)),
                 }
             }
             dropped.extend(previous);
-            running.insert(want.id.clone(), kept);
         }
         dropped.extend(old.into_values().flatten());
-        stop_ports(dropped).await;
-        for (want, key) in pending
-            .into_iter()
-            .filter_map(|(index, key)| wants.get(index).map(|want| (want, key)))
-        {
-            match self.start(want, key, &tasks) {
-                Ok(port) => {
-                    tracing::info!("{} proxy listening at: {}", want.label, port.local);
-                    running.entry(want.id.clone()).or_default().push(port);
-                }
-                Err(err) => {
-                    let error =
-                        ListenError::new(want.id.clone(), &want.label, describe(&key.bind), err);
-                    tracing::error!("{error}");
-                    errors.push(error);
-                }
-            }
+
+        let mut guard = CommitGuard(Some(ReconcileTx {
+            runtime: self.runtime.clone(),
+            running,
+            kept,
+            pending,
+            stage: ReconcileStage::StopRemoved {
+                dropped,
+                stopping: Vec::new(),
+            },
+            snapshot,
+            tasks,
+            errors,
+        }));
+        if let Some(tx) = guard.0.as_mut() {
+            tx.drive().await;
         }
-        running.retain(|_, ports| !ports.is_empty());
-        errors
+        guard.0.take().map_or_else(Vec::new, |tx| tx.errors)
     }
 
     pub async fn stop_all(&self) {
-        let stopped: Vec<Port> = self
-            .running
-            .lock()
-            .await
-            .drain()
-            .flat_map(|(_, ports)| ports)
-            .collect();
-        stop_ports(stopped).await;
+        let mut stopped: Vec<Port> = {
+            let mut running = self.running.lock().await;
+            running.drain().flat_map(|(_, ports)| ports).collect()
+        };
+        let mut handles = Vec::new();
+        drain_stops(&mut stopped, &mut handles).await;
     }
 
     pub async fn bound(&self) -> Vec<Bound> {
@@ -242,11 +372,14 @@ impl Listeners {
             .map(|ports| ports.iter().map(|port| port.local).collect())
             .unwrap_or_default()
     }
+}
 
-    fn live(&self, want: &Want, mark: u32, tasks: &Tasks) -> Arc<Live> {
+impl ListenerRuntime {
+    fn live(&self, want: &Want, mark: u32, tasks: &Tasks, snapshot: &Arc<Snapshot>) -> Arc<Live> {
         let ctx = |name: &Arc<str>| {
             Arc::new(ListenCtx {
                 shared: self.shared.clone(),
+                snapshot: snapshot.clone(),
                 name: name.clone(),
                 special: want.special.clone(),
             })
@@ -266,13 +399,19 @@ impl Listeners {
             cx: Arc::new(InboundCx {
                 name: want.name.clone(),
                 special: want.special.clone(),
-                handler: self.shared.handler(),
+                handler: snapshot.handler.clone(),
                 tasks: tasks.clone(),
             }),
         })
     }
 
-    fn start(&self, want: &Want, key: PortKey, tasks: &Tasks) -> io::Result<Port> {
+    fn start(
+        &self,
+        want: &Want,
+        key: PortKey,
+        tasks: &Tasks,
+        snapshot: &Arc<Snapshot>,
+    ) -> io::Result<Port> {
         let PortKey { bind, sockets } = key;
         let transparent = if sockets.needs_transparent() {
             Some(self.transparent.clone().ok_or_else(|| {
@@ -302,8 +441,25 @@ impl Listeners {
                 ));
             }
         };
+        let transparent_udp = match transparent
+            .clone()
+            .filter(|_| sockets.udp == Udp::Transparent)
+        {
+            Some(transparent) => match bind_udp(local, Some(transparent.as_ref()), bind.mark) {
+                Ok(socket) => Some((transparent, socket)),
+                // Platforms without TProxy UDP (such as macOS `pf` `redir-port`) report
+                // `Unsupported` permanently and stay TCP-only; actual bind/permission failures
+                // fail the port so the host sees `ListenError` and the next reload retries.
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    tracing::warn!("{} UDP listener unsupported: {err}", want.label);
+                    None
+                }
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
 
-        let live = self.live(want, bind.mark, tasks);
+        let live = self.live(want, bind.mark, tasks, snapshot);
         let slot = Arc::new(Slot::new(live.clone()));
         let cancel = CancellationToken::new();
         let mut handles = Vec::new();
@@ -320,34 +476,41 @@ impl Listeners {
             }
             (None, _) => {}
         }
-        if let Some(transparent) = transparent
-            .clone()
-            .filter(|_| sockets.udp == Udp::Transparent)
-        {
-            match bind_udp(local, Some(transparent.as_ref()), bind.mark) {
-                Ok(socket) => handles.push(tasks.spawn(crate::tproxy_udp::run(
-                    slot.clone(),
-                    socket,
-                    transparent,
-                    cancel.clone(),
-                    tasks.clone(),
-                ))),
-                Err(err) => tracing::warn!("Failed to start {} UDP Listener: {err}", want.label),
-            }
+        if let Some((transparent, socket)) = transparent_udp {
+            handles.push(tasks.spawn(crate::tproxy_udp::run(
+                slot.clone(),
+                socket,
+                transparent,
+                self.fd_pressure.clone(),
+                cancel.clone(),
+                tasks.clone(),
+            )));
         }
         if let Some(listener) = tcp {
             let accept_slot = slot.clone();
             let connections = tasks.clone();
+            let fd_pressure = self.fd_pressure.clone();
+            let handshake_quota = self.handshake_quota.clone();
             handles.push(tasks.spawn(accept_loop(
                 listener,
                 cancel.clone(),
                 move |stream, from| {
+                    if fd_pressure.should_block() {
+                        drop(stream);
+                        return;
+                    }
+                    let Some(permit) = handshake_quota.try_acquire_owned(1) else {
+                        drop(stream);
+                        return;
+                    };
                     connections.spawn(serve_conn(
                         accept_slot.load(),
                         stream,
                         from,
                         transparent.clone(),
                         local,
+                        permit,
+                        handshake_quota.clone(),
                     ));
                 },
             )));
@@ -465,12 +628,22 @@ async fn serve_socks(
     peer: Peer,
     bind_local: SocketAddr,
     creds: CredentialPolicy<'_>,
+    permit: OwnedQuotaGuard,
+    handshake_quota: Arc<Quota>,
 ) {
     match first_byte(&stream).await {
         Some(4) => socks::handle_socks4(&live.tcp, stream, peer, creds).await,
-        Some(5) => socks::handle_socks5(live, stream, peer, bind_local, creds).await,
+        Some(5) => socks::handle_socks5(live, stream, peer, bind_local, creds, permit).await,
         Some(_) if matches!(&*live.service, Service::Mixed { .. }) => {
-            http::serve(live.tcp.clone(), stream, peer, creds).await;
+            http::serve(
+                live.tcp.clone(),
+                stream,
+                peer,
+                creds,
+                permit,
+                handshake_quota,
+            )
+            .await;
         }
         _ => {}
     }
@@ -482,6 +655,8 @@ async fn serve_conn(
     from: SocketAddr,
     transparent: Option<Arc<dyn Transparent>>,
     listener: SocketAddr,
+    permit: OwnedQuotaGuard,
+    handshake_quota: Arc<Quota>,
 ) {
     let Ok(local) = stream.local_addr() else {
         return;
@@ -491,20 +666,22 @@ async fn serve_conn(
         local: unmap_addr(local),
     };
     let ctx = &live.tcp;
-    let policy = ctx.shared.policy();
+    let policy = &ctx.snapshot.policy;
     let ip = peer.src.ip();
     let proxy = live.service.auth().is_some();
-    if proxy && !live.auth.lan_check().allows(&policy, ip) {
+    if proxy && !live.auth.lan_check().allows(policy, ip) {
         return;
     }
     configure(&stream, policy.keepalive);
-    let creds = live.auth.credentials(&policy, ip);
+    let creds = live.auth.credentials(policy, ip);
 
     match &*live.service {
         Service::Mixed { .. } | Service::Socks { .. } => {
-            serve_socks(&live, stream, peer, local, creds).await
+            serve_socks(&live, stream, peer, local, creds, permit, handshake_quota).await
         }
-        Service::Http(_) => http::serve(ctx.clone(), stream, peer, creds).await,
+        Service::Http(_) => {
+            http::serve(ctx.clone(), stream, peer, creds, permit, handshake_quota).await
+        }
         Service::Redir { .. } => {
             if let Some(transparent) = transparent {
                 handle_redir(ctx, stream, peer, transparent.as_ref()).await;
@@ -527,4 +704,623 @@ async fn serve_conn(
 fn tunnel(ctx: &ListenCtx, stream: TcpStream, peer: Peer, target: Address) {
     let meta = ctx.tcp_meta(InboundKind::Tunnel, &peer, target, Client::default());
     ctx.hand_off(meta, Box::new(stream));
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "loopback test clients connect directly"
+)]
+mod tests {
+    use std::net::UdpSocket as StdUdpSocket;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use concord_common::serve::{
+        OnUdp, Protocol, ServeFuture, UdpEndpoint, UdpEndpointService, UdpReload,
+    };
+    use concord_common::{BoxStream, FlowMeta, UdpFlow, UdpPayload, UdpReply};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
+    use tokio::sync::{Notify, watch};
+
+    use super::*;
+
+    struct TaggedHandler {
+        expected_user: &'static str,
+        hits: AtomicUsize,
+        mismatch: AtomicBool,
+    }
+
+    impl FlowHandler for TaggedHandler {
+        fn handle_tcp(&self, meta: FlowMeta, mut stream: BoxStream) {
+            if !self.expected_user.is_empty()
+                && meta.inbound.user.as_deref() != Some(self.expected_user)
+            {
+                self.mismatch.store(true, Ordering::SeqCst);
+            }
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = stream.write_all(&buf[..n]).await;
+                }
+            });
+        }
+
+        fn handle_udp(
+            &self,
+            _flow: UdpFlow<'_>,
+            _payload: UdpPayload<'_>,
+            _reply: &Arc<dyn UdpReply>,
+        ) {
+        }
+    }
+
+    struct GateEndpoint {
+        tag: &'static [u8],
+        key: u64,
+        stop_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    }
+
+    impl UdpEndpoint for GateEndpoint {
+        fn start(
+            self: Arc<Self>,
+            socket: StdUdpSocket,
+            cx: Arc<InboundCx>,
+        ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+            socket.set_nonblocking(true)?;
+            let socket = UdpSocket::from_std(socket)?;
+            let key = self.key;
+            let stop_gate = self.stop_gate.clone();
+            let (tx, mut rx) = watch::channel((self, cx));
+            let reload: UdpReload<Self> = Box::new(move |next, cx| {
+                if next.key != key || tx.send((next, cx)).is_err() {
+                    return ReloadOutcome::Rebind;
+                }
+                ReloadOutcome::Applied
+            });
+            let fut = Box::pin(async move {
+                let (mut serving, _cx) = rx.borrow_and_update().clone();
+                let mut buf = [0u8; 64];
+                loop {
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                if let Some((entered, release)) = stop_gate {
+                                    entered.notify_one();
+                                    release.notified().await;
+                                }
+                                return;
+                            }
+                            (serving, _) = rx.borrow_and_update().clone();
+                        }
+                        got = socket.recv_from(&mut buf) => {
+                            let Ok((n, from)) = got else { return; };
+                            let mut reply = serving.tag.to_vec();
+                            reply.push(b':');
+                            reply.extend_from_slice(&buf[..n]);
+                            let _ = socket.send_to(&reply, from).await;
+                        }
+                    }
+                }
+            });
+            Ok((reload, fut))
+        }
+    }
+
+    fn named_endpoint(
+        name: &str,
+        bind: SocketAddr,
+        tag: &'static [u8],
+        key: u64,
+        stop_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> NamedListener {
+        NamedListener {
+            id: ListenerId::Named(name.into()),
+            name: name.into(),
+            label: format!("{name} listener"),
+            binds: vec![bind],
+            routing_mark: 0,
+            special: None,
+            service: Service::Protocol(Protocol {
+                kind: InboundKind::Hysteria2,
+                stream: None,
+                udp: Some(OnUdp::Endpoint(UdpEndpointService::new(GateEndpoint {
+                    tag,
+                    key,
+                    stop_gate,
+                }))),
+            }),
+        }
+    }
+
+    async fn udp_roundtrip(addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(payload, addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("UDP echo timed out")
+            .unwrap();
+        buf[..n].to_vec()
+    }
+
+    #[tokio::test]
+    async fn cancelling_reconcile_mid_rebind_commits_complete_new_generation() {
+        let listeners = Listeners::new();
+        let tracker = tokio_util::task::TaskTracker::new();
+        let stop = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), stop.clone());
+        let h1 = Arc::new(TaggedHandler {
+            expected_user: "u1",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let applied_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
+        let rebind_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let spec1 = ListenSpec {
+            mixed_port: Some(0),
+            http_port: Some(0),
+            authentication: vec![("u1".into(), "p1".into())],
+            ..Default::default()
+        };
+        let named1 = vec![
+            named_endpoint("ep-applied", applied_addr, b"v1", 1, None),
+            named_endpoint(
+                "ep-rebind",
+                rebind_addr,
+                b"v1",
+                1,
+                Some((entered.clone(), release.clone())),
+            ),
+        ];
+        assert!(
+            listeners
+                .reconcile_with(&spec1, named1, h1.clone(), None, tasks.clone())
+                .await
+                .is_empty()
+        );
+        assert_eq!(udp_roundtrip(applied_addr, b"ping").await, b"v1:ping");
+        assert_eq!(udp_roundtrip(rebind_addr, b"ping").await, b"v1:ping");
+
+        let h2 = Arc::new(TaggedHandler {
+            expected_user: "u2",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let spec2 = ListenSpec {
+            http_port: Some(0),
+            socks_port: Some(0),
+            authentication: vec![("u2".into(), "p2".into())],
+            ..Default::default()
+        };
+        let named2 = vec![
+            named_endpoint("ep-applied", applied_addr, b"v2", 1, None),
+            named_endpoint("ep-rebind", rebind_addr, b"v2", 2, None),
+        ];
+
+        let mut fut =
+            Box::pin(listeners.reconcile_with(&spec2, named2, h2.clone(), None, tasks.clone()));
+        tokio::select! {
+            _ = &mut fut => panic!("reconcile finished before rebind stop barrier was released"),
+            () = entered.notified() => {}
+        }
+        assert!(
+            listeners
+                .runtime
+                .shared
+                .policy()
+                .authenticator(std::net::Ipv4Addr::LOCALHOST.into())
+                .unwrap()
+                .verify(b"u1", b"p1"),
+            "shared snapshot must not flip before port transitions complete"
+        );
+        drop(fut);
+        release.notify_one();
+
+        let kinds: Vec<_> = listeners
+            .bound()
+            .await
+            .into_iter()
+            .map(|b| b.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [ListenerKind::Http, ListenerKind::Socks],
+            "cancelled reconcile must finish committing the complete new port set"
+        );
+        assert_eq!(
+            listeners
+                .local_addrs(&ListenerId::Named("ep-rebind".into()))
+                .await,
+            vec![rebind_addr]
+        );
+        assert_eq!(udp_roundtrip(applied_addr, b"hi").await, b"v2:hi");
+        assert_eq!(udp_roundtrip(rebind_addr, b"hi").await, b"v2:hi");
+        assert!(
+            listeners
+                .runtime
+                .shared
+                .policy()
+                .authenticator(std::net::Ipv4Addr::LOCALHOST.into())
+                .unwrap()
+                .verify(b"u2", b"p2")
+        );
+
+        listeners.stop_all().await;
+        tracker.close();
+        timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .expect("listener task outlived stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_reconcile_outside_runtime_commits_on_owner_handle() {
+        let listeners = Listeners::new();
+        let tracker = tokio_util::task::TaskTracker::new();
+        let stop = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), stop);
+        let h1 = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let rebind_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let named1 = vec![named_endpoint(
+            "ep",
+            rebind_addr,
+            b"v1",
+            1,
+            Some((entered.clone(), release.clone())),
+        )];
+        assert!(
+            listeners
+                .reconcile_with(
+                    &ListenSpec::default(),
+                    named1,
+                    h1.clone(),
+                    None,
+                    tasks.clone()
+                )
+                .await
+                .is_empty()
+        );
+
+        let named2 = vec![named_endpoint("ep", rebind_addr, b"v2", 2, None)];
+        let spec2 = ListenSpec {
+            http_port: Some(0),
+            ..Default::default()
+        };
+        let mut fut = Box::pin(listeners.reconcile_with(&spec2, named2, h1, None, tasks.clone()));
+        tokio::select! {
+            _ = &mut fut => panic!("reconcile finished before barrier was released"),
+            () = entered.notified() => {}
+        }
+        // Drop the future on an OS thread with NO Tokio runtime entered.
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(fut));
+        });
+        release.notify_one();
+
+        let kinds: Vec<_> = listeners
+            .bound()
+            .await
+            .into_iter()
+            .map(|b| b.kind)
+            .collect();
+        assert_eq!(kinds, [ListenerKind::Http]);
+        assert_eq!(udp_roundtrip(rebind_addr, b"ok").await, b"v2:ok");
+        listeners.stop_all().await;
+        tracker.close();
+        timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .expect("commit and listener tasks outlived stop");
+    }
+
+    #[tokio::test]
+    async fn transparent_udp_bind_failure_reports_error_omits_port_and_retries_on_reload() {
+        struct ToggleTransparent {
+            fail_udp: AtomicBool,
+        }
+
+        impl Transparent for ToggleTransparent {
+            fn original_dst(&self, _conn: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn make_transparent(&self, _socket: &socket2::Socket, _is_v6: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn prepare_udp(&self, _socket: &socket2::Socket, _is_v6: bool) -> io::Result<()> {
+                if self.fail_udp.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "transparent udp failed",
+                    ));
+                }
+                Ok(())
+            }
+            fn recv_udp(
+                &self,
+                _socket: &tokio::net::UdpSocket,
+                _buf: &mut [u8],
+            ) -> io::Result<crate::transparent::TproxyDatagram> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            fn reply_socket(
+                &self,
+                _from: SocketAddr,
+                _to: SocketAddr,
+            ) -> io::Result<std::net::UdpSocket> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+
+        let transparent = Arc::new(ToggleTransparent {
+            fail_udp: AtomicBool::new(true),
+        });
+        let listeners = Listeners::with_transparent(transparent.clone());
+        let tracker = tokio_util::task::TaskTracker::new();
+        let stop = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), stop);
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let spec = ListenSpec {
+            tproxy_port: Some(0),
+            ..Default::default()
+        };
+
+        let errors = listeners
+            .reconcile(&spec, handler.clone(), tasks.clone())
+            .await;
+        assert_eq!(
+            errors.len(),
+            1,
+            "transparent UDP bind failure must report error"
+        );
+        assert!(
+            listeners.bound().await.is_empty(),
+            "failed TProxy port must not be published as TCP-only"
+        );
+        assert_eq!(
+            tracker.len(),
+            0,
+            "failed start must not leak listener tasks"
+        );
+
+        // Recovering transparent UDP allows the next reload to bind and publish the TProxy port.
+        transparent.fail_udp.store(false, Ordering::SeqCst);
+        let errors = listeners.reconcile(&spec, handler, tasks).await;
+        assert!(
+            errors.is_empty(),
+            "retry after recovery must succeed: {errors:?}"
+        );
+        let bound = listeners.bound().await;
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].kind, ListenerKind::TProxy);
+
+        listeners.stop_all().await;
+        tracker.close();
+        timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .expect("tproxy listener tasks outlived stop");
+    }
+
+    #[tokio::test]
+    async fn handshake_admission_quota_caps_concurrent_handshakes_and_readmits_after_release() {
+        let listeners = Listeners::with_handshake_limit(2);
+        let tracker = tokio_util::task::TaskTracker::new();
+        let stop = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), stop.clone());
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let spec = ListenSpec {
+            mixed_port: Some(0),
+            ..Default::default()
+        };
+        let errors = listeners.reconcile(&spec, handler, tasks).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let addr = listeners.bound().await[0].addr;
+        let base_tasks = tracker.len();
+
+        let stall1 = TcpStream::connect(addr).await.unwrap();
+        let stall2 = TcpStream::connect(addr).await.unwrap();
+        let wait_tasks = |want: usize| {
+            let tracker = tracker.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tracker.len() != want {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for {want} tasks (got {})",
+                        tracker.len()
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        wait_tasks(base_tasks + 2).await;
+
+        let mut excess = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let closed = timeout(Duration::from_secs(2), excess.read(&mut byte))
+            .await
+            .expect("excess handshake timed out")
+            .unwrap();
+        assert_eq!(
+            closed, 0,
+            "connection beyond handshake quota must be closed immediately"
+        );
+        assert_eq!(tracker.len(), base_tasks + 2);
+
+        drop(stall1);
+        wait_tasks(base_tasks + 1).await;
+
+        let connect_socks = || async {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(&[5, 1, 0]).await.unwrap();
+            let mut method = [0u8; 2];
+            stream.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 0]);
+            let req = [5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
+            stream.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            stream.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0);
+            stream
+        };
+
+        let mut admitted = connect_socks().await;
+        admitted.write_all(b"hi").await.unwrap();
+        let mut echo = [0u8; 2];
+        admitted.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"hi");
+
+        let mut second = connect_socks().await;
+        second.write_all(b"yo").await.unwrap();
+        second.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"yo");
+
+        drop(stall2);
+        drop(admitted);
+        drop(second);
+        listeners.stop_all().await;
+        tracker.close();
+        timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .expect("a listener task outlived its stop");
+    }
+
+    #[tokio::test]
+    async fn concurrent_reloads_never_observe_mismatched_policy_and_handler() {
+        let listeners = Arc::new(Listeners::new());
+        let h1 = Arc::new(TaggedHandler {
+            expected_user: "u1",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let h2 = Arc::new(TaggedHandler {
+            expected_user: "u2",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let spec1 = ListenSpec {
+            socks_port: Some(0),
+            authentication: vec![("u1".into(), "p1".into())],
+            ..Default::default()
+        };
+        let tasks = Tasks::current(Default::default(), Default::default());
+        assert!(
+            listeners
+                .reconcile(&spec1, h1.clone(), tasks.clone())
+                .await
+                .is_empty()
+        );
+        let addr = listeners.bound().await[0].addr;
+        let port = addr.port();
+        let spec1 = ListenSpec {
+            socks_port: Some(port),
+            authentication: vec![("u1".into(), "p1".into())],
+            ..Default::default()
+        };
+        let spec2 = ListenSpec {
+            socks_port: Some(port),
+            authentication: vec![("u2".into(), "p2".into())],
+            ..Default::default()
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reloader = tokio::spawn({
+            let listeners = listeners.clone();
+            let stop = stop.clone();
+            let h1 = h1.clone();
+            let h2 = h2.clone();
+            let tasks = tasks.clone();
+            async move {
+                let mut turn = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    if turn.is_multiple_of(2) {
+                        let _ = listeners.reconcile(&spec2, h2.clone(), tasks.clone()).await;
+                    } else {
+                        let _ = listeners.reconcile(&spec1, h1.clone(), tasks.clone()).await;
+                    }
+                    turn += 1;
+                }
+            }
+        });
+
+        let mut clients = Vec::new();
+        for (user, pass) in [("u1", "p1"), ("u2", "p2")] {
+            clients.push(tokio::spawn(async move {
+                for _ in 0..30 {
+                    let Ok(mut stream) = TcpStream::connect(addr).await else {
+                        continue;
+                    };
+                    let mut req = Vec::new();
+                    req.extend_from_slice(&[5, 1, 2]);
+                    if stream.write_all(&req).await.is_err() {
+                        continue;
+                    }
+                    let mut method = [0u8; 2];
+                    if stream.read_exact(&mut method).await.is_err() || method != [5, 2] {
+                        continue;
+                    }
+                    let mut auth = vec![1, user.len() as u8];
+                    auth.extend_from_slice(user.as_bytes());
+                    auth.push(pass.len() as u8);
+                    auth.extend_from_slice(pass.as_bytes());
+                    if stream.write_all(&auth).await.is_err() {
+                        continue;
+                    }
+                    let mut auth_rep = [0u8; 2];
+                    if stream.read_exact(&mut auth_rep).await.is_err() || auth_rep != [1, 0] {
+                        continue;
+                    }
+                    let connect_req = [5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
+                    if stream.write_all(&connect_req).await.is_err() {
+                        continue;
+                    }
+                    let mut rep = [0u8; 10];
+                    if tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut rep))
+                        .await
+                        .is_ok_and(|res| res.is_ok())
+                    {
+                        let _ = stream.write_all(b"ok").await;
+                        let mut echo = [0u8; 2];
+                        let _ = stream.read_exact(&mut echo).await;
+                    }
+                }
+            }));
+        }
+
+        for client in clients {
+            client.await.unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        reloader.await.unwrap();
+
+        assert!(
+            !h1.mismatch.load(Ordering::SeqCst),
+            "handler 1 received a connection authenticated under policy 2"
+        );
+        assert!(
+            !h2.mismatch.load(Ordering::SeqCst),
+            "handler 2 received a connection authenticated under policy 1"
+        );
+        assert!(h1.hits.load(Ordering::SeqCst) + h2.hits.load(Ordering::SeqCst) > 0);
+        listeners.stop_all().await;
+    }
 }

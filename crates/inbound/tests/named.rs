@@ -53,7 +53,8 @@ async fn apply(
             &ListenSpec::default(),
             named,
             fake.clone(),
-            Tasks::default(),
+            None,
+            Tasks::current(Default::default(), Default::default()),
         )
         .await
 }

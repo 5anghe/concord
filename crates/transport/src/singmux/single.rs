@@ -74,9 +74,12 @@ mod tests {
     #[tokio::test]
     async fn single_smux_stream_matches_gost_frames_and_keeps_session_after_split() {
         let (near, mut far) = duplex(128);
-        let stream = smux_stream(Box::new(near), &Default::default())
-            .await
-            .unwrap();
+        let stream = smux_stream(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .unwrap();
         let (read, mut write) = stream.into_split();
         write.write_all(b"hi").await.unwrap();
         let mut wire = [0; 18];
@@ -100,9 +103,12 @@ mod tests {
     #[tokio::test]
     async fn single_smux_shutdown_drains_large_upload_and_fin_before_closing() {
         let (near, mut far) = duplex(128);
-        let stream = smux_stream(Box::new(near), &Default::default())
-            .await
-            .unwrap();
+        let stream = smux_stream(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .unwrap();
         let data: Vec<u8> = (0..2 * 1024 * 1024 + 19).map(|i| (i % 251) as u8).collect();
         let expected = data.clone();
         let task = tokio::spawn(async move {
@@ -140,9 +146,12 @@ mod tests {
     #[tokio::test]
     async fn single_smux_stream_reads_fragmented_payload_and_fin() {
         let (near, mut far) = duplex(128);
-        let stream = smux_stream(Box::new(near), &Default::default())
-            .await
-            .unwrap();
+        let stream = smux_stream(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .unwrap();
         let (mut read, write) = stream.into_split();
         let mut syn = [0; 8];
         far.read_exact(&mut syn).await.unwrap();
@@ -208,7 +217,7 @@ mod tests {
                 inner: near,
                 dropped: dropped.clone(),
             }),
-            &Default::default(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
         )
         .await
         .unwrap();

@@ -106,7 +106,7 @@ async fn a_cache_hit_reads_the_shared_message() {
             cache_algorithm: Default::default(),
             cache_size: 16,
             ipv6_timeout: Duration::ZERO,
-            tasks: Default::default(),
+            tasks: concord_common::Tasks::current(Default::default(), Default::default()),
         },
         events,
     );

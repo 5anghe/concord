@@ -147,7 +147,7 @@ mod tests {
     use std::time::Duration;
 
     use concord_common::sync::lock;
-    use concord_common::{FlowHandler, InboundKind, Tasks, UdpFlow, UdpPayload, UdpReply};
+    use concord_common::{FlowHandler, InboundKind, UdpFlow, UdpPayload, UdpReply};
     use concord_config::listener::MuxServer;
     use concord_transport::{MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
     use tokio::io::AsyncWriteExt;
@@ -208,7 +208,7 @@ mod tests {
             name: "ss".into(),
             special: None,
             handler: seen.clone(),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
 
         let (mut uot_v2, far) = tokio::io::duplex(4096);
@@ -265,7 +265,7 @@ mod tests {
                 ..SingMuxOptions::default()
             },
             dial,
-            Tasks::default(),
+            crate::testing::test_tasks(),
         );
         let mut smux_udp = smux.connect_udp(&target).await.unwrap();
         smux_udp.write_all(&[0, 1, b'x']).await.unwrap();
@@ -292,7 +292,7 @@ mod tests {
             name: "ss".into(),
             special: None,
             handler: Arc::new(SeenUdp::default()),
-            tasks: Tasks::current(tracker.clone(), token.clone()),
+            tasks: concord_common::Tasks::current(tracker.clone(), token.clone()),
         });
         let peer = Peer {
             src: "127.0.0.1:41234".parse().unwrap(),

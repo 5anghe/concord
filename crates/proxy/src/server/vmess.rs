@@ -557,7 +557,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use aes::cipher::{BlockCipherEncrypt, KeyInit};
-        use concord_common::{FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply};
+        use concord_common::{FlowHandler, FlowMeta, UdpFlow, UdpPayload, UdpReply};
 
         struct CountingHandler(Arc<AtomicUsize>);
 
@@ -604,7 +604,7 @@ mod tests {
             name: "vmess-in".into(),
             special: None,
             handler: Arc::new(CountingHandler(dispatches.clone())),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),

@@ -432,7 +432,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: Arc::new(NoopHandler),
-            tasks: concord_common::Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),
@@ -491,7 +491,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: Arc::new(NoopHandler),
-            tasks: concord_common::Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let peer = Peer {
             src: "10.0.0.2:4001".parse().unwrap(),

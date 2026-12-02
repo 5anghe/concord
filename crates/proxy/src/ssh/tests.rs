@@ -39,7 +39,14 @@ fn client(port: u16, extra: Value) -> Result<Arc<dyn Outbound>, BuildError> {
     let ProxyKind::Ssh(opts) = &def.kind else {
         unreachable!()
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new())))
+    super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
 }
 
 fn tracked_client(port: u16, tracked: &crate::testing::Tracked) -> Arc<dyn Outbound> {

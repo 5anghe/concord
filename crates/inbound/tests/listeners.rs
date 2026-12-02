@@ -178,7 +178,11 @@ async fn a_lan_address_that_is_not_an_ip_is_an_error_for_every_listener() {
         ..Default::default()
     };
     let errors = listeners
-        .reconcile(&spec, Fake::echo(), Tasks::default())
+        .reconcile(
+            &spec,
+            Fake::echo(),
+            Tasks::current(Default::default(), Default::default()),
+        )
         .await;
     assert_eq!(errors.len(), 2);
     assert!(listeners.bound().await.is_empty());
@@ -223,7 +227,11 @@ async fn auth_and_the_handler_follow_a_reconcile_that_keeps_the_socket() {
     };
     assert!(
         run.listeners
-            .reconcile(&guarded, second.clone(), Tasks::default())
+            .reconcile(
+                &guarded,
+                second.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -233,7 +241,11 @@ async fn auth_and_the_handler_follow_a_reconcile_that_keeps_the_socket() {
 
     assert!(
         run.listeners
-            .reconcile(&spec, second.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                second.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -266,7 +278,11 @@ async fn redir_and_tproxy_without_platform_support_are_reported() {
         ..Default::default()
     };
     let errors = listeners
-        .reconcile(&spec, Fake::echo(), Tasks::default())
+        .reconcile(
+            &spec,
+            Fake::echo(),
+            Tasks::current(Default::default(), Default::default()),
+        )
         .await;
     let kinds: Vec<_> = errors.iter().filter_map(|error| error.kind()).collect();
     assert_eq!(kinds, [ListenerKind::Redir, ListenerKind::TProxy]);
@@ -297,7 +313,11 @@ async fn redir_reports_the_destination_the_platform_recovers() {
     };
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                fake.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -323,7 +343,11 @@ async fn tproxy_takes_the_accepted_local_address_as_the_destination() {
     };
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                fake.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -346,7 +370,11 @@ async fn the_native_redir_listener_binds() {
     };
     assert!(
         listeners
-            .reconcile(&spec, Fake::echo(), Tasks::default())
+            .reconcile(
+                &spec,
+                Fake::echo(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -375,7 +403,11 @@ async fn redir_drops_a_connection_whose_destination_cannot_be_recovered() {
     };
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                fake.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -443,7 +475,11 @@ async fn answer_from(kind: ListenerKind) {
     }
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                fake.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -491,7 +527,11 @@ async fn tproxy_closes_the_sockets_it_answered_from_when_the_session_ends() {
     };
     assert!(
         listeners
-            .reconcile(&spec, fake.clone(), Tasks::default())
+            .reconcile(
+                &spec,
+                fake.clone(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );
@@ -525,7 +565,11 @@ async fn a_udp_listener_that_cannot_start_leaves_the_tcp_one_running() {
     };
     assert!(
         listeners
-            .reconcile(&spec, Fake::echo(), Tasks::default())
+            .reconcile(
+                &spec,
+                Fake::echo(),
+                Tasks::current(Default::default(), Default::default())
+            )
             .await
             .is_empty()
     );

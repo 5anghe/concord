@@ -752,7 +752,10 @@ mod tests {
         for data_first in [true, false] {
             let (near, far) = duplex(64 * 1024);
             let (mut far_read, mut far_write) = tokio::io::split(far);
-            let session = YamuxSession::new(Box::new(near), &Default::default());
+            let session = YamuxSession::new(
+                Box::new(near),
+                &concord_common::Tasks::current(Default::default(), Default::default()),
+            );
             let stream = session.open().await.unwrap();
             let (kind, flags, sid, _) = next_header(&mut far_read).await;
             assert_eq!((kind, flags), (TYPE_WINDOW_UPDATE, FLAG_SYN));
@@ -788,7 +791,10 @@ mod tests {
     async fn a_serving_session_resets_streams_past_the_incoming_limit() {
         let (near, far) = duplex(1 << 20);
         let (mut far_read, mut far_write) = tokio::io::split(far);
-        let (_session, mut accepted) = YamuxSession::server(Box::new(near), &Default::default());
+        let (_session, mut accepted) = YamuxSession::server(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let held = Arc::new(Mutex::new(Vec::new()));
         tokio::spawn({
             let held = held.clone();
@@ -830,7 +836,10 @@ mod tests {
     async fn a_full_backlog_resets_a_stream_without_acknowledging_it() {
         let (near, far) = duplex(1 << 20);
         let (mut far_read, mut far_write) = tokio::io::split(far);
-        let (_session, _accepted) = YamuxSession::server(Box::new(near), &Default::default());
+        let (_session, _accepted) = YamuxSession::server(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let ids = (0..).map(|n: u32| 2 * n + 1);
         for sid in ids.clone().take(ACCEPT_BACKLOG + 1) {
             far_write.write_all(&syn(sid)).await.unwrap();
@@ -852,7 +861,10 @@ mod tests {
     async fn a_duplicate_syn_ends_the_session_and_the_stream_it_named() {
         let (near, far) = duplex(1 << 16);
         let (mut far_read, mut far_write) = tokio::io::split(far);
-        let (_session, mut accepted) = YamuxSession::server(Box::new(near), &Default::default());
+        let (_session, mut accepted) = YamuxSession::server(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         far_write.write_all(&syn(1)).await.unwrap();
         next_header(&mut far_read).await;
         let mut stream = accepted.recv().await.unwrap();
@@ -874,7 +886,10 @@ mod tests {
     async fn an_even_stream_from_the_client_ends_the_session() {
         let (near, far) = duplex(1 << 16);
         let (_far_read, mut far_write) = tokio::io::split(far);
-        let (_session, mut accepted) = YamuxSession::server(Box::new(near), &Default::default());
+        let (_session, mut accepted) = YamuxSession::server(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         far_write.write_all(&syn(2)).await.unwrap();
         let next = tokio::time::timeout(Duration::from_secs(5), accepted.recv()).await;
         assert!(matches!(next, Ok(None)));
@@ -884,7 +899,10 @@ mod tests {
     async fn a_final_frame_delivers_its_payload_before_the_end() {
         let (near, far) = duplex(1 << 16);
         let (mut far_read, mut far_write) = tokio::io::split(far);
-        let session = YamuxSession::new(Box::new(near), &Default::default());
+        let session = YamuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut stream = session.open().await.unwrap();
         let (_, _, sid, _) = next_header(&mut far_read).await;
         far_write
@@ -904,7 +922,10 @@ mod tests {
     async fn opening_past_the_last_id_fails_without_reusing_one() {
         let (near, far) = duplex(1 << 16);
         let (mut far_read, _far_write) = tokio::io::split(far);
-        let session = YamuxSession::new(Box::new(near), &Default::default());
+        let session = YamuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         session.core.next_id.store(u32::MAX - 2, Ordering::Relaxed);
         let _last = session.open().await.unwrap();
         assert_eq!(next_header(&mut far_read).await.2, u32::MAX - 2);
@@ -919,7 +940,10 @@ mod tests {
     async fn a_normal_go_away_keeps_open_streams_and_refuses_new_ones() {
         let (near, far) = duplex(1 << 16);
         let (mut far_read, mut far_write) = tokio::io::split(far);
-        let session = YamuxSession::new(Box::new(near), &Default::default());
+        let session = YamuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut stream = session.open().await.unwrap();
         let (_, _, sid, _) = next_header(&mut far_read).await;
         let mut wire = header(TYPE_GO_AWAY, 0, 0, GO_AWAY_NORMAL);
@@ -947,7 +971,10 @@ mod tests {
         ] {
             let (near, far) = duplex(1 << 16);
             let (mut far_read, mut far_write) = tokio::io::split(far);
-            let session = YamuxSession::new(Box::new(near), &Default::default());
+            let session = YamuxSession::new(
+                Box::new(near),
+                &concord_common::Tasks::current(Default::default(), Default::default()),
+            );
             let mut stream = session.open().await.unwrap();
             let (_, _, sid, _) = next_header(&mut far_read).await;
             match settle {
@@ -988,7 +1015,10 @@ mod tests {
         for (offset, closes) in [(0, false), (1, true)] {
             let (near, far) = duplex(1 << 16);
             let (far_read, far_write) = tokio::io::split(far);
-            let (session, _accepted) = YamuxSession::server(Box::new(near), &Default::default());
+            let (session, _accepted) = YamuxSession::server(
+                Box::new(near),
+                &concord_common::Tasks::current(Default::default(), Default::default()),
+            );
             tokio::spawn(answer_pings(far_read, far_write, offset));
             tokio::time::sleep(3 * KEEPALIVE).await;
             assert_eq!(
@@ -1003,7 +1033,10 @@ mod tests {
     async fn keepalive_closes_a_session_whose_writes_have_stalled() {
         let (near, far) = duplex(64);
         let (_far_read, mut far_write) = tokio::io::split(far);
-        let (session, _accepted) = YamuxSession::server(Box::new(near), &Default::default());
+        let (session, _accepted) = YamuxSession::server(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let pings: Vec<u8> = (0..QUEUE as u32 * 4)
             .flat_map(|id| header(TYPE_PING, FLAG_SYN, 0, id))
             .collect();
@@ -1015,7 +1048,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_acknowledgement_deadlines_end_with_a_session_its_peer_closed() {
         let (near, far) = duplex(1 << 16);
-        let mut session = YamuxSession::new(Box::new(near), &Default::default());
+        let mut session = YamuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let expiry = session.tasks.pop().unwrap();
         drop(far);
         let ended = tokio::time::timeout(Duration::from_secs(1), expiry).await;
@@ -1027,7 +1063,10 @@ mod tests {
     async fn a_stream_reset_and_opened_again_survives_the_old_one_dropping() {
         let (near, far) = duplex(1 << 16);
         let (mut far_read, mut far_write) = tokio::io::split(far);
-        let (_session, mut accepted) = YamuxSession::server(Box::new(near), &Default::default());
+        let (_session, mut accepted) = YamuxSession::server(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         far_write.write_all(&syn(1)).await.unwrap();
         next_header(&mut far_read).await;
         let old = accepted.recv().await.unwrap();

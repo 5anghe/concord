@@ -37,7 +37,7 @@ fn stack() -> Wired {
             mtu: 9000,
             gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);
     wired.stack.serve_udp(7, |data| Some(data.to_vec()));
@@ -89,7 +89,7 @@ fn client(server: &fixture::Server, network: &str, extra: Value) -> Arc<dyn Outb
             concord_config::proxy::ProxyKind::Masque(opts) => opts,
             _ => unreachable!(),
         },
-        &BuildCtx::new(TrustStore::new(b"", vec![])),
+        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
     )
     .unwrap()
 }

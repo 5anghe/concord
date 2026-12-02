@@ -40,7 +40,7 @@ pub(super) fn tls_setup() -> TlsSetup {
     let dir = tempfile::tempdir().unwrap();
     let env = ServerEnv {
         home: &Arc::new(HomeDir::new(dir.path())),
-        tasks: &Tasks::default(),
+        tasks: &crate::testing::test_tasks(),
         keep: &Keep::Named("in".into()),
         carried: &Carried::default(),
         clock: &Arc::new(ClockOffset::default()),

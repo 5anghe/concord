@@ -230,7 +230,12 @@ mod tests {
     async fn session(answer: Answer) -> H2MuxSession {
         let (near, far) = duplex(1 << 16);
         tokio::spawn(peer(far, answer));
-        H2MuxSession::new(Box::new(near), &Tasks::default(), Duration::from_secs(5))
+        let tasks = Tasks::new(
+            Default::default(),
+            Default::default(),
+            tokio::runtime::Handle::current(),
+        );
+        H2MuxSession::new(Box::new(near), &tasks, Duration::from_secs(5))
             .await
             .unwrap()
     }

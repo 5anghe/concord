@@ -34,7 +34,7 @@ impl ScriptDial for Loopback {
     }
 
     fn tasks(&self) -> concord_common::Tasks {
-        concord_common::Tasks::default()
+        concord_common::Tasks::current(Default::default(), Default::default())
     }
 }
 

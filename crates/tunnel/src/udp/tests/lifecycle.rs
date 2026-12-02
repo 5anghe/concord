@@ -225,7 +225,7 @@ fn test_runtime_with_profile(
             sock_opts: SockOpts::default(),
             ipv6: true,
             store_fake_ip: false,
-            tasks: Tasks::default(),
+            tasks: Tasks::current(Default::default(), Default::default()),
             scripts: scripts.clone(),
             mesh: None,
             own_dialer: upstreams.own(),
@@ -256,7 +256,7 @@ fn test_runtime_with_profile(
             trust,
             factory: Arc::new(StaticFactory(outbound)),
             extra_builtins: Vec::new(),
-            tasks: Tasks::default(),
+            tasks: Tasks::current(Default::default(), Default::default()),
         },
     )
     .unwrap();
@@ -745,7 +745,7 @@ async fn retired_bound_flow_cannot_send_or_clobber_reply_after_replacement_binds
         &reply_a,
     )
     .expect("A binds");
-    assert!(Arc::ptr_eq(&**shared.reply.load(), &reply_a));
+    assert!(Arc::ptr_eq(&shared.reply.load(), &reply_a));
 
     let entered = wire.entered_a.notified();
     tokio::pin!(entered);
@@ -801,7 +801,7 @@ async fn retired_bound_flow_cannot_send_or_clobber_reply_after_replacement_binds
         vec![b"from-b".to_vec()],
         "releasing A's outbound after B took over must not send A's packet"
     );
-    assert!(Arc::ptr_eq(&**shared.reply.load(), &reply_b));
+    assert!(Arc::ptr_eq(&shared.reply.load(), &reply_b));
     assert_eq!(shared.restored(&target_b), origin);
 
     // A late bind attempt on retired A must fail without clobbering B's reply or restore map.
@@ -815,7 +815,7 @@ async fn retired_bound_flow_cannot_send_or_clobber_reply_after_replacement_binds
         )
         .is_none()
     );
-    assert!(Arc::ptr_eq(&**shared.reply.load(), &reply_b));
+    assert!(Arc::ptr_eq(&shared.reply.load(), &reply_b));
 
     flow_a.raw().finish_retire(binding_a);
     let bound = lock(&shared.flows)
@@ -1700,8 +1700,8 @@ async fn assoc_close_after_dial_before_publish_closes_socket_and_leaves_no_recor
     }
 
     let sink = Arc::new(CountingSink(AtomicUsize::new(0)));
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     let inner = _tunnel.inner().clone();
     let assoc = TunnelAssoc::new(inner.clone());
     let gate = GateOutbound::arc(false, []);
@@ -1894,8 +1894,8 @@ async fn sync_close_from_event_sink_does_not_deadlock_and_orders_events() {
         assoc: Mutex::new(None),
         events: Mutex::new(Vec::new()),
     });
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     let inner = _tunnel.inner().clone();
     let assoc = TunnelAssoc::new(inner.clone());
     *lock(&sink.assoc) = Some(assoc.clone());
@@ -2253,8 +2253,8 @@ async fn sync_close_from_wants_connection_counters_during_fast_send_does_not_dea
         assoc: Mutex::new(None),
         closed_called: AtomicBool::new(false),
     });
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     tunnel.set_status(TunnelStatus::Running);
     let inner = tunnel.inner().clone();
     let assoc = TunnelAssoc::new(inner.clone());
@@ -2411,8 +2411,8 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         requests: AtomicUsize::new(0),
         closed: AtomicUsize::new(0),
     });
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     let inner = tunnel.inner().clone();
     let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
     let failing = Arc::new(EarlyErrWire {
@@ -2489,31 +2489,44 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
 }
 
 #[test]
-fn start_scanner_resets_flag_when_spawn_fails_outside_runtime() {
-    let (_tunnel, inner) = inner();
-    start_scanner(&inner);
-    assert!(
-        !inner.nat.scanning.load(Ordering::Acquire),
-        "failed spawn_to_end outside a runtime must reset scanning so a later call can start"
-    );
-
+fn start_scanner_runs_on_bound_handle_outside_runtime() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
+    let tasks =
+        concord_common::Tasks::new(Default::default(), Default::default(), rt.handle().clone());
+    let table = ConnTable::new(Arc::new(NullSink), tasks.clone());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), tasks);
+    let inner = tunnel.inner().clone();
+
+    let id = FlowId {
+        src: source(),
+        conn: 0,
+        dst: target(),
+    };
+    inner.nat.flows.insert(id, Flow::new(0, SniffState::Idle));
+
+    start_scanner(&inner);
+    assert!(
+        inner.nat.scanning.load(Ordering::Acquire),
+        "start_scanner must spawn onto its bound runtime handle even outside a runtime"
+    );
+
     rt.block_on(async {
-        let id = FlowId {
-            src: source(),
-            conn: 0,
-            dst: target(),
-        };
-        inner.nat.flows.insert(id, Flow::new(0, SniffState::Idle));
-        start_scanner(&inner);
+        tokio::time::pause();
+        tokio::task::yield_now().await;
         assert!(
             inner.nat.scanning.load(Ordering::Acquire),
-            "scanner must start once a runtime is entered"
+            "scanner must remain active while flows are present"
         );
         inner.nat.flows.clear();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !inner.nat.scanning.load(Ordering::Acquire),
+            "scanner must clear scanning once NAT tables are empty"
+        );
     });
     rt.shutdown_background();
 }
@@ -2918,8 +2931,8 @@ async fn late_assoc_dial_error_after_close_emits_no_failed_event() {
     let sink = Arc::new(CountingFailedSink {
         failed: AtomicUsize::new(0),
     });
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     let inner = tunnel.inner().clone();
     let assoc = TunnelAssoc::new(inner.clone());
     let outbound = Arc::new(CloseThenFailOutbound {
@@ -3060,8 +3073,8 @@ async fn assoc_close_waits_for_in_flight_dial_failed_before_returning() {
         release: Mutex::new(Some(release_rx)),
         finished: AtomicBool::new(false),
     });
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     let inner = tunnel.inner().clone();
     let assoc = TunnelAssoc::new(inner.clone());
     let outbound: Arc<dyn Outbound> = Arc::new(FailOutbound(OutboundInfo {
@@ -3215,8 +3228,8 @@ async fn assoc_close_before_announce_suppresses_post_close_request() {
         requests: AtomicUsize::new(0),
         closed: AtomicUsize::new(0),
     });
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     let inner = _tunnel.inner().clone();
     let assoc = TunnelAssoc::new(inner.clone());
     let assoc_hook = assoc.clone();
@@ -3438,8 +3451,8 @@ async fn assoc_close_after_early_receive_removes_slot_still_suppresses_request()
         requests: AtomicUsize::new(0),
         closed: AtomicUsize::new(0),
     });
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     let inner = _tunnel.inner().clone();
     let assoc = TunnelAssoc::new(inner.clone());
     let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
@@ -3539,8 +3552,8 @@ async fn assoc_close_waits_for_in_flight_announce_before_returning() {
         finished: AtomicBool::new(false),
         events: Mutex::new(Vec::new()),
     });
-    let table = ConnTable::new(sink.clone(), Default::default());
-    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
+    let table = ConnTable::new(sink.clone(), crate::test_tasks());
+    let _tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
     let inner = _tunnel.inner().clone();
     let assoc = TunnelAssoc::new(inner.clone());
 
@@ -3707,4 +3720,84 @@ fn out_of_order_admit_drop_clears_tracking_cleanly() {
     assoc_b.close();
     assert!(assoc_a.gate.cancel.is_cancelled());
     assert!(assoc_b.gate.cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn open_session_isolates_overlapping_nat_sessions_for_same_pair() {
+    struct FactoryReply {
+        opened: Mutex<Vec<Arc<Client>>>,
+    }
+
+    impl UdpReply for FactoryReply {
+        fn poll_write_back(
+            &self,
+            _cx: &mut Context<'_>,
+            _payload: &[u8],
+            _from: &Address,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn open_session(&self) -> Option<Arc<dyn UdpReply>> {
+            let writer = Arc::new(Client::default());
+            lock(&self.opened).push(writer.clone());
+            Some(writer)
+        }
+    }
+
+    let (tunnel, inner) = inner();
+    let wire1 = Arc::new(Wire::default());
+    let wire2 = Arc::new(Wire::default());
+    let gate = GateOutbound::arc(
+        false,
+        [
+            wire1.clone() as Arc<dyn PacketSession>,
+            wire2.clone() as Arc<dyn PacketSession>,
+        ],
+    );
+    let runtime = test_runtime(&tunnel, &inner, gate.clone());
+    let decision = direct_decision(gate.clone());
+    let factory = Arc::new(FactoryReply {
+        opened: Mutex::new(Vec::new()),
+    });
+    let reply_handle: Arc<dyn UdpReply> = factory.clone();
+    let origin = Address::Socket("198.18.0.10:53".parse().unwrap());
+    let dst = Address::Socket("1.1.1.1:53".parse().unwrap());
+    let state = udp_state(origin.clone());
+    let spec = SessionSpec {
+        state: &state,
+        conn: 0,
+        decision: &decision,
+        reply: &reply_handle,
+        target: &dst,
+        closes: inner.table.closes(),
+    };
+
+    // Session 1 opens dedicated writer #0.
+    let s1 = session_for(&inner, &runtime, &spec).await.unwrap();
+    // Simulate drop_session removing s1 from nat.slots BEFORE s1 invokes session_ended().
+    inner.nat.slots.remove(&s1.key);
+    // Session 2 for the exact same (src, dst) opens dedicated writer #1 BEFORE s1 closes.
+    let s2 = session_for(&inner, &runtime, &spec).await.unwrap();
+    assert!(!Arc::ptr_eq(&s1, &s2));
+
+    let opened = lock(&factory.opened).clone();
+    assert_eq!(opened.len(), 2);
+    assert!(!Arc::ptr_eq(&opened[0], &opened[1]));
+
+    // Subsequent update_reply on s2 must NOT clobber its dedicated writer #1.
+    s2.update_reply(&reply_handle);
+    let s2_reply = s2.reply.load();
+    assert!(Arc::ptr_eq(
+        &s2_reply,
+        &(opened[1].clone() as Arc<dyn UdpReply>)
+    ));
+
+    // Delayed close from s1 ends ONLY writer #0, leaving s2's writer #1 open.
+    inner.nat.drop_session(&s1);
+    assert!(opened[0].session_ended.load(Ordering::Relaxed));
+    assert!(!opened[1].session_ended.load(Ordering::Relaxed));
+
+    inner.nat.drop_session(&s2);
+    assert!(opened[1].session_ended.load(Ordering::Relaxed));
 }

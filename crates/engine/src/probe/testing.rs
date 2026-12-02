@@ -110,7 +110,7 @@ impl ProbeEnv for FakeEnv {
     }
 
     fn tasks(&self) -> concord_common::Tasks {
-        concord_common::Tasks::default()
+        concord_common::Tasks::current(Default::default(), Default::default())
     }
 
     async fn resumed(&self) {

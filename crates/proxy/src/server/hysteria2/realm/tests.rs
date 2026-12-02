@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use concord_common::serve::InboundCx;
-use concord_common::{
-    Address, BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply,
-};
+use concord_common::{Address, BoxStream, FlowHandler, FlowMeta, UdpFlow, UdpPayload, UdpReply};
 use concord_config::listener::Hysteria2ServerRealm;
 use concord_config::proxy::Hysteria2Realm;
 use concord_platform::HomeDir;
@@ -299,7 +297,7 @@ async fn start_stun_responder() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<RealmConfig> {
     let dir = tempfile::tempdir().unwrap();
     let home = Arc::new(HomeDir::new(dir.path().to_path_buf()));
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let keep = Keep::Named(Arc::from("test"));
     let carried = Carried::default();
     let clock = Arc::new(concord_common::ClockOffset::default());
@@ -450,7 +448,7 @@ async fn heartbeat_keeps_session_on_500_and_reregisters_on_401_and_404() {
     let shared = Arc::new(PunchShared::new(&raw, stun_tx));
     let _keep_socket = PunchSocket::new(raw.clone(), shared.clone());
 
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let cx = Arc::new(InboundCx {
         name: Arc::from("hy2-test"),
         special: None,
@@ -576,7 +574,7 @@ async fn handle_punch_aborts_immediately_on_stop_during_unresponsive_stun() {
     let shared = Arc::new(PunchShared::new(&raw, stun_tx));
     let _keep = PunchSocket::new(raw, shared.clone());
 
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let cx = Arc::new(InboundCx {
         name: Arc::from("hy2-cancel"),
         special: None,

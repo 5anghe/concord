@@ -87,7 +87,7 @@ fn limit(limit: &RealityLimit) -> FallbackLimit {
 mod tests {
     use std::time::Duration;
 
-    use concord_common::{InboundKind, Tasks};
+    use concord_common::InboundKind;
     use concord_test_support::tcp_pair;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -121,7 +121,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: flows.clone(),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let def = def(dest.local_addr().unwrap().to_string());
         let front = RealityFront::new(&def, Arc::default(), Arc::default()).unwrap();
@@ -154,7 +154,7 @@ mod tests {
         let keep = Keep::Named("in".into());
         let env = ServerEnv {
             home: &Arc::new(concord_platform::HomeDir::new(dir.path())),
-            tasks: &Tasks::default(),
+            tasks: &crate::testing::test_tasks(),
             keep: &keep,
             carried: &carried,
             clock: &Arc::new(ClockOffset::default()),

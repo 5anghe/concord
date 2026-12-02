@@ -418,6 +418,21 @@ pub fn profile(yaml: &str) -> Profile {
     load_str(yaml, &LoadOptions::default()).unwrap_or_else(|err| panic!("config: {err}"))
 }
 
+fn test_tasks() -> concord_common::Tasks {
+    let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+        .handle()
+        .clone()
+    });
+    concord_common::Tasks::new(Default::default(), Default::default(), handle)
+}
+
 impl Rig {
     pub fn new(yaml: &str) -> Rig {
         Rig::with(&profile(yaml), Arc::new(SelectionStore::new()), None)
@@ -432,7 +447,7 @@ impl Rig {
         store: Arc<SelectionStore>,
         keep: Option<&Rig>,
     ) -> Result<Rig, crate::GroupError> {
-        Rig::try_on(profile, store, keep, concord_common::Tasks::default())
+        Rig::try_on(profile, store, keep, test_tasks())
     }
 
     pub fn tracked(yaml: &str, tasks: concord_common::Tasks) -> Rig {
@@ -449,7 +464,7 @@ impl Rig {
             &profile(yaml),
             store,
             None,
-            concord_common::Tasks::default(),
+            test_tasks(),
             Some(Box::new(factory)),
         )
         .unwrap_or_else(|err| panic!("build: {err}"))

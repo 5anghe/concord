@@ -255,7 +255,13 @@ async fn udp_path(scope: Scope) -> (usize, usize, usize, usize) {
         most_reply_owners: Arc::clone(&owners),
     });
     let stop = CancellationToken::new();
-    let task = tokio::spawn(NetStack::new(StackOptions::default()).run(device, sink, stop.clone()));
+    let task = tokio::spawn(
+        NetStack::new(StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )))
+        .run(device, sink, stop.clone()),
+    );
     let datagram = udp_packet(
         "10.0.0.2:5000".parse().unwrap(),
         "8.8.4.4:9999".parse().unwrap(),
@@ -279,11 +285,13 @@ async fn tcp_path(scope: Scope) -> ((usize, usize), (usize, usize)) {
     let (device, net) = fake_device(512, 2048);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let stop = CancellationToken::new();
-    let task = tokio::spawn(NetStack::new(StackOptions::default()).run(
-        device,
-        Arc::new(TcpSink(tx)),
-        stop.clone(),
-    ));
+    let task = tokio::spawn(
+        NetStack::new(StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )))
+        .run(device, Arc::new(TcpSink(tx)), stop.clone()),
+    );
     let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:80");
     let mut out = vec![0u8; 2048];
     assert!(net.inject(&peer.syn()));

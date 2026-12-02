@@ -301,7 +301,6 @@ impl<C: Conn> Fronted<C> {
 mod tests {
     use std::sync::Mutex;
 
-    use concord_common::Tasks;
     use concord_config::listener::{MuxBrutal, MuxServer};
     use concord_test_support::tcp_pair;
     use concord_tls::server::{Certs, ClientAuth, ServerOptions};
@@ -418,7 +417,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler,
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         })
     }
 

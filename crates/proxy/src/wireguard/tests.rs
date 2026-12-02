@@ -88,7 +88,7 @@ async fn server(client_public: PublicKey) -> Server {
             mtu: 1408,
             gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);
     wired.stack.serve_udp(7001, |data| Some(data.to_vec()));
@@ -117,7 +117,7 @@ fn client(port: u16, public: &PublicKey, extra: Value) -> Arc<WireGuard> {
 }
 
 fn client_at(host: &str, port: u16, public: &PublicKey, extra: Value) -> Arc<WireGuard> {
-    client_with(host, port, public, extra, Default::default())
+    client_with(host, port, public, extra, crate::testing::test_tasks())
 }
 
 fn client_with(

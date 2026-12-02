@@ -784,7 +784,7 @@ mod tests {
             Some(crate::ClientFingerprint::Chrome),
             Vec::new(),
             crate::TrustStore::from_parts(Vec::new(), b"", Vec::new()),
-            &concord_common::Tasks::default(),
+            &None,
         )
         .unwrap();
         let name = rustls_pki_types::ServerName::try_from("example.com".to_owned()).unwrap();
@@ -869,7 +869,7 @@ mod tests {
             Some(crate::ClientFingerprint::Chrome),
             Vec::new(),
             crate::TrustStore::from_parts(Vec::new(), b"", Vec::new()),
-            &concord_common::Tasks::default(),
+            &None,
         )
         .unwrap();
         let name = rustls_pki_types::ServerName::try_from("example.com".to_owned()).unwrap();

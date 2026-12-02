@@ -119,7 +119,13 @@ pub async fn open(
     spec: &ListenSpec,
     handler: Arc<dyn FlowHandler>,
 ) -> Vec<ListenError> {
-    open_with_tasks(listeners, spec, handler, Tasks::default()).await
+    open_with_tasks(
+        listeners,
+        spec,
+        handler,
+        Tasks::current(Default::default(), Default::default()),
+    )
+    .await
 }
 
 pub async fn start(spec: ListenSpec, fake: Arc<Fake>) -> Running {

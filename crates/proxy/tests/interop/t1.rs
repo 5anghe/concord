@@ -572,7 +572,10 @@ async fn hysteria_talks_to_the_reference_server() {
     let echo = super::tcp_echo().await;
     let (udp_a, udp_b) = (super::udp_echo().await, super::udp_echo().await);
     let env = super::env();
-    let ctx = concord_proxy::BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new()));
+    let ctx = concord_proxy::BuildCtx::new(
+        concord_tls::TrustStore::new(b"", Vec::new()),
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let filter = std::env::var("CONCORD_CASE").ok();
 
     let variants: Vec<(&str, Vec<&str>, serde_json::Value)> = vec![
@@ -698,7 +701,10 @@ async fn shadowquic_with_a_wrong_password_does_not_connect() {
     let mut mihomo = super::start(std::path::Path::new(&binary), dir.path(), &cases);
     super::wait_ready(&mut mihomo, &cases).await;
     let env = super::env();
-    let ctx = concord_proxy::BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new()));
+    let ctx = concord_proxy::BuildCtx::new(
+        concord_tls::TrustStore::new(b"", Vec::new()),
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let map = cases[0].proxy.as_object().unwrap();
     let Ok(concord_config::ProxyParse::Ok(def)) =
         concord_config::parse_proxy(map, &concord_config::Capabilities::full())
@@ -741,7 +747,10 @@ async fn mieru_transports_move_bulk_data() {
     super::wait_ready(&mut mihomo, &cases).await;
     let echo = super::tcp_echo().await;
     let env = super::env();
-    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let data = super::pattern(megabytes << 20);
     let sink = bulk_sink(data.len()).await;
     let source = bulk_source(data.clone()).await;

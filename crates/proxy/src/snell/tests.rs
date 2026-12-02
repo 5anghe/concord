@@ -91,7 +91,15 @@ pub(super) fn build(extra: Value) -> Result<(), crate::ctx::BuildError> {
     let ProxyKind::Snell(opts) = &def.kind else {
         unreachable!()
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).map(drop)
+    super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
+    .map(drop)
 }
 
 #[test]

@@ -489,7 +489,7 @@ mod tests {
             waker: None,
             exited: Some(exited_tx),
         }));
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let session = SnellPackets::new(
             Box::new(WriteGate(state.clone())),
             Scheme::V4,
@@ -658,7 +658,7 @@ mod tests {
             })
             .await;
 
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let stream = gun.dial().await.unwrap();
             let session = SnellPackets::new(
                 stream,

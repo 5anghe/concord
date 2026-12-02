@@ -749,7 +749,7 @@ mod tests {
     /// bound to `v` and deliver a resource actually bound to `v'`.
     #[tokio::test]
     async fn gate3_stack_swap_rejects_old_stack_and_rebinds_udp_session_to_new_stack_v5_8f() {
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::for_mesh(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/v5-8f"),
@@ -898,7 +898,7 @@ mod tests {
     /// MUST be refused with `AddrNotAvailable` (never dialed via `exit_node`).
     #[tokio::test]
     async fn domain_resolving_into_frozen_subnet_is_refused_even_with_exit_node_v5_11() {
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let slot_a = TailnetSlot::for_mesh(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/v5-11"),
@@ -1134,7 +1134,7 @@ mod tests {
     /// view changes (refusing when the actual IP becomes Refuse).
     #[tokio::test]
     async fn domain_udp_resolves_once_and_gate3_refuses_actual_ip_on_same_gen_change_r16_3() {
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let slot_a = TailnetSlot::for_mesh(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r16-3-udp"),
@@ -1368,7 +1368,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tcp_winning_ip_uses_own_admission_and_handshake_stack_swap_retries_on_new_stack_r16_3()
     {
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::for_mesh(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r16-3-tcp"),

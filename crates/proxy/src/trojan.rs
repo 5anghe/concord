@@ -353,7 +353,7 @@ mod tests {
             TrojanFrames,
             TrojanFrames,
             dst.clone(),
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         let mut pkt = PacketBuf::with_headroom(session.headroom());

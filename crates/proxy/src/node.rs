@@ -316,7 +316,10 @@ mod tests {
             sni: "localhost".to_string(),
             alpn: Vec::new(),
         };
-        let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+        let ctx = BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
         let tls = connector(&options, spec, &ctx, false).unwrap();
         let link = Link {
             tls: Some(tls),
@@ -379,7 +382,10 @@ mod tests {
                 sni: "localhost".to_string(),
                 alpn: Vec::new(),
             };
-            let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+            let ctx = BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            );
             let tls = connector(&options, spec, &ctx, false).unwrap();
             let link = Link {
                 tls: Some(tls),
@@ -489,7 +495,10 @@ mod tests {
             let Ok(ProxyParse::Ok(def)) = parsed else {
                 panic!("{kind} did not parse");
             };
-            let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+            let ctx = BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            );
             let Ok(outbound) = crate::build::build_outbound(&def, &ctx) else {
                 panic!("{kind} did not build");
             };

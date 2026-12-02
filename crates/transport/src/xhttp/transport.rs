@@ -428,7 +428,12 @@ mod tests {
         let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
         let maker: Maker = Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
-            Transport::new(false, dial.clone(), 0, Default::default())
+            Transport::new(
+                false,
+                dial.clone(),
+                0,
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
         });
         (ReuseManager::new(&reuse, maker).unwrap(), made)
     }
@@ -491,11 +496,17 @@ mod tests {
         assert_eq!(made.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn invalid_reuse_settings_are_rejected() {
+    #[tokio::test]
+    async fn invalid_reuse_settings_are_rejected() {
         let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
-        let maker: Maker =
-            Arc::new(move || Transport::new(false, dial.clone(), 0, Default::default()));
+        let maker: Maker = Arc::new(move || {
+            Transport::new(
+                false,
+                dial.clone(),
+                0,
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
+        });
         let bad = XhttpReuse {
             max_connections: "x".into(),
             ..XhttpReuse::default()
@@ -545,8 +556,14 @@ mod tests {
                 })
             })
         };
-        let maker: Maker =
-            Arc::new(move || Transport::new(false, dial.clone(), 0, Default::default()));
+        let maker: Maker = Arc::new(move || {
+            Transport::new(
+                false,
+                dial.clone(),
+                0,
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
+        });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
         let req = Built::test_new(
             "POST",
@@ -625,8 +642,14 @@ mod tests {
                 })
             })
         };
-        let maker: Maker =
-            Arc::new(move || Transport::new(false, dial.clone(), 0, Default::default()));
+        let maker: Maker = Arc::new(move || {
+            Transport::new(
+                false,
+                dial.clone(),
+                0,
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
+        });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
         let get = Built::test_new(
             "GET",
@@ -741,8 +764,14 @@ mod tests {
                 })
             })
         };
-        let maker: Maker =
-            Arc::new(move || Transport::new(false, dial.clone(), 0, Default::default()));
+        let maker: Maker = Arc::new(move || {
+            Transport::new(
+                false,
+                dial.clone(),
+                0,
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
+        });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
         let get = Built::test_new(
             "GET",
@@ -858,8 +887,14 @@ mod tests {
                 })
             })
         };
-        let maker: Maker =
-            Arc::new(move || Transport::new(false, dial.clone(), 0, Default::default()));
+        let maker: Maker = Arc::new(move || {
+            Transport::new(
+                false,
+                dial.clone(),
+                0,
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
+        });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
         let req = Built::test_new(
             "POST",

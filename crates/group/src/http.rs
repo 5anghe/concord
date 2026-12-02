@@ -279,9 +279,13 @@ mod tests {
             }
         });
         let target = Target::parse("http://probe.test/generate_204").unwrap();
-        let mut conn = handshake(Box::new(client), &target, &Default::default())
-            .await
-            .unwrap();
+        let mut conn = handshake(
+            Box::new(client),
+            &target,
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .unwrap();
         for _ in 0..2 {
             let response = conn
                 .send(Method::HEAD, &[], Bytes::new(), 1024)
@@ -308,9 +312,13 @@ mod tests {
             String::from_utf8(seen).unwrap()
         });
         let target = Target::parse("http://files.test:8080/list?a=1").unwrap();
-        let mut conn = handshake(Box::new(client), &target, &Default::default())
-            .await
-            .unwrap();
+        let mut conn = handshake(
+            Box::new(client),
+            &target,
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .unwrap();
         let headers = [("user-agent".to_string(), "probe".to_string())];
         conn.send(Method::GET, &headers, Bytes::new(), 16)
             .await
@@ -354,7 +362,13 @@ mod tests {
             trust: TrustStore::new(b"", Vec::new()),
             skip_cert_verify: false,
         };
-        let _ = connect(Box::new(client), &target, &tls, &Default::default()).await;
+        let _ = connect(
+            Box::new(client),
+            &target,
+            &tls,
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await;
         let extensions = hello_extensions(&hello.await.unwrap());
         assert!(extensions.contains(&0), "{extensions:?} carries SNI");
         assert!(!extensions.contains(&16), "{extensions:?} has no ALPN");
@@ -377,9 +391,13 @@ mod tests {
             }
         });
         let target = Target::parse("http://files.test/big").unwrap();
-        let mut conn = handshake(Box::new(client), &target, &Default::default())
-            .await
-            .unwrap();
+        let mut conn = handshake(
+            Box::new(client),
+            &target,
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .unwrap();
         let mut whole = conn.open(Method::GET, &[], Bytes::new(), 10).await.unwrap();
         let mut read = Vec::new();
         while let Some(chunk) = whole.chunk().await.unwrap() {

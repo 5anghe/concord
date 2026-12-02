@@ -92,7 +92,7 @@ async fn answers_pings_to_its_own_addresses_only() {
             mtu: 1280,
             gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let (mut send, mut recv) = (wired.send, wired.recv);
     let peer = IpAddr::from(Ipv4Addr::new(100, 64, 0, 1));
@@ -140,7 +140,7 @@ async fn a_receive_batch_delivers_multiple_tcp_segments_to_an_attached_socket() 
             mtu: 1280,
             gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8080".parse().unwrap();
     let mut conn = wired
@@ -229,7 +229,7 @@ async fn gso_enabled_stack_emits_segmented_tcp_frames_and_disabled_stack_stays_a
                 mtu: 1280,
                 gso,
             },
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let peer: SocketAddr = "100.64.0.1:8082".parse().unwrap();
         let mut conn = wired
@@ -307,7 +307,7 @@ async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
             mtu: 1280,
             gso: true,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8083".parse().unwrap();
     let mut conn = wired
@@ -419,7 +419,7 @@ async fn gso_outbound_queues_bound_in_flight_segments() {
             mtu: 1280,
             gso: true,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8084".parse().unwrap();
     let mut conn = wired
@@ -533,7 +533,7 @@ async fn small_payload_gso_frames_are_charged_by_buffer_capacity() {
             mtu: 1280,
             gso: true,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let (mut send, mut recv) = (wired.send, wired.recv);
     let mut conns = Vec::new();
@@ -674,7 +674,7 @@ async fn an_idle_stack_without_tcp_timers_stays_parked() {
             mtu: 1280,
             gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
         Some(Box::new(CountingRx {
             wake: wake.clone(),
             parks: parks.clone(),
@@ -747,7 +747,7 @@ async fn try_inline_rx_never_blocks_on_lock_and_serializes_with_rx_return_teardo
         closed: closed.clone(),
         inline_calls: inline_calls.clone(),
     });
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let wired = Stack::start_with_rx(
         &StackConfig {
             addrs: vec![ADDR.into()],
@@ -841,7 +841,7 @@ fn dropped_driver_future_closes_direct_rx_and_revokes_inline() {
         .build()
         .unwrap();
     let (kept_stack, mut rx_return) = rt.block_on(async {
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let wired = Stack::start_with_rx(
             &StackConfig {
                 addrs: vec![ADDR.into()],
@@ -896,7 +896,7 @@ fn unpolled_driver_future_drop_closes_direct_rx_and_marks_finished() {
         .unwrap();
     // Return WITHOUT yielding so the spawned driver task is never polled even once.
     let (kept_stack, driver, mut rx_return) = rt.block_on(async {
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let wired = Stack::start_with_rx(
             &StackConfig {
                 addrs: vec![ADDR.into()],
@@ -960,7 +960,7 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
     let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
     let (release_tx, release_rx) = std_mpsc::sync_channel(1);
     let closed = Arc::new(AtomicBool::new(false));
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let wired = Stack::start_with_rx(
         &StackConfig {
             addrs: vec![ADDR.into()],
@@ -1025,7 +1025,7 @@ async fn drain_panic_reports_lost_ownership_and_wait_finished_returns_false() {
     }
 
     let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let wired = Stack::start_with_rx(
         &StackConfig {
             addrs: vec![ADDR.into()],
@@ -1082,7 +1082,7 @@ async fn dropped_rx_return_closes_source_and_wait_finished_returns_false() {
     }
 
     let closed = Arc::new(AtomicBool::new(false));
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let wired = Stack::start_with_rx(
         &StackConfig {
             addrs: vec![ADDR.into()],

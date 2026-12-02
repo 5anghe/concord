@@ -836,7 +836,7 @@ mod tests {
             peer_version: AtomicU8::new(0),
             idle_since: Mutex::new(Instant::now()),
             padding: Arc::new(ArcSwap::from_pointee(Padding::default_scheme())),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
             role: Role::Client,
             rx_send_parked: Notify::new(),
             rx_deliver_pause: Mutex::new(None),
@@ -968,7 +968,7 @@ mod tests {
         use std::task::Waker;
 
         let (near, mut far) = tokio::io::duplex(16);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         let mut stream = session.open_stream(Vec::new()).await.unwrap();
@@ -1078,7 +1078,7 @@ mod tests {
 
     async fn wire_frames(scheme: &str, writes: &[(bool, Vec<u8>)]) -> Vec<(u8, u32, Vec<u8>)> {
         let (near, mut far) = tokio::io::duplex(1 << 20);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(
             Padding::parse(scheme.as_bytes()).unwrap(),
         ));
@@ -1139,7 +1139,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_opens_with_settings_syn_and_data_then_reuses_the_session() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "meta");
         assert!(pool.register(session.clone(), pool.ticket()));
@@ -1178,7 +1178,7 @@ mod tests {
         Session::serve(
             Box::new(near),
             padding,
-            &Tasks::default(),
+            &crate::testing::test_tasks(),
             Box::new(move |stream| {
                 let _ = accepted.send(stream);
             }),
@@ -1267,7 +1267,7 @@ mod tests {
         use std::task::Waker;
 
         let (near, mut far) = tokio::io::duplex(1 << 17);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         let mut stream = session.open_stream(Vec::new()).await.unwrap();
@@ -1307,7 +1307,7 @@ mod tests {
         tokio::io::DuplexStream,
     ) {
         let (near, mut far) = tokio::io::duplex(1 << 17);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         assert!(pool.register(session.clone(), pool.ticket()));
@@ -1352,7 +1352,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_with_two_streams_keeps_its_reader() {
         let (near, mut far) = tokio::io::duplex(1 << 17);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         let mut first = session.open_stream(Vec::new()).await.unwrap();
@@ -1420,7 +1420,7 @@ mod tests {
             (OUT_QUEUE + 1) * MAX_FRAME + 37,
         ] {
             let (near, mut far) = tokio::io::duplex(1024);
-            let pool = Pool::new(false, 0, Tasks::default());
+            let pool = Pool::new(false, 0, crate::testing::test_tasks());
             let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
             let session = Session::start(Box::new(near), 1, &pool, padding, "");
             assert!(pool.register(session.clone(), pool.ticket()));
@@ -1451,7 +1451,7 @@ mod tests {
     #[tokio::test]
     async fn the_halves_work_at_once_and_the_stream_ends_with_the_last_one() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "meta");
         assert!(pool.register(session.clone(), pool.ticket()));
@@ -1483,7 +1483,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_stream_reports_the_servers_message() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         let mut stream = session.open_stream(Vec::new()).await.unwrap();
@@ -1502,7 +1502,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_connection_ends_the_session_and_its_streams() {
         let (near, far) = tokio::io::duplex(1 << 16);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         let mut stream = session.open_stream(Vec::new()).await.unwrap();
@@ -1514,7 +1514,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_open_with_destination_preserves_padding_then_combines_syn_and_head() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(
             Padding::parse(b"stop=4\n1=120-120\n2=20-20\n3=30-30").unwrap(),
         ));
@@ -1548,7 +1548,7 @@ mod tests {
     #[tokio::test]
     async fn a_remote_fin_does_not_block_the_session_reader_behind_a_queued_frame() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         assert!(pool.register(session.clone(), pool.ticket()));
@@ -3158,7 +3158,7 @@ mod tests {
         let padding = Arc::new(ArcSwap::from_pointee(parsed));
 
         let (mut client, server) = tokio::io::duplex(64 * 1024);
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let _session = Session::serve_session(Box::new(server), padding, &tasks, Box::new(|_| {}));
         client
             .write_all(&frame(CMD_SETTINGS, 0, b"v=2\npadding-md5=other"))
@@ -3287,7 +3287,7 @@ mod tests {
     #[tokio::test]
     async fn server_caps_concurrent_streams_and_rejects_excess_with_fin() {
         let (mut client, server) = tokio::io::duplex(256 * 1024);
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let (acc_tx, mut acc_rx) = mpsc::unbounded_channel();
         let session = Session::serve_session(
@@ -3374,7 +3374,11 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(
+            false,
+            0,
+            Tasks::current(Default::default(), Default::default()),
+        );
         let session = Session::start(Box::new(near), 1, &pool, padding, "test");
         // Single-threaded runtime has not polled write_loop yet: OUT_QUEUE must still be empty
         // (reverting to launch() + try_send(CMD_SETTINGS) immediately fails with capacity == 0).
@@ -3411,7 +3415,11 @@ mod tests {
         far.write_all(&frame(CMD_HEART_REQUEST, 11, &[]))
             .await
             .unwrap();
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(
+            false,
+            0,
+            Tasks::current(Default::default(), Default::default()),
+        );
         let session = Session::start(Box::new(near), 1, &pool, padding.clone(), "test");
         let (cmd1, sid1, _) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut far))
             .await
@@ -3454,7 +3462,11 @@ mod tests {
     #[tokio::test]
     async fn close_session_control_does_not_confirm_when_shutdown_fails() {
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(
+            false,
+            0,
+            Tasks::current(Default::default(), Default::default()),
+        );
 
         // Immediate shutdown I/O error: CloseSession control must report false (not confirmed).
         let (gate, _peer, ctrl) = make_gate_stream();
@@ -3499,7 +3511,11 @@ mod tests {
         use tokio::io::AsyncRead;
 
         let (near, mut far) = tokio::io::duplex(16);
-        let pool = Pool::new(false, 0, Tasks::default());
+        let pool = Pool::new(
+            false,
+            0,
+            Tasks::current(Default::default(), Default::default()),
+        );
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
 
@@ -3617,7 +3633,7 @@ mod tests {
         // Part A: single control reply (no flood) times out at exactly CONTROL_WRITE_TIMEOUT.
         let (gate, mut peer, ctrl) = make_gate_stream();
         ctrl.block_write.store(true, Ordering::Release);
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session =
             Session::serve_session(Box::new(gate), padding.clone(), &tasks, Box::new(|_| {}));
@@ -3781,7 +3797,7 @@ mod tests {
     async fn fin_is_served_under_continuous_data_writes_and_fin_overflow_closes_session() {
         // Part A: FIN is delivered fairly alongside continuous data writes from another stream.
         let (mut client, server) = tokio::io::duplex(4096);
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let (acc_tx, mut acc_rx) = mpsc::unbounded_channel();
         let _session = Session::serve_session(

@@ -304,6 +304,7 @@ pub(crate) struct Applied {
     pub sniffing: bool,
     pub fell_back: bool,
     pub inbounds: Vec<concord_inbound::NamedListener>,
+    pub inbound_tls: Option<Arc<dyn concord_inbound::TlsDialer>>,
     pub mesh: Option<concord_mesh::TailscaleSpec>,
     pub stop: CancellationToken,
 }
@@ -548,6 +549,7 @@ pub(crate) async fn build(
     let inbounds = build_inbounds(shared, home, &trust, dns, &profile.inbounds);
     let applied = Applied {
         inbounds,
+        inbound_tls: None,
         tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
         dns_listen: if profile.dns.enable {
             profile.dns.listen.clone()
@@ -677,10 +679,10 @@ async fn build_outbounds(
     mesh_outbound: Option<Arc<dyn concord_common::Outbound>>,
 ) -> Result<(Profile, Arc<Outbounds>), ApplyError> {
     let clock = shared.clock.clone();
-    let mut ctx = BuildCtx::new(trust.clone())
+    let mut ctx = BuildCtx::new(trust.clone(), shared.proxy_tasks.tasks())
         .with_home(home.clone())
         .with_clock(Arc::new(move || clock.now()));
-    (ctx.loopback, ctx.tasks) = (shared.loopback.clone(), shared.proxy_tasks.tasks());
+    ctx.loopback = shared.loopback.clone();
     let extra_builtins: Vec<_> = mesh_outbound.into_iter().collect();
     let deps = GroupDeps {
         selections,

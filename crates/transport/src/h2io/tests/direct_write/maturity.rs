@@ -328,7 +328,7 @@ async fn drive_periodic_ping_timeout_drops_connection_and_sends_fin() {
         .await
         .unwrap();
     let activity = Activity::new();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     spawn_connection(
         &tasks,
         conn,
@@ -361,7 +361,7 @@ async fn drive_periodic_ping_timeout_drops_connection_and_sends_fin() {
 async fn mt_drop_wakes_active_flush_and_queued_writers_without_sleep() {
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
     let server = echo_server(server_io);
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (sender, activity) = checked_handshake(&client_builder(), client_io, &tasks)
         .await
         .unwrap();

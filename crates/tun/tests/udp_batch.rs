@@ -55,11 +55,13 @@ async fn every_datagram_of_a_receive_round_is_handed_over_inside_one_batch() {
     }
     let sink = Arc::new(Recording::default());
     let stop = CancellationToken::new();
-    let task = tokio::spawn(NetStack::new(StackOptions::default()).run(
-        device,
-        Arc::clone(&sink) as Arc<dyn FlowSink>,
-        stop.clone(),
-    ));
+    let task = tokio::spawn(
+        NetStack::new(StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )))
+        .run(device, Arc::clone(&sink) as Arc<dyn FlowSink>, stop.clone()),
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let done = {

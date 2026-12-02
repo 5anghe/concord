@@ -1,4 +1,7 @@
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use concord_common::addr::unmap;
@@ -23,37 +26,55 @@ impl FlowHandler for Unset {
     }
 }
 
-/// What every listener of one `Listeners` reads at accept time.
+pub type TlsFuture = Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send>>;
+
+/// Client TLS handshake used by the HTTP forward proxy for `https://` requests
+/// and `https://` / `wss://` upgrades.
+pub trait TlsDialer: Send + Sync + 'static {
+    fn connect(&self, stream: BoxStream, server_name: String) -> TlsFuture;
+}
+
+/// Consistent policy, flow handler and optional client TLS dialer published as one unit on reload.
+pub(crate) struct Snapshot {
+    pub(crate) handler: Arc<dyn FlowHandler>,
+    pub(crate) policy: Arc<Policy>,
+    pub(crate) tls: Option<Arc<dyn TlsDialer>>,
+}
+
+/// What every listener of one `Listeners` reads across reloads.
 pub(crate) struct Shared {
-    handler: RwLock<Arc<dyn FlowHandler>>,
-    policy: RwLock<Arc<Policy>>,
+    snapshot: RwLock<Arc<Snapshot>>,
 }
 
 impl Shared {
     pub(crate) fn new(policy: Policy) -> Self {
         Shared {
-            handler: RwLock::new(Arc::new(Unset)),
-            policy: RwLock::new(Arc::new(policy)),
+            snapshot: RwLock::new(Arc::new(Snapshot {
+                handler: Arc::new(Unset),
+                policy: Arc::new(policy),
+                tls: None,
+            })),
         }
     }
 
-    pub(crate) fn update(&self, handler: Arc<dyn FlowHandler>, policy: Policy) {
-        *sync::write(&self.handler) = handler;
-        *sync::write(&self.policy) = Arc::new(policy);
+    pub(crate) fn publish(&self, snapshot: Arc<Snapshot>) {
+        *sync::write(&self.snapshot) = snapshot;
     }
 
-    pub(crate) fn handler(&self) -> Arc<dyn FlowHandler> {
-        sync::read(&self.handler).clone()
+    pub(crate) fn load(&self) -> Arc<Snapshot> {
+        sync::read(&self.snapshot).clone()
     }
 
     pub(crate) fn policy(&self) -> Arc<Policy> {
-        sync::read(&self.policy).clone()
+        self.load().policy.clone()
     }
 }
 
-/// One listener's view: its inbound name (`in-name`) and its `rule` and `proxy`.
+/// One listener's view: its inbound name (`in-name`), its `rule` and `proxy`, and the
+/// reload snapshot pinned when its [`Live`] generation was published.
 pub(crate) struct ListenCtx {
     pub(crate) shared: Arc<Shared>,
+    pub(crate) snapshot: Arc<Snapshot>,
     pub(crate) name: Arc<str>,
     pub(crate) special: Option<Arc<Special>>,
 }
@@ -199,7 +220,11 @@ impl ListenCtx {
     }
 
     pub(crate) fn hand_off(&self, meta: FlowMeta, stream: BoxStream) {
-        self.shared.handler().handle_tcp(meta, stream);
+        self.snapshot.handler.handle_tcp(meta, stream);
+    }
+
+    pub(crate) fn tls(&self) -> Option<&Arc<dyn TlsDialer>> {
+        self.snapshot.tls.as_ref()
     }
 }
 

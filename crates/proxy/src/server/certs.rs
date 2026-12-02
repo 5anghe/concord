@@ -483,7 +483,7 @@ mod tests {
             Home {
                 dir,
                 home,
-                tasks: Tasks::default(),
+                tasks: crate::testing::test_tasks(),
             }
         }
 

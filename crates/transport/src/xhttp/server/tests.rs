@@ -173,7 +173,7 @@ async fn mode_restrictions_match_mihomo_server_test() {
     ];
     for (mode, method, target, want) in cases {
         let server = XhttpServer::new(opts(mode)).unwrap();
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let on_stream: OnStream = Arc::new(|_, _| {});
         let req = format!(
             "{method} {target} HTTP/1.1\r\nHost: example.com\r\nReferer: https://example.com/xh/?x_padding=XXXXXXXXXXXX\r\nConnection: close\r\n\r\n"
@@ -193,7 +193,7 @@ async fn h1_cors_options_host_padding_and_go_error_headers() {
     o.x_padding_method = "tokenish".into();
     o.x_padding_bytes = "20-40".into();
     let server = XhttpServer::new(o).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
 
     // Host mismatch -> 404 with Go-aligned Content-Type, X-Content-Type-Options, Date
@@ -317,7 +317,7 @@ async fn client_and_server_round_trip_all_modes_over_h2_and_h1() {
         }
         let server = XhttpServer::new(s_opts).unwrap();
         let c = carriers(server);
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
         let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
 
@@ -374,7 +374,7 @@ async fn xhttp_coexists_with_ws_on_h1_and_grpc_on_h2() {
         xhttp: Some(server),
     };
     assert_eq!(both.alpn(), vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<BoxStream>();
     let on_stream: OnStream = Arc::new(move |s, _| drop(tx.send(s)));
 
@@ -416,7 +416,7 @@ async fn xhttp_coexists_with_ws_on_h1_and_grpc_on_h2() {
 #[tokio::test(start_paused = true)]
 async fn orphan_sessions_reap_after_thirty_seconds() {
     let server = XhttpServer::new(opts("packet-up")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
 
     let req = b"POST /xh/orphan1/0 HTTP/1.1\r\nHost: x\r\nReferer: https://x/xh/?x_padding=XXXXXXXXXXXX\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
@@ -438,7 +438,7 @@ async fn pre_auth_fifo_eviction_never_returns_503_and_auth_releases_budget() {
     // Budget fits 2 pre-auth sessions plus temporary response headers and small payloads.
     let limit = (PRE_AUTH_SESSION_OVERHEAD + 16) * 2 + 256;
     let server = XhttpServer::with_pre_auth_limits(opts("packet-up"), limit, 2).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
 
@@ -570,7 +570,7 @@ async fn oversized_post_returns_413_and_duplicate_stream_up_returns_409() {
     let mut o = opts("auto");
     o.sc_max_each_post_bytes = "8".into();
     let server = XhttpServer::new(o).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
 
     // Oversized Content-Length -> 413
@@ -608,7 +608,7 @@ async fn h2_limits_413_409_max_header_list_and_rst_stream_cleanup() {
     let mut o = opts("auto");
     o.sc_max_each_post_bytes = "8".into();
     let server = XhttpServer::new(o).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
 
@@ -731,7 +731,7 @@ async fn h2_limits_413_409_max_header_list_and_rst_stream_cleanup() {
 #[tokio::test(start_paused = true)]
 async fn h2_slowloris_packet_up_body_times_out_after_handshake_timeout() {
     let server = XhttpServer::new(opts("packet-up")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
     let (client, srv) = duplex(1 << 16);
     let (mut send_req, conn) = h2::client::handshake(client).await.unwrap();
@@ -755,7 +755,7 @@ async fn h2_slowloris_packet_up_body_times_out_after_handshake_timeout() {
 #[tokio::test(start_paused = true)]
 async fn pre_auth_timeouts_and_oversized_head_close_connection() {
     let server = XhttpServer::new(opts("auto")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
 
     // 1. Silent client closes after HANDSHAKE_TIMEOUT (15s)
@@ -899,7 +899,7 @@ async fn h1_parser_rejects_smuggling_missing_host_bad_te_and_supports_absolute_f
     let mut o = opts("auto");
     o.host = "url.example".into();
     let server = XhttpServer::new(o).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
     assert_eq!(
         send_h1(&server, &tasks, &on_stream, b"GET /xh/ HTTP/1.1\r\n\r\n")
@@ -1084,7 +1084,7 @@ async fn h1_body_compacts_consumed_prefix_and_caps_chunked_trailers() {
 
     // 3. Over HTTP/1.1 packet-up route, chunked trailer > 4096 B returns 400 (with trailing '\n').
     let server = XhttpServer::new(opts("packet-up")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
     let mut req = Vec::from(
         &b"POST /xh/s1/0 HTTP/1.1\r\nHost: x\r\nReferer: https://x/xh/?x_padding=XXXXXXXXXXXX\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n"[..],
@@ -1104,7 +1104,7 @@ async fn pure_byte_budget_fifo_eviction_on_new_and_existing_sessions() {
     let overhead_2 = PRE_AUTH_SESSION_OVERHEAD + 2;
     let limit = overhead_2 * 2 + 1600;
     let server = XhttpServer::with_pre_auth_limits(opts("packet-up"), limit, 100).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
 
@@ -1226,7 +1226,7 @@ async fn h2_in_flight_packet_up_streams_respect_pre_auth_byte_budget() {
     // Fits 2 in-flight 6000 B posts (each ~8050 B = 2048 overhead + 2 sid + 6000 body = ~16100 B).
     let limit = 16_384;
     let server = XhttpServer::with_pre_auth_limits(o, limit, 100).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
     let (c, s) = duplex(1 << 20);
@@ -1354,7 +1354,7 @@ async fn h2_in_flight_packet_up_streams_respect_pre_auth_byte_budget() {
 async fn h1_multi_conn_slow_packet_up_posts_respect_pre_auth_byte_budget() {
     let limit = 11_000;
     let server = XhttpServer::with_pre_auth_limits(opts("packet-up"), limit, 100).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
 
     let (mut c1, s1) = duplex(1 << 16);
@@ -1424,7 +1424,7 @@ async fn h1_multi_conn_slow_packet_up_posts_respect_pre_auth_byte_budget() {
 async fn large_origin_and_large_sid_zero_byte_streams_accounted_in_budget() {
     let limit = 14_000;
     let server = XhttpServer::with_pre_auth_limits(opts("auto"), limit, 100).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
     let (c, s) = duplex(1 << 20);
@@ -1531,7 +1531,7 @@ async fn old_session_cannot_evict_newer_legitimate_get_on_same_sid_probe() {
     // evict the newer `legit` session; instead `old_s` itself is evicted.
     let limit = 16_384;
     let server = XhttpServer::with_pre_auth_limits(opts("packet-up"), limit, 100).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
 
@@ -1622,7 +1622,7 @@ async fn h2_stalled_peer_large_origin_not_echoed_and_write_timeout_closes_conn()
     // 1. Oversized Origin / Access-Control-Request-Headers (> MAX_CORS_ECHO = 512) fall back
     //    to '*' instead of echoing ~1 MiB into H2 send_buffer; normal Origin is echoed.
     let server = XhttpServer::new(opts("auto")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
     let (c, s) = duplex(1 << 16);
     let srv = {
@@ -1810,7 +1810,7 @@ async fn h2_stalled_peer_large_origin_not_echoed_and_write_timeout_closes_conn()
 #[tokio::test(start_paused = true)]
 async fn h1_stalled_peer_error_and_continue_writes_time_out_cleanly() {
     let server = XhttpServer::new(opts("packet-up")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
 
     // 1. Stalled H1 peer hitting HeadDecision::Error (bad request line) on tiny buffer times out.
@@ -1872,7 +1872,7 @@ async fn h1_pipelined_keepalive_twenty_thousand_requests_constant_stack() {
     // 20,000 pipelined keep-alive requests on one H1 connection must not nest PeekedStream
     // or overflow the worker stack (old code crashed well before 20,000).
     let server = XhttpServer::new(opts("auto")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
     let (c, s) = duplex(1 << 16);
     let srv = {
@@ -1934,7 +1934,7 @@ async fn stream_up_keepalive_exits_on_orphan_reap_when_peer_blocks_writes() {
     // Part A: H2 client sets SETTINGS_INITIAL_WINDOW_SIZE = 0 and sends POST /xh/stalled_h2
     // with Referer (keepalive = true). Orphan reap must cancel keepalive write and release H2 conn.
     let server = XhttpServer::new(opts("stream-up")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
     let (c, s) = duplex(1 << 16);
     let srv_h2 = {
@@ -2047,7 +2047,7 @@ async fn stream_up_keepalive_exits_on_orphan_reap_when_peer_blocks_writes() {
 #[tokio::test]
 async fn h2_download_rst_stream_wakes_half_open_stream_up_reader() {
     let server = XhttpServer::new(opts("stream-up")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
     let (c, s) = duplex(1 << 20);
@@ -2122,7 +2122,7 @@ async fn pre_auth_push_packet_times_out_after_handshake_timeout_and_refunds_byte
     let mut o = opts("packet-up");
     o.sc_max_buffered_posts = "2".into();
     let server = XhttpServer::new(o).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
 
@@ -2194,7 +2194,7 @@ async fn pre_auth_push_packet_times_out_after_handshake_timeout_and_refunds_byte
 async fn h2_evicted_pre_auth_download_sends_rst_stream_cancel() {
     let limit = (PRE_AUTH_SESSION_OVERHEAD + 16) * 2;
     let server = XhttpServer::with_pre_auth_limits(opts("auto"), limit, 1).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<(BoxStream, AuthHandle)>();
     let on_stream: OnStream = Arc::new(move |s, auth| drop(tx.send((s, auth))));
     let (c, s) = duplex(1 << 16);
@@ -2249,7 +2249,7 @@ async fn h2_evicted_pre_auth_download_sends_rst_stream_cancel() {
 #[tokio::test(start_paused = true)]
 async fn h1_ws_path_stalled_upgrade_write_times_out_cleanly() {
     let server = XhttpServer::new(opts("auto")).unwrap();
-    let tasks = Tasks::default();
+    let tasks = Tasks::current(Default::default(), Default::default());
     let on_stream: OnStream = Arc::new(|_, _| {});
 
     // Tiny 32 B duplex buffer stalls upgrade_parsed's 101 Switching Protocols response write.

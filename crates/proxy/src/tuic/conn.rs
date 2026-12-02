@@ -277,7 +277,7 @@ mod tests {
 
         let hub = Arc::new(Hub::default());
         let (assoc, mut inbox) = hub.register(Version::V5).unwrap();
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let reader = tasks.spawn(read_streams(
             Version::V5,
             client_conn.clone(),
@@ -355,7 +355,7 @@ mod tests {
             let server_conn = accept.await.unwrap();
 
             let hub = Arc::new(Hub::default());
-            let tasks = Tasks::default();
+            let tasks = crate::testing::test_tasks();
             let reader = match mode {
                 UdpMode::Datagram => tasks.spawn(read_datagrams(
                     Version::V5,

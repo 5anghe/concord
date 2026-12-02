@@ -10,28 +10,37 @@ use crate::tls13::stream::Tls13Stream;
 #[derive(Clone)]
 pub(crate) struct Browser {
     pub(crate) user_agent: &'static str,
-    pub(crate) tasks: Tasks,
+    pub(crate) tasks: Option<Tasks>,
 }
 
 impl Browser {
     /// Browses briefly rather than hang up at once.
     pub(crate) fn spawn(&self, stream: Tls13Stream, host: String) {
-        let browser = self.clone();
-        self.tasks.spawn_detached(async move {
-            let _ = browse(&browser, stream, host).await;
+        let Some(tasks) = self.tasks.clone() else {
+            return;
+        };
+        let user_agent = self.user_agent;
+        tasks.clone().spawn_detached(async move {
+            let _ = browse(user_agent, &tasks, stream, host).await;
         });
     }
 
     pub(crate) async fn jls_fallback(&self, stream: Tls13Stream, name: &ServerName<'_>) {
-        jls_fallback(stream, authority(name), self.user_agent, &self.tasks).await;
+        if let Some(tasks) = &self.tasks {
+            jls_fallback(stream, authority(name), self.user_agent, tasks).await;
+        }
     }
 }
 
-async fn browse(browser: &Browser, stream: Tls13Stream, host: String) -> Option<()> {
-    let user_agent = browser.user_agent;
+async fn browse(
+    user_agent: &'static str,
+    tasks: &Tasks,
+    stream: Tls13Stream,
+    host: String,
+) -> Option<()> {
     let stream: BoxStream = Box::new(stream);
     let (sender, connection) = h2::client::handshake(stream).await.ok()?;
-    let _driver = AbortOnDropHandle::new(h2_driver(&browser.tasks, connection));
+    let _driver = AbortOnDropHandle::new(h2_driver(tasks, connection));
     let padding = "0".repeat(rand::random_range(30..62usize));
     let request = http::Request::builder()
         .method("GET")

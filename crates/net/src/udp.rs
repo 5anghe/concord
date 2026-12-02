@@ -489,7 +489,7 @@ mod tests {
             Initiator::Direct,
             IpVersion::Dual,
             true,
-            Default::default(),
+            concord_common::Tasks::current(Default::default(), Default::default()),
         );
         (session, platform, loopback_udp().await)
     }
@@ -637,7 +637,7 @@ mod tests {
             IpVersion::Dual,
             &SockOpts::default(),
             Some(&guard),
-            &Default::default(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
         )
         .await
         .unwrap();

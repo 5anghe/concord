@@ -390,7 +390,7 @@ mod tests {
             dns: None,
             congestion: Congestion::Cubic,
             exclusion,
-            tasks: Tasks::default(),
+            tasks: Tasks::current(Default::default(), Default::default()),
         }
     }
 

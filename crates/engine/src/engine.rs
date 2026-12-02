@@ -231,6 +231,7 @@ impl Engine {
             pressure.clone(),
             own.clone(),
         );
+        let trust = TrustCache::new(clock.clone());
         let shared = Shared {
             mesh: make_mesh(config.platform.clone(), own.clone()),
             platform: config.platform,
@@ -242,7 +243,7 @@ impl Engine {
                 current: options,
                 unified_delay: AtomicBool::new(false),
             }),
-            trust: TrustCache::new(clock.clone()),
+            trust,
             clock,
             geo: GeoUpdater::new(geo_store, events.clone(), route.clone()),
             events,
@@ -462,6 +463,7 @@ impl Engine {
             globals,
         } = built;
         applied.fell_back = rejected.is_some();
+        applied.inbound_tls = reconcile::InboundTls::from_trust(trust.clone());
         let selected_file = if standalone && applied.store_selected && rejected.is_none() {
             self.selected_file.open(&home).await
         } else {

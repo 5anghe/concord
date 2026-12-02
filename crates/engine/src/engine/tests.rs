@@ -1051,3 +1051,158 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(clippy::disallowed_methods, reason = "loopback test client and server")]
+async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate_build() {
+    use tokio_rustls::TlsAcceptor;
+
+    async fn start_https(body: &'static str) -> (u16, String, tokio::task::JoinHandle<()>) {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, body);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let pem = ca_params.self_signed(&ca_key).unwrap().pem();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let tls_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 512];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = tls.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (port, pem, task)
+    }
+
+    fn yaml_with_cert(pem: &str, extra: &str) -> String {
+        let indented: String = pem.lines().map(|line| format!("      {line}\n")).collect();
+        format!("tls:\n  custom-certificates:\n    - |\n{indented}{extra}")
+    }
+
+    async fn proxy_https_get(proxy_port: u16, target_port: u16) -> String {
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req = format!(
+            "GET https://127.0.0.1:{target_port}/ HTTP/1.1\r\n\
+             Host: 127.0.0.1:{target_port}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    let (p1, pem1, srv1) = start_https("from-ca1").await;
+    let (p2, pem2, srv2) = start_https("from-ca2").await;
+
+    let (engine, proxy_port, home) =
+        running(&yaml_with_cert(&pem1, "rules:\n  - MATCH,DIRECT\n")).await;
+
+    let ok1 = proxy_https_get(proxy_port, p1).await;
+    assert!(
+        ok1.contains("200 OK") && ok1.ends_with("from-ca1"),
+        "{ok1:?}"
+    );
+    let bad2 = proxy_https_get(proxy_port, p2).await;
+    assert!(
+        !bad2.contains("200 OK"),
+        "untrusted CA 2 unexpectedly accepted: {bad2:?}"
+    );
+
+    // Build a failing candidate config carrying CA 2 (warming TrustCache without installing).
+    let failing_yaml = yaml_with_cert(
+        &pem2,
+        &format!(
+            "mixed-port: {proxy_port}\n\
+             geox-url:\n  mmdb: http://127.0.0.1:1/country.mmdb\n\
+             rules:\n  - GEOIP,CN,DIRECT\n"
+        ),
+    );
+    std::fs::write(home.path().join("config.yaml"), failing_yaml).unwrap();
+    let home_dir = engine.home().unwrap();
+    let profile = apply::load_profile(&engine.shared, &home_dir, None)
+        .await
+        .unwrap();
+    let built = apply::build(
+        &engine.shared,
+        &home_dir,
+        profile,
+        Arc::new(SelectionStore::new()),
+        false,
+    )
+    .await;
+    assert!(built.is_err(), "candidate build must fail");
+
+    // Re-reconciling listeners on the installed generation must still use CA 1, not CA 2.
+    engine.start_listeners().await;
+    let still_ok1 = proxy_https_get(proxy_port, p1).await;
+    assert!(
+        still_ok1.contains("200 OK") && still_ok1.ends_with("from-ca1"),
+        "installed CA 1 must survive failed candidate build: {still_ok1:?}"
+    );
+    let still_bad2 = proxy_https_get(proxy_port, p2).await;
+    assert!(
+        !still_bad2.contains("200 OK"),
+        "failed candidate CA 2 leaked into running listeners: {still_bad2:?}"
+    );
+
+    // Installing a valid generation with CA 2 switches the inbound TLS dialer to CA 2.
+    let gen2_yaml = yaml_with_cert(
+        &pem2,
+        &format!("mixed-port: {proxy_port}\nrules:\n  - MATCH,DIRECT\n"),
+    );
+    std::fs::write(home.path().join("config.yaml"), gen2_yaml).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    let ok2 = proxy_https_get(proxy_port, p2).await;
+    assert!(
+        ok2.contains("200 OK") && ok2.ends_with("from-ca2"),
+        "{ok2:?}"
+    );
+    let bad1 = proxy_https_get(proxy_port, p1).await;
+    assert!(
+        !bad1.contains("200 OK"),
+        "replaced CA 1 still trusted: {bad1:?}"
+    );
+
+    srv1.abort();
+    srv2.abort();
+    engine.shutdown().await;
+}

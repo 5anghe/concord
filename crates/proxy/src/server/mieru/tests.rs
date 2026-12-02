@@ -120,7 +120,10 @@ fn build_client(
     else {
         panic!("mieru outbound config quarantined");
     };
-    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        crate::testing::test_tasks(),
+    );
     crate::build_outbound(&def, &ctx).unwrap()
 }
 
@@ -296,7 +299,7 @@ async fn start_tcp_server(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local = listener.local_addr().unwrap();
     let handler = Arc::new(EchoHandler::default());
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let cx = Arc::new(InboundCx {
         name: "mieru-tcp".into(),
         special: None,
@@ -486,7 +489,7 @@ async fn udp_server_serves_tcp_udp_low_entropy_and_hot_reloads_users() {
     let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let local = std_sock.local_addr().unwrap();
     let handler = Arc::new(EchoHandler::default());
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let cx = Arc::new(InboundCx {
         name: "mieru-udp".into(),
         special: None,
@@ -601,7 +604,7 @@ async fn tcp_idle_timeout_closes_idle_and_partial_frame_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local = listener.local_addr().unwrap();
     let handler = Arc::new(EchoHandler::default());
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let cx = Arc::new(InboundCx {
         name: "mieru-idle".into(),
         special: None,
@@ -699,7 +702,7 @@ async fn udp_cross_peer_replay_rejected_even_with_active_session() {
     let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let local = std_sock.local_addr().unwrap();
     let handler = Arc::new(EchoHandler::default());
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let cx = Arc::new(InboundCx {
         name: "mieru-udp-replay".into(),
         special: None,
@@ -910,7 +913,7 @@ async fn udp_garbage_flood_does_not_evict_replay_nonce() {
     let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let local = std_sock.local_addr().unwrap();
     let handler = Arc::new(EchoHandler::default());
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let cx = Arc::new(InboundCx {
         name: "mieru-udp-flood".into(),
         special: None,
@@ -1133,7 +1136,7 @@ async fn udp_reload_dispatches_ready_packet_to_updated_handler() {
         let local = std_sock.local_addr().unwrap();
         let h1 = Arc::new(EchoHandler::default());
         let h2 = Arc::new(EchoHandler::default());
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let cx1 = Arc::new(InboundCx {
             name: "mieru-udp-cx1".into(),
             special: None,

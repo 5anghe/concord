@@ -57,6 +57,11 @@ pub trait UdpReply: Send + Sync + 'static {
     /// The session behind this reply has ended, so what it holds for the client can go.
     fn session_ended(&self) {}
 
+    /// Mints a dedicated writer owned exclusively by one newly created UDP NAT session.
+    fn open_session(&self) -> Option<Arc<dyn UdpReply>> {
+        None
+    }
+
     /// Hands the receiving side of the session behind this reply to whoever writes its
     /// replies, which then polls `source` instead of the session running a receive task.
     /// `Err` gives `source` back for the session to receive itself.

@@ -1038,7 +1038,7 @@ mod tests {
             name: "tuic-reload".into(),
             special: None,
             handler: flows.clone(),
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let peer = Peer {
             src: incoming.remote_address(),

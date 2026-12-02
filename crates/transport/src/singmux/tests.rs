@@ -274,7 +274,11 @@ async fn a_closed_client_dials_a_new_session_for_the_next_stream() {
         protocol: MuxProtocol::Smux,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
     client.connect_tcp(&target).await.unwrap();
     client.reset();
@@ -335,7 +339,11 @@ async fn h2mux_opens_another_session_at_peer_stream_limit() {
         max_streams: 10,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
     let mut streams = Vec::new();
     for idx in 0..3u8 {
@@ -436,7 +444,11 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
         max_streams: 10,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
     let mut first = client.connect_tcp(&target).await.unwrap();
     first.read_exact(&mut [0u8; 1]).await.unwrap();
@@ -499,7 +511,7 @@ async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_r
                     let _ = super::serve_session(
                         Box::new(far),
                         false,
-                        &Default::default(),
+                        &concord_common::Tasks::current(Default::default(), Default::default()),
                         &|mut stream| {
                             tokio::spawn(async move {
                                 let _ = stream.read_u16().await;
@@ -526,7 +538,11 @@ async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_r
         max_streams: 1,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
 
     let mut first = client.connect_tcp(&target).await.unwrap();
@@ -624,7 +640,7 @@ async fn reusable_session_offer_uses_single_pool_lock_without_dial_gate() {
                     let _ = super::serve_session(
                         Box::new(far),
                         false,
-                        &Default::default(),
+                        &concord_common::Tasks::current(Default::default(), Default::default()),
                         &|mut stream| {
                             tokio::spawn(async move {
                                 let _ = stream.read_u16().await;
@@ -651,7 +667,11 @@ async fn reusable_session_offer_uses_single_pool_lock_without_dial_gate() {
         min_streams: 1,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
 
     // First stream dials session #0.
@@ -700,8 +720,8 @@ async fn reusable_session_offer_uses_single_pool_lock_without_dial_gate() {
     drop(second);
 }
 
-#[test]
-fn evicted_closed_session_closes_outside_pool_lock() {
+#[tokio::test]
+async fn evicted_closed_session_closes_outside_pool_lock() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
@@ -742,7 +762,11 @@ fn evicted_closed_session_closes_outside_pool_lock() {
     }
 
     let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
-    let client = SingMuxClient::new(SingMuxOptions::default(), dial, Default::default());
+    let client = SingMuxClient::new(
+        SingMuxOptions::default(),
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
@@ -943,8 +967,8 @@ impl super::MuxSession for Admitting {
     }
 }
 
-#[test]
-fn brutal_passes_over_a_session_that_takes_no_more_streams() {
+#[tokio::test]
+async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
     use std::sync::Arc;
 
     use super::PoolPick;
@@ -957,7 +981,11 @@ fn brutal_passes_over_a_session_that_takes_no_more_streams() {
         }),
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let draining: Arc<dyn super::MuxSession> = Arc::new(Admitting(false));
     lock(&client.pool).sessions.push(draining.clone());
     assert!(matches!(client.try_pick_reusable(), PoolPick::NeedDial(_)));
@@ -1096,8 +1124,8 @@ impl super::MuxSession for AdmitsLater {
     }
 }
 
-#[test]
-fn brutal_asks_each_session_once_per_pick() {
+#[tokio::test]
+async fn brutal_asks_each_session_once_per_pick() {
     use std::sync::Arc;
 
     use super::PoolPick;
@@ -1110,7 +1138,11 @@ fn brutal_asks_each_session_once_per_pick() {
         }),
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let session: Arc<dyn super::MuxSession> =
         Arc::new(AdmitsLater(std::sync::atomic::AtomicBool::new(false)));
     lock(&client.pool).sessions.push(session);

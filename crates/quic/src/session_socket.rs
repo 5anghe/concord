@@ -303,7 +303,11 @@ mod tests {
     #[tokio::test]
     async fn a_session_that_takes_datagrams_gets_them_in_order_from_the_send_itself() {
         let session = Arc::new(GateSession::default());
-        let socket = SessionSocket::new(session.clone(), remote(), &Default::default());
+        let socket = SessionSocket::new(
+            session.clone(),
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         for data in [&b"one"[..], b"two", b"three"] {
             socket.try_send(&transmit(data)).unwrap();
         }
@@ -317,7 +321,11 @@ mod tests {
     async fn a_pending_datagram_is_finished_by_the_send_task_and_wakes_the_writer() {
         let session = Arc::new(GateSession::default());
         lock(&session.0).hold_after = Some(1);
-        let socket = SessionSocket::new(session.clone(), remote(), &Default::default());
+        let socket = SessionSocket::new(
+            session.clone(),
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut poller = socket.clone().create_io_poller();
         socket.try_send(&transmit(b"first")).unwrap();
         socket.try_send(&transmit(b"second")).unwrap();
@@ -343,7 +351,11 @@ mod tests {
         const COUNT: u32 = 1000;
         let session = Arc::new(GateSession::default());
         lock(&session.0).hold_after = Some(7);
-        let socket = SessionSocket::new(session.clone(), remote(), &Default::default());
+        let socket = SessionSocket::new(
+            session.clone(),
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let releaser = {
             let session = session.clone();
             tokio::spawn(async move {
@@ -377,12 +389,20 @@ mod tests {
     async fn a_session_error_reaches_the_send_and_the_writer() {
         let session = Arc::new(GateSession::default());
         lock(&session.0).fail = true;
-        let socket = SessionSocket::new(session.clone(), remote(), &Default::default());
+        let socket = SessionSocket::new(
+            session.clone(),
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         assert!(socket.try_send(&transmit(b"x")).is_err());
 
         let session = Arc::new(GateSession::default());
         lock(&session.0).hold_after = Some(1);
-        let socket = SessionSocket::new(session.clone(), remote(), &Default::default());
+        let socket = SessionSocket::new(
+            session.clone(),
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut poller = socket.clone().create_io_poller();
         socket.try_send(&transmit(b"first")).unwrap();
         socket.try_send(&transmit(b"held")).unwrap();

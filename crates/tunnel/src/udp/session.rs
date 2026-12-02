@@ -144,13 +144,14 @@ pub(super) fn create_and_start_deferred(
             SocketAddr::new(state.dst_ip.unwrap_or(IpAddr::from([0, 0, 0, 0])), port)
         }
     };
+    let (session_reply, reply) = SessionReply::open(reply);
     let now = inner.nat.now();
     let session = Arc::new(Session {
         owner,
         key,
         inner: associated,
         registration,
-        reply: ArcSwap::from_pointee(reply.clone()),
+        reply: session_reply,
         first_target,
         restore: RwLock::new(HashMap::new()),
         has_restore: AtomicBool::new(false),
@@ -162,7 +163,7 @@ pub(super) fn create_and_start_deferred(
         ended: AtomicBool::new(false),
         replies: Mutex::new(None),
     });
-    if !adopt(inner, &session, reply) {
+    if !adopt(inner, &session, &reply) {
         let spawned = inner
             .tasks
             .spawn_to_end(receive_loop(inner.clone(), session.clone()));

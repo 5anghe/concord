@@ -221,7 +221,7 @@ mod tests {
             name: Arc::from(name),
             special: None,
             handler: Arc::new(NullHandler),
-            tasks: Tasks::default(),
+            tasks: Tasks::current(Default::default(), Default::default()),
         })
     }
 
@@ -265,8 +265,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn typed_reload_applies_matching_type_and_requests_rebind_on_mismatch() {
+    #[tokio::test]
+    async fn typed_reload_applies_matching_type_and_requests_rebind_on_mismatch() {
         let reloads = Arc::new(AtomicUsize::new(0));
         let first = UdpEndpointService::new(EpA {
             key: 1,

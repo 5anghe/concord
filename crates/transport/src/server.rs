@@ -575,9 +575,14 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(4096);
         client.write_all(H2_PREFACE).await.unwrap();
         let on_stream: OnStream = Arc::new(|_, _| panic!("no stream was opened"));
-        let err = accept(Box::new(server), &grpc("g"), &Tasks::default(), on_stream)
-            .await
-            .unwrap_err();
+        let err = accept(
+            Box::new(server),
+            &grpc("g"),
+            &Tasks::current(Default::default(), Default::default()),
+            on_stream,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await.unwrap();
@@ -589,7 +594,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(1 << 16);
         let (streams, mut opened) = tokio::sync::mpsc::unbounded_channel();
         let on_stream: OnStream = Arc::new(move |stream, _| drop(streams.send(stream)));
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let (mut requests, connection) = h2::client::handshake(client).await.unwrap();
         let driver = tokio::spawn(connection);
         accept(Box::new(server), &grpc("g"), &tasks, on_stream)
@@ -724,7 +729,7 @@ mod tests {
             xhttp: None,
         };
         let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
-        let tasks = Tasks::default();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let start = tokio::time::Instant::now();
         let accept_task =
             tokio::spawn(

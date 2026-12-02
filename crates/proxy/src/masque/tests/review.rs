@@ -11,7 +11,7 @@ fn config(server: &fixture::Server, network: &str) -> Config {
     Config::new(
         opts,
         Egress::new(&def.name, &def.common),
-        &BuildCtx::new(TrustStore::new(b"", vec![])),
+        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
     )
     .unwrap()
 }

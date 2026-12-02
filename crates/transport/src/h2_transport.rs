@@ -98,9 +98,13 @@ mod tests {
             hosts: vec!["a.example.com".into()],
             path: "/vm".into(),
         };
-        let mut conn = connect(Box::new(client), &opts, &Default::default())
-            .await
-            .unwrap();
+        let mut conn = connect(
+            Box::new(client),
+            &opts,
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .unwrap();
         conn.write_all(b"hello").await.unwrap();
         let mut back = [0u8; 5];
         conn.read_exact(&mut back).await.unwrap();
@@ -116,10 +120,14 @@ mod tests {
     #[tokio::test]
     async fn empty_host_list_is_rejected() {
         let (client, _server) = duplex(64);
-        let err = connect(Box::new(client), &H2Options::default(), &Default::default())
-            .await
-            .err()
-            .unwrap();
+        let err = connect(
+            Box::new(client),
+            &H2Options::default(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

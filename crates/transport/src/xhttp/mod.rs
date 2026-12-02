@@ -590,7 +590,13 @@ mod tests {
             reuse: Some(XhttpReuse::default()),
             ..XhttpOptions::default()
         };
-        let client = XhttpClient::new(opts, dial, None, Tasks::default()).unwrap();
+        let client = XhttpClient::new(
+            opts,
+            dial,
+            None,
+            Tasks::current(Default::default(), Default::default()),
+        )
+        .unwrap();
 
         let mut conn1 = client.dial().await.unwrap();
         let mut mark = [0u8; 1];

@@ -46,6 +46,10 @@ fn connector_with(
                 short_id,
                 support_x25519mlkem768: mlkem,
             }),
+            tasks: Some(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
             ..TlsOptions::default()
         },
         trust,

@@ -803,7 +803,12 @@ mod tests {
         let inner = TokioRuntime
             .wrap_udp_socket(socket.into_std().unwrap())
             .unwrap();
-        WrappedSocket::new(inner, obfs, hop, &Default::default())
+        WrappedSocket::new(
+            inner,
+            obfs,
+            hop,
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        )
     }
 
     async fn advance_hop(period: Duration) {
@@ -886,7 +891,7 @@ mod tests {
             client,
             Obfs::None,
             Some((base.port(), hop, Some(net.opener()))),
-            &Default::default(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
         );
         send(&socket, base, b"one").await;
         let (data, from0) = first.recv_from(PAUSED_RECV_LIMIT).await;
@@ -961,7 +966,7 @@ mod tests {
             client,
             Obfs::None,
             Some((base.port(), hop, Some(opener))),
-            &Default::default(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
         );
 
         send(&socket, base, b"one").await;
@@ -1086,7 +1091,7 @@ mod tests {
             prev.clone(),
             Obfs::None,
             Some((base.port(), hop, Some(opener))),
-            &Default::default(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
         );
         advance_hop(period).await;
         assert_eq!(socket.local_addr().unwrap(), curr.local_addr().unwrap());
@@ -1132,7 +1137,7 @@ mod tests {
             held_prev,
             Obfs::None,
             Some((base.port(), hop, Some(opener))),
-            &Default::default(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
         );
         advance_hop(period).await;
 
@@ -1197,7 +1202,7 @@ mod tests {
             held0,
             Obfs::None,
             Some((peer.port(), hop, Some(opener))),
-            &Default::default(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
         );
         let mut poller = socket.clone().create_io_poller();
         tokio::time::timeout(

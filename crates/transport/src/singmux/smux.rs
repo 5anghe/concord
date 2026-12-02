@@ -556,7 +556,10 @@ mod tests {
     #[tokio::test]
     async fn first_smux_syn_matches_mihomo_and_sing_box_client_bytes() {
         let (near, mut far) = duplex(128);
-        let session = SmuxSession::new(Box::new(near), &Default::default());
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let _first = session.open().await.unwrap();
         let mut header = [0; 8];
         far.read_exact(&mut header).await.unwrap();
@@ -569,7 +572,10 @@ mod tests {
     #[tokio::test]
     async fn opening_past_the_last_id_fails_without_reusing_one() {
         let (near, mut far) = duplex(128);
-        let session = SmuxSession::new(Box::new(near), &Default::default());
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         session.core.last_id.store(u32::MAX - 2, Ordering::Relaxed);
         assert!(session.can_take_new_request());
         let _last = session.open().await.unwrap();
@@ -595,7 +601,10 @@ mod tests {
     #[tokio::test]
     async fn streams_waiting_on_a_full_session_take_turns_in_arrival_order() {
         let (near, mut far) = duplex(64);
-        let session = SmuxSession::new(Box::new(near), &Default::default());
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut streams = Vec::new();
         for _ in 0..4 {
             streams.push(session.open().await.unwrap());
@@ -630,7 +639,10 @@ mod tests {
     #[tokio::test]
     async fn a_writer_gone_mid_frame_leaves_the_whole_frame_before_the_next() {
         let (near, mut far) = duplex(64);
-        let session = SmuxSession::new(Box::new(near), &Default::default());
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut first = session.open().await.unwrap();
         let mut second = session.open().await.unwrap();
         next_frame(&mut far).await;
@@ -664,7 +676,10 @@ mod tests {
     #[tokio::test]
     async fn a_frame_nobody_follows_is_finished_by_the_session() {
         let (near, mut far) = duplex(64);
-        let session = SmuxSession::new(Box::new(near), &Default::default());
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut stream = session.open().await.unwrap();
         next_frame(&mut far).await;
         stream.write_all(&[4; 5000]).await.unwrap();
@@ -715,7 +730,10 @@ mod tests {
     #[tokio::test]
     async fn a_writer_dropped_while_waiting_leaves_its_place_to_the_next() {
         let (near, mut far) = duplex(64);
-        let session = SmuxSession::new(Box::new(near), &Default::default());
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut streams = Vec::new();
         for _ in 0..3 {
             streams.push(session.open().await.unwrap());
@@ -762,7 +780,10 @@ mod tests {
         const STREAMS: u32 = 8;
         const WRITES: u32 = 300;
         let (near, far) = duplex(256);
-        let session = SmuxSession::new(Box::new(near), &Default::default());
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let reader = tokio::spawn(async move {
             let mut far = far;
             let mut frames = 0usize;
@@ -824,7 +845,10 @@ mod tests {
     async fn streams_contending_for_the_session_alternate() {
         const FRAMES: usize = 200;
         let (near, mut far) = duplex(64);
-        let session = SmuxSession::new(Box::new(near), &Default::default());
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
         let mut writers = Vec::new();
         for _ in 0..2 {
             let mut stream = session.open().await.unwrap();
@@ -856,7 +880,10 @@ mod tests {
         for read_first in [true, false] {
             let (near, far) = duplex(64 * 1024);
             let (mut far_read, mut far_write) = tokio::io::split(far);
-            let session = SmuxSession::new(Box::new(near), &Default::default());
+            let session = SmuxSession::new(
+                Box::new(near),
+                &concord_common::Tasks::current(Default::default(), Default::default()),
+            );
             let first = session.open().await.unwrap();
             let mut second = session.open().await.unwrap();
             assert_eq!(next_frame(&mut far_read).await, (CMD_SYN, FIRST_STREAM_ID));

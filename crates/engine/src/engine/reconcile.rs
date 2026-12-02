@@ -2,15 +2,43 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use concord_common::BoxStream;
 use concord_common::sync::lock;
 use concord_group::Outbounds;
-use concord_inbound::ListenSpec;
+use concord_inbound::{ListenSpec, TlsDialer, TlsFuture};
+use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 
 use super::Engine;
 use crate::apply::{Applied, listen_spec};
 use crate::dns_server::DnsServer;
 use crate::faults::{Service, ServiceFault};
 use crate::ntp::{self, NtpSettings};
+
+/// HTTP/1.1 client TLS dialer bound to one installed configuration's `TrustStore`.
+pub(super) struct InboundTls(Arc<TlsConnector>);
+
+impl InboundTls {
+    pub(super) fn from_trust(trust: Arc<TrustStore>) -> Option<Arc<dyn TlsDialer>> {
+        match TlsConnector::new(TlsOptions::default(), trust) {
+            Ok(connector) => Some(Arc::new(Self(Arc::new(connector)))),
+            Err(err) => {
+                tracing::error!(
+                    "inbound TLS connector unavailable for installed trust store: {err}"
+                );
+                None
+            }
+        }
+    }
+}
+
+impl TlsDialer for InboundTls {
+    fn connect(&self, stream: BoxStream, server_name: String) -> TlsFuture {
+        let connector = self.0.clone();
+        Box::pin(async move {
+            Ok(Box::new(connector.connect(stream, &server_name).await?) as BoxStream)
+        })
+    }
+}
 
 impl Engine {
     /// `dns.listen` serves only while the core runs, like the listeners.
@@ -74,6 +102,7 @@ impl Engine {
                 &spec,
                 applied.inbounds.clone(),
                 handler,
+                applied.inbound_tls.clone(),
                 self.shared.proxy_tasks.tasks(),
             )
             .await;

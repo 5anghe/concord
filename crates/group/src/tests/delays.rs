@@ -170,13 +170,28 @@ async fn the_supervisor_restarts_only_a_schedule_whose_spec_changed() {
     let mut supervisor = Supervisor::default();
     let stop = CancellationToken::new();
     let weak = Arc::downgrade(&rig.out);
-    supervisor.reconcile(rig.out.checks(), &weak, &stop, &Default::default());
+    supervisor.reconcile(
+        rig.out.checks(),
+        &weak,
+        &stop,
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     assert_eq!((supervisor.running(), supervisor.restarts()), (1, 0));
-    supervisor.reconcile(rig.out.checks(), &weak, &stop, &Default::default());
+    supervisor.reconcile(
+        rig.out.checks(),
+        &weak,
+        &stop,
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     assert_eq!(supervisor.restarts(), 0);
     let check = rig.out.group("u").unwrap().checks().next().unwrap().clone();
     check.register_extra("http://extra.test/", &StatusRanges::default(), "", 60);
-    supervisor.reconcile(rig.out.checks(), &weak, &stop, &Default::default());
+    supervisor.reconcile(
+        rig.out.checks(),
+        &weak,
+        &stop,
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     assert_eq!(supervisor.restarts(), 1);
     stop.cancel();
 }

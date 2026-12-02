@@ -201,7 +201,11 @@ fn built(port: u16, extra: Value) -> Result<Naive, BuildError> {
     let concord_config::proxy::ProxyKind::Naive(opts) = &def.kind else {
         unreachable!()
     };
-    naive(&def, opts, &BuildCtx::new(TrustStore::new(b"", vec![])))
+    naive(
+        &def,
+        opts,
+        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
+    )
 }
 
 pub(super) async fn echo(node: &dyn Outbound, payload: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -655,7 +659,10 @@ async fn naive_h2_opens_whole_read_tls() {
     let concord_config::ProxyKind::Naive(opts) = &def.kind else {
         panic!("expected naive kind");
     };
-    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        crate::testing::test_tasks(),
+    );
     let outbound = naive(&def, opts, &ctx).unwrap();
     let Dialer::H2 { link, .. } = &outbound.dialer else {
         panic!("expected h2 dialer");

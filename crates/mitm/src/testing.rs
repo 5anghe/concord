@@ -426,7 +426,7 @@ pub(crate) fn rig_without_ca(server: &TestServer, runtime: Option<Arc<dyn Script
         clock: Arc::new(UtcClock),
         runtime,
         events: notices.clone(),
-        tasks: concord_common::Tasks::default(),
+        tasks: concord_common::Tasks::current(Default::default(), Default::default()),
         android: false,
     });
     Rig {
