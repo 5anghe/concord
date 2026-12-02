@@ -185,14 +185,10 @@ pub(super) fn sniff_http2(input: &[u8]) -> Result<String, SniffError> {
 
         b = rest;
         let payload_offset = total - b.len();
-        // The preface must be followed by a non-ACK SETTINGS frame.
-        if payload_offset == H2_CLIENT_PREFACE.len() + H2_FRAME_HEADER_LEN
-            && (frame_type != H2_FRAME_SETTINGS || flags & H2_FLAG_ACK != 0)
+        let first_frame = payload_offset == H2_CLIENT_PREFACE.len() + H2_FRAME_HEADER_LEN;
+        if (first_frame && (frame_type != H2_FRAME_SETTINGS || flags & H2_FLAG_ACK != 0))
+            || length > H2_DEFAULT_MAX_FRAME_SIZE
         {
-            return Err(SniffError::NoClue);
-        }
-        if length > H2_DEFAULT_MAX_FRAME_SIZE {
-            // No server SETTINGS can arrive yet, so the default size applies.
             return Err(SniffError::NoClue);
         }
         if frame_type == H2_FRAME_SETTINGS {
@@ -202,10 +198,9 @@ pub(super) fn sniff_http2(input: &[u8]) -> Result<String, SniffError> {
             }
         }
         if header_stream_id == 0 {
-            if frame_type == H2_FRAME_CONTINUATION {
-                return Err(SniffError::NoClue);
-            }
-            if frame_type == H2_FRAME_HEADERS && stream_id == 0 {
+            if frame_type == H2_FRAME_CONTINUATION
+                || (frame_type == H2_FRAME_HEADERS && stream_id == 0)
+            {
                 return Err(SniffError::NoClue);
             }
         } else if frame_type != H2_FRAME_CONTINUATION || stream_id != header_stream_id {
@@ -276,7 +271,10 @@ pub(super) fn sniff_http2(input: &[u8]) -> Result<String, SniffError> {
             let mut want = payload_offset + length;
             if available_end < fragment_end {
                 // More HPACK bytes may finish the authority before the frame ends.
-                want = total + 1;
+                let extra = decoder.needed_more().max(1);
+                want = total
+                    .saturating_add(extra)
+                    .min(payload_offset + fragment_end);
                 if b.len() < fragment_start {
                     want = payload_offset + fragment_start + 1;
                 }

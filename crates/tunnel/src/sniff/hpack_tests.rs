@@ -15,7 +15,7 @@ fn decode_block(decoder: &mut Decoder, block: &[u8]) -> Vec<(String, String)> {
     decoder
         .write(block, |name, value| fields.push((text(name), text(value))))
         .unwrap();
-    assert!(decoder.saved.is_empty(), "truncated header block");
+    assert!(decoder.pending.is_none(), "truncated header block");
     decoder.first_field = true;
     fields
 }
@@ -269,7 +269,7 @@ fn every_series_decodes_when_fed_one_byte_at_a_time() {
                     .write(&[byte], |n, v| fields.push((text(n), text(v))))
                     .unwrap();
             }
-            assert!(decoder.saved.is_empty());
+            assert!(decoder.pending.is_none());
             decoder.first_field = true;
             assert_eq!(fields, owned(step.fields));
             assert_eq!(decoder.dynamic_size(), step.size);
@@ -387,4 +387,19 @@ fn random_bytes_never_panic() {
         }
         let _ = huffman_decode(&data);
     }
+}
+
+#[test]
+fn pending_state_clears_on_decode_error() {
+    let mut decoder = Decoder::new(4096);
+    // Start a Huffman-encoded literal name of length 1, missing its payload byte.
+    decoder.write(&[0x00, 0x81], |_, _| {}).unwrap();
+    assert_eq!(decoder.needed_more(), 1);
+    assert!(decoder.pending.is_some());
+
+    // Invalid Huffman padding (0x00 is invalid 8-bit EOS/padding) fails decoding
+    // and must clear both the buffered bytes and the pending byte hint.
+    assert_eq!(decoder.write(&[0x00, 0x00], |_, _| {}), Err(DecodeError));
+    assert_eq!(decoder.needed_more(), 0);
+    assert!(decoder.pending.is_none());
 }

@@ -7,7 +7,14 @@ use crate::sniff::testdata::{
 use crate::sniff::testkit::make_client_hello;
 
 fn sniffer() -> QuicSniffer {
-    QuicSniffer::new(Policy::permissive(), true)
+    QuicSniffer::new(Policy::permissive(), DestOverride::ReplaceHost)
+}
+
+fn reassembler_mut(sniffer: &mut QuicSniffer) -> &mut Reassembler {
+    match &mut sniffer.state {
+        QuicState::Waiting(r) => r,
+        _ => panic!("expected Waiting state"),
+    }
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -69,9 +76,9 @@ fn feed_all(sniffer: &mut QuicSniffer, packets: &[Vec<u8>]) {
 }
 
 fn with_stale_keys(sniffer: &mut QuicSniffer, first_packet: &[u8]) {
-    let version = sniffer.version_for(&first_packet[1..5]).unwrap();
-    sniffer
-        .initial_keys
+    let r = reassembler_mut(sniffer);
+    let version = r.version_for(&first_packet[1..5]).unwrap();
+    r.initial_keys
         .push(InitialKey::new(b"stale initial dcid", version).unwrap());
 }
 
@@ -190,7 +197,7 @@ fn a_finished_sniffer_ignores_further_packets() {
 fn client_hello_followed_by_crypto_data() {
     let mut hello = make_client_hello("example.com", 0);
     hello.extend_from_slice(&[0x02, 0, 0, 0]);
-    let mut q = sniffer();
+    let mut q = Reassembler::default();
     q.add_crypto_data(0, &hello).unwrap();
     assert_eq!(q.try_assemble(), Ok(Some("example.com".to_string())));
 }
@@ -198,7 +205,7 @@ fn client_hello_followed_by_crypto_data() {
 #[test]
 fn one_byte_gap_remains_incomplete() {
     let hello = make_client_hello("example.com", 0);
-    let mut q = sniffer();
+    let mut q = Reassembler::default();
     q.add_crypto_data(0, &hello[..1]).unwrap();
     q.add_crypto_data(2, &hello[2..]).unwrap();
     assert_eq!(q.try_assemble(), Ok(None));
@@ -211,7 +218,7 @@ fn one_byte_gap_remains_incomplete() {
 #[test]
 fn many_sparse_fragments() {
     let hello = make_client_hello("example.com", 4 * 1024);
-    let mut q = sniffer();
+    let mut q = Reassembler::default();
     for i in (0..hello.len()).step_by(2) {
         q.add_crypto_data(i as u64, &hello[i..i + 1]).unwrap();
     }
@@ -226,7 +233,7 @@ fn many_sparse_fragments() {
 fn client_hello_larger_than_16_kib() {
     let hello = make_client_hello("example.com", 20 * 1024);
     assert!(hello.len() > 16 * 1024);
-    let mut q = sniffer();
+    let mut q = Reassembler::default();
     q.add_crypto_data(0, &hello[..4096]).unwrap();
     assert_eq!(q.crypto.len(), 4096);
     q.add_crypto_data(4096, &hello[4096..]).unwrap();
@@ -239,7 +246,7 @@ fn server_name_before_client_hello_padding() {
     let padding_len = 20 * 1024;
     let hello = make_client_hello("example.com", padding_len);
     let prefix_len = hello.len() - (4 + padding_len);
-    let mut q = sniffer();
+    let mut q = Reassembler::default();
     q.add_crypto_data(0, &hello[..prefix_len]).unwrap();
     assert!(q.contiguous_end < hello.len());
     assert_eq!(q.try_assemble(), Ok(Some("example.com".to_string())));
@@ -247,7 +254,7 @@ fn server_name_before_client_hello_padding() {
 
 #[test]
 fn crypto_data_is_bounded() {
-    let mut q = sniffer();
+    let mut q = Reassembler::default();
     assert_eq!(
         q.add_crypto_data(MAX_CRYPTO_STREAM_OFFSET as u64, &[1]),
         Err(SniffError::ShortBuffer)
@@ -261,7 +268,7 @@ fn crypto_data_is_bounded() {
         Ok(())
     );
 
-    let mut q = sniffer();
+    let mut q = Reassembler::default();
     q.add_crypto_data(0, &[1, 1, 0, 0]).unwrap();
     assert_eq!(q.try_assemble(), Err(SniffError::ShortBuffer));
 }
@@ -304,8 +311,10 @@ fn retains_retry_epoch_across_header_dcid_changes() {
     let retry_key = InitialKey::new(retry, &V1).unwrap();
     let mut original_key = InitialKey::new(original, &V1).unwrap();
     original_key.largest_packet_number = 200;
-    let mut q = sniffer();
-    q.initial_keys = vec![original_key];
+    let mut q = Reassembler {
+        initial_keys: vec![original_key],
+        ..Default::default()
+    };
 
     let plaintext = b"retry payload";
     let (packet, pn_offset) = protected_initial(&V1, retry, &retry_key.labels, 256, 1, plaintext);
@@ -332,9 +341,10 @@ fn continues_after_a_delayed_packet_outside_the_reconstruction_window() {
     let mut key = InitialKey::new(dest_conn_id, &V1).unwrap();
     key.largest_packet_number = 200;
     let mut q = sniffer();
-    q.version = Some(&V1);
+    let r = reassembler_mut(&mut q);
+    r.version = Some(&V1);
     let labels = Labels::derive(dest_conn_id, &V1).unwrap();
-    q.initial_keys = vec![key];
+    r.initial_keys = vec![key];
 
     let (delayed, _) = protected_initial(
         &V1,
@@ -418,23 +428,69 @@ fn retry_and_short_header_packets_consume_the_rest_of_the_datagram() {
 fn rejects_reason_length_larger_than_remaining_data() {
     let mut data = vec![FRAME_CONNECTION_CLOSE, 0, 0];
     data.extend_from_slice(&[0xff; 8]);
-    assert_eq!(sniffer().read_frames(&data), Err(SniffError::UnexpectedEof));
+    assert_eq!(
+        Reassembler::default().read_frames(&data),
+        Err(SniffError::UnexpectedEof)
+    );
 }
 
 #[test]
 fn frames_other_than_the_initial_set_are_rejected() {
     assert_eq!(
-        sniffer().read_frames(&[0x08]),
+        Reassembler::default().read_frames(&[0x08]),
         Err(SniffError::NotQuicInitial)
     );
     let mut ack = vec![FRAME_ACK_WITH_ECN, 5, 0, 1, 0, 1, 1, 0, 0, 0];
-    assert_eq!(sniffer().read_frames(&ack), Ok(()));
+    assert_eq!(Reassembler::default().read_frames(&ack), Ok(()));
     ack.truncate(8);
-    assert_eq!(sniffer().read_frames(&ack), Err(SniffError::UnexpectedEof));
     assert_eq!(
-        sniffer().read_frames(&[FRAME_CRYPTO, 0, 5, 1]),
+        Reassembler::default().read_frames(&ack),
         Err(SniffError::UnexpectedEof)
     );
+    assert_eq!(
+        Reassembler::default().read_frames(&[FRAME_CRYPTO, 0, 5, 1]),
+        Err(SniffError::UnexpectedEof)
+    );
+}
+
+#[test]
+fn completing_or_closing_drops_reassembly_state_and_keys() {
+    let first = unhex(QUIC_NGINX[0]);
+    let second = unhex(QUIC_NGINX[1]);
+
+    // Completion drops Reassembler (both crypto buffer and initial_keys).
+    let mut q = sniffer();
+    q.feed(&first);
+    assert!(matches!(
+        &q.state,
+        QuicState::Waiting(r) if !r.initial_keys.is_empty() && !r.crypto.is_empty()
+    ));
+    q.feed(&second);
+    assert!(matches!(&q.state, QuicState::Found(h) if h == "quic.nginx.org"));
+
+    // Explicit close transitions to Closed and drops Reassembler.
+    let mut q = sniffer();
+    q.feed(&first);
+    q.close();
+    assert!(matches!(q.state, QuicState::Closed));
+    assert!(q.into_outcome().is_none());
+
+    // Invalid SNI (IP literal) is rejected at outcome construction.
+    let dest_conn_id = [3u8; 8];
+    let labels = Labels::derive(&dest_conn_id, &V1).unwrap();
+    let ip_hello = make_client_hello("10.42.0.243", 0);
+    let (pkt, _) = protected_initial(
+        &V1,
+        &dest_conn_id,
+        &labels,
+        0,
+        1,
+        &crypto_frame(0, &ip_hello),
+    );
+    let mut q = sniffer();
+    q.feed(&pkt);
+    assert!(q.finished());
+    assert!(q.into_outcome().is_none());
 }
 
 #[test]
@@ -464,9 +520,9 @@ fn random_bytes_never_panic() {
         let mut q = sniffer();
         q.feed(&data);
         q.feed(&data);
-        let _ = sniffer().read_frames(&data);
-        let mut q = sniffer();
-        let _ = q.add_crypto_data(next() % 70_000, &data);
-        let _ = q.try_assemble();
+        let _ = Reassembler::default().read_frames(&data);
+        let mut r = Reassembler::default();
+        let _ = r.add_crypto_data(next() % 70_000, &data);
+        let _ = r.try_assemble();
     }
 }

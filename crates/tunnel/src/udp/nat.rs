@@ -384,7 +384,7 @@ pub(super) async fn finish_sniffing(flow: &Flow, state: &mut FlowState) {
     tokio::pin!(notified);
     notified.as_mut().enable();
     let deadline = match &lock(&flow.pending).sniff {
-        SniffState::Waiting { sniffer, deadline } if !sniffer.finished() => Some(*deadline),
+        SniffState::Waiting { deadline, .. } => Some(*deadline),
         _ => None,
     };
     if let Some(deadline) = deadline

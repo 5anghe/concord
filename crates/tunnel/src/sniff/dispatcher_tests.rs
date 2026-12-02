@@ -101,7 +101,7 @@ fn with_stubs(mut dispatcher: Dispatcher, stubs: Vec<(Stub, bool)>) -> Dispatche
         .into_iter()
         .map(|(stub, override_dest)| Configured {
             ports: vec![(0, u16::MAX)],
-            override_dest,
+            override_dest: DestOverride::from_bool(override_dest),
             transport: Transport::Stream(Box::new(stub)),
         })
         .collect();
@@ -244,10 +244,20 @@ async fn feed_loop() {
         let mut head = Vec::new();
         let start = Instant::now();
 
-        let result = dispatcher.sniff_domain(&mut reader, &mut head, 80).await;
+        let result = dispatcher
+            .sniff_domain(&mut reader, &mut head, dispatcher.tcp_candidates(80))
+            .await;
 
         match (case.host, case.error) {
-            (Some(host), _) => assert_eq!(result, Ok((host.to_string(), true)), "{}", case.name),
+            (Some(host), _) => assert_eq!(
+                result,
+                Ok((
+                    ValidatedHost::parse(host.to_string()).unwrap(),
+                    DestOverride::ReplaceHost
+                )),
+                "{}",
+                case.name
+            ),
             (None, Some(error)) => assert_eq!(result, Err(error), "{}", case.name),
             (None, None) => unreachable!(),
         }
@@ -318,9 +328,17 @@ async fn reads_the_smallest_candidate_request_next() {
     let mut reader = ChunkedReader::new(&[SEGMENT, SEGMENT, SEGMENT]);
     let mut head = Vec::new();
 
-    let result = dispatcher.sniff_domain(&mut reader, &mut head, 80).await;
+    let result = dispatcher
+        .sniff_domain(&mut reader, &mut head, dispatcher.tcp_candidates(80))
+        .await;
 
-    assert_eq!(result, Ok(("fast.example.com".to_string(), false)));
+    assert_eq!(
+        result,
+        Ok((
+            ValidatedHost::parse("fast.example.com".to_string()).unwrap(),
+            DestOverride::KeepOriginal
+        ))
+    );
     assert_eq!(*lock(&slow_seen), vec![10]);
     assert_eq!(*lock(&fast_seen), vec![10, 20]);
     assert_eq!(reader.chunks.len(), 1);
@@ -334,26 +352,115 @@ async fn continues_after_an_invalid_host() {
     let mut reader = ChunkedReader::new(&[SEGMENT]);
     let mut head = Vec::new();
 
-    let result = dispatcher.sniff_domain(&mut reader, &mut head, 80).await;
+    let result = dispatcher
+        .sniff_domain(&mut reader, &mut head, dispatcher.tcp_candidates(80))
+        .await;
 
-    assert_eq!(result, Ok(("example.com".to_string(), false)));
+    assert_eq!(
+        result,
+        Ok((
+            ValidatedHost::parse("example.com".to_string()).unwrap(),
+            DestOverride::KeepOriginal
+        ))
+    );
     assert_eq!(*lock(&invalid_seen), vec![10]);
     assert_eq!(*lock(&valid_seen), vec![10]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_follow_up_read_failure_keeps_the_head_and_is_not_cached_by_sniff_domain() {
+async fn a_follow_up_read_failure_through_sniff_tcp_keeps_head_and_records_failure() {
     let (waiting, _) = stub(|d| need(d.len() + 1));
     let dispatcher = with_stubs(pure_ip(), vec![(waiting, false)]);
     let mut reader = ChunkedReader::new(&[SEGMENT]).ending(End::Error);
-    let meta = Meta::new(80);
+    let mut meta = Meta::new(80);
     let mut head = Vec::new();
 
-    let result = dispatcher.sniff_domain(&mut reader, &mut head, 80).await;
-
-    assert_eq!(result, Err(SniffError::Read));
+    assert!(
+        !dispatcher
+            .sniff_tcp(&mut reader, &mut head, &mut meta.target())
+            .await
+    );
     assert_eq!(head, SEGMENT);
-    assert_eq!(failures(&dispatcher, &meta), None);
+    assert_eq!(failures(&dispatcher, &meta), Some(1));
+
+    let (waiting, _) = stub(|d| need(d.len() + 1));
+    let forced = with_stubs(
+        Dispatcher::new(DispatcherConfig {
+            enable: true,
+            force_domain: vec![always()],
+            ..Default::default()
+        }),
+        vec![(waiting, false)],
+    );
+    let mut reader = ChunkedReader::new(&[SEGMENT]).ending(End::Error);
+    let mut meta = Meta::new(80);
+    meta.host = Some("forced.example".into());
+    let mut head = Vec::new();
+
+    assert!(
+        !forced
+            .sniff_tcp(&mut reader, &mut head, &mut meta.target())
+            .await
+    );
+    assert_eq!(head, SEGMENT);
+    assert_eq!(failures(&forced, &meta), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn force_domain_is_evaluated_once_on_matching_port_and_skipped_off_port() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMatch {
+        calls: AtomicUsize,
+        expected: &'static str,
+    }
+
+    impl DomainMatch for CountingMatch {
+        fn matches(&self, domain: &str) -> bool {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            domain == self.expected
+        }
+    }
+
+    let matcher = Arc::new(CountingMatch {
+        calls: AtomicUsize::new(0),
+        expected: "forced.example",
+    });
+    let dispatcher = Dispatcher::new(DispatcherConfig {
+        enable: true,
+        sniffers: vec![SnifferEntry {
+            kind: SnifferKind::Http,
+            ports: vec![(80, 80)],
+            override_dest: true,
+        }],
+        force_domain: vec![matcher.clone()],
+        ..Default::default()
+    });
+
+    // Port outside whitelist must not evaluate force_domain.
+    let mut off_port_meta = Meta::new(8443);
+    off_port_meta.host = Some("forced.example".into());
+    let mut reader = ChunkedReader::new(&[b"GET / HTTP/1.1\r\nHost: real.example\r\n\r\n"]);
+    let mut head = Vec::new();
+    assert!(
+        !dispatcher
+            .sniff_tcp(&mut reader, &mut head, &mut off_port_meta.target())
+            .await
+    );
+    assert_eq!(matcher.calls.load(Ordering::Relaxed), 0);
+
+    // Matching port with force-domain-only eligibility must evaluate force_domain exactly once.
+    let mut meta = Meta::new(80);
+    meta.host = Some("forced.example".into());
+    let mut reader = ChunkedReader::new(&[b"GET / HTTP/1.1\r\nHost: real.example\r\n\r\n"]);
+    let mut head = Vec::new();
+    assert!(
+        dispatcher
+            .sniff_tcp(&mut reader, &mut head, &mut meta.target())
+            .await
+    );
+    assert_eq!(meta.host.as_deref(), Some("real.example"));
+    assert_eq!(matcher.calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -731,6 +838,294 @@ async fn real_protocols_end_to_end() {
     assert!(!sniffed);
     assert_eq!(meta.host, None);
     assert_eq!(head, b"SSH-2.0-OpenSSH_9.6\r\n");
+}
+
+struct CountingSniffer<S> {
+    inner: S,
+    seen: Seen,
+}
+
+impl<S: DataSniffer> DataSniffer for CountingSniffer<S> {
+    fn sniff(&self, data: &[u8]) -> Result<String, SniffError> {
+        lock(&self.seen).push(data.len());
+        self.inner.sniff(data)
+    }
+}
+
+fn with_counting<S: DataSniffer + 'static>(sniffer: S) -> (Dispatcher, Seen) {
+    let seen = Seen::default();
+    let mut dispatcher = pure_ip();
+    dispatcher.sniffers = vec![Configured {
+        ports: vec![(0, u16::MAX)],
+        override_dest: DestOverride::ReplaceHost,
+        transport: Transport::Stream(Box::new(CountingSniffer {
+            inner: sniffer,
+            seen: seen.clone(),
+        })),
+    }];
+    (dispatcher, seen)
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_segment_tcp_sniff_avoids_quadratic_reparse_and_matches_oneshot() {
+    // 1. Long HTTP/1 request line + many preceding headers.
+    let mut h1 = format!("GET /{} HTTP/1.1\r\n", "a".repeat(4096)).into_bytes();
+    for i in 0..120 {
+        h1.extend_from_slice(format!("X-Pad-{i:03}: {}\r\n", "v".repeat(24)).as_bytes());
+    }
+    h1.extend_from_slice(b"Host: h1-linear.example.com:8080\r\n\r\n");
+
+    let (d_full, _) = with_counting(HttpSniffer);
+    let mut meta_full = Meta::new(80);
+    let mut head_full = Vec::new();
+    assert!(
+        d_full
+            .sniff_tcp(
+                &mut ChunkedReader::new(&[&h1]),
+                &mut head_full,
+                &mut meta_full.target()
+            )
+            .await
+    );
+
+    let (d_one, seen_h1) = with_counting(HttpSniffer);
+    let chunks_h1: Vec<&[u8]> = h1.chunks(1).collect();
+    let mut meta_one = Meta::new(80);
+    let mut head_one = Vec::new();
+    assert!(
+        d_one
+            .sniff_tcp(
+                &mut ChunkedReader::new(&chunks_h1),
+                &mut head_one,
+                &mut meta_one.target()
+            )
+            .await
+    );
+    assert_eq!(meta_one.host, meta_full.host);
+    assert_eq!(meta_one.host.as_deref(), Some("h1-linear.example.com"));
+    assert!(h1.starts_with(&head_one));
+    let h1_calls = lock(&seen_h1).len();
+    let h1_bytes: usize = lock(&seen_h1).iter().sum();
+    assert!(h1_calls <= 32, "expected O(log N) calls, got {h1_calls}");
+    assert!(
+        h1_bytes <= 4 * h1.len(),
+        "expected linear parsed bytes, got {h1_bytes} for {} input",
+        h1.len()
+    );
+
+    // 2. HTTP/2 HEADERS + CONTINUATION with many fields and a 4 KiB literal value.
+    let mut h2 = crate::sniff::http::H2_CLIENT_PREFACE.to_vec();
+    h2.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    let mut block = vec![0x82; 120]; // :method GET
+    block.extend_from_slice(&[0x00, 4, b'x', b'-', b'l', b'g', 0x7f, 0x81, 0x1f]);
+    block.extend(std::iter::repeat_n(b'z', 4096));
+    block.extend_from_slice(&[0x41, 21]);
+    block.extend_from_slice(b"h2-linear.example.com");
+    let mid = block.len() / 2;
+    let first_len = mid;
+    h2.extend_from_slice(&[
+        (first_len >> 16) as u8,
+        (first_len >> 8) as u8,
+        first_len as u8,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+    ]);
+    h2.extend_from_slice(&block[..mid]);
+    let rest_len = block.len() - mid;
+    h2.extend_from_slice(&[
+        (rest_len >> 16) as u8,
+        (rest_len >> 8) as u8,
+        rest_len as u8,
+        9,
+        4,
+        0,
+        0,
+        0,
+        1,
+    ]);
+    h2.extend_from_slice(&block[mid..]);
+
+    // Exact HPACK lower bound jumps across the incomplete 4 KiB literal field.
+    let cut_in_literal = 24 + 9 + 9 + 120 + 9 + 10;
+    let Err(SniffError::NeedAtLeast(h2_need)) = HttpSniffer.sniff(&h2[..cut_in_literal]) else {
+        panic!("expected NeedAtLeast inside large literal");
+    };
+    assert!(
+        h2_need > cut_in_literal + 100,
+        "HPACK lower bound should skip ahead, got {h2_need} vs {cut_in_literal}"
+    );
+
+    let (d_full, _) = with_counting(HttpSniffer);
+    let mut meta_full = Meta::new(80);
+    let mut head_full = Vec::new();
+    assert!(
+        d_full
+            .sniff_tcp(
+                &mut ChunkedReader::new(&[&h2]),
+                &mut head_full,
+                &mut meta_full.target()
+            )
+            .await
+    );
+
+    let (d_one, seen_h2) = with_counting(HttpSniffer);
+    let chunks_h2: Vec<&[u8]> = h2.chunks(1).collect();
+    let mut meta_one = Meta::new(80);
+    let mut head_one = Vec::new();
+    assert!(
+        d_one
+            .sniff_tcp(
+                &mut ChunkedReader::new(&chunks_h2),
+                &mut head_one,
+                &mut meta_one.target()
+            )
+            .await
+    );
+    assert_eq!(meta_one.host, meta_full.host);
+    assert_eq!(meta_one.host.as_deref(), Some("h2-linear.example.com"));
+    assert!(h2.starts_with(&head_one));
+    let h2_calls = lock(&seen_h2).len();
+    let h2_bytes: usize = lock(&seen_h2).iter().sum();
+    assert!(h2_calls <= 32, "expected O(log N) calls, got {h2_calls}");
+    assert!(
+        h2_bytes <= 4 * h2.len(),
+        "expected linear parsed bytes, got {h2_bytes} for {} input",
+        h2.len()
+    );
+
+    // 3. Multi-record TLS ClientHello split into many short records.
+    let hello = make_client_hello("tls-linear.example.com", 512);
+    let cuts: Vec<usize> = (2..hello.len()).step_by(2).collect();
+    let tls = make_tls_records(&hello, &cuts);
+
+    let (d_full, _) = with_counting(TlsSniffer);
+    let mut meta_full = Meta::new(443);
+    let mut head_full = Vec::new();
+    assert!(
+        d_full
+            .sniff_tcp(
+                &mut ChunkedReader::new(&[&tls]),
+                &mut head_full,
+                &mut meta_full.target()
+            )
+            .await
+    );
+
+    let (d_one, seen_tls) = with_counting(TlsSniffer);
+    let chunks_tls: Vec<&[u8]> = tls.chunks(1).collect();
+    let mut meta_one = Meta::new(443);
+    let mut head_one = Vec::new();
+    assert!(
+        d_one
+            .sniff_tcp(
+                &mut ChunkedReader::new(&chunks_tls),
+                &mut head_one,
+                &mut meta_one.target()
+            )
+            .await
+    );
+    assert_eq!(meta_one.host, meta_full.host);
+    assert_eq!(meta_one.host.as_deref(), Some("tls-linear.example.com"));
+    assert!(tls.starts_with(&head_one));
+    let tls_calls = lock(&seen_tls).len();
+    let tls_bytes: usize = lock(&seen_tls).iter().sum();
+    assert!(tls_calls <= 32, "expected O(log N) calls, got {tls_calls}");
+    assert!(
+        tls_bytes <= 4 * tls.len(),
+        "expected linear parsed bytes, got {tls_bytes} for {} input",
+        tls.len()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fragmented_slow_http1_without_eof_resolves_without_waiting_for_timeout() {
+    use tokio::sync::Notify;
+
+    struct PendingSignal<R> {
+        inner: R,
+        bytes_read: usize,
+        pending_at: Seen,
+        on_pending: Arc<Notify>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for PendingSignal<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+            match &poll {
+                Poll::Ready(Ok(())) => {
+                    self.bytes_read += buf.filled().len() - before;
+                }
+                Poll::Pending => {
+                    lock(&self.pending_at).push(self.bytes_read);
+                    self.on_pending.notify_one();
+                }
+                Poll::Ready(Err(_)) => {}
+            }
+            poll
+        }
+    }
+
+    let (dispatcher, seen) = with_counting(HttpSniffer);
+    let (mut client, server) = tokio::io::duplex(4096);
+    // Pre-write the first segment (30 bytes) before sniff_tcp starts so the
+    // initial read completes immediately without storing a stale notify permit.
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.")
+        .await
+        .unwrap();
+
+    let parked = Arc::new(Notify::new());
+    let pending_at = Seen::default();
+    let mut server = PendingSignal {
+        inner: server,
+        bytes_read: 0,
+        pending_at: pending_at.clone(),
+        on_pending: parked.clone(),
+    };
+
+    let writer = tokio::spawn(async move {
+        // Wait until sniff_tcp parses the 30-byte first segment (parse_at = 60)
+        // and parks on the blocking read for want = 31.
+        parked.notified().await;
+        // Second segment (7 bytes, total 37 < 60) completes Host, then client stays silent (no EOF).
+        client.write_all(b"com\r\n\r\n").await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let start = Instant::now();
+    let mut meta = Meta::new(80);
+    let mut head = Vec::new();
+    let ok = dispatcher
+        .sniff_tcp(&mut server, &mut head, &mut meta.target())
+        .await;
+    writer.abort();
+    assert!(ok);
+    assert_eq!(meta.host.as_deref(), Some("example.com"));
+    assert_eq!(head, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    assert_eq!(
+        lock(&seen).as_slice(),
+        &[30, 37],
+        "must parse segment 1 (setting parse_at = 60) and then resolve at 37 via Quiescent"
+    );
+    assert_eq!(
+        lock(&pending_at).as_slice(),
+        &[30, 37],
+        "must park at want=31 (30 bytes) and then hit Quiescent drain pending at 37 bytes"
+    );
+    assert_eq!(
+        start.elapsed(),
+        Duration::ZERO,
+        "must not stall waiting for geometric target on quiescent stream"
+    );
 }
 
 #[tokio::test(start_paused = true)]

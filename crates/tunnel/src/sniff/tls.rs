@@ -46,6 +46,7 @@ pub(super) fn client_hello_size(data: &[u8]) -> Result<usize, SniffError> {
 pub(super) fn sniff_tls(b: &[u8]) -> Result<String, SniffError> {
     let mut client_hello: Cow<'_, [u8]> = Cow::Borrowed(&[]);
     let mut wire_offset = 0usize;
+    let mut hello_need = 1usize;
 
     loop {
         let rest = b.get(wire_offset..).unwrap_or_default();
@@ -76,16 +77,18 @@ pub(super) fn sniff_tls(b: &[u8]) -> Result<String, SniffError> {
             client_hello.to_mut().extend_from_slice(payload);
         }
 
-        let need = match read_client_hello(&client_hello) {
-            Ok(domain) => return Ok(domain),
-            Err(SniffError::NeedAtLeast(length)) => length,
-            Err(err) => return Err(err),
-        };
+        if client_hello.len() >= hello_need {
+            hello_need = match read_client_hello(&client_hello) {
+                Ok(domain) => return Ok(domain),
+                Err(SniffError::NeedAtLeast(length)) => length,
+                Err(err) => return Err(err),
+            };
+        }
 
         if payload_end < record_end {
             // Translate the required ClientHello prefix back to a wire offset,
             // stopping at this record's boundary.
-            let missing = need
+            let missing = hello_need
                 .saturating_sub(client_hello.len())
                 .min(record_end - payload_end);
             return Err(SniffError::NeedAtLeast(payload_end + missing));

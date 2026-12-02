@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::bitmap::Bitmap;
-use super::dispatcher::{Policy, SniffTarget, replace_domain};
+use super::dispatcher::{DestOverride, Policy, SniffTarget, ValidatedHost, replace_domain};
 use super::error::SniffError;
 use super::quic_crypto::{InitialKey, VERSIONS, Version, decrypt_initial};
 use super::tls::{HANDSHAKE_HEADER_LEN, client_hello_size, read_client_hello};
@@ -62,115 +62,122 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub struct QuicSniffer {
+#[derive(Clone, Copy)]
+enum PacketPosition {
+    First,
+    Coalesced,
+}
+
+#[derive(Default)]
+struct Reassembler {
     version: Option<&'static Version>,
     initial_keys: Vec<InitialKey>,
     crypto: Vec<u8>,
     received: Bitmap,
     contiguous_end: usize,
-    result: Option<String>,
-    closed: bool,
+}
+
+enum QuicState {
+    Waiting(Reassembler),
+    Found(String),
+    Closed,
+}
+
+pub struct QuicSniffer {
+    state: QuicState,
     policy: Arc<Policy>,
-    override_dest: bool,
+    override_dest: DestOverride,
 }
 
 /// Lightweight result extracted when a [`QuicSniffer`] completes, allowing the 64 KiB
 /// reassembly buffer and initial keys to be dropped immediately.
 pub struct SniffOutcome {
-    host: String,
+    host: ValidatedHost,
     policy: Arc<Policy>,
-    override_dest: bool,
+    override_dest: DestOverride,
 }
 
 impl SniffOutcome {
     #[cfg(test)]
     pub(crate) fn host(&self) -> &str {
-        &self.host
+        self.host.as_str()
     }
 
     pub fn apply(&self, target: &mut SniffTarget<'_>) {
-        if self.policy.domain_can_replace(&self.host) {
+        if !self.policy.is_skipped_domain(&self.host) {
             replace_domain(target, &self.host, self.override_dest);
         } else {
-            tracing::debug!(host = self.host, "[Sniffer] skip sni");
+            tracing::debug!(host = self.host.as_str(), "[Sniffer] skip sni");
         }
     }
 }
 
 impl QuicSniffer {
-    pub(super) fn new(policy: Arc<Policy>, override_dest: bool) -> Self {
+    pub(super) fn new(policy: Arc<Policy>, override_dest: DestOverride) -> Self {
         QuicSniffer {
-            version: None,
-            initial_keys: Vec::new(),
-            crypto: Vec::new(),
-            received: Bitmap::default(),
-            contiguous_end: 0,
-            result: None,
-            closed: false,
+            state: QuicState::Waiting(Reassembler::default()),
             policy,
             override_dest,
         }
     }
 
     pub fn feed(&mut self, packet: &[u8]) {
-        if self.closed {
+        let QuicState::Waiting(reassembler) = &mut self.state else {
             return;
-        }
-        if self.read_datagram(packet).is_err() {
-            self.close();
+        };
+        match reassembler.read_datagram(packet) {
+            Ok(Some(domain)) => self.state = QuicState::Found(domain),
+            Ok(None) => {}
+            Err(_) => self.state = QuicState::Closed,
         }
     }
 
     pub fn finished(&self) -> bool {
-        self.closed
+        !matches!(self.state, QuicState::Waiting(_))
     }
 
     /// For the caller to end sniffing when `QUIC_WAIT` elapsed.
     pub fn close(&mut self) {
-        self.closed = true;
-        self.crypto = Vec::new();
-        self.received = Bitmap::default();
-        self.contiguous_end = 0;
+        self.state = QuicState::Closed;
     }
 
-    pub fn into_outcome(mut self) -> Option<SniffOutcome> {
-        let host = self.result.take()?;
+    pub fn into_outcome(self) -> Option<SniffOutcome> {
+        let QuicState::Found(host) = self.state else {
+            return None;
+        };
+        let host = ValidatedHost::parse(host)?;
         Some(SniffOutcome {
             host,
             policy: self.policy,
             override_dest: self.override_dest,
         })
     }
+}
 
-    fn read_datagram(&mut self, mut b: &[u8]) -> Result<(), SniffError> {
-        let mut first_packet = true;
+impl Reassembler {
+    fn read_datagram(&mut self, mut b: &[u8]) -> Result<Option<String>, SniffError> {
+        let mut position = PacketPosition::First;
         while !b.is_empty() {
-            let packet_len = self.read_packet(b, !first_packet)?;
+            let packet_len = self.read_packet(b, position)?;
             if packet_len == 0 {
                 return Err(SniffError::NotQuic);
             }
             b = b.get(packet_len..).ok_or(SniffError::NotQuic)?;
-            first_packet = false;
+            position = PacketPosition::Coalesced;
         }
-
-        if let Some(domain) = self.try_assemble()? {
-            self.result = Some(domain);
-            self.close();
-        }
-        Ok(())
+        self.try_assemble()
     }
 
     /// Returns the packet's length in the datagram; a short-header packet has
     /// no length field, so it consumes the rest and only follows a long one.
-    fn read_packet(&mut self, b: &[u8], coalesced: bool) -> Result<usize, SniffError> {
+    fn read_packet(&mut self, b: &[u8], position: PacketPosition) -> Result<usize, SniffError> {
         let mut r = Reader::new(b);
         let type_byte = r.u8().ok_or(SniffError::NotQuic)?;
 
         if type_byte & 0x80 == 0 {
-            return if coalesced {
-                Ok(b.len())
-            } else {
-                Err(SniffError::NotQuicInitial)
+            return match position {
+                PacketPosition::Coalesced => Ok(b.len()),
+                PacketPosition::First => Err(SniffError::NotQuicInitial),
             };
         }
         if type_byte & 0x40 == 0 {
@@ -338,9 +345,6 @@ impl QuicSniffer {
         if offset > limit || length > limit - offset {
             return Err(SniffError::ShortBuffer);
         }
-        if self.closed {
-            return Ok(());
-        }
         let (offset, end) = (offset as usize, offset as usize + data.len());
 
         if end > self.crypto.len() {
@@ -360,7 +364,7 @@ impl QuicSniffer {
     }
 
     fn try_assemble(&self) -> Result<Option<String>, SniffError> {
-        if self.closed || self.contiguous_end == 0 {
+        if self.contiguous_end == 0 {
             return Ok(None);
         }
 
@@ -375,9 +379,6 @@ impl QuicSniffer {
         match read_client_hello(prefix) {
             Ok(domain) if domain.is_empty() => Ok(None),
             Ok(domain) => Ok(Some(domain)),
-            Err(SniffError::NeedAtLeast(length)) if length > MAX_CRYPTO_STREAM_OFFSET => {
-                Err(SniffError::ShortBuffer)
-            }
             Err(SniffError::NeedAtLeast(_)) => Ok(None),
             Err(err) => Err(err),
         }

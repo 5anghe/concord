@@ -1,10 +1,12 @@
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{DnsMode, Host};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 
 use super::error::SniffError;
@@ -81,6 +83,35 @@ pub(super) trait DataSniffer: Send + Sync {
     fn sniff(&self, data: &[u8]) -> Result<String, SniffError>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DestOverride {
+    KeepOriginal,
+    ReplaceHost,
+}
+
+impl DestOverride {
+    fn from_bool(override_dest: bool) -> Self {
+        if override_dest {
+            Self::ReplaceHost
+        } else {
+            Self::KeepOriginal
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ValidatedHost(String);
+
+impl ValidatedHost {
+    pub(super) fn parse(host: String) -> Option<Self> {
+        is_valid_sniff_host(&host).then_some(Self(host))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 enum Transport {
     Stream(Box<dyn DataSniffer>),
     Quic,
@@ -88,7 +119,7 @@ enum Transport {
 
 struct Configured {
     ports: Vec<(u16, u16)>,
-    override_dest: bool,
+    override_dest: DestOverride,
     transport: Transport,
 }
 
@@ -98,6 +129,13 @@ impl Configured {
             .iter()
             .any(|&(low, high)| low <= port && port <= high)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Eligibility {
+    Skip,
+    Standard,
+    Forced,
 }
 
 pub(super) struct Policy {
@@ -117,32 +155,34 @@ fn unmap(ip: IpAddr) -> IpAddr {
 }
 
 impl Policy {
-    fn should_override(&self, target: &SniffTarget<'_>) -> bool {
+    fn eligibility(&self, target: &SniffTarget<'_>) -> Eligibility {
         if let Some(ip) = (*target.dst_ip).map(unmap)
             && self.skip_dst.iter().any(|m| m.matches(ip))
         {
-            return false;
+            return Eligibility::Skip;
         }
-        let src = unmap(target.src_ip);
-        if self.skip_src.iter().any(|m| m.matches(src)) {
-            return false;
+        if self
+            .skip_src
+            .iter()
+            .any(|m| m.matches(unmap(target.src_ip)))
+        {
+            return Eligibility::Skip;
         }
-        if target.host_str().is_empty() && self.parse_pure_ip {
-            return true;
-        }
-        if *target.dns_mode == Some(DnsMode::RedirHost) && self.force_dns_mapping {
-            return true;
-        }
-        self.force_sniff(target)
-    }
-
-    fn force_sniff(&self, target: &SniffTarget<'_>) -> bool {
         let host = target.host_str();
-        self.force_domain.iter().any(|m| m.matches(host))
+        if self.force_domain.iter().any(|m| m.matches(host)) {
+            return Eligibility::Forced;
+        }
+        if (host.is_empty() && self.parse_pure_ip)
+            || (*target.dns_mode == Some(DnsMode::RedirHost) && self.force_dns_mapping)
+        {
+            Eligibility::Standard
+        } else {
+            Eligibility::Skip
+        }
     }
 
-    pub(super) fn domain_can_replace(&self, host: &str) -> bool {
-        is_valid_sniff_host(host) && !self.skip_domain.iter().any(|m| m.matches(host))
+    pub(super) fn is_skipped_domain(&self, host: &ValidatedHost) -> bool {
+        self.skip_domain.iter().any(|m| m.matches(host.as_str()))
     }
 
     #[cfg(test)]
@@ -158,9 +198,14 @@ impl Policy {
     }
 }
 
-pub(super) fn replace_domain(target: &mut SniffTarget<'_>, host: &str, override_dest: bool) {
+pub(super) fn replace_domain(
+    target: &mut SniffTarget<'_>,
+    host: &ValidatedHost,
+    override_dest: DestOverride,
+) {
+    let host = host.as_str();
     *target.sniff_host = Some(Host::from(host));
-    if override_dest {
+    if override_dest == DestOverride::ReplaceHost {
         tracing::debug!(
             from = target.host_str(),
             to = host,
@@ -219,14 +264,23 @@ pub(super) fn is_domain_name(s: &str) -> bool {
 
 struct Candidate<'a> {
     sniffer: &'a dyn DataSniffer,
-    override_dest: bool,
-    /// The minimum buffer length before the next attempt.
+    override_dest: DestOverride,
+    /// The minimum buffer length required before retrying if the stream stalls.
     want: usize,
+    /// Geometric re-parse target while more bytes are already arriving.
+    parse_at: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeekStatus {
+    ReachedTarget,
+    Quiescent,
+    Ended,
 }
 
 pub struct QuicPlan {
     policy: Arc<Policy>,
-    override_dest: bool,
+    override_dest: DestOverride,
 }
 
 impl QuicPlan {
@@ -265,7 +319,7 @@ impl Dispatcher {
             };
             sniffers.push(Configured {
                 ports,
-                override_dest: entry.override_dest,
+                override_dest: DestOverride::from_bool(entry.override_dest),
                 transport,
             });
         }
@@ -289,6 +343,28 @@ impl Dispatcher {
         self.enable
     }
 
+    fn supports_tcp_port(&self, dst_port: u16) -> bool {
+        self.sniffers
+            .iter()
+            .any(|c| matches!(c.transport, Transport::Stream(_)) && c.supports_port(dst_port))
+    }
+
+    fn tcp_candidates(&self, dst_port: u16) -> Vec<Candidate<'_>> {
+        self.sniffers
+            .iter()
+            .filter(|c| c.supports_port(dst_port))
+            .filter_map(|c| match &c.transport {
+                Transport::Stream(sniffer) => Some(Candidate {
+                    sniffer: sniffer.as_ref(),
+                    override_dest: c.override_dest,
+                    want: 1,
+                    parse_at: 1,
+                }),
+                Transport::Quic => None,
+            })
+            .collect()
+    }
+
     /// Reads ahead from `stream` into `head` (at most 64 KiB) and writes a
     /// sniffed domain to `target`. The caller replays `head` afterwards, also
     /// when this returns false.
@@ -298,17 +374,15 @@ impl Dispatcher {
         head: &mut Vec<u8>,
         target: &mut SniffTarget<'_>,
     ) -> bool {
-        if !self.policy.should_override(target) {
+        if !self.supports_tcp_port(target.dst_port) {
             return false;
         }
-        let in_whitelist = self.sniffers.iter().any(|c| {
-            matches!(c.transport, Transport::Stream(_)) && c.supports_port(target.dst_port)
-        });
-        if !in_whitelist {
-            return false;
-        }
+        let force = match self.policy.eligibility(target) {
+            Eligibility::Skip => return false,
+            Eligibility::Standard => false,
+            Eligibility::Forced => true,
+        };
 
-        let force = self.policy.force_sniff(target);
         let dst: SkipKey = (*target.dst_ip, target.dst_port);
         if !force
             && self
@@ -320,7 +394,8 @@ impl Dispatcher {
             return false;
         }
 
-        let (host, override_dest) = match self.sniff_domain(stream, head, target.dst_port).await {
+        let candidates = self.tcp_candidates(target.dst_port);
+        let (host, override_dest) = match self.sniff_domain(stream, head, candidates).await {
             Ok(found) => found,
             Err(err) => {
                 if !force {
@@ -331,8 +406,8 @@ impl Dispatcher {
             }
         };
 
-        if !self.policy.domain_can_replace(&host) {
-            tracing::debug!(host, "[Sniffer] skip sni");
+        if self.policy.is_skipped_domain(&host) {
+            tracing::debug!(host = host.as_str(), "[Sniffer] skip sni");
             return false;
         }
 
@@ -344,13 +419,13 @@ impl Dispatcher {
     /// Evaluates sniffing policy and port eligibility outside NAT locks; call
     /// [`QuicPlan::into_sniffer`] only for the winning `Vacant` flow without re-invoking matchers.
     pub fn plan_udp(&self, target: &SniffTarget<'_>) -> Option<QuicPlan> {
-        if !self.policy.should_override(target) {
-            return None;
-        }
         let quic = self
             .sniffers
             .iter()
             .find(|c| matches!(c.transport, Transport::Quic) && c.supports_port(target.dst_port))?;
+        if self.policy.eligibility(target) == Eligibility::Skip {
+            return None;
+        }
         Some(QuicPlan {
             policy: self.policy.clone(),
             override_dest: quic.override_dest,
@@ -365,47 +440,46 @@ impl Dispatcher {
         &self,
         stream: &mut S,
         head: &mut Vec<u8>,
-        dst_port: u16,
-    ) -> Result<(String, bool), SniffError> {
-        let mut candidates: Vec<Candidate<'_>> = self
-            .sniffers
-            .iter()
-            .filter(|c| c.supports_port(dst_port))
-            .filter_map(|c| match &c.transport {
-                Transport::Stream(sniffer) => Some(Candidate {
-                    sniffer: sniffer.as_ref(),
-                    override_dest: c.override_dest,
-                    want: 1,
-                }),
-                Transport::Quic => None,
-            })
-            .collect();
+        mut candidates: Vec<Candidate<'_>>,
+    ) -> Result<(ValidatedHost, DestOverride), SniffError> {
         if candidates.is_empty() {
             return Err(SniffError::AllFailed);
         }
 
         // Client data may not have arrived yet, so the first byte gets its own
         // window; the candidates and retries then share a fresh one.
-        peek(stream, head, 1, Instant::now() + FIRST_BYTE_WAIT).await?;
+        peek(stream, head, 1, 1, Instant::now() + FIRST_BYTE_WAIT).await?;
         let deadline = Instant::now() + SNIFF_WAIT;
         let mut want = head.len();
+        let mut target = head.len();
+        let mut stream_ended = false;
         while !candidates.is_empty() {
             if want > MAX_SNIFF_BUFFER && want > head.len() {
                 return Err(SniffError::BufferFull);
             }
-            peek(stream, head, want, deadline).await?;
+            if stream_ended && want > head.len() {
+                return Err(SniffError::Read);
+            }
+            let status = peek(stream, head, want, target, deadline).await?;
+            if status == PeekStatus::Ended {
+                stream_ended = true;
+            }
+            let quiescent = status != PeekStatus::ReachedTarget;
 
             let data = head.as_slice();
             let mut found = None;
             let mut next_want = 0;
+            let mut next_target = 0;
             candidates.retain_mut(|current| {
                 if found.is_some() {
                     return false;
                 }
-                if current.want <= data.len() {
+                let ready =
+                    current.parse_at <= data.len() || (quiescent && current.want <= data.len());
+                if ready {
                     match current.sniffer.sniff(data) {
                         Ok(host) => {
-                            if is_valid_sniff_host(&host) {
+                            if let Some(host) = ValidatedHost::parse(host) {
                                 found = Some((host, current.override_dest));
                             }
                             return false;
@@ -413,6 +487,9 @@ impl Dispatcher {
                         // Only a request beyond this snapshot can make progress.
                         Err(SniffError::NeedAtLeast(length)) if length > data.len() => {
                             current.want = length;
+                            current.parse_at = length
+                                .max(data.len().saturating_mul(2))
+                                .min(MAX_SNIFF_BUFFER.max(length));
                         }
                         Err(_) => return false,
                     }
@@ -420,25 +497,31 @@ impl Dispatcher {
                 if next_want == 0 || current.want < next_want {
                     next_want = current.want;
                 }
+                if next_target == 0 || current.parse_at < next_target {
+                    next_target = current.parse_at;
+                }
                 true
             });
             if let Some(found) = found {
                 return Ok(found);
             }
             want = next_want;
+            target = next_target;
         }
         Err(SniffError::AllFailed)
     }
 }
 
-/// Reads until `head` holds `want` bytes. Every read may take whatever is
-/// available up to the buffer bound, like a buffered reader's fill.
+/// Reads until `head` holds at least `want` bytes, then drains any immediately
+/// ready bytes up to `target` without blocking so multi-segment bursts avoid
+/// quadratic re-parsing while stalled peers still resolve at `want`.
 async fn peek<S: AsyncRead + Unpin>(
     stream: &mut S,
     head: &mut Vec<u8>,
     want: usize,
+    target: usize,
     deadline: Instant,
-) -> Result<(), SniffError> {
+) -> Result<PeekStatus, SniffError> {
     while head.len() < want {
         let start = head.len();
         let room = (want - start)
@@ -458,7 +541,36 @@ async fn peek<S: AsyncRead + Unpin>(
             }
         }
     }
-    Ok(())
+
+    let limit = target.min(MAX_SNIFF_BUFFER);
+    if head.len() >= limit {
+        return Ok(PeekStatus::ReachedTarget);
+    }
+    let mut filled = head.len();
+    head.resize(limit, 0);
+    let status = std::future::poll_fn(|cx| {
+        while filled < limit {
+            let Some(slot) = head.get_mut(filled..limit) else {
+                break;
+            };
+            let mut buf = ReadBuf::new(slot);
+            match Pin::new(&mut *stream).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(())) => {
+                    let n = buf.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(PeekStatus::Ended);
+                    }
+                    filled += n;
+                }
+                Poll::Ready(Err(_)) => return Poll::Ready(PeekStatus::Ended),
+                Poll::Pending => return Poll::Ready(PeekStatus::Quiescent),
+            }
+        }
+        Poll::Ready(PeekStatus::ReachedTarget)
+    })
+    .await;
+    head.truncate(filled);
+    Ok(status)
 }
 
 #[cfg(test)]

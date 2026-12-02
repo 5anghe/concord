@@ -44,7 +44,7 @@ const fn build_huffman_tree() -> [[u16; 2]; 512] {
 pub(super) struct DecodeError;
 
 enum Fail {
-    NeedMore,
+    NeedMore(usize),
     Invalid,
 }
 
@@ -90,6 +90,11 @@ pub(super) fn huffman_decode(input: &[u8]) -> Result<Vec<u8>, DecodeError> {
     Ok(out)
 }
 
+struct Pending {
+    bytes: Vec<u8>,
+    need: usize,
+}
+
 /// An incremental header block decoder holding the RFC 7541 dynamic table.
 /// Fields reach `emit` as soon as they are complete, so a caller can stop
 /// reading a block once it has what it came for.
@@ -98,7 +103,7 @@ pub(super) struct Decoder {
     size: usize,
     max_size: usize,
     allowed_max_size: usize,
-    saved: Vec<u8>,
+    pending: Option<Pending>,
     first_field: bool,
 }
 
@@ -109,9 +114,13 @@ impl Decoder {
             size: 0,
             max_size: max_dynamic_table_size,
             allowed_max_size: max_dynamic_table_size,
-            saved: Vec::new(),
+            pending: None,
             first_field: true,
         }
+    }
+
+    pub(super) fn needed_more(&self) -> usize {
+        self.pending.as_ref().map_or(0, |pending| pending.need)
     }
 
     /// Feeds the next fragment of a header block. An incomplete trailing field
@@ -125,13 +134,13 @@ impl Decoder {
             return Ok(());
         }
         let joined;
-        let mut buf = if self.saved.is_empty() {
-            fragment
-        } else {
-            let mut data = std::mem::take(&mut self.saved);
-            data.extend_from_slice(fragment);
-            joined = data;
-            joined.as_slice()
+        let mut buf = match self.pending.take() {
+            None => fragment,
+            Some(mut pending) => {
+                pending.bytes.extend_from_slice(fragment);
+                joined = pending.bytes;
+                joined.as_slice()
+            }
         };
 
         while !buf.is_empty() {
@@ -140,8 +149,11 @@ impl Decoder {
                     self.first_field = false;
                     buf = rest;
                 }
-                Err(Fail::NeedMore) => {
-                    self.saved = buf.to_vec();
+                Err(Fail::NeedMore(need)) => {
+                    self.pending = Some(Pending {
+                        bytes: buf.to_vec(),
+                        need,
+                    });
                     return Ok(());
                 }
                 Err(Fail::Invalid) => {
@@ -170,7 +182,7 @@ impl Decoder {
         emit: &mut impl FnMut(&[u8], &[u8]),
     ) -> Result<&'a [u8], Fail> {
         let Some(&first) = buf.first() else {
-            return Err(Fail::NeedMore);
+            return Err(Fail::NeedMore(1));
         };
         if first & 0x80 != 0 {
             let (index, rest) = read_var_int(7, buf)?;
@@ -178,9 +190,9 @@ impl Decoder {
             emit(name, value);
             Ok(rest)
         } else if first & 0xc0 == 0x40 {
-            self.parse_literal(buf, 6, true, emit)
+            self.parse_literal(buf, LiteralKind::Incremental, emit)
         } else if first & 0xf0 == 0x00 || first & 0xf0 == 0x10 {
-            self.parse_literal(buf, 4, false, emit)
+            self.parse_literal(buf, LiteralKind::WithoutIndexing, emit)
         } else if first & 0xe0 == 0x20 {
             self.parse_size_update(buf)
         } else {
@@ -191,11 +203,10 @@ impl Decoder {
     fn parse_literal<'a>(
         &mut self,
         buf: &'a [u8],
-        prefix_bits: u8,
-        indexed: bool,
+        kind: LiteralKind,
         emit: &mut impl FnMut(&[u8], &[u8]),
     ) -> Result<&'a [u8], Fail> {
-        let (name_index, mut rest) = read_var_int(prefix_bits, buf)?;
+        let (name_index, mut rest) = read_var_int(kind.prefix_bits(), buf)?;
         let mut name_raw = None;
         let mut name = Vec::new();
         if name_index > 0 {
@@ -212,7 +223,7 @@ impl Decoder {
         }
         let value = value_raw.decode()?;
         emit(&name, &value);
-        if indexed {
+        if kind.insert_into_table() {
             self.add(name, value.into_owned());
         }
         Ok(rest)
@@ -259,44 +270,61 @@ impl Decoder {
     }
 }
 
-struct RawString<'a> {
-    huffman: bool,
-    bytes: &'a [u8],
+#[derive(Clone, Copy)]
+enum LiteralKind {
+    Incremental,
+    WithoutIndexing,
+}
+
+impl LiteralKind {
+    const fn prefix_bits(self) -> u8 {
+        match self {
+            LiteralKind::Incremental => 6,
+            LiteralKind::WithoutIndexing => 4,
+        }
+    }
+
+    const fn insert_into_table(self) -> bool {
+        matches!(self, LiteralKind::Incremental)
+    }
+}
+
+enum RawString<'a> {
+    Plain(&'a [u8]),
+    Huffman(&'a [u8]),
 }
 
 impl<'a> RawString<'a> {
-    fn decode(&self) -> Result<Cow<'a, [u8]>, DecodeError> {
-        if self.huffman {
-            huffman_decode(self.bytes).map(Cow::Owned)
-        } else {
-            Ok(Cow::Borrowed(self.bytes))
+    fn decode(self) -> Result<Cow<'a, [u8]>, DecodeError> {
+        match self {
+            RawString::Plain(bytes) => Ok(Cow::Borrowed(bytes)),
+            RawString::Huffman(bytes) => huffman_decode(bytes).map(Cow::Owned),
         }
     }
 }
 
 fn read_string(p: &[u8]) -> Result<(RawString<'_>, &[u8]), Fail> {
     let Some(&first) = p.first() else {
-        return Err(Fail::NeedMore);
+        return Err(Fail::NeedMore(1));
     };
     let (len, rest) = read_var_int(7, p)?;
     let len = usize::try_from(len).map_err(|_| Fail::Invalid)?;
     if rest.len() < len {
-        return Err(Fail::NeedMore);
+        return Err(Fail::NeedMore(len - rest.len()));
     }
     let (bytes, rest) = rest.split_at(len);
-    Ok((
-        RawString {
-            huffman: first & 0x80 != 0,
-            bytes,
-        },
-        rest,
-    ))
+    let raw = if first & 0x80 != 0 {
+        RawString::Huffman(bytes)
+    } else {
+        RawString::Plain(bytes)
+    };
+    Ok((raw, rest))
 }
 
 /// RFC 7541 section 5.1.
 fn read_var_int(prefix_bits: u8, p: &[u8]) -> Result<(u64, &[u8]), Fail> {
     let Some((&first, mut rest)) = p.split_first() else {
-        return Err(Fail::NeedMore);
+        return Err(Fail::NeedMore(1));
     };
     let max_prefix = (1u64 << prefix_bits) - 1;
     let mut value = u64::from(first) & max_prefix;
@@ -315,7 +343,7 @@ fn read_var_int(prefix_bits: u8, p: &[u8]) -> Result<(u64, &[u8]), Fail> {
             return Err(Fail::Invalid);
         }
     }
-    Err(Fail::NeedMore)
+    Err(Fail::NeedMore(1))
 }
 
 #[cfg(test)]

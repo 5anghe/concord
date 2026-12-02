@@ -157,11 +157,7 @@ impl SniffState {
     fn finish(&mut self) -> Option<SniffOutcome> {
         match std::mem::replace(self, SniffState::Idle) {
             SniffState::Done(outcome) => Some(outcome),
-            SniffState::Waiting { mut sniffer, .. } => {
-                sniffer.close();
-                None
-            }
-            SniffState::Idle => None,
+            SniffState::Waiting { .. } | SniffState::Idle => None,
         }
     }
 }
