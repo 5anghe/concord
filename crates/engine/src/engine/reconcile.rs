@@ -138,6 +138,10 @@ impl Engine {
 
     pub async fn start_listeners(&self) {
         let state = self.state.lock().await;
+        self.start_listeners_under(&state).await;
+    }
+
+    pub(super) async fn start_listeners_under(&self, state: &Option<Applied>) {
         self.set_running(true);
         if let Some(applied) = state.as_ref() {
             if applied.mesh.is_some() {
@@ -161,6 +165,11 @@ impl Engine {
 
     pub async fn stop_listeners(&self) {
         let _state = self.state.lock().await;
+        self.stop_listeners_under().await;
+    }
+
+    /// The caller holds `state`.
+    pub(super) async fn stop_listeners_under(&self) {
         self.watchdog.stop_for_listeners();
         self.shared.mesh.halt();
         self.set_running(false);
@@ -171,8 +180,7 @@ impl Engine {
         }
         self.faults.set_dns(None);
         if !self.shared.android {
-            let mut slot = self.tun.lock().await;
-            self.close_tun(&mut slot).await;
+            self.tun.lock().await.close().await;
             self.faults.set_tun(None);
         }
         self.reset_resolver_connections();

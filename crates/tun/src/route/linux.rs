@@ -1,20 +1,24 @@
+use std::io;
+
 use super::ranges::{auto_route_ranges, excluded_uids};
-use super::{Family, IfaceInfo, Plan, RouteSpec, RuleAction, RuleSpec, Step};
+use super::{
+    Family, IfaceInfo, Plan, RouteSpec, RuleAction, RuleClearing, RuleRange, RuleSpec, Step,
+};
 use crate::options::{Prefix, TunOptions};
 
 /// Policy-routing plan of sing-tun on Linux: default routes in a private table, selected by
 /// rules that keep loopback, the interface itself, excluded uids, ports and interfaces out.
-pub fn plan_linux(options: &TunOptions, iface: &IfaceInfo) -> Plan {
-    let start = options.iproute2_rule_index;
-    let mut plan = Plan {
-        stale_rule_priorities: Some((start, start + 10)),
-        ..Plan::default()
-    };
+pub fn plan_linux(options: &TunOptions, iface: &IfaceInfo) -> io::Result<Plan> {
+    let mut plan = Plan::default();
     if !options.auto_route {
-        plan.steps
-            .extend(rules_for(options, &iface.name).into_iter().map(Step::Rule));
-        return plan;
+        if let Some(rule) = oif_rule(options, &iface.name) {
+            plan.steps.push(Step::Rule(rule));
+            plan.rule_clearing = RuleClearing::Each;
+        }
+        return Ok(plan);
     }
+    let range = RuleRange::new(options.iproute2_rule_index)?;
+    plan.rule_clearing = RuleClearing::Range(range);
     plan.steps.push(Step::RpFilter {
         ifname: iface.name.clone(),
     });
@@ -32,8 +36,11 @@ pub fn plan_linux(options: &TunOptions, iface: &IfaceInfo) -> Plan {
             table: Some(options.iproute2_table_index),
         }));
     }
-    plan.steps
-        .extend(rules_for(options, &iface.name).into_iter().map(Step::Rule));
+    plan.steps.extend(
+        rules_for(options, &iface.name, range)
+            .into_iter()
+            .map(Step::Rule),
+    );
     let servers: Vec<_> = [&options.inet4_address, &options.inet6_address]
         .into_iter()
         .filter_map(|addresses| gateway(addresses))
@@ -51,7 +58,21 @@ pub fn plan_linux(options: &TunOptions, iface: &IfaceInfo) -> Plan {
             "strict-route blocks the family without a tun address with unreachable rules".into(),
         );
     }
-    plan
+    Ok(plan)
+}
+
+/// sing-tun's one rule without `auto_route` (`tun_linux.go:769-779`).
+fn oif_rule(options: &TunOptions, name: &str) -> Option<RuleSpec> {
+    if options.inet6_address.is_empty() {
+        return None;
+    }
+    let mut rule = RuleSpec::new(
+        Family::V6,
+        options.iproute2_rule_index,
+        RuleAction::Table(options.iproute2_table_index),
+    );
+    rule.oif = Some(name.to_owned());
+    Some(rule)
 }
 
 struct Cursor {
@@ -94,34 +115,22 @@ impl Cursor {
     }
 }
 
-pub fn rules_for(options: &TunOptions, name: &str) -> Vec<RuleSpec> {
+/// The rule chain of `auto_route`; none without it.
+pub fn rules_for(options: &TunOptions, name: &str, range: RuleRange) -> Vec<RuleSpec> {
     let table = options.iproute2_table_index;
     let (p4, p6) = (
         !options.inet4_address.is_empty(),
         !options.inet6_address.is_empty(),
     );
-    if !options.auto_route {
-        if !p6 {
-            return Vec::new();
-        }
-        let mut rule = RuleSpec::new(
-            Family::V6,
-            options.iproute2_rule_index,
-            RuleAction::Table(table),
-        );
-        rule.oif = Some(name.to_owned());
-        return vec![rule];
-    }
-    if !p4 && !p6 {
+    if !options.auto_route || !p4 && !p6 {
         return Vec::new();
     }
-    let start = options.iproute2_rule_index;
     let mut cur = Cursor {
         p4,
         p6,
-        v4: start,
-        v6: start,
-        nop: start + 10,
+        v4: range.start,
+        v6: range.start,
+        nop: range.end,
         rules: Vec::new(),
     };
     let nop = cur.nop;
@@ -282,15 +291,21 @@ mod netlink {
 
     use async_trait::async_trait;
     use concord_common::Tasks;
-    use futures_util::TryStreamExt;
-    use rtnetlink::packet_route::AddressFamily;
+    use futures_util::{Stream, StreamExt};
+    use rtnetlink::packet_core::{
+        NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
+    };
     use rtnetlink::packet_route::rule::{
         RuleAction as NlAction, RuleAttribute, RuleFlags, RuleMessage, RulePortRange, RuleUidRange,
     };
+    use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
     use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
     use tokio::task::JoinHandle;
 
-    use super::super::{Family, Op, RouteBackend, RouteSpec, RuleAction, RuleSpec, Step};
+    use super::super::{
+        Family, Op, RouteBackend, RouteSpec, RuleAction, RuleRange, RuleSpec, RuleTable, Step,
+        Swept, sweep,
+    };
 
     pub struct NetlinkBackend {
         handle: Handle,
@@ -299,7 +314,8 @@ mod netlink {
 
     impl NetlinkBackend {
         pub fn connect(tasks: &Tasks) -> io::Result<Self> {
-            let (connection, handle, _) = rtnetlink::new_connection()?;
+            let (mut connection, handle, _) = rtnetlink::new_connection()?;
+            connection.set_forward_done(true);
             // Outlives the owner's stop: a dropped runner still tears its routes down through it.
             // Dropping the backend aborts it.
             let to_drop = tasks.with_stop(tokio_util::sync::CancellationToken::new());
@@ -496,58 +512,168 @@ mod netlink {
                     .execute()
                     .await
                     .map_err(nl_error),
-                (Op::Delete, Step::Route(route)) => self
-                    .handle
-                    .route()
-                    .del(route_message(route))
-                    .execute()
-                    .await
-                    .map_err(nl_error),
+                (Op::Delete, Step::Route(route)) => gone_is_done(
+                    self.handle
+                        .route()
+                        .del(route_message(route))
+                        .execute()
+                        .await,
+                    libc::ESRCH,
+                )
+                .map(drop),
                 (Op::Add, Step::Rule(rule)) => {
                     let mut request = self.handle.rule().add();
                     *request.message_mut() = rule_message(rule);
                     request.execute().await.map_err(nl_error)
                 }
-                (Op::Delete, Step::Rule(rule)) => self
-                    .handle
-                    .rule()
-                    .del(rule_message(rule))
-                    .execute()
-                    .await
-                    .map_err(nl_error),
+                (Op::Delete, Step::Rule(rule)) => {
+                    let mut message = rule_message(rule);
+                    message
+                        .attributes
+                        .retain(|attribute| !matches!(attribute, RuleAttribute::Priority(_)));
+                    gone_is_done(
+                        self.handle.rule().del(message).execute().await,
+                        libc::ENOENT,
+                    )
+                    .map(drop)
+                }
                 (op, Step::Dns { ifname, servers }) => dns(op, ifname, servers).await,
                 (Op::Add, Step::RpFilter { ifname }) => rp_filter(ifname),
                 (Op::Delete, Step::RpFilter { .. }) | (_, Step::StrictRoute(_)) => Ok(()),
             }
         }
 
-        async fn clean_stale(&mut self, priorities: (u32, u32)) -> io::Result<usize> {
-            let mut removed = 0;
+        async fn sweep_rules(&mut self, range: RuleRange) -> io::Result<Swept> {
+            sweep(&mut Rules(&self.handle), range).await
+        }
+    }
+
+    fn gone_is_done(result: Result<(), rtnetlink::Error>, gone: i32) -> io::Result<bool> {
+        match result.map_err(nl_error) {
+            Ok(()) => Ok(true),
+            Err(err) if err.raw_os_error() == Some(gone) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    struct Rules<'a>(&'a Handle);
+
+    #[async_trait]
+    impl RuleTable for Rules<'_> {
+        type Rule = RuleMessage;
+
+        async fn list(&mut self) -> io::Result<Vec<(u32, RuleMessage)>> {
+            let mut listed = Vec::new();
             for version in [IpVersion::V4, IpVersion::V6] {
-                let rules: Vec<RuleMessage> = self
-                    .handle
-                    .rule()
-                    .get(version)
-                    .execute()
-                    .try_collect()
-                    .await
-                    .map_err(nl_error)?;
-                for rule in rules {
-                    let priority = rule
-                        .attributes
-                        .iter()
-                        .find_map(|attribute| match attribute {
-                            RuleAttribute::Priority(value) => Some(*value),
-                            _ => None,
-                        });
-                    if priority.is_some_and(|value| (priorities.0..=priorities.1).contains(&value))
-                        && self.handle.rule().del(rule).execute().await.is_ok()
-                    {
-                        removed += 1;
-                    }
+                let mut get = self.0.rule().get(version);
+                let mut request =
+                    NetlinkMessage::from(RouteNetlinkMessage::GetRule(get.message_mut().clone()));
+                request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+                let responses = self.0.clone().request(request).map_err(nl_error)?;
+                let rules = whole_dump(responses).await?;
+                listed.extend(rules.into_iter().filter_map(|rule| {
+                    let priority =
+                        rule.attributes
+                            .iter()
+                            .find_map(|attribute| match attribute {
+                                RuleAttribute::Priority(value) => Some(*value),
+                                _ => None,
+                            })?;
+                    Some((priority, rule))
+                }));
+            }
+            Ok(listed)
+        }
+
+        async fn delete(&mut self, rule: RuleMessage) -> io::Result<bool> {
+            gone_is_done(self.0.rule().del(rule).execute().await, libc::ENOENT)
+        }
+    }
+
+    /// The rules of a dump that reached its DONE without an error and was never marked
+    /// interrupted by a change made while it ran.
+    pub(super) async fn whole_dump(
+        responses: impl Stream<Item = NetlinkMessage<RouteNetlinkMessage>>,
+    ) -> io::Result<Vec<RuleMessage>> {
+        let mut responses = std::pin::pin!(responses);
+        let mut rules = Vec::new();
+        while let Some(message) = responses.next().await {
+            if message.header.flags & NLM_F_DUMP_INTR != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "the rules changed while they were listed",
+                ));
+            }
+            match message.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRule(rule)) => {
+                    rules.push(rule)
+                }
+                NetlinkPayload::Done(done) if done.code == 0 => return Ok(rules),
+                NetlinkPayload::Done(done) => {
+                    return Err(io::Error::from_raw_os_error(done.code.abs()));
+                }
+                NetlinkPayload::Error(err) => {
+                    return Err(nl_error(rtnetlink::Error::NetlinkError(err)));
+                }
+                other => {
+                    return Err(io::Error::other(format!(
+                        "unexpected reply listing rules: {other:?}"
+                    )));
                 }
             }
-            Ok(removed)
+        }
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the rule list ended before the kernel finished it",
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use rtnetlink::packet_core::{DoneMessage, NLM_F_MULTIPART, NetlinkHeader};
+
+        use super::*;
+
+        fn rule() -> NetlinkMessage<RouteNetlinkMessage> {
+            let mut message =
+                NetlinkMessage::from(RouteNetlinkMessage::NewRule(RuleMessage::default()));
+            message.header.flags = NLM_F_MULTIPART;
+            message
+        }
+
+        fn done(code: i32) -> NetlinkMessage<RouteNetlinkMessage> {
+            let mut done = DoneMessage::default();
+            done.code = code;
+            NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Done(done))
+        }
+
+        fn interrupted(
+            mut message: NetlinkMessage<RouteNetlinkMessage>,
+        ) -> NetlinkMessage<RouteNetlinkMessage> {
+            message.header.flags |= NLM_F_DUMP_INTR;
+            message
+        }
+
+        async fn listed(messages: Vec<NetlinkMessage<RouteNetlinkMessage>>) -> io::Result<usize> {
+            whole_dump(futures_util::stream::iter(messages))
+                .await
+                .map(|rules| rules.len())
+        }
+
+        #[tokio::test]
+        async fn only_a_dump_the_kernel_finished_cleanly_is_a_list() {
+            assert_eq!(listed(vec![rule(), rule(), done(0)]).await.unwrap(), 2);
+            for (what, messages) in [
+                ("ended before its DONE", vec![rule()]),
+                (
+                    "a part interrupted",
+                    vec![rule(), interrupted(rule()), done(0)],
+                ),
+                ("its DONE interrupted", vec![rule(), interrupted(done(0))]),
+                ("its DONE an error", vec![rule(), done(-libc::EINTR)]),
+            ] {
+                assert!(listed(messages).await.is_err(), "{what}");
+            }
         }
     }
 }
@@ -577,14 +703,40 @@ mod tests {
         }
     }
 
+    fn rules(options: &TunOptions) -> Vec<RuleSpec> {
+        rules_for(
+            options,
+            "tun0",
+            RuleRange::new(options.iproute2_rule_index).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_last_rule_index_with_room_for_ten_above_it_is_the_last_one_planned() {
+        let mut o = options();
+        o.iproute2_rule_index = u32::MAX - 10;
+        let plan = plan_linux(&o, &iface()).unwrap();
+        assert_eq!(
+            plan.rule_clearing,
+            RuleClearing::Range(RuleRange::new(u32::MAX - 10).unwrap())
+        );
+        assert!(RuleRange::new(u32::MAX - 9).is_err());
+        o.iproute2_rule_index += 1;
+        let err = plan_linux(&o, &iface()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
     fn of(rules: &[RuleSpec], family: Family) -> Vec<&RuleSpec> {
         rules.iter().filter(|rule| rule.family == family).collect()
     }
 
     #[test]
     fn default_plan_routes_both_families_through_the_private_table() {
-        let plan = plan_linux(&options(), &iface());
-        assert_eq!(plan.stale_rule_priorities, Some((9000, 9010)));
+        let plan = plan_linux(&options(), &iface()).unwrap();
+        assert_eq!(
+            plan.rule_clearing,
+            RuleClearing::Range(RuleRange::new(9000).unwrap())
+        );
         let routes: Vec<_> = plan
             .steps
             .iter()
@@ -606,30 +758,36 @@ mod tests {
     }
 
     #[test]
-    fn without_auto_route_only_the_stale_cleanup_is_planned() {
+    fn without_auto_route_nothing_is_planned_or_swept() {
         let mut o = options();
         o.auto_route = false;
         o.inet6_address.clear();
-        let plan = plan_linux(&o, &iface());
-        assert!(plan.steps.is_empty());
-        assert_eq!(plan.stale_rule_priorities, Some((9000, 9010)));
+        assert_eq!(plan_linux(&o, &iface()).unwrap(), Plan::default());
+    }
+
+    #[test]
+    fn without_auto_route_there_is_no_rule_chain() {
+        let mut o = options();
+        o.auto_route = false;
+        assert_eq!(rules(&o), []);
     }
 
     #[test]
     fn without_auto_route_an_ipv6_tun_still_gets_its_output_rule() {
         let mut o = options();
         o.auto_route = false;
-        let plan = plan_linux(&o, &iface());
+        let plan = plan_linux(&o, &iface()).unwrap();
         let [Step::Rule(rule)] = plan.steps.as_slice() else {
             panic!("expected one rule, got {:?}", plan.steps);
         };
         assert_eq!(rule.oif.as_deref(), Some("tun0"));
         assert_eq!((rule.family, rule.priority), (Family::V6, 9000));
+        assert_eq!(plan.rule_clearing, RuleClearing::Each);
     }
 
     #[test]
     fn ipv4_rule_chain_matches_sing_tun() {
-        let rules = rules_for(&options(), "tun0");
+        let rules = rules(&options());
         let v4 = of(&rules, Family::V4);
         let summary: Vec<_> = v4
             .iter()
@@ -659,7 +817,7 @@ mod tests {
 
     #[test]
     fn ipv6_rule_chain_matches_sing_tun() {
-        let rules = rules_for(&options(), "tun0");
+        let rules = rules(&options());
         let v6 = of(&rules, Family::V6);
         let summary: Vec<_> = v6.iter().map(|rule| (rule.priority, rule.action)).collect();
         assert_eq!(
@@ -689,7 +847,7 @@ mod tests {
         }];
         o.exclude_dst_port = vec![IdRange { start: 22, end: 22 }];
         o.exclude_interface = vec!["docker0".into()];
-        let rules = rules_for(&o, "tun0");
+        let rules = rules(&o);
         assert_eq!(rules[0].uid_range, Some((1000, 1999)));
         assert_eq!(rules[0].action, RuleAction::Goto(9010));
         assert_eq!(rules[0].priority, 9000);
@@ -706,7 +864,7 @@ mod tests {
         let mut o = options();
         o.inet6_address.clear();
         o.include_interface = vec!["wlan0".into()];
-        let rules = rules_for(&o, "tun0");
+        let rules = rules(&o);
         assert_eq!(rules[0].iif.as_deref(), Some("wlan0"));
         assert_eq!(rules[0].action, RuleAction::Goto(9002));
         assert_eq!(rules[1].action, RuleAction::Goto(9010));
@@ -722,7 +880,7 @@ mod tests {
         let mut o = options();
         o.inet6_address.clear();
         o.strict_route = true;
-        let rules = rules_for(&o, "tun0");
+        let rules = rules(&o);
         let unreachable: Vec<_> = rules
             .iter()
             .filter(|rule| rule.action == RuleAction::Unreachable)
@@ -736,7 +894,7 @@ mod tests {
         let mut o = options();
         o.iproute2_table_index = 100;
         o.iproute2_rule_index = 500;
-        let rules = rules_for(&o, "tun0");
+        let rules = rules(&o);
         assert!(
             rules
                 .iter()

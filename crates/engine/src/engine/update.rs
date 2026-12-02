@@ -61,6 +61,7 @@ impl Engine {
         #[cfg(not(feature = "mitm"))]
         self.home.store(Some(home));
         self.initialized.store(true, Ordering::SeqCst);
+        self.tun_open.store(true, Ordering::SeqCst);
         guard.commit();
     }
 

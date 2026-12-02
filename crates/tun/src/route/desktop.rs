@@ -1,5 +1,5 @@
 use super::ranges::auto_route_ranges;
-use super::{IfaceInfo, Os, Plan, RouteSpec, Step, StrictRoute};
+use super::{IfaceInfo, Os, Plan, RouteSpec, RouteUndo, Step, StrictRoute};
 use crate::options::{Prefix, TunOptions};
 
 /// Routes for macOS and Windows: one entry per range pointing at the interface. macOS routes by
@@ -10,6 +10,13 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
         return plan;
     }
     let darwin = os == Os::MacOs;
+    // sing-tun deletes its macOS routes only once all of them went in (`tun_darwin.go:558`,
+    // `:565-567`) and leaves its Windows ones to the adapter (`tun_windows.go:676-701`).
+    plan.route_undo = if darwin {
+        RouteUndo::Installed
+    } else {
+        RouteUndo::WithDevice
+    };
     let next = |addresses: &[Prefix]| {
         addresses
             .first()
@@ -94,10 +101,6 @@ mod stub {
                 "route manager backend is not built for this platform",
             ))
         }
-
-        async fn clean_stale(&mut self, _priorities: (u32, u32)) -> io::Result<usize> {
-            Ok(0)
-        }
     }
 }
 
@@ -129,6 +132,37 @@ mod manager {
             .stderr(std::process::Stdio::null())
             .status()
             .await;
+    }
+
+    /// sing-tun replaces a route already there (`tun_darwin.go:543-551`).
+    fn add(manager: &mut RouteManager, route: &Route) -> io::Result<()> {
+        match manager.add(route) {
+            #[cfg(target_os = "macos")]
+            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+                manager.delete(route)?;
+                manager.add(route)
+            }
+            other => other,
+        }
+    }
+
+    /// sing-tun's delete names the prefix and gateway (`tun_darwin.go:597-622`) and so reaches
+    /// whatever holds the prefix unscoped; this one goes ahead only while that is still the
+    /// interface the route was added on.
+    #[cfg(target_os = "macos")]
+    pub(super) fn still_ours(listed: &[Route], route: &Route) -> io::Result<()> {
+        let holder = listed.iter().find(|held| {
+            !held.if_scope()
+                && held.destination() == route.destination()
+                && held.prefix() == route.prefix()
+        });
+        match holder.and_then(Route::if_index) {
+            Some(index) if Some(index) == route.if_index() => Ok(()),
+            Some(index) => Err(io::Error::other(format!(
+                "interface {index} holds it now, so it is left in place"
+            ))),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "it is gone")),
+        }
     }
 
     fn route_of(spec: &RouteSpec) -> Route {
@@ -182,16 +216,18 @@ mod manager {
             tokio::task::spawn_blocking(move || {
                 let mut manager = RouteManager::new()?;
                 match op {
-                    Op::Add => manager.add(&route),
+                    Op::Add => add(&mut manager, &route),
+                    #[cfg(target_os = "macos")]
+                    Op::Delete => {
+                        still_ours(&manager.list()?, &route)?;
+                        manager.delete(&route)
+                    }
+                    #[cfg(windows)]
                     Op::Delete => manager.delete(&route),
                 }
             })
             .await
             .map_err(io::Error::other)?
-        }
-
-        async fn clean_stale(&mut self, _priorities: (u32, u32)) -> io::Result<usize> {
-            Ok(0)
         }
     }
 }
@@ -307,6 +343,23 @@ mod tests {
                 .iter()
                 .all(|step| !matches!(step, Step::StrictRoute(_)))
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_deletes_a_route_only_while_its_interface_holds_the_prefix() {
+        use route_manager::Route;
+        let at = |len, index, scoped| {
+            Route::new("1.0.0.0".parse().unwrap(), len)
+                .with_if_index(index)
+                .with_if_scope(scoped)
+        };
+        let ours = at(8, 14, false);
+        assert!(manager::still_ours(&[at(8, 4, true), at(8, 14, false)], &ours).is_ok());
+        let taken = manager::still_ours(&[at(8, 14, true), at(8, 4, false)], &ours);
+        assert!(taken.is_err(), "another interface took the prefix over");
+        let gone = manager::still_ours(&[at(8, 14, true), at(9, 14, false)], &ours);
+        assert_eq!(gone.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

@@ -371,4 +371,32 @@ impl TunDevice {
     pub fn index(&self) -> Option<u32> {
         self.index
     }
+
+    /// Keeps the interface after the stack closes its descriptor; sing-tun closes the device
+    /// last (`tun_linux.go:427-440`).
+    #[cfg(unix)]
+    pub(crate) fn keeper(&self) -> io::Result<Keeper> {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+
+        #[allow(
+            unsafe_code,
+            reason = "tun-rs exposes the descriptor only as a raw one"
+        )]
+        // SAFETY: the descriptor stays open while `self` is borrowed.
+        let fd = unsafe { BorrowedFd::borrow_raw(self.inner.as_raw_fd()) };
+        Ok(Keeper {
+            _held: Some(Box::new(fd.try_clone_to_owned()?)),
+        })
+    }
+
+    /// The adapter closes with the stack, before the firewall session (`tun_windows.go:685-687`).
+    #[cfg(not(unix))]
+    pub(crate) fn keeper(&self) -> io::Result<Keeper> {
+        Ok(Keeper::default())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Keeper {
+    pub(crate) _held: Option<Box<dyn Send + Sync>>,
 }

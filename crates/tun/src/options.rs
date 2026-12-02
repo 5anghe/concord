@@ -151,6 +151,9 @@ pub struct TunOptions {
     pub udp_timeout: Duration,
     pub disable_icmp_forwarding: bool,
     pub inbound_name: String,
+    /// Only the routes a generation added are removed from this table. With `auto_route` the
+    /// rule priorities from `iproute2_rule_index` to 10 above it belong to one running Concord TUN
+    /// host per network namespace: every rule there is removed.
     pub iproute2_table_index: u32,
     pub iproute2_rule_index: u32,
     pub max_tcp_flows: usize,

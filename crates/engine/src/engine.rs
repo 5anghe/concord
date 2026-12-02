@@ -17,7 +17,7 @@ use concord_net::{LoopbackGuard, Sockets};
 use concord_platform::{HomeDir, Platform};
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
-use concord_tun::{Prefix, TunRunner};
+use concord_tun::Prefix;
 use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -57,6 +57,9 @@ mod selected_file;
 #[cfg(test)]
 mod tests;
 mod tun;
+#[cfg(all(test, unix))]
+mod tun_tests;
+use tun::TunSlot;
 mod update;
 mod views;
 
@@ -94,7 +97,9 @@ pub struct Engine {
     /// `configMu`: one apply or update at a time, with what is in force.
     state: Arc<AsyncMutex<Option<Applied>>>,
     /// Taken after `state`, never the other way round.
-    tun: AsyncMutex<Option<TunRunner>>,
+    tun: AsyncMutex<TunSlot>,
+    /// Read and closed under `tun`; init opens it again after a shutdown.
+    tun_open: AtomicBool,
     tun_config: StdMutex<Option<(TunConfig, Option<Prefix>, bool)>>,
     dns_server: AsyncMutex<Option<DnsServer>>,
     faults: Faults,
@@ -268,7 +273,8 @@ impl Engine {
             table: table.clone(),
             listeners: Listeners::native(),
             state: Arc::new(AsyncMutex::new(None)),
-            tun: AsyncMutex::new(None),
+            tun: AsyncMutex::default(),
+            tun_open: AtomicBool::new(true),
             tun_config: StdMutex::new(None),
             dns_server: AsyncMutex::new(None),
             faults: Faults::default(),
@@ -703,7 +709,7 @@ impl Engine {
         self.test_hooks
             .reached_tun_lock
             .store(true, Ordering::SeqCst);
-        self.close_tun(&mut *self.tun.lock().await).await;
+        self.close_tun_for_shutdown().await;
         if let Some(stopped) = self.dns_server.lock().await.take() {
             stopped.stop().await;
         }

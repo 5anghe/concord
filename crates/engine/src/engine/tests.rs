@@ -25,7 +25,7 @@ impl Engine {
         self.state.lock().await
     }
 
-    pub(crate) async fn lock_tun_for_test(&self) -> tokio::sync::MutexGuard<'_, Option<TunRunner>> {
+    pub(crate) async fn lock_tun_for_test(&self) -> tokio::sync::MutexGuard<'_, TunSlot> {
         self.tun.lock().await
     }
 }

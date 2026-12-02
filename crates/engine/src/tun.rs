@@ -14,7 +14,7 @@ use concord_net::Sockets;
 use concord_platform::Platform;
 use concord_tun::{
     Congestion, DeviceSource, DnsHijack, HandlerSink, IdRange, Prefix, SelfExclusion, StartError,
-    TunDeps, TunOptions, TunRunner,
+    Starting, TunDeps, TunOptions, TunRunner,
 };
 use concord_tunnel::Tunnel;
 
@@ -232,7 +232,7 @@ pub(crate) fn congestion_of(name: &str) -> Congestion {
 }
 
 /// `listener.ReCreateTun` and the Android start share everything but the descriptor.
-pub(crate) async fn start_runner(
+pub(crate) fn start_runner(
     tunnel: &Tunnel,
     sockets: &Arc<Sockets>,
     options: &TunOptions,
@@ -240,7 +240,7 @@ pub(crate) async fn start_runner(
     congestion: Congestion,
     exclusion: Option<Arc<dyn SelfExclusion>>,
     tasks: Tasks,
-) -> Result<TunRunner, StartError> {
+) -> Starting {
     let handler: Arc<dyn FlowHandler> = Arc::new(TunFlows {
         tunnel: tunnel.clone(),
         tasks: tasks.clone(),
@@ -253,7 +253,7 @@ pub(crate) async fn start_runner(
                 .copied(),
         ),
     });
-    let runner = TunRunner::start(
+    TunRunner::start(
         options,
         source,
         TunDeps {
@@ -268,22 +268,13 @@ pub(crate) async fn start_runner(
             tasks,
         },
     )
-    .await?;
+}
+
+pub(crate) fn announce(runner: &TunRunner) {
     for note in runner.notes() {
         tracing::info!("[TUN] {note}");
     }
     tracing::info!("[TUN] Tun adapter listening at: {}", runner.device_name());
-    Ok(runner)
-}
-
-pub(crate) async fn stop_runner(runner: TunRunner) {
-    let report = runner.stop().await;
-    for failure in report.route_failures {
-        tracing::error!("[TUN] restore routes: {failure}");
-    }
-    if let Err(err) = report.stack {
-        tracing::warn!("[TUN] stack stopped: {err}");
-    }
 }
 
 /// Why a TUN start a host asked for did not happen.

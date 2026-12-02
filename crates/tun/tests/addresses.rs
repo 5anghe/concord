@@ -48,6 +48,7 @@ async fn every_prefix_is_on_the_interface_and_its_dns_address_hijacked() {
         tasks: Tasks::current(Default::default(), Default::default()),
     };
     let runner = TunRunner::start(&options, DeviceSource::Create, deps)
+        .wait()
         .await
         .unwrap();
     let shown = Command::new("ip")
@@ -113,6 +114,7 @@ async fn a_repeated_prefix_does_not_fail_the_start() {
         tasks: Tasks::current(Default::default(), Default::default()),
     };
     let runner = TunRunner::start(&options, DeviceSource::Create, deps)
+        .wait()
         .await
         .unwrap();
     let shown = Command::new("ip")

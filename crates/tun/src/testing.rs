@@ -12,7 +12,12 @@ use concord_netstack::wire::{
 };
 use futures_util::task::AtomicWaker;
 
-use crate::device::Device;
+use crate::device::{Device, Keeper};
+use crate::options::TunOptions;
+use crate::route::fake::Recorder;
+use crate::route::{IfaceInfo, Os};
+use crate::runner::{Platform, Starting, TunDeps, TunRunner};
+use crate::stack::{Congestion, FlowSink};
 
 struct Ring {
     slots: Vec<Box<[u8]>>,
@@ -330,6 +335,96 @@ pub use concord_netstack::ChunkPool;
 /// drains, for cross-crate pressure and trimming tests.
 pub fn registered_chunk_pool() -> Arc<ChunkPool> {
     ChunkPool::new_shared(concord_netstack::POOL_LIMIT_MIN)
+}
+
+struct Discard;
+
+impl FlowSink for Discard {
+    fn tcp(&self, _flow: concord_common::FlowKey, _stream: concord_common::BoxStream) {}
+
+    fn udp(
+        &self,
+        _flow: concord_common::FlowKey,
+        _payload: &[u8],
+        _reply: &Arc<dyn concord_common::UdpReply>,
+    ) {
+    }
+}
+
+/// A generation on a fake device named `tun0`, with the Linux plan of `options` applied to
+/// `recorder`.
+pub fn start_fake(options: &TunOptions, recorder: Recorder) -> io::Result<Starting> {
+    let (device, _net) = fake_device(8, 2048);
+    let iface = IfaceInfo {
+        name: "tun0".into(),
+        index: 3,
+    };
+    let platform = Platform {
+        plan: crate::route::plan(Os::Linux, options, &iface)?,
+        device_name: iface.name,
+        backend: Box::new(recorder),
+    };
+    let deps = TunDeps {
+        sink: Arc::new(Discard),
+        dns: None,
+        congestion: Congestion::Cubic,
+        exclusion: None,
+        tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+    };
+    Ok(TunRunner::start_with(
+        options,
+        device,
+        Keeper::default(),
+        platform,
+        deps,
+        None,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+struct Gated {
+    inner: crate::runner::BoxedBackend,
+    gate: Arc<crate::route::fake::Gate>,
+    done: usize,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl crate::route::RouteBackend for Gated {
+    async fn apply(&mut self, op: crate::route::Op, step: &crate::route::Step) -> io::Result<()> {
+        let result = self.inner.apply(op, step).await;
+        if op == self.gate.op {
+            if self.done == self.gate.at {
+                self.gate.reached.notify_one();
+                self.gate.release.notified().await;
+            }
+            self.done += 1;
+        }
+        result
+    }
+
+    async fn sweep_rules(
+        &mut self,
+        range: crate::route::RuleRange,
+    ) -> io::Result<crate::route::Swept> {
+        self.inner.sweep_rules(range).await
+    }
+}
+
+/// A real start whose route backend holds at `gate`, counting only applied steps.
+#[cfg(target_os = "linux")]
+pub fn start_gated(
+    options: &TunOptions,
+    deps: TunDeps,
+    gate: Arc<crate::route::fake::Gate>,
+) -> Starting {
+    TunRunner::start_wrapped(options, deps, move |inner| {
+        Box::new(Gated {
+            inner,
+            gate,
+            done: 0,
+        })
+    })
 }
 
 #[cfg(test)]
