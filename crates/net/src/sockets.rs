@@ -643,7 +643,6 @@ mod tests {
         copy.set_nodelay(true).unwrap();
         assert!(stream.nodelay().unwrap());
 
-        // Dropping the duplicate must leave the original async stream open and usable.
         drop(copy);
         stream.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];

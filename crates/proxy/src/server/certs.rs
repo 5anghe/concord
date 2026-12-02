@@ -98,14 +98,30 @@ pub(super) fn jls_p256() -> Result<(Vec<u8>, Vec<u8>), ServerError> {
     Ok((cert.der().to_vec(), key.serialize_der()))
 }
 
+fn get_or_try_init_once<'a, T, E>(
+    cell: &'a OnceLock<T>,
+    init_lock: &Mutex<()>,
+    init: impl FnOnce() -> Result<T, E>,
+) -> Result<&'a T, E> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let _guard = lock(init_lock);
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let value = init()?;
+    Ok(cell.get_or_init(|| value))
+}
+
 /// Process-wide Ed25519 self-signed DER certificate and PKCS#8 key for REALITY listeners.
 pub(super) fn reality_ed25519() -> Result<&'static (Vec<u8>, Vec<u8>), ServerError> {
     static CERT: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-    if let Some(cert) = CERT.get() {
-        return Ok(cert);
-    }
-    let (cert, key) = generate_self_signed(SelfSignedProfile::RealityEd25519)?;
-    Ok(CERT.get_or_init(|| (cert.der().to_vec(), key.serialize_der())))
+    static INIT: Mutex<()> = Mutex::new(());
+    get_or_try_init_once(&CERT, &INIT, || {
+        let (cert, key) = generate_self_signed(SelfSignedProfile::RealityEd25519)?;
+        Ok((cert.der().to_vec(), key.serialize_der()))
+    })
 }
 
 /// A listener's certificate and ECH keys, and the watches on their files, which end with it.
@@ -928,5 +944,61 @@ mod tests {
         assert!(nb >= before - YEAR - 1 && nb <= after - YEAR + 1);
         assert!(na >= before + YEAR - 1 && na <= after + YEAR + 1);
         assert_eq!(na - nb, 2 * YEAR);
+    }
+
+    #[test]
+    fn once_init_serializes_concurrent_first_call_and_retries_after_error() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cell: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        let init_lock = Mutex::new(());
+        let calls = AtomicUsize::new(0);
+
+        let err = get_or_try_init_once(&cell, &init_lock, || -> Result<_, &'static str> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("transient failure")
+        });
+        assert_eq!(err, Err("transient failure"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cell.get().is_none());
+
+        let barrier = Barrier::new(8);
+        let ptrs: Vec<usize> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let pair = get_or_try_init_once(&cell, &init_lock, || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let (cert, key) =
+                                generate_self_signed(SelfSignedProfile::RealityEd25519)?;
+                            Ok::<_, ServerError>((cert.der().to_vec(), key.serialize_der()))
+                        })
+                        .unwrap();
+                        std::ptr::from_ref(pair).addr()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let first = *ptrs.first().unwrap();
+        assert!(ptrs.iter().all(|ptr| *ptr == first));
+
+        let reality_barrier = Barrier::new(4);
+        let reality_ptrs: Vec<usize> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        reality_barrier.wait();
+                        std::ptr::from_ref(reality_ed25519().unwrap()).addr()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let first_reality = *reality_ptrs.first().unwrap();
+        assert!(reality_ptrs.iter().all(|ptr| *ptr == first_reality));
     }
 }

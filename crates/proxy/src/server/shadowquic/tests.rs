@@ -1440,8 +1440,6 @@ async fn shadowquic_reload_keeps_same_upstream_and_rebinds_on_upstream_change() 
 
 #[tokio::test]
 async fn concurrent_auth_close_records_drain_timestamp_inside_lock() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use quinn_proto::ConnectionIdGenerator;
 
     let (fwd, _raw, _handler, stop) = make_forwarder(1);
@@ -1449,46 +1447,32 @@ async fn concurrent_auth_close_records_drain_timestamp_inside_lock() {
     let scid_a: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
     let scid_b: [u8; LOCAL_CID_LEN] = cid_gen.generate_cid()[..].try_into().unwrap();
 
-    let handle_a = fwd.authenticate(&[1; 8], scid_a);
-    let handle_b = fwd.authenticate(&[2; 8], scid_b);
+    fwd.register_authenticated_for_test(&[1; 8], scid_a);
+    fwd.register_authenticated_for_test(&[2; 8], scid_b);
 
-    let guard = fwd.lock_state_for_test();
-    let entered_a = Arc::new(AtomicBool::new(false));
-    let entered_a_flag = entered_a.clone();
-    let thread_a = std::thread::spawn(move || {
-        entered_a_flag.store(true, Ordering::Release);
-        drop(handle_a);
+    fwd.release_authenticated_with_for_test(&[1; 8], scid_a, || {
+        panic!("drain timestamp must not be sampled while another session is active")
     });
-    while !entered_a.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
-    std::thread::sleep(Duration::from_millis(25));
-    let t_first_unlock = tokio::time::Instant::now();
-    drop(guard);
-    thread_a.join().unwrap();
     assert!(fwd.last_auth_closed_for_test().is_none());
 
-    let guard = fwd.lock_state_for_test();
-    let entered_b = Arc::new(AtomicBool::new(false));
-    let entered_b_flag = entered_b.clone();
-    let thread_b = std::thread::spawn(move || {
-        entered_b_flag.store(true, Ordering::Release);
-        drop(handle_b);
+    let stamp = Instant::now() + Duration::from_secs(7);
+    let mut saw_lock_held = false;
+    fwd.release_authenticated_with_for_test(&[2; 8], scid_b, || {
+        saw_lock_held = fwd.state_is_locked_for_test();
+        stamp
     });
-    while !entered_b.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
-    std::thread::sleep(Duration::from_millis(25));
-    let t_final_unlock = tokio::time::Instant::now();
-    drop(guard);
-    thread_b.join().unwrap();
+    assert!(
+        saw_lock_held,
+        "last_auth_closed must be sampled while holding state lock"
+    );
+    assert_eq!(fwd.last_auth_closed_for_test(), Some(stamp));
 
+    let handle = fwd.authenticate(&[3; 8], scid_a);
+    let before_drop = Instant::now();
+    drop(handle);
     let recorded = fwd
         .last_auth_closed_for_test()
-        .expect("final close must record last_auth_closed");
-    assert!(
-        recorded >= t_final_unlock && t_final_unlock > t_first_unlock,
-        "last_auth_closed ({recorded:?}) must be captured inside the lock after unlock ({t_final_unlock:?})"
-    );
+        .expect("AuthHandle drop must record last_auth_closed");
+    assert!(recorded >= before_drop);
     stop.cancel();
 }

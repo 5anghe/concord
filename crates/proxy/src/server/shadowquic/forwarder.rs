@@ -171,6 +171,15 @@ impl JlsForwarder {
         orig_dcid: &[u8],
         initial_scid: [u8; LOCAL_CID_LEN],
     ) -> AuthHandle {
+        self.register_authenticated(orig_dcid, initial_scid);
+        AuthHandle {
+            fwd: self.clone(),
+            orig_dcid: orig_dcid.to_vec(),
+            initial_scid,
+        }
+    }
+
+    fn register_authenticated(&self, orig_dcid: &[u8], initial_scid: [u8; LOCAL_CID_LEN]) {
         let mut guard = lock(&self.state);
         let _ = guard.drop_authenticating(orig_dcid);
         *guard.authenticated_cids.entry(initial_scid).or_insert(0) += 1;
@@ -181,14 +190,18 @@ impl JlsForwarder {
         guard.authenticated_count += 1;
         self.authenticated_atomic
             .store(guard.authenticated_count, Ordering::Release);
-        AuthHandle {
-            fwd: self.clone(),
-            orig_dcid: orig_dcid.to_vec(),
-            initial_scid,
-        }
     }
 
     fn release_authenticated(&self, orig_dcid: &[u8], initial_scid: [u8; LOCAL_CID_LEN]) {
+        self.release_authenticated_with(orig_dcid, initial_scid, Instant::now);
+    }
+
+    fn release_authenticated_with(
+        &self,
+        orig_dcid: &[u8],
+        initial_scid: [u8; LOCAL_CID_LEN],
+        now: impl FnOnce() -> Instant,
+    ) {
         let mut guard = lock(&self.state);
         if let Some(count) = guard.authenticated_cids.get_mut(&initial_scid) {
             *count = count.saturating_sub(1);
@@ -206,7 +219,7 @@ impl JlsForwarder {
         self.authenticated_atomic
             .store(guard.authenticated_count, Ordering::Release);
         if guard.authenticated_count == 0 {
-            guard.last_auth_closed = Some(Instant::now());
+            guard.last_auth_closed = Some(now());
         }
     }
 
@@ -508,8 +521,28 @@ impl JlsForwarder {
         self.finish_fallback(peer);
     }
 
-    pub(super) fn lock_state_for_test(&self) -> std::sync::MutexGuard<'_, ForwardState> {
-        lock(&self.state)
+    pub(super) fn register_authenticated_for_test(
+        &self,
+        orig_dcid: &[u8],
+        initial_scid: [u8; LOCAL_CID_LEN],
+    ) {
+        self.register_authenticated(orig_dcid, initial_scid);
+    }
+
+    pub(super) fn release_authenticated_with_for_test(
+        &self,
+        orig_dcid: &[u8],
+        initial_scid: [u8; LOCAL_CID_LEN],
+        now: impl FnOnce() -> Instant,
+    ) {
+        self.release_authenticated_with(orig_dcid, initial_scid, now);
+    }
+
+    pub(super) fn state_is_locked_for_test(&self) -> bool {
+        matches!(
+            self.state.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     pub(super) fn last_auth_closed_for_test(&self) -> Option<Instant> {
