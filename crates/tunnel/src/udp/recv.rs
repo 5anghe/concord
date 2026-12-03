@@ -113,7 +113,8 @@ pub(super) fn take_batch(
                 &Address::from(from),
             );
             if backlog.is_empty() {
-                match reply.poll_write_back(cx, payload, &from) {
+                let mut try_cx = Context::from_waker(std::task::Waker::noop());
+                match reply.poll_write_back(&mut try_cx, payload, &from) {
                     Poll::Ready(result) => {
                         if !delivered(result) {
                             session.end(ConnEnd::new(EndReason::Local));
@@ -170,8 +171,18 @@ pub(super) async fn write_back(
     packet: &PacketBuf,
     from: &Address,
 ) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
     let reply = session.reply.load();
-    let written = poll_fn(|cx| reply.poll_write_back(cx, packet.as_slice(), from));
+    if let Poll::Ready(result) = reply.poll_write_back(
+        &mut Context::from_waker(std::task::Waker::noop()),
+        packet.as_slice(),
+        from,
+    ) {
+        return delivered(result);
+    }
+    let written = reply.write_back(packet.as_slice(), from);
     tokio::select! {
         biased;
         () = cancel.cancelled() => false,

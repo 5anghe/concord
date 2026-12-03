@@ -64,6 +64,15 @@ impl Live {
     pub(super) fn alive(&self) -> bool {
         self.quic.conn.close_reason().is_none()
     }
+
+    #[cfg(test)]
+    pub(super) fn from_quic(quic: QuicConn) -> Self {
+        Live {
+            quic,
+            hub: Arc::new(Hub::default()),
+            tasks: Vec::new(),
+        }
+    }
 }
 
 async fn authenticate(shared: &Shared, conn: &quinn::Connection) -> io::Result<()> {

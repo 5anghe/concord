@@ -32,7 +32,7 @@ use super::mux::{Mux, MuxServe};
 use super::{ServerError, bounded, flows, obfs_mode, user};
 use crate::ss::crypto::{SsKey, parse_method};
 use crate::ss::udp::wire::{
-    self as udp, Cipher2022, EcbKey, Open2022, PacketIds, Scheme, ServerSeal2022,
+    self as udp, Cipher2022, EcbKey, Header2022, Open2022, PacketIds, Scheme, ServerSeal2022,
 };
 use crate::ss::window::SlidingWindow;
 use crate::util::{invalid_data, lock};
@@ -468,14 +468,11 @@ fn normalize_dst(dst: Address) -> Address {
 
 impl DatagramSeal for Session {
     fn seal(&self, payload: &[u8], from: &Address) -> io::Result<PacketBuf> {
-        let packet = udp::next_packet_id(&self.packet_id, true)?;
         let seal = ServerSeal2022 {
             scheme: self.scheme,
             tag: self.tag,
-            ids: PacketIds {
-                session: self.server_session_id,
-                packet,
-            },
+            server_session_id: self.server_session_id,
+            packet_id: &self.packet_id,
             client_session_id: self.client_session_id,
             cipher: &self.server_cipher,
             header_ecb: self.server_ecb.as_ref(),
@@ -536,8 +533,7 @@ impl SsDatagrams {
                     ecb: ecb.as_ref(),
                     chacha: chacha.as_deref(),
                     now,
-                    expected_type: udp::TYPE_CLIENT,
-                    expected_client_session: None,
+                    expected: Header2022::Client,
                 };
                 let opened = udp::open_2022_packet(
                     &params,
@@ -556,8 +552,7 @@ impl SsDatagrams {
                     ecb: Some(ecb),
                     chacha: None,
                     now,
-                    expected_type: udp::TYPE_CLIENT,
-                    expected_client_session: None,
+                    expected: Header2022::Client,
                 };
                 let mut opened = udp::open_2022_packet(
                     &params,

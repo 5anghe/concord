@@ -1,9 +1,13 @@
 use std::cell::RefCell;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll};
+
+/// Boxed future returned by async send / write-back overrides.
+pub type SendFuture<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 
 use crate::addr::Address;
 use crate::sync::lock;
@@ -215,6 +219,10 @@ pub trait PacketSession: Send + Sync {
         dst: &Address,
     ) -> Poll<io::Result<()>>;
 
+    fn send<'a>(&'a self, pkt: &'a mut PacketBuf, dst: &'a Address) -> SendFuture<'a> {
+        Box::pin(poll_fn(move |cx| self.poll_send(cx, pkt, dst)))
+    }
+
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>>;
 
     fn headroom(&self) -> usize {
@@ -394,7 +402,12 @@ pub async fn send_packet(
     pkt: &mut PacketBuf,
     dst: &Address,
 ) -> io::Result<()> {
-    poll_fn(|cx| session.poll_send(cx, pkt, dst)).await
+    if let Poll::Ready(result) =
+        session.poll_send(&mut Context::from_waker(std::task::Waker::noop()), pkt, dst)
+    {
+        return result;
+    }
+    session.send(pkt, dst).await
 }
 
 /// The buffer is taken only for each poll, so an idle session holds none.

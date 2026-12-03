@@ -202,7 +202,9 @@ async fn an_idle_udp_session_ends_and_frees_its_id() {
     let sessions = Sessions::<String>::default();
     let (_, inbox) = sessions.register(|_| Some(7)).unwrap();
     tokio::time::pause();
-    let session = IdleSession::new(Sender::new(7, conn, DEFAULT_UDP_MTU), inbox);
+    let session = IdleSession::new(inbox, |idle| {
+        TimedSender(Sender::new(7, conn, DEFAULT_UDP_MTU), idle)
+    });
     let start = tokio::time::Instant::now();
     let mut buf = PacketBuf::take();
     let ended = std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)).await;

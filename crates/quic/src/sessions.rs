@@ -13,9 +13,9 @@ use tokio::time::Instant;
 
 const QUEUE: usize = 64;
 const DEFRAG_TTL: Duration = Duration::from_secs(10);
-const MAX_SESSIONS: u64 = 1024;
+const MAX_SESSIONS: u64 = 512;
 const MAX_DEFRAG_ENTRIES: u64 = 128;
-const MAX_DEFRAG_BYTES: u64 = 1024 * 1024;
+const MAX_DEFRAG_BYTES: u64 = 512 * 1024;
 
 type DefragKey = (u32, u64, u16);
 
@@ -47,8 +47,8 @@ pub trait AddrCost {
 impl AddrCost for Address {
     fn heap_bytes(&self) -> usize {
         match self {
-            Address::Domain(host, _) => host.len(),
-            Address::Socket(_) => 0,
+            Address::Domain(host, _) if host.is_heap_allocated() => host.capacity(),
+            Address::Domain(..) | Address::Socket(_) => 0,
         }
     }
 }
@@ -73,7 +73,7 @@ struct Pending<A> {
     pieces: Vec<(u8, Bytes)>,
     payload_bytes: usize,
     addr: Option<A>,
-    created: Instant,
+    seq: u64,
     _entry: OwnedQuotaGuard,
     bytes: OwnedQuotaGuard,
 }
@@ -109,9 +109,26 @@ impl<A> Pending<A> {
 
 struct DefragTable<A> {
     pending: HashMap<DefragKey, Pending<A>>,
-    order: VecDeque<(Instant, DefragKey)>,
+    order: VecDeque<(Instant, DefragKey, u64)>,
+    next_seq: u64,
     entries_quota: Arc<Quota>,
     bytes_quota: Arc<Quota>,
+}
+
+fn entry_matches<A>(pending: &HashMap<DefragKey, Pending<A>>, key: DefragKey, seq: u64) -> bool {
+    pending.get(&key).is_some_and(|p| p.seq == seq)
+}
+
+fn record_expiry(
+    order: &mut VecDeque<(Instant, DefragKey, u64)>,
+    next_seq: &mut u64,
+    key: DefragKey,
+    now: Instant,
+) -> u64 {
+    let seq = *next_seq;
+    *next_seq = next_seq.wrapping_add(1);
+    order.push_back((now, key, seq));
+    seq
 }
 
 impl<A: AddrCost> DefragTable<A> {
@@ -119,29 +136,31 @@ impl<A: AddrCost> DefragTable<A> {
         DefragTable {
             pending: HashMap::new(),
             order: VecDeque::new(),
+            next_seq: 1,
             entries_quota,
             bytes_quota,
         }
     }
 
     fn sweep_expired(&mut self, now: Instant) {
-        while let Some(&(created, key)) = self.order.front() {
-            if now.duration_since(created) < DEFRAG_TTL {
+        while let Some(&(touched, key, seq)) = self.order.front() {
+            if now.duration_since(touched) < DEFRAG_TTL {
                 break;
             }
             self.order.pop_front();
-            if self.pending.get(&key).is_some_and(|p| p.created == created) {
+            if entry_matches(&self.pending, key, seq) {
                 self.pending.remove(&key);
             }
         }
+        // Amortize stale-timestamp compaction to O(1) while keeping tombstones bounded at 2x cap.
         let compact_at = usize::try_from(self.entries_quota.limit())
             .unwrap_or(usize::MAX)
             .saturating_mul(2)
             .max(16);
         if self.order.len() > compact_at {
-            self.order.retain(|&(created, key)| {
-                self.pending.get(&key).is_some_and(|p| p.created == created)
-            });
+            let pending = &self.pending;
+            self.order
+                .retain(|&(_, key, seq)| entry_matches(pending, key, seq));
         }
     }
 
@@ -166,34 +185,38 @@ impl<A: AddrCost> DefragTable<A> {
         }
 
         if let Some(entry) = self.pending.get_mut(&key) {
-            if entry.pieces.iter().any(|(idx, _)| *idx == part.index) {
-                return None;
-            }
-            if entry.payload_bytes.saturating_add(part.data.len()) > max_packet_bytes {
-                self.pending.remove(&key);
-                return None;
-            }
-            let extra_slots = if entry.pieces.len() == entry.pieces.capacity() {
-                entry
-                    .pieces
-                    .capacity()
-                    .max(1)
-                    .min(usize::from(entry.total).saturating_sub(entry.pieces.len()))
+            let complete = if entry.pieces.iter().any(|(idx, _)| *idx == part.index) {
+                false
             } else {
-                0
+                if entry.payload_bytes.saturating_add(part.data.len()) > max_packet_bytes {
+                    self.pending.remove(&key);
+                    return None;
+                }
+                let extra_slots = if entry.pieces.len() == entry.pieces.capacity() {
+                    entry
+                        .pieces
+                        .capacity()
+                        .max(1)
+                        .min(usize::from(entry.total).saturating_sub(entry.pieces.len()))
+                } else {
+                    0
+                };
+                let extra_bytes = piece_bytes(&part, extra_slots);
+                if entry
+                    .bytes
+                    .try_grow(u64::try_from(extra_bytes).unwrap_or(u64::MAX))
+                {
+                    if extra_slots > 0 {
+                        entry.pieces.reserve_exact(extra_slots);
+                    }
+                    entry.push_owned(part);
+                    entry.pieces.len() >= usize::from(entry.total)
+                } else {
+                    false
+                }
             };
-            let extra_bytes = piece_bytes(&part, extra_slots);
-            if !entry
-                .bytes
-                .try_grow(u64::try_from(extra_bytes).unwrap_or(u64::MAX))
-            {
-                return None;
-            }
-            if extra_slots > 0 {
-                entry.pieces.reserve_exact(extra_slots);
-            }
-            entry.push_owned(part);
-            if entry.pieces.len() < usize::from(entry.total) {
+            if !complete {
+                entry.seq = record_expiry(&mut self.order, &mut self.next_seq, key, now);
                 return None;
             }
             let mut done = self.pending.remove(&key)?;
@@ -208,24 +231,25 @@ impl<A: AddrCost> DefragTable<A> {
             return done.addr.map(|addr| (addr, Bytes::from(whole)));
         }
 
+        // Start small so a spoofed total=255 first piece does not preallocate 255 slots.
         let init_cap = usize::from(part.total).min(4);
         let init_bytes = size_of::<Pending<A>>().saturating_add(piece_bytes(&part, init_cap));
         let entry_guard = self.entries_quota.try_acquire_owned(1)?;
         let bytes_guard = self
             .bytes_quota
             .try_acquire_owned(u64::try_from(init_bytes).unwrap_or(u64::MAX))?;
+        let seq = record_expiry(&mut self.order, &mut self.next_seq, key, now);
         let mut pending = Pending {
             total: part.total,
             pieces: Vec::with_capacity(init_cap),
             payload_bytes: 0,
             addr: None,
-            created: now,
+            seq,
             _entry: entry_guard,
             bytes: bytes_guard,
         };
         pending.push_owned(part);
         self.pending.insert(key, pending);
-        self.order.push_back((now, key));
         None
     }
 
@@ -498,7 +522,11 @@ mod tests {
         sessions.deliver(id, piece(1, 3, None, b"bb"), resolve);
         sessions.deliver(id, piece(2, 3, Some("z"), b"zz"), resolve);
         sessions.deliver(id, piece(0, 3, Some("a"), b"aa"), resolve);
-        let (addr, whole) = recv(&mut inbox).await.unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (addr, whole) = match inbox.poll_recv(&mut cx) {
+            Poll::Ready(Some(pkt)) => pkt,
+            other => panic!("expected reassembled datagram immediately, got {other:?}"),
+        };
         assert_eq!(addr, Address::new("a", 53));
         assert_eq!(&whole[..], b"aabbcc");
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
@@ -649,28 +677,76 @@ mod tests {
         sessions.deliver(s1, piece_id(2, 1, 2, None, b"dd"), resolve);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 2);
 
-        // Duplicate fragment at 8s must NOT refresh created timestamp.
+        // Duplicate fragment at 8s refreshes s1's idle deadline (matching upstream WithUpdateAgeOnGet),
+        // while s2 remains untouched since t=0.
         tokio::time::advance(Duration::from_secs(8)).await;
         sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"), resolve);
 
-        // At 11s (> DEFRAG_TTL = 10s), both earlier entries expire on next feed,
-        // freeing both entry and byte quotas for a fresh packet.
+        // At 11s (> DEFRAG_TTL = 10s), untouched s2 expires while s1 stays alive until t=18s,
+        // freeing one entry slot for a fresh packet.
         tokio::time::advance(Duration::from_secs(3)).await;
         sessions.deliver(s1, piece_id(3, 0, 2, Some("d"), b"hi"), resolve);
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 1);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 2);
         sessions.deliver(s1, piece_id(3, 1, 2, None, b"!"), resolve);
         let (addr, data) = recv(&mut i1).await.unwrap();
         assert_eq!((addr, &data[..]), (Address::new("d", 53), &b"hi!"[..]));
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 1);
 
-        // Removing a session purges its pending fragments and returns all quotas.
+        // At 18s (10s after s1's t=8s refresh), s1's incomplete entry also expires.
+        tokio::time::advance(Duration::from_secs(7)).await;
         sessions.deliver(s1, piece_id(4, 0, 2, Some("e"), b"part"), resolve);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 1);
         assert!(quota_used(&lock(&sessions.inner.defrag).bytes_quota) > 0);
+        // Removing a session purges its pending fragments and returns all quotas.
         sessions.remove(s1);
         assert!(recv(&mut i1).await.is_none());
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fragments_with_per_piece_gap_under_ttl_reassemble_past_total_ttl() {
+        let sessions = Sessions::<&'static str>::default();
+        let (sid, mut inbox) = sessions.register(|_| Some(1)).unwrap();
+
+        // Each inter-fragment gap (6s) is under DEFRAG_TTL (10s), while total duration (12s) exceeds it.
+        sessions.deliver(sid, piece_id(7, 0, 3, Some("slow"), b"aa"), resolve);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        sessions.deliver(sid, piece_id(7, 1, 3, None, b"bb"), resolve);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        sessions.deliver(sid, piece_id(7, 2, 3, None, b"cc"), resolve);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (addr, whole) = match inbox.poll_recv(&mut cx) {
+            Poll::Ready(Some(pkt)) => pkt,
+            other => panic!("expected reassembled datagram immediately, got {other:?}"),
+        };
+        assert_eq!(addr, Address::new("slow", 53));
+        assert_eq!(&whole[..], b"aabbcc");
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
+
+        // A gap reaching DEFRAG_TTL still expires the incomplete packet and releases its quotas.
+        sessions.deliver(sid, piece_id(8, 0, 3, Some("late"), b"xx"), resolve);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        sessions.deliver(sid, piece_id(8, 1, 3, None, b"yy"), resolve);
+        tokio::time::advance(DEFRAG_TTL).await;
+        sessions.deliver(sid, piece_id(8, 2, 3, None, b"zz"), resolve);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 1);
+
+        sessions.close();
+        assert!(recv(&mut inbox).await.is_none());
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
+    }
+
+    #[test]
+    fn default_session_limits_match_derived_budgets() {
+        let limits = SessionLimits::default();
+        assert_eq!(limits.max_sessions, 512);
+        assert_eq!(limits.max_defrag_entries, 128);
+        assert_eq!(limits.max_defrag_bytes, 524_288);
+        assert_eq!(limits.max_packet_bytes, usize::from(u16::MAX));
     }
 
     #[tokio::test]
@@ -781,5 +857,203 @@ mod tests {
         );
         str_sessions.close();
         assert_eq!(quota_used(&lock(&str_sessions.inner.defrag).bytes_quota), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quota_rejected_fragment_still_refreshes_existing_entry_for_retransmit() {
+        let one_entry = size_of::<Pending<&'static str>>() + slot_bytes(2) + 4;
+        // Budget holds two 4-byte pending packets (A and B), but not A's 64-byte second piece while B lives.
+        let limit = u64::try_from(one_entry * 2 + 16).unwrap();
+        let sessions = Sessions::<&'static str>::new(SessionLimits {
+            max_sessions: 4,
+            max_defrag_entries: 4,
+            max_defrag_bytes: limit,
+            max_packet_bytes: 256,
+        });
+        let (sa, mut inbox_a) = sessions.register(|_| Some(1)).unwrap();
+        let (sb, _inbox_b) = sessions.register(|_| Some(2)).unwrap();
+
+        sessions.deliver(
+            sa,
+            Fragment {
+                packet: 1,
+                index: 0,
+                total: 2,
+                addr: Some("a"),
+                data: Bytes::from_static(b"head"),
+            },
+            resolve,
+        );
+        sessions.deliver(
+            sb,
+            Fragment {
+                packet: 1,
+                index: 0,
+                total: 2,
+                addr: Some("b"),
+                data: Bytes::from_static(b"hold"),
+            },
+            resolve,
+        );
+        let used_before = quota_used(&lock(&sessions.inner.defrag).bytes_quota);
+
+        tokio::time::advance(Duration::from_secs(8)).await;
+        // Valid new piece for A exceeds remaining byte quota: dropped without growing A, yet refreshes A's TTL.
+        sessions.deliver(
+            sa,
+            Fragment {
+                packet: 1,
+                index: 1,
+                total: 2,
+                addr: None,
+                data: Bytes::from(vec![b'x'; 64]),
+            },
+            resolve,
+        );
+        assert_eq!(
+            quota_used(&lock(&sessions.inner.defrag).bytes_quota),
+            used_before
+        );
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 2);
+
+        // Release B at t=9s so byte quota becomes available.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        sessions.remove(sb);
+
+        // At t=11s (> 10s since t=0, only 3s since t=8s rejected arrival), retransmitted piece completes A.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        sessions.deliver(
+            sa,
+            Fragment {
+                packet: 1,
+                index: 1,
+                total: 2,
+                addr: None,
+                data: Bytes::from(vec![b'x'; 64]),
+            },
+            resolve,
+        );
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (addr, payload) = match inbox_a.poll_recv(&mut cx) {
+            Poll::Ready(Some(item)) => item,
+            other => {
+                panic!("expected reassembled packet after quota-rejected refresh, got {other:?}")
+            }
+        };
+        assert_eq!(addr, Address::new("a", 53));
+        assert_eq!(payload.len(), 68);
+        assert_eq!(&payload[..4], b"head");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_tick_replacement_compacts_to_one_expiry_record_per_live_key() {
+        let sessions = Sessions::<&'static str>::new(SessionLimits {
+            max_sessions: 2,
+            max_defrag_entries: 4,
+            max_defrag_bytes: 64 * 1024,
+            max_packet_bytes: 1024,
+        });
+        let (sid, mut inbox) = sessions.register(|_| Some(1)).unwrap();
+
+        // Replace the same key 40 times within the exact same paused Instant by alternating `total`.
+        for i in 0..40u8 {
+            let total = if i % 2 == 0 { 2 } else { 3 };
+            sessions.deliver(
+                sid,
+                Fragment {
+                    packet: 7,
+                    index: 0,
+                    total,
+                    addr: Some("a"),
+                    data: Bytes::from_static(b"p0"),
+                },
+                resolve,
+            );
+        }
+        {
+            let defrag = lock(&sessions.inner.defrag);
+            assert_eq!(defrag.pending.len(), 1);
+            assert!(
+                defrag.order.len() <= 16,
+                "same-tick replacements were not compacted: order.len()={}",
+                defrag.order.len()
+            );
+        }
+
+        // Cross the compaction threshold again via later-tick refreshes and verify exact 10s expiry.
+        for _ in 0..20 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            sessions.deliver(
+                sid,
+                Fragment {
+                    packet: 7,
+                    index: 0,
+                    total: 3,
+                    addr: Some("a"),
+                    data: Bytes::from_static(b"p0"),
+                },
+                resolve,
+            );
+        }
+        {
+            let defrag = lock(&sessions.inner.defrag);
+            assert_eq!(defrag.pending.len(), 1);
+            assert!(
+                defrag.order.len() <= 16,
+                "refresh tombstones were not compacted: order.len()={}",
+                defrag.order.len()
+            );
+        }
+
+        tokio::time::advance(DEFRAG_TTL - Duration::from_secs(1)).await;
+        sessions.deliver(
+            sid,
+            Fragment {
+                packet: 7,
+                index: 1,
+                total: 3,
+                addr: None,
+                data: Bytes::from_static(b"p1"),
+            },
+            resolve,
+        );
+        sessions.deliver(
+            sid,
+            Fragment {
+                packet: 7,
+                index: 2,
+                total: 3,
+                addr: None,
+                data: Bytes::from_static(b"p2"),
+            },
+            resolve,
+        );
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (_, payload) = match inbox.poll_recv(&mut cx) {
+            Poll::Ready(Some(item)) => item,
+            other => panic!("expected reassembled packet after compacted refreshes, got {other:?}"),
+        };
+        assert_eq!(&payload[..], b"p0p1p2");
+    }
+
+    #[test]
+    fn address_addr_cost_distinguishes_inline_and_heap_domains() {
+        let inline = Address::new("a.test", 53);
+        let Address::Domain(ref inline_host, _) = inline else {
+            panic!("expected domain");
+        };
+        assert!(!inline_host.is_heap_allocated());
+        assert_eq!(inline.heap_bytes(), 0);
+
+        let long = Address::new("a-very-long-domain-name-exceeding-24-bytes.example.com", 53);
+        let Address::Domain(ref long_host, _) = long else {
+            panic!("expected domain");
+        };
+        assert!(long_host.is_heap_allocated());
+        assert_eq!(long.heap_bytes(), long_host.capacity());
+        assert!(long.heap_bytes() >= long_host.len());
+
+        let sock = Address::new("1.1.1.1", 53);
+        assert_eq!(sock.heap_bytes(), 0);
     }
 }

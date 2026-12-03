@@ -438,8 +438,11 @@ impl Conn {
                 mode,
                 max_packet: self.server.max_packet(version),
             };
-            let session = Arc::new(IdleSession::new(
-                Sender::new(assoc, relay, &self.conn, &self.cx.tasks),
+            let session = Arc::new(tuic_session(
+                assoc,
+                relay,
+                &self.conn,
+                &self.cx.tasks,
                 inbox,
             ));
             let inbound = self.cx.inbound(InboundKind::Tuic, self.peer.local, user);
@@ -454,9 +457,34 @@ impl Conn {
     }
 }
 
+fn tuic_session(
+    assoc: u32,
+    relay: Relay,
+    conn: &quinn::Connection,
+    tasks: &concord_common::Tasks,
+    inbox: concord_quic::Inbox,
+) -> IdleSession<Sender> {
+    IdleSession::new(inbox, |timer| {
+        Sender::with_on_sent(assoc, relay, conn, tasks, move || timer.touch())
+    })
+}
+
 impl UdpSender for Sender {
-    fn send(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
-        Sender::send(self, pkt.as_slice(), dst)
+    fn poll_send(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> std::task::Poll<io::Result<()>> {
+        Sender::poll_send(self, cx, pkt.as_slice(), dst)
+    }
+
+    fn send<'a>(
+        &'a self,
+        pkt: &'a mut PacketBuf,
+        dst: &'a Address,
+    ) -> concord_common::SendFuture<'a> {
+        Box::pin(Sender::send(self, pkt.as_slice(), dst))
     }
 
     fn close(&self) {
@@ -929,7 +957,7 @@ mod tests {
             max_packet: 1200,
         };
         tokio::time::pause();
-        let session = IdleSession::new(Sender::new(5, relay, &conn, &tasks), inbox);
+        let session = tuic_session(5, relay, &conn, &tasks, inbox);
         assert_eq!(tracker.len(), 1);
         let start = tokio::time::Instant::now();
         let mut buf = PacketBuf::take();
@@ -947,8 +975,205 @@ mod tests {
                 .is_some(),
             "idle TUIC association kept its session slot"
         );
-        tokio::task::yield_now().await;
-        assert_eq!(tracker.len(), 0, "uni-stream writer task was not stopped");
+        tracker.close();
+        tokio::time::timeout(Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("uni-stream writer task was not stopped");
+    }
+
+    #[tokio::test]
+    async fn tuic_datagram_mode_renews_idle_only_on_successful_send() {
+        let (client_conn, server_conn, _client_ep, _server_ep) =
+            crate::tuic::udp::test_quic_pair(|_| {}).await;
+        let sessions = Sessions::<Address>::default();
+        let (_, inbox) = sessions.register(|_| Some(9)).unwrap();
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker, CancellationToken::new());
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::Datagram,
+            max_packet: 1200,
+        };
+        tokio::time::pause();
+        let session = tuic_session(9, relay, &client_conn, &tasks, inbox);
+
+        let mut buf = PacketBuf::take();
+        let mut recv = std::pin::pin!(std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)));
+        let poll_pending = std::future::poll_fn(|cx| match recv.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(true),
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(false),
+        });
+        assert!(poll_pending.await);
+
+        // Advance 200 s, send a real QUIC datagram through production tuic_session: extends to t=500 s.
+        tokio::time::advance(Duration::from_secs(200)).await;
+        let mut pkt = PacketBuf::from_slice(b"ok");
+        let dst = Address::new("1.1.1.1", 53);
+        session.send(&mut pkt, &dst).await.unwrap();
+        let received = server_conn.read_datagram().await.unwrap();
+        assert!(!received.is_empty());
+
+        // At t=350 s (past initial 300 s): must still be alive because Datagram send renewed it.
+        tokio::time::advance(Duration::from_secs(150)).await;
+        let still_alive = std::future::poll_fn(|cx| match recv.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(true),
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(false),
+        });
+        assert!(
+            still_alive.await,
+            "successful TUIC datagram send did not extend idle deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn tuic_datagram_empty_reply_too_large_does_not_renew_idle() {
+        let (client_conn, _server_conn, _client_ep, _server_ep) =
+            crate::tuic::udp::test_quic_pair(|t| {
+                // Advertise a 10-byte max_datagram_frame_size (1-byte payload cap, smaller than a TUIC v5 header).
+                t.datagram_receive_buffer_size(Some(1024));
+                t.max_datagram_frame_size(VarInt::from_u32(10));
+            })
+            .await;
+        assert!(client_conn.max_datagram_size().is_some_and(|n| n < 10));
+        let sessions = Sessions::<Address>::default();
+        let (_, inbox) = sessions.register(|_| Some(12)).unwrap();
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker, CancellationToken::new());
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::Datagram,
+            max_packet: 1200,
+        };
+        tokio::time::pause();
+        let session = tuic_session(12, relay, &client_conn, &tasks, inbox);
+
+        let mut buf = PacketBuf::take();
+        let mut recv = std::pin::pin!(std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)));
+        let is_pending = std::future::poll_fn(|cx| match recv.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(true),
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(false),
+        });
+        assert!(is_pending.await);
+
+        // At t=200s, empty reply hits TooLarge -> 0 pieces written, writer does not renew.
+        tokio::time::advance(Duration::from_secs(200)).await;
+        let mut empty = PacketBuf::take();
+        let dst = Address::new("1.1.1.1", 53);
+        session.send(&mut empty, &dst).await.unwrap();
+
+        // Must still expire at the original t=300s deadline.
+        tokio::time::advance(UDP_IDLE - Duration::from_secs(200)).await;
+        let ended = std::future::poll_fn(|cx| match recv.as_mut().poll(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        })
+        .await
+        .expect("zero-piece TooLarge TUIC reply extended idle deadline");
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn tuic_uni_stream_delayed_write_renews_at_completion_and_stopped_stream_does_not_renew()
+    {
+        // Case 1: peer stops individual uni-streams -> write fails without renewing and writer survives.
+        let (client_conn, server_conn, _client_ep, _server_ep) =
+            crate::tuic::udp::test_quic_pair(|t| {
+                t.max_concurrent_uni_streams(VarInt::from_u32(1));
+                t.stream_receive_window(VarInt::from_u32(512));
+            })
+            .await;
+        let sessions = Sessions::<Address>::default();
+        let (_, inbox) = sessions.register(|_| Some(13)).unwrap();
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker, CancellationToken::new());
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::UniStream,
+            max_packet: 1200,
+        };
+        tokio::time::pause();
+        let session = tuic_session(13, relay, &client_conn, &tasks, inbox);
+        let mut buf = PacketBuf::take();
+        let mut recv = std::pin::pin!(std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)));
+        let pending = std::future::poll_fn(|cx| match recv.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(true),
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(false),
+        });
+        assert!(pending.await);
+
+        tokio::time::advance(Duration::from_secs(200)).await;
+        let dst = Address::new("1.1.1.1", 53);
+        let big = vec![0xabu8; 4096];
+        let mut pkt1 = PacketBuf::from_slice(&big);
+        session.send(&mut pkt1, &dst).await.unwrap();
+        let mut pkt2 = PacketBuf::from_slice(&big);
+        session.send(&mut pkt2, &dst).await.unwrap();
+
+        // Stop stream 1; accepting stream 2 proves writer survived WriteError::Stopped without exiting.
+        let mut s1 = server_conn.accept_uni().await.unwrap();
+        s1.stop(VarInt::from_u32(7)).unwrap();
+        let mut s2 = server_conn.accept_uni().await.unwrap();
+        s2.stop(VarInt::from_u32(8)).unwrap();
+
+        // Neither stopped stream renewed the timer -> expires at t=300s.
+        tokio::time::advance(UDP_IDLE - Duration::from_secs(200)).await;
+        let ended = std::future::poll_fn(|cx| match recv.as_mut().poll(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        })
+        .await
+        .expect("stopped TUIC uni-stream extended idle deadline");
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        // Case 2: enqueued at t=200s, flow-control unblocks write_all at t=250s -> expires at t=550s.
+        let (client_conn2, server_conn2, _client_ep2, _server_ep2) =
+            crate::tuic::udp::test_quic_pair(|t| {
+                t.max_concurrent_uni_streams(VarInt::from_u32(1));
+                t.stream_receive_window(VarInt::from_u32(512));
+            })
+            .await;
+        let (_, inbox2) = sessions.register(|_| Some(14)).unwrap();
+        let relay2 = Relay {
+            version: Version::V5,
+            mode: UdpMode::UniStream,
+            max_packet: 1200,
+        };
+        let session2 = tuic_session(14, relay2, &client_conn2, &tasks, inbox2);
+        let mut buf2 = PacketBuf::take();
+        let mut recv2 =
+            std::pin::pin!(std::future::poll_fn(|cx| session2.poll_recv(cx, &mut buf2)));
+        let pending2 = std::future::poll_fn(|cx| match recv2.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(true),
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(false),
+        });
+        assert!(pending2.await);
+
+        tokio::time::advance(Duration::from_secs(200)).await;
+        let mut pkt3 = PacketBuf::from_slice(&big);
+        session2.send(&mut pkt3, &dst).await.unwrap();
+        let mut s3 = server_conn2.accept_uni().await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(50)).await;
+        let data = s3.read_to_end(8192).await.unwrap();
+        assert!(data.len() > 4096);
+
+        // t=549s (250 + 299s): still alive.
+        tokio::time::advance(UDP_IDLE - Duration::from_secs(1)).await;
+        let still_alive2 = std::future::poll_fn(|cx| match recv2.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(true),
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(false),
+        });
+        assert!(still_alive2.await);
+
+        // t=550s (250 + 300s): expires.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let ended2 = std::future::poll_fn(|cx| match recv2.as_mut().poll(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        })
+        .await
+        .expect("delayed TUIC write did not expire at completion + UDP_IDLE");
+        assert_eq!(ended2.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

@@ -13,10 +13,12 @@ use rand::RngExt;
 use shadowsocks::crypto::CipherKind;
 
 use self::wire::{
-    Cipher2022, EcbKey, MAX_SALT, NONCE_2022, Open2022, PacketIds, Scheme, TYPE_CLIENT,
-    TYPE_SERVER, dns_padding, next_packet_id, open_2022_packet, open_addr, open_v1,
-    seal_2022_envelope, seal_addr, seal_v1, write_2022_header,
+    Cipher2022, EcbKey, Header2022, MAX_SALT, NONCE_2022, Open2022, PacketIds, Scheme, dns_padding,
+    open_2022_packet, open_addr, open_v1, seal_2022_envelope, seal_addr, seal_v1,
+    write_2022_header,
 };
+#[cfg(test)]
+use self::wire::{TYPE_CLIENT, TYPE_SERVER};
 use super::window::SlidingWindow;
 use crate::addr_codec::MAX_ADDR_LEN;
 use crate::ctx::Clock;
@@ -170,9 +172,10 @@ impl SsUdp {
         dst: &Address,
         session: &Session2022,
     ) -> io::Result<()> {
-        let packet = next_packet_id(&session.packet, false)?;
+        let header = Header2022::Client;
+        let packet = header.next_packet_id(&session.packet)?;
         let padding = dns_padding(dst, pkt.len());
-        write_2022_header(pkt, dst, self.now(), TYPE_CLIENT, None, padding)?;
+        write_2022_header(pkt, dst, self.now(), header, padding)?;
         let ids = PacketIds {
             session: session.id,
             packet,
@@ -197,8 +200,9 @@ impl SsUdp {
             ecb: self.ecb.as_ref(),
             chacha: (self.scheme == Scheme::Chacha2022).then_some(&session.cipher),
             now,
-            expected_type: TYPE_SERVER,
-            expected_client_session: Some(session.id),
+            expected: Header2022::Server {
+                client_session: session.id,
+            },
         };
         let mut servers = lock(&session.server);
         let opened = open_2022_packet(

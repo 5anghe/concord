@@ -578,4 +578,135 @@ mod tests {
             assert_eq!(&packet[..], &[4, 0, 0, 0, u8::try_from(i).unwrap()]);
         }
     }
+
+    #[tokio::test]
+    async fn wireguard_over_tuic_packets_survives_congestion_and_single_stream_stop() {
+        use std::time::Duration;
+
+        use concord_common::Tasks;
+        use concord_quic::QuicConn;
+        use quinn::VarInt;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        use crate::tuic::udp::{Relay, UdpMode, test_packets, test_quic_pair};
+        use crate::tuic::wire::Version;
+
+        let (client_conn, server_conn, client_ep, _server_ep) = test_quic_pair(|t| {
+            t.max_concurrent_uni_streams(VarInt::from_u32(1));
+            t.stream_receive_window(VarInt::from_u32(512));
+        })
+        .await;
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
+        let client_closed = client_conn.clone();
+        let quic = QuicConn::new(client_conn, client_ep, tasks);
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::UniStream,
+            max_packet: 1200,
+        };
+        let session = test_packets(quic, relay);
+
+        let broken = Arc::new(Breaker::default());
+        let wire = Wire {
+            carrier: Carrier::Session(session),
+            reserved: Arc::default(),
+            amnezia: None,
+            broken: Arc::clone(&broken),
+        };
+        let (send, _recv) = wire.split();
+        let peer: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+
+        // 1) Saturate writer + 64-slot WRITER_QUEUE using real TuicPackets and Quinn flow control.
+        let mut big = vec![0x55u8; 4096];
+        big[..4].copy_from_slice(&[1, 0, 0, 0]);
+        send.send_to(Packet::copy_from(&big[..]), peer)
+            .await
+            .unwrap();
+        let mut s1 = server_conn.accept_uni().await.unwrap();
+
+        for i in 0..64u8 {
+            send.send_to(Packet::copy_from(&[1u8, 0, 0, 0, i][..]), peer)
+                .await
+                .unwrap();
+        }
+
+        // 66th packet hits full WRITER_QUEUE -> async backpressure (Poll::Pending), no error/drop.
+        let mut waiting =
+            std::pin::pin!(send.send_to(Packet::copy_from(&[1u8, 0, 0, 0, 99][..]), peer));
+        let is_pending = poll_fn(|cx| match waiting.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(true),
+            Poll::Ready(res) => panic!("expected backpressure Pending on full queue, got {res:?}"),
+        })
+        .await;
+        assert!(is_pending);
+        assert!(!broken.tripped());
+
+        // Drain stream 1 + 65 queued streams on the server -> waiting send completes with Ok(()).
+        let drain_server = server_conn.clone();
+        let drain = tokio::spawn(async move {
+            let first = s1.read_to_end(8192).await.unwrap();
+            assert!(first.len() > 4096);
+            for _ in 0..65 {
+                let mut stream = drain_server.accept_uni().await.unwrap();
+                let bytes = stream.read_to_end(1024).await.unwrap();
+                assert!(!bytes.is_empty());
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("waiting send timed out after drain")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain task timed out")
+            .unwrap();
+        assert!(!broken.tripped());
+
+        // 2) Peer stops one individual uni-stream (WriteError::Stopped) -> tunnel stays alive.
+        send.send_to(Packet::copy_from(&big[..]), peer)
+            .await
+            .unwrap();
+        let mut stopped = tokio::time::timeout(Duration::from_secs(5), server_conn.accept_uni())
+            .await
+            .expect("timed out waiting for stream to stop")
+            .unwrap();
+        stopped.stop(VarInt::from_u32(42)).unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            send.send_to(Packet::copy_from(&[1u8, 0, 0, 0, 0x7f][..]), peer),
+        )
+        .await
+        .expect("send after single-stream stop timed out")
+        .unwrap();
+        let mut after_stop = tokio::time::timeout(Duration::from_secs(5), server_conn.accept_uni())
+            .await
+            .expect("writer exited after single-stream WriteError::Stopped")
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), after_stop.read_to_end(1024))
+            .await
+            .expect("timed out reading stream after stop")
+            .unwrap();
+        assert!(got.ends_with(&[1u8, 0, 0, 0, 0x7f]));
+        assert!(!broken.tripped());
+
+        // 3) Real connection close terminates writer and trips WireGuard breaker.
+        server_conn.close(VarInt::from_u32(0), b"bye");
+        client_closed.closed().await;
+        tracker.close();
+        let _ = send
+            .send_to(Packet::copy_from(&[1u8, 0, 0, 0, 0][..]), peer)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("writer task did not exit on connection close");
+        assert!(
+            send.send_to(Packet::copy_from(&[1u8, 0, 0, 0, 0][..]), peer)
+                .await
+                .is_err()
+        );
+        assert!(broken.tripped());
+    }
 }

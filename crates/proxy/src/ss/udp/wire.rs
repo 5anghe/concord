@@ -301,48 +301,76 @@ pub(crate) fn open_stateless(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Header2022 {
+    Client,
+    Server { client_session: u64 },
+}
+
+impl Header2022 {
+    const fn wire_type(self) -> u8 {
+        match self {
+            Header2022::Client => TYPE_CLIENT,
+            Header2022::Server { .. } => TYPE_SERVER,
+        }
+    }
+
+    pub(crate) fn next_packet_id(self, counter: &AtomicU64) -> io::Result<u64> {
+        let prev = if counter.load(Ordering::Relaxed) <= i64::MAX as u64 {
+            counter.fetch_add(1, Ordering::Relaxed)
+        } else {
+            counter
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| invalid_data("shadowsocks 2022 packet id exhausted"))?
+        };
+        Ok(match self {
+            Header2022::Client => prev,
+            Header2022::Server { .. } => prev + 1,
+        })
+    }
+}
+
 pub(super) fn write_2022_header(
     pkt: &mut PacketBuf,
     addr: &Address,
     now: u64,
-    header_type: u8,
-    client_session: Option<u64>,
+    header: Header2022,
     padding: usize,
 ) -> io::Result<()> {
     seal_addr(pkt, addr)?;
     pkt.prepend(padding).fill(0);
     pkt.prepend(2)
         .copy_from_slice(&(padding as u16).to_be_bytes());
-    if let Some(client_id) = client_session {
-        pkt.prepend(8).copy_from_slice(&client_id.to_be_bytes());
+    if let Header2022::Server { client_session } = header {
+        pkt.prepend(8)
+            .copy_from_slice(&client_session.to_be_bytes());
     }
     pkt.prepend(8).copy_from_slice(&now.to_be_bytes());
-    pkt.prepend(1).fill(header_type);
+    pkt.prepend(1).fill(header.wire_type());
     Ok(())
 }
 
 fn parse_2022_header(
     plain: &[u8],
     start: usize,
-    expected_type: u8,
+    expected: Header2022,
     now: u64,
-    expected_client_session: Option<u64>,
 ) -> io::Result<(Address, usize)> {
     let mut cursor = Cursor {
         buf: plain,
         pos: start,
     };
     let kind = cursor.take(1)?.first().copied().unwrap_or(0);
-    if kind != expected_type {
+    if kind != expected.wire_type() {
         return Err(invalid_data("invalid socket type"));
     }
     let stamp = u64::from_be_bytes(first8(cursor.take(8)?)?);
     if now.abs_diff(stamp) > MAX_SKEW_SECS {
         return Err(invalid_data("invalid timestamp"));
     }
-    if let Some(expected_client) = expected_client_session {
+    if let Header2022::Server { client_session } = expected {
         let client = u64::from_be_bytes(first8(cursor.take(8)?)?);
-        if client != expected_client {
+        if client != client_session {
             return Err(invalid_data("unexpected client session id"));
         }
     }
@@ -401,17 +429,6 @@ pub(super) fn seal_2022_envelope(
     Ok(())
 }
 
-pub(crate) fn next_packet_id(counter: &AtomicU64, one_based: bool) -> io::Result<u64> {
-    let prev = if counter.load(Ordering::Relaxed) <= i64::MAX as u64 {
-        counter.fetch_add(1, Ordering::Relaxed)
-    } else {
-        counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| invalid_data("shadowsocks 2022 packet id exhausted"))?
-    };
-    Ok(if one_based { prev + 1 } else { prev })
-}
-
 pub(crate) struct Open2022<'a> {
     pub(crate) kind: CipherKind,
     pub(crate) scheme: Scheme,
@@ -419,8 +436,7 @@ pub(crate) struct Open2022<'a> {
     pub(crate) ecb: Option<&'a EcbKey>,
     pub(crate) chacha: Option<&'a Cipher2022>,
     pub(crate) now: u64,
-    pub(crate) expected_type: u8,
-    pub(crate) expected_client_session: Option<u64>,
+    pub(crate) expected: Header2022,
 }
 
 pub(crate) struct Opened2022<U> {
@@ -445,10 +461,9 @@ pub(crate) fn open_2022_packet<U>(
     let aes = params.scheme == Scheme::Aes2022;
     let eih_len = if aes && lookup_user.is_some() { 16 } else { 0 };
     let prefix = if aes { 16 + eih_len } else { NONCE_2022 };
-    let extra_client_id = if params.expected_client_session.is_some() {
-        8
-    } else {
-        0
+    let extra_client_id = match params.expected {
+        Header2022::Client => 0,
+        Header2022::Server { .. } => 8,
     };
     let min_plain = if aes { 0 } else { 16 } + 1 + 8 + extra_client_id + 2;
     if pkt.len() < prefix + tag + min_plain {
@@ -503,13 +518,8 @@ pub(crate) fn open_2022_packet<U>(
     let plain = body
         .get(..plain_len)
         .ok_or_else(|| invalid_data("short packet"))?;
-    let (dst, consumed) = parse_2022_header(
-        plain,
-        if aes { 0 } else { 16 },
-        params.expected_type,
-        params.now,
-        params.expected_client_session,
-    )?;
+    let (dst, consumed) =
+        parse_2022_header(plain, if aes { 0 } else { 16 }, params.expected, params.now)?;
     pkt.truncate(prefix + plain_len);
     pkt.consume(prefix + consumed);
     #[cfg(not(feature = "server"))]
@@ -531,7 +541,8 @@ pub(crate) fn open_2022_packet<U>(
 pub(crate) struct ServerSeal2022<'a> {
     pub(crate) scheme: Scheme,
     pub(crate) tag: usize,
-    pub(crate) ids: PacketIds,
+    pub(crate) server_session_id: u64,
+    pub(crate) packet_id: &'a AtomicU64,
     pub(crate) client_session_id: u64,
     pub(crate) cipher: &'a Cipher2022,
     pub(crate) header_ecb: Option<&'a EcbKey>,
@@ -544,6 +555,10 @@ pub(crate) fn seal_server_2022(
     payload: &[u8],
     from: &Address,
 ) -> io::Result<PacketBuf> {
+    let header = Header2022::Server {
+        client_session: seal.client_session_id,
+    };
+    let packet = header.next_packet_id(seal.packet_id)?;
     let padding = dns_padding(from, payload.len());
     let prefix = if seal.scheme == Scheme::Chacha2022 {
         NONCE_2022 + 16
@@ -556,18 +571,15 @@ pub(crate) fn seal_server_2022(
         return Err(invalid_data("udp packet too large"));
     }
     pkt.extend_from_slice(payload);
-    write_2022_header(
-        &mut pkt,
-        from,
-        seal.now,
-        TYPE_SERVER,
-        Some(seal.client_session_id),
-        padding,
-    )?;
+    write_2022_header(&mut pkt, from, seal.now, header, padding)?;
+    let ids = PacketIds {
+        session: seal.server_session_id,
+        packet,
+    };
     seal_2022_envelope(
         seal.scheme,
         seal.tag,
-        seal.ids,
+        ids,
         seal.cipher,
         seal.header_ecb,
         &[],
@@ -609,4 +621,84 @@ fn first8(data: &[u8]) -> io::Result<[u8; 8]> {
     data.get(..8)
         .and_then(|head| <[u8; 8]>::try_from(head).ok())
         .ok_or_else(|| invalid_data("short packet"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_packet_id_numbering_and_exhaustion() {
+        let client = AtomicU64::new(0);
+        assert_eq!(Header2022::Client.next_packet_id(&client).unwrap(), 0);
+        assert_eq!(Header2022::Client.next_packet_id(&client).unwrap(), 1);
+        client.store(u64::MAX - 1, Ordering::Relaxed);
+        assert_eq!(
+            Header2022::Client.next_packet_id(&client).unwrap(),
+            u64::MAX - 1
+        );
+        assert!(Header2022::Client.next_packet_id(&client).is_err());
+
+        let server = AtomicU64::new(0);
+        let server_hdr = Header2022::Server { client_session: 42 };
+        assert_eq!(server_hdr.next_packet_id(&server).unwrap(), 1);
+        assert_eq!(server_hdr.next_packet_id(&server).unwrap(), 2);
+        server.store(u64::MAX - 1, Ordering::Relaxed);
+        assert_eq!(server_hdr.next_packet_id(&server).unwrap(), u64::MAX);
+        assert!(server_hdr.next_packet_id(&server).is_err());
+    }
+
+    #[test]
+    fn header_2022_enum_round_trips_and_rejects_role_mismatch() {
+        let addr = Address::new("1.1.1.1", 443);
+        let now = 1_700_000_000;
+
+        let mut client_pkt = PacketBuf::with_headroom(64);
+        client_pkt.extend_from_slice(b"hi");
+        write_2022_header(&mut client_pkt, &addr, now, Header2022::Client, 0).unwrap();
+        let (parsed, used) =
+            parse_2022_header(client_pkt.as_slice(), 0, Header2022::Client, now).unwrap();
+        assert_eq!(parsed, addr);
+        assert_eq!(&client_pkt.as_slice()[used..], b"hi");
+        assert!(
+            parse_2022_header(
+                client_pkt.as_slice(),
+                0,
+                Header2022::Server { client_session: 42 },
+                now
+            )
+            .is_err()
+        );
+
+        let mut server_pkt = PacketBuf::with_headroom(64);
+        server_pkt.extend_from_slice(b"yo");
+        write_2022_header(
+            &mut server_pkt,
+            &addr,
+            now,
+            Header2022::Server { client_session: 42 },
+            0,
+        )
+        .unwrap();
+        let (parsed, used) = parse_2022_header(
+            server_pkt.as_slice(),
+            0,
+            Header2022::Server { client_session: 42 },
+            now,
+        )
+        .unwrap();
+        assert_eq!(parsed, addr);
+        assert_eq!(&server_pkt.as_slice()[used..], b"yo");
+        assert!(parse_2022_header(server_pkt.as_slice(), 0, Header2022::Client, now).is_err());
+        assert!(
+            parse_2022_header(
+                server_pkt.as_slice(),
+                0,
+                Header2022::Server { client_session: 43 },
+                now
+            )
+            .is_err()
+        );
+    }
 }
