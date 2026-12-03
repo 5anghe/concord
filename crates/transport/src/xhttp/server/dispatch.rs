@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,13 +10,13 @@ use super::super::BoxRead;
 use super::super::config::Range;
 use super::super::padding;
 use super::parse::{
-    PayloadError, RequestView, ResolvedConfig, base_response_headers, equal_host,
-    extract_header_cookie_payload, extract_meta, extract_x_padding, needs_body_payload,
+    PayloadError, RequestView, ResolvedConfig, append_response_padding, base_response_headers,
+    equal_host, extract_header_cookie_payload, extract_meta, extract_x_padding, needs_body_payload,
 };
 use super::upload_queue::PushError;
 use super::{
-    ConnectError, HttpSession, PRE_AUTH_SESSION_OVERHEAD, PacketPushError, PreAuthLease,
-    XhttpServer,
+    ChargeError, ConnectError, HttpSession, PRE_AUTH_SESSION_OVERHEAD, PacketPushError,
+    PacketUpload, XhttpServer,
 };
 
 pub(crate) enum Route {
@@ -42,7 +41,8 @@ pub(crate) struct PacketUpData {
     pub seq: u64,
     pub header_payload: Vec<u8>,
     pub cookie_payload: Vec<u8>,
-    pub read_body: bool,
+    body_limit: Option<usize>,
+    prepaid: usize,
 }
 
 pub(crate) struct Classified {
@@ -54,7 +54,7 @@ impl Route {
     pub(crate) fn reads_body(&self) -> bool {
         match self {
             Route::StreamOne | Route::StreamUp { .. } => true,
-            Route::PacketUp(data) => data.read_body,
+            Route::PacketUp(data) => data.body_limit.is_some(),
             _ => false,
         }
     }
@@ -100,14 +100,13 @@ impl SimpleResponse {
 pub(crate) enum BodyRead {
     Ok(Vec<u8>),
     TooLarge,
-    BudgetExceeded,
-    Evicted,
+    Charge(ChargeError),
     Err,
 }
 
-pub(crate) enum PacketUpOutcome {
+pub(crate) enum RequestRejection {
     Response(SimpleResponse),
-    Evicted,
+    BudgetExceeded,
 }
 
 pub(crate) fn headers_bytes(headers: &[(String, String)]) -> usize {
@@ -116,18 +115,11 @@ pub(crate) fn headers_bytes(headers: &[(String, String)]) -> usize {
     })
 }
 
-pub(crate) struct StreamUpReady {
-    pub session: Arc<HttpSession>,
-    pub resp_headers: Vec<(String, String)>,
-    pub keepalive: bool,
-}
-
-pub(crate) struct DownloadReady {
-    pub session: Arc<HttpSession>,
-    pub resp_headers: Vec<(String, String)>,
-}
-
-pub(crate) fn classify(req: &RequestView<'_>, server: &XhttpServer) -> Classified {
+pub(crate) fn classify(
+    req: &RequestView<'_>,
+    server: &XhttpServer,
+    content_length: Option<u64>,
+) -> Classified {
     let cfg = &server.config;
     if !cfg.host.is_empty() && !equal_host(req.host, &cfg.host) {
         return Classified {
@@ -141,12 +133,27 @@ pub(crate) fn classify(req: &RequestView<'_>, server: &XhttpServer) -> Classifie
             resp_headers: Vec::new(),
         };
     }
-    let resp_headers = base_response_headers(req, cfg);
+    let route = classify_route(req, cfg, content_length);
+    let mut resp_headers = base_response_headers(req, cfg);
+    if matches!(
+        route,
+        Route::Options | Route::StreamOne | Route::PacketUp(_)
+    ) {
+        append_response_padding(&mut resp_headers, cfg);
+    }
+    Classified {
+        route,
+        resp_headers,
+    }
+}
+
+fn classify_route(
+    req: &RequestView<'_>,
+    cfg: &ResolvedConfig,
+    content_length: Option<u64>,
+) -> Route {
     if req.method == "OPTIONS" {
-        return Classified {
-            route: Route::Options,
-            resp_headers,
-        };
+        return Route::Options;
     }
     let padding_value = extract_x_padding(req, cfg);
     if !padding::is_valid(
@@ -155,19 +162,13 @@ pub(crate) fn classify(req: &RequestView<'_>, server: &XhttpServer) -> Classifie
         cfg.x_padding_bytes.max,
         &cfg.x_padding_method,
     ) {
-        return Classified {
-            route: Route::BadPadding,
-            resp_headers,
-        };
+        return Route::BadPadding;
     }
     let obfs_accepted = cfg.x_padding_obfs_mode && !padding_value.is_empty();
     let (session_id, seq_str) = extract_meta(req, cfg);
     let is_get = req.method == "GET";
 
-    let route = if !is_get
-        && !session_id.is_empty()
-        && seq_str.is_empty()
-        && cfg.mode.allow_stream_up_upload()
+    if !is_get && !session_id.is_empty() && seq_str.is_empty() && cfg.mode.allow_stream_up_upload()
     {
         let has_referer = req.header("Referer").is_some_and(|v| !v.is_empty());
         let keepalive = (has_referer || obfs_accepted) && cfg.sc_stream_up_server_secs.max > 0;
@@ -180,7 +181,7 @@ pub(crate) fn classify(req: &RequestView<'_>, server: &XhttpServer) -> Classifie
         && !seq_str.is_empty()
         && cfg.mode.allow_packet_up_upload()
     {
-        classify_packet_up(req, cfg, Arc::from(session_id), &seq_str)
+        classify_packet_up(req, cfg, Arc::from(session_id), &seq_str, content_length)
     } else if is_get
         && !session_id.is_empty()
         && seq_str.is_empty()
@@ -194,10 +195,6 @@ pub(crate) fn classify(req: &RequestView<'_>, server: &XhttpServer) -> Classifie
         Route::StreamOne
     } else {
         Route::NotFound
-    };
-    Classified {
-        route,
-        resp_headers,
     }
 }
 
@@ -206,6 +203,7 @@ fn classify_packet_up(
     cfg: &ResolvedConfig,
     session_id: Arc<str>,
     seq_str: &str,
+    content_length: Option<u64>,
 ) -> Route {
     let (header_payload, cookie_payload) = match extract_header_cookie_payload(req, cfg) {
         Ok(pair) => pair,
@@ -216,6 +214,18 @@ fn classify_packet_up(
             return Route::BadRequest("invalid base64 in cookies' payload\n");
         }
         Err(PayloadError::TooLarge) => return Route::PayloadTooLarge,
+    };
+    let (body_limit, prepaid) = if needs_body_payload(cfg) {
+        let limit = cfg.sc_max_each_post_bytes.max - header_payload.len() - cookie_payload.len();
+        let Ok(prepaid) = usize::try_from(content_length.unwrap_or_default()) else {
+            return Route::PayloadTooLarge;
+        };
+        if prepaid > limit {
+            return Route::PayloadTooLarge;
+        }
+        (Some(limit), prepaid)
+    } else {
+        (None, 0)
     };
     if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
         return Route::BadRequest("invalid xhttp seq\n");
@@ -228,7 +238,8 @@ fn classify_packet_up(
         seq,
         header_payload,
         cookie_payload,
-        read_body: needs_body_payload(cfg),
+        body_limit,
+        prepaid,
     })
 }
 
@@ -267,75 +278,39 @@ pub(crate) fn simple_route_response(
 }
 
 /// Protocol-agnostic `packet-up` pipeline shared by HTTP/1.1 and HTTP/2.
-pub(crate) async fn process_packet_up<F, Fut>(
+pub(crate) async fn process_packet_up(
     data: PacketUpData,
-    content_length: Option<u64>,
     mut resp_headers: Vec<(String, String)>,
     server: &XhttpServer,
     tasks: &Tasks,
-    read_body: F,
-) -> PacketUpOutcome
-where
-    F: FnOnce(usize, PreAuthLease) -> Fut,
-    Fut: Future<Output = (BodyRead, PreAuthLease)>,
-{
-    let max_bytes = server.config.sc_max_each_post_bytes.max;
+    read_body: impl AsyncFnOnce(usize, &mut PacketUpload<'_>) -> BodyRead,
+) -> Result<SimpleResponse, ChargeError> {
     let hc_len = data
         .header_payload
         .len()
         .saturating_add(data.cookie_payload.len());
-    if hc_len > max_bytes {
-        return PacketUpOutcome::Response(SimpleResponse::error(
-            413,
-            "Payload Too Large",
-            resp_headers,
-            b"body too large\n",
-        ));
-    }
-    let body_limit = max_bytes - hc_len;
-    if data.read_body && content_length.is_some_and(|n| n > body_limit as u64) {
-        return PacketUpOutcome::Response(SimpleResponse::error(
-            413,
-            "Payload Too Large",
-            resp_headers,
-            b"body too large\n",
-        ));
-    }
     let initial_bytes = PRE_AUTH_SESSION_OVERHEAD
-        .saturating_add(data.session_id.len())
         .saturating_add(hc_len)
         .saturating_add(headers_bytes(&resp_headers));
-    let Some(lease) = server.begin_packet_up(data.session_id.clone(), initial_bytes) else {
-        return PacketUpOutcome::Response(SimpleResponse::error(
-            500,
-            "Internal Server Error",
-            resp_headers,
-            b"xhttp pre-auth buffer exceeded\n",
-        ));
+    let Some(mut upload) =
+        server.begin_packet_up(data.session_id, initial_bytes, data.prepaid, tasks)
+    else {
+        return Err(ChargeError::BudgetExceeded);
     };
-    let (body_payload, lease) = if data.read_body {
-        let (res, lease) = read_body(body_limit, lease).await;
-        match res {
-            BodyRead::Ok(bytes) => (bytes, lease),
+    let body_payload = if let Some(body_limit) = data.body_limit {
+        match read_body(body_limit, &mut upload).await {
+            BodyRead::Ok(bytes) => bytes,
             BodyRead::TooLarge => {
-                return PacketUpOutcome::Response(SimpleResponse::error(
+                return Ok(SimpleResponse::error(
                     413,
                     "Payload Too Large",
                     resp_headers,
                     b"body too large\n",
                 ));
             }
-            BodyRead::BudgetExceeded => {
-                return PacketUpOutcome::Response(SimpleResponse::error(
-                    500,
-                    "Internal Server Error",
-                    resp_headers,
-                    b"xhttp pre-auth buffer exceeded\n",
-                ));
-            }
-            BodyRead::Evicted => return PacketUpOutcome::Evicted,
+            BodyRead::Charge(err) => return Err(err),
             BodyRead::Err => {
-                return PacketUpOutcome::Response(SimpleResponse::error(
+                return Ok(SimpleResponse::error(
                     400,
                     "Bad Request",
                     resp_headers,
@@ -344,32 +319,15 @@ where
             }
         }
     } else {
-        (Vec::new(), lease)
+        Vec::new()
     };
     let payload = combine_payload(data.header_payload, data.cookie_payload, body_payload);
-    if payload.len() > max_bytes {
-        return PacketUpOutcome::Response(SimpleResponse::error(
-            413,
-            "Payload Too Large",
-            resp_headers,
-            b"body too large\n",
-        ));
-    }
     let empty_payload = payload.is_empty();
-    match server
-        .commit_packet_up(
-            data.session_id,
-            data.seq,
-            Bytes::from(payload),
-            lease,
-            tasks,
-        )
-        .await
-    {
+    match upload.push(data.seq, Bytes::from(payload)).await {
         Ok(()) => {}
-        Err(PacketPushError::Evicted) => return PacketUpOutcome::Evicted,
+        Err(PacketPushError::Evicted) => return Err(ChargeError::Evicted),
         Err(err) => {
-            return PacketUpOutcome::Response(SimpleResponse::error(
+            return Ok(SimpleResponse::error(
                 500,
                 "Internal Server Error",
                 resp_headers,
@@ -380,76 +338,72 @@ where
     if empty_payload {
         resp_headers.push(("Cache-Control".to_string(), "no-store".to_string()));
     }
-    PacketUpOutcome::Response(SimpleResponse::ok(resp_headers))
+    Ok(SimpleResponse::ok(resp_headers))
 }
 
-/// Protocol-agnostic `stream-up` setup shared by HTTP/1.1 and HTTP/2.
-pub(crate) fn prepare_stream_up(
+pub(crate) fn prepare_stream_up<H>(
     session_id: Arc<str>,
-    keepalive: bool,
     reader: BoxRead,
     mut resp_headers: Vec<(String, String)>,
     server: &XhttpServer,
     tasks: &Tasks,
-) -> Result<StreamUpReady, SimpleResponse> {
-    let Some(session) = server.upsert_for_upload(session_id, tasks) else {
-        return Err(SimpleResponse::error(
-            500,
-            "Internal Server Error",
-            resp_headers,
-            b"xhttp pre-auth buffer exceeded\n",
-        ));
+    encode: impl FnOnce(&[(String, String)]) -> (H, usize),
+) -> Result<(Arc<HttpSession>, H), RequestRejection> {
+    let (head, head_bytes) = prepare_session_head(&mut resp_headers, server, encode);
+    let Some((session, pending)) = server.upsert_for_upload(session_id, head_bytes, tasks) else {
+        return Err(RequestRejection::BudgetExceeded);
     };
     if let Err(err) = session.queue.push_reader(reader) {
         let (status, reason) = match err {
             PushError::ReaderExists => (409, "Conflict"),
             PushError::Closed => (500, "Internal Server Error"),
         };
-        return Err(SimpleResponse::error(
+        return Err(RequestRejection::Response(SimpleResponse::error(
             status,
             reason,
             resp_headers,
             format!("{err}\n").into_bytes(),
-        ));
+        )));
     }
-    append_sse_headers(&mut resp_headers, server.config.no_sse_header);
-    Ok(StreamUpReady {
-        session,
-        resp_headers,
-        keepalive,
-    })
+    if pending != 0 && !server.reserve_response_head(&session, pending) {
+        return Err(RequestRejection::BudgetExceeded);
+    }
+    Ok((session, head))
 }
 
-/// Protocol-agnostic `GET` download setup shared by HTTP/1.1 and HTTP/2.
-pub(crate) fn prepare_download(
+pub(crate) fn prepare_download<H>(
     session_id: Arc<str>,
     mut resp_headers: Vec<(String, String)>,
     server: &XhttpServer,
-) -> Result<DownloadReady, SimpleResponse> {
-    let session = match server.connect_session(session_id) {
-        Ok(session) => session,
+    encode: impl FnOnce(&[(String, String)]) -> (H, usize),
+) -> Result<(Arc<HttpSession>, H), RequestRejection> {
+    let (head, head_bytes) = prepare_session_head(&mut resp_headers, server, encode);
+    match server.connect_session(session_id, head_bytes) {
+        Ok(session) => Ok((session, head)),
         Err(ConnectError::AlreadyConnected) => {
-            return Err(SimpleResponse::error(
+            Err(RequestRejection::Response(SimpleResponse::error(
                 409,
                 "Conflict",
                 resp_headers,
                 b"session already connected\n",
-            ));
+            )))
         }
-        Err(ConnectError::BudgetTooSmall) => {
-            return Err(SimpleResponse::error(
-                500,
-                "Internal Server Error",
-                resp_headers,
-                b"xhttp pre-auth buffer exceeded\n",
-            ));
-        }
-    };
-    append_sse_headers(&mut resp_headers, server.config.no_sse_header);
-    Ok(DownloadReady {
-        session,
-        resp_headers,
-    })
+        Err(ConnectError::BudgetTooSmall) => Err(RequestRejection::BudgetExceeded),
+    }
+}
+
+fn prepare_session_head<H>(
+    headers: &mut Vec<(String, String)>,
+    server: &XhttpServer,
+    encode: impl FnOnce(&[(String, String)]) -> (H, usize),
+) -> (H, usize) {
+    let original_len = headers.len();
+    append_response_padding(headers, &server.config);
+    append_sse_headers(headers, server.config.no_sse_header);
+    push_date_if_absent(headers);
+    let head = encode(headers);
+    headers.truncate(original_len);
+    head
 }
 
 pub(crate) fn append_sse_headers(headers: &mut Vec<(String, String)>, no_sse_header: bool) {

@@ -9,12 +9,12 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::super::h1::{Chunked, H1Body, RequestFraming};
 use super::dispatch::{
-    BodyRead, Classified, PacketUpData, PacketUpOutcome, Route, SimpleResponse, classify,
+    BodyRead, Classified, PacketUpData, RequestRejection, Route, SimpleResponse, classify,
     headers_bytes, prepare_download, prepare_stream_up, process_packet_up, push_date_if_absent,
     simple_route_response, write_keepalive,
 };
 use super::parse::{HeadError, parse_h1_head};
-use super::{ChargeOutcome, PreAuthLease, XhttpServer, XhttpServerStream};
+use super::{ChargeError, HttpSession, PacketUpload, XhttpServer, XhttpServerStream};
 use crate::http1::{HeadReader, READ_CHUNK};
 use crate::server::{
     AuthHandle, GOAWAY_GRACE, IDLE, MAX_REQUEST_HEAD, OnStream, upgrade_parsed, write_all_timed,
@@ -80,7 +80,11 @@ async fn classify_or_upgrade_h1(
         }
         return HeadDecision::WsUpgraded;
     }
-    let classified = classify(&head.view(), server);
+    let content_length = match head.framing {
+        RequestFraming::Length(size) => Some(size),
+        _ => None,
+    };
+    let classified = classify(&head.view(), server, content_length);
     let meta = H1Meta {
         framing: head.framing,
         expect_continue: head.expect_continue,
@@ -239,10 +243,10 @@ async fn serve_h1_stream_one(
 ) {
     resp_headers.push(("X-Accel-Buffering".to_string(), "no".to_string()));
     resp_headers.push(("Cache-Control".to_string(), "no-store".to_string()));
-    if write_h1_stream_head(&mut conn.stream, resp_headers)
-        .await
-        .is_err()
-    {
+    push_date_if_absent(&mut resp_headers);
+    let (head, _) = encode_h1_stream_head(&resp_headers);
+    drop(resp_headers);
+    if write_all_timed(&mut conn.stream, &head).await.is_err() {
         return;
     }
     let (read_half, write_half) = conn.stream.into_split();
@@ -262,38 +266,24 @@ async fn serve_h1_download(
     tasks: Tasks,
     on_stream: OnStream,
 ) {
-    let ready = match prepare_download(Arc::clone(&session_id), resp_headers, &server) {
-        Ok(ready) => ready,
-        Err(resp) => {
-            let _ = write_h1_simple(&mut stream, resp, false).await;
-            return;
-        }
-    };
-    let session = ready.session;
-    let stop = session.queue.closed_token();
-    let hdr_bytes = headers_bytes(&ready.resp_headers);
-    let Some(hdr_guard) = server.charge_session_temp(&session, hdr_bytes) else {
-        server.delete_session_if_same(&session_id, &session);
-        return;
-    };
-    let wrote_head = tokio::select! {
-        biased;
-        () = stop.cancelled() => false,
-        res = write_h1_stream_head(&mut stream, ready.resp_headers) => res.is_ok(),
-    };
-    drop(hdr_guard);
-    if !wrote_head {
-        server.delete_session_if_same(&session_id, &session);
+    let (session, head) =
+        match prepare_download(session_id, resp_headers, &server, encode_h1_stream_head) {
+            Ok(ready) => ready,
+            Err(rejection) => {
+                write_h1_rejection(&mut stream, rejection).await;
+                return;
+            }
+        };
+    if !write_session_head(&mut stream, head, &server, &session).await {
         return;
     }
     let (mut read_half, write_half) = stream.into_split();
     let watch_server = server.clone();
-    let watch_sid = Arc::clone(&session_id);
     let watch_session = session.clone();
     let watcher = AbortOnDropHandle::new(tasks.spawn(async move {
         let mut sink = [0u8; 64];
         while matches!(read_half.read(&mut sink).await, Ok(n) if n > 0) {}
-        watch_server.delete_session_if_same(&watch_sid, &watch_session);
+        watch_server.delete_session_if_same(&watch_session);
     }));
     let auth = server.auth_handle(&session);
     let cleanup_server = server.clone();
@@ -303,7 +293,7 @@ async fn serve_h1_download(
     on_stream(
         Box::new(XhttpServerStream::new(reader, writer, move || {
             drop(watcher);
-            cleanup_server.delete_session_if_same(&session_id, &cleanup_session);
+            cleanup_server.delete_session_if_same(&cleanup_session);
         })),
         auth,
     );
@@ -319,48 +309,60 @@ async fn serve_h1_stream_up(
 ) {
     let (read_half, mut writer) = conn.stream.into_split();
     let body = Box::new(H1Body::for_request(read_half, conn.rest, conn.meta.framing));
-    let ready = match prepare_stream_up(
-        Arc::clone(&session_id),
-        keepalive,
+    let (session, head) = match prepare_stream_up(
+        session_id,
         body,
         resp_headers,
         &server,
         &tasks,
+        encode_h1_stream_head,
     ) {
         Ok(ready) => ready,
-        Err(resp) => {
-            let _ = write_h1_simple(&mut writer, resp, false).await;
+        Err(rejection) => {
+            write_h1_rejection(&mut writer, rejection).await;
             return;
         }
     };
-    let stop = ready.session.queue.closed_token();
-    let hdr_bytes = headers_bytes(&ready.resp_headers);
-    let Some(hdr_guard) = server.charge_session_temp(&ready.session, hdr_bytes) else {
-        server.delete_session_if_same(&session_id, &ready.session);
-        return;
-    };
-    let wrote_head = tokio::select! {
-        biased;
-        () = stop.cancelled() => false,
-        res = write_h1_stream_head(&mut writer, ready.resp_headers) => res.is_ok(),
-    };
-    drop(hdr_guard);
-    if !wrote_head {
+    if !write_session_head(&mut writer, head, &server, &session).await {
         return;
     }
+    let stop = session.queue.closed_token();
     let mut chunked = Chunked::per_chunk(writer);
-    if ready.keepalive {
+    if keepalive {
         write_keepalive(
             &mut chunked,
             server.config.x_padding_bytes,
             server.config.sc_stream_up_server_secs,
-            &stop,
+            stop,
         )
         .await;
     } else {
         stop.cancelled().await;
     }
     let _ = timeout(GOAWAY_GRACE, chunked.shutdown()).await;
+}
+
+async fn write_session_head(
+    writer: &mut (impl AsyncWrite + Unpin),
+    head: Box<[u8]>,
+    server: &XhttpServer,
+    session: &Arc<HttpSession>,
+) -> bool {
+    let written = tokio::select! {
+        biased;
+        () = session.queue.closed_token().cancelled() => false,
+        res = write_all_timed(writer, &head) => res.is_ok(),
+    };
+    if !written {
+        server.delete_session_if_same(session);
+    }
+    written
+}
+
+async fn write_h1_rejection(writer: &mut (impl AsyncWrite + Unpin), rejection: RequestRejection) {
+    if let RequestRejection::Response(resp) = rejection {
+        let _ = write_h1_simple(writer, resp, false).await;
+    }
 }
 
 async fn serve_h1_simple_route(
@@ -375,13 +377,6 @@ async fn serve_h1_simple_route(
     can_keep.then_some((conn.stream, conn.rest))
 }
 
-struct H1Carry {
-    stream: Option<BoxStream>,
-    rest: Vec<u8>,
-    reusable: bool,
-    body_consumed: bool,
-}
-
 async fn serve_h1_packet_up(
     conn: H1Conn,
     data: PacketUpData,
@@ -389,143 +384,57 @@ async fn serve_h1_packet_up(
     server: &XhttpServer,
     tasks: &Tasks,
 ) -> Option<(BoxStream, Vec<u8>)> {
-    let framing = conn.meta.framing;
-    let keep_alive = conn.meta.keep_alive;
-    let content_length = match framing {
-        RequestFraming::Length(n) => Some(n),
-        _ => None,
-    };
-    let mut carry = H1Carry {
-        stream: Some(conn.stream),
-        rest: conn.rest,
-        reusable: true,
-        body_consumed: false,
-    };
-    let carry_ref = &mut carry;
-    let resp = process_packet_up(
-        data,
-        content_length,
-        resp_headers,
-        server,
-        tasks,
-        |body_limit, mut lease| async move {
-            let Some(s) = carry_ref.stream.take() else {
-                carry_ref.reusable = false;
-                return (BodyRead::Err, lease);
-            };
-            let buf = std::mem::take(&mut carry_ref.rest);
-            let res = match read_h1_body_bounded(s, buf, framing, body_limit, &mut lease).await {
-                H1BodyResult::Ok(bytes, s, r) => {
-                    carry_ref.stream = Some(s);
-                    carry_ref.rest = r;
-                    carry_ref.body_consumed = true;
-                    BodyRead::Ok(bytes)
-                }
-                H1BodyResult::TooLarge(s) => {
-                    carry_ref.stream = Some(s);
-                    carry_ref.reusable = false;
-                    BodyRead::TooLarge
-                }
-                H1BodyResult::BudgetExceeded(s) => {
-                    carry_ref.stream = Some(s);
-                    carry_ref.reusable = false;
-                    BodyRead::BudgetExceeded
-                }
-                H1BodyResult::Evicted => {
-                    carry_ref.reusable = false;
-                    BodyRead::Evicted
-                }
-                H1BodyResult::Err(s) => {
-                    carry_ref.stream = Some(s);
-                    carry_ref.reusable = false;
-                    BodyRead::Err
-                }
-                H1BodyResult::Closed => {
-                    carry_ref.reusable = false;
-                    BodyRead::Err
-                }
-            };
-            (res, lease)
-        },
-    )
-    .await;
-    let resp = match resp {
-        PacketUpOutcome::Response(resp) => resp,
-        PacketUpOutcome::Evicted => return None,
-    };
-    let mut stream = carry.stream?;
-    let can_keep = keep_alive
-        && carry.reusable
-        && (carry.body_consumed || is_empty_body(framing))
-        && resp.status == 200;
-    write_h1_simple(&mut stream, resp, can_keep).await.ok()?;
-    can_keep.then_some((stream, carry.rest))
+    let mut body = H1Body::for_request(conn.stream, conn.rest, conn.meta.framing);
+    let resp = process_packet_up(data, resp_headers, server, tasks, async |limit, upload| {
+        read_h1_body_bounded(&mut body, limit, upload).await
+    })
+    .await
+    .ok()?;
+    let (mut stream, rest) = body.into_parts();
+    let rest = rest.filter(|_| conn.meta.keep_alive && resp.status == 200);
+    write_h1_simple(&mut stream, resp, rest.is_some())
+        .await
+        .ok()?;
+    rest.map(|rest| (stream, rest))
 }
 
 fn is_empty_body(framing: RequestFraming) -> bool {
     matches!(framing, RequestFraming::Empty | RequestFraming::Length(0))
 }
 
-enum H1BodyResult {
-    Ok(Vec<u8>, BoxStream, Vec<u8>),
-    TooLarge(BoxStream),
-    BudgetExceeded(BoxStream),
-    Evicted,
-    Err(BoxStream),
-    Closed,
-}
-
-enum H1ReadStop {
-    Eof,
-    TooLarge,
-    BudgetExceeded,
-    Evicted,
-}
-
 async fn read_h1_body_bounded(
-    stream: BoxStream,
-    rest: Vec<u8>,
-    framing: RequestFraming,
+    body: &mut H1Body<BoxStream>,
     max_bytes: usize,
-    lease: &mut PreAuthLease,
-) -> H1BodyResult {
-    let mut body = H1Body::for_request(stream, rest, framing);
+    upload: &mut PacketUpload<'_>,
+) -> BodyRead {
     let mut out = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
-    let res = timeout(HANDSHAKE_TIMEOUT, async {
+    timeout(HANDSHAKE_TIMEOUT, async {
         loop {
-            let n = tokio::select! {
+            let read = tokio::select! {
                 biased;
-                () = lease.cancelled() => return Ok::<H1ReadStop, io::Error>(H1ReadStop::Evicted),
-                res = body.read(&mut chunk) => res?,
+                () = upload.cancelled() => return BodyRead::Charge(ChargeError::Evicted),
+                res = body.read(&mut chunk) => res,
+            };
+            let Ok(n) = read else {
+                return BodyRead::Err;
             };
             if n == 0 {
-                return Ok(H1ReadStop::Eof);
+                return BodyRead::Ok(out);
             }
             if out.len().saturating_add(n) > max_bytes {
-                return Ok(H1ReadStop::TooLarge);
+                return BodyRead::TooLarge;
             }
-            match lease.charge(n) {
-                ChargeOutcome::Ok => {}
-                ChargeOutcome::Evicted => return Ok(H1ReadStop::Evicted),
-                ChargeOutcome::BudgetExceeded => return Ok(H1ReadStop::BudgetExceeded),
+            if let Err(err) = upload.charge(n) {
+                return BodyRead::Charge(err);
             }
             if let Some(slice) = chunk.get(..n) {
                 out.extend_from_slice(slice);
             }
         }
     })
-    .await;
-    match res {
-        Ok(Ok(H1ReadStop::Eof)) => match body.into_parts() {
-            Some((s, r)) => H1BodyResult::Ok(out, s, r),
-            None => H1BodyResult::Closed,
-        },
-        Ok(Ok(H1ReadStop::TooLarge)) => H1BodyResult::TooLarge(body.into_inner()),
-        Ok(Ok(H1ReadStop::BudgetExceeded)) => H1BodyResult::BudgetExceeded(body.into_inner()),
-        Ok(Ok(H1ReadStop::Evicted)) => H1BodyResult::Evicted,
-        Ok(Err(_)) | Err(_) => H1BodyResult::Err(body.into_inner()),
-    }
+    .await
+    .unwrap_or(BodyRead::Err)
 }
 
 fn format_h1_headers(out: &mut Vec<u8>, headers: &[(String, String)]) {
@@ -560,14 +469,15 @@ async fn write_h1_simple<W: AsyncWrite + Unpin>(
     write_all_timed(writer, &out).await
 }
 
-async fn write_h1_stream_head<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    mut headers: Vec<(String, String)>,
-) -> io::Result<()> {
-    push_date_if_absent(&mut headers);
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
-    format_h1_headers(&mut out, &headers);
-    out.extend_from_slice(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-    write_all_timed(writer, &out).await
+pub(super) fn encode_h1_stream_head(headers: &[(String, String)]) -> (Box<[u8]>, usize) {
+    let status = b"HTTP/1.1 200 OK\r\n";
+    let framing = b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let mut out = Vec::with_capacity(
+        status.len() + headers_bytes(headers) + headers.len() * 4 + framing.len(),
+    );
+    out.extend_from_slice(status);
+    format_h1_headers(&mut out, headers);
+    out.extend_from_slice(framing);
+    let bytes = out.len();
+    (out.into_boxed_slice(), bytes)
 }

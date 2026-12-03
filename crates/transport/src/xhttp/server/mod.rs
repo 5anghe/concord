@@ -13,7 +13,6 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use concord_common::Tasks;
 
 use super::config::{
@@ -23,8 +22,7 @@ use crate::http1::invalid;
 use crate::server::AuthHandle;
 use parse::{Mode, ResolvedConfig};
 pub(crate) use session::{
-    ChargeOutcome, ConnectError, HttpSession, PacketPushError, PreAuthLease, SessionBytesGuard,
-    SessionStore,
+    ChargeError, ConnectError, HttpSession, PacketPushError, PacketUpload, SessionStore,
 };
 pub(crate) use stream::XhttpServerStream;
 
@@ -103,34 +101,32 @@ impl XhttpServer {
         let session_key = normalize_key(&opts.session_key, &session_placement, "X-Session");
         let seq_key = normalize_key(&opts.seq_key, &seq_placement, "X-Seq");
         let path = normalize_path(&opts.path, &session_placement, &seq_placement);
+        let config = ResolvedConfig {
+            host: opts.host,
+            path,
+            mode,
+            x_padding_bytes,
+            x_padding_obfs_mode: opts.x_padding_obfs_mode,
+            x_padding_key: opts.x_padding_key,
+            x_padding_header: opts.x_padding_header,
+            x_padding_placement: opts.x_padding_placement,
+            x_padding_method: opts.x_padding_method,
+            session_placement,
+            session_key,
+            seq_placement,
+            seq_key,
+            uplink_data_placement,
+            uplink_data_key: opts.uplink_data_key,
+            no_sse_header: opts.no_sse_header,
+            sc_stream_up_server_secs,
+            sc_max_each_post_bytes,
+        };
         let store = SessionStore::new(
             sc_max_buffered_posts.max,
             max_pre_auth_bytes,
             max_pre_auth_sessions,
         );
-        Ok(Arc::new(XhttpServer {
-            config: ResolvedConfig {
-                host: opts.host,
-                path,
-                mode,
-                x_padding_bytes,
-                x_padding_obfs_mode: opts.x_padding_obfs_mode,
-                x_padding_key: opts.x_padding_key,
-                x_padding_header: opts.x_padding_header,
-                x_padding_placement: opts.x_padding_placement,
-                x_padding_method: opts.x_padding_method,
-                session_placement,
-                session_key,
-                seq_placement,
-                seq_key,
-                uplink_data_placement,
-                uplink_data_key: opts.uplink_data_key,
-                no_sse_header: opts.no_sse_header,
-                sc_stream_up_server_secs,
-                sc_max_each_post_bytes,
-            },
-            store,
-        }))
+        Ok(Arc::new(XhttpServer { config, store }))
     }
 
     pub(crate) fn matches_path(&self, decoded_path: &str) -> bool {
@@ -140,16 +136,18 @@ impl XhttpServer {
     pub(crate) fn upsert_for_upload(
         &self,
         session_id: Arc<str>,
+        head_bytes: usize,
         tasks: &Tasks,
-    ) -> Option<Arc<HttpSession>> {
-        self.store.upsert_for_upload(session_id, tasks)
+    ) -> Option<(Arc<HttpSession>, usize)> {
+        self.store.upsert_for_upload(session_id, head_bytes, tasks)
     }
 
     pub(crate) fn connect_session(
         &self,
         session_id: Arc<str>,
+        head_bytes: usize,
     ) -> Result<Arc<HttpSession>, ConnectError> {
-        self.store.connect(session_id)
+        self.store.connect(session_id, head_bytes)
     }
 
     pub(crate) fn auth_handle(&self, session: &Arc<HttpSession>) -> AuthHandle {
@@ -166,33 +164,19 @@ impl XhttpServer {
         &self,
         session_id: Arc<str>,
         initial_bytes: usize,
-    ) -> Option<PreAuthLease> {
-        self.store.begin_packet_up(session_id, initial_bytes)
-    }
-
-    pub(crate) fn charge_session_temp(
-        &self,
-        session: &Arc<HttpSession>,
-        amount: usize,
-    ) -> Option<SessionBytesGuard> {
-        self.store.charge_session_temp(session, amount)
-    }
-
-    pub(crate) async fn commit_packet_up(
-        &self,
-        session_id: Arc<str>,
-        seq: u64,
-        payload: Bytes,
-        lease: PreAuthLease,
+        prepaid: usize,
         tasks: &Tasks,
-    ) -> Result<(), PacketPushError> {
+    ) -> Option<PacketUpload<'_>> {
         self.store
-            .commit_packet_up(session_id, seq, payload, lease, tasks)
-            .await
+            .begin_packet_up(session_id, initial_bytes, prepaid, tasks)
     }
 
-    pub(crate) fn delete_session_if_same(&self, session_id: &str, session: &Arc<HttpSession>) {
-        self.store.delete_if_same(session_id, session);
+    pub(crate) fn reserve_response_head(&self, session: &Arc<HttpSession>, bytes: usize) -> bool {
+        self.store.reserve_response_head(session, bytes)
+    }
+
+    pub(crate) fn delete_session_if_same(&self, session: &Arc<HttpSession>) {
+        self.store.delete_if_same(session);
     }
 
     #[cfg(test)]

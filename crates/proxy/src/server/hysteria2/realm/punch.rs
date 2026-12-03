@@ -6,7 +6,6 @@ use super::RealmRuntime;
 use super::punch_socket::AttemptGuard;
 use super::sse::PunchEvent;
 use crate::hysteria2::realm::punch;
-use crate::util::lock;
 
 pub(super) async fn handle_punch(
     runtime: &RealmRuntime,
@@ -18,7 +17,7 @@ pub(super) async fn handle_punch(
         res = runtime.discover_addresses(true, &stop) => res,
     };
     if let Ok(fresh) = discovered {
-        let sid = lock(&runtime.session).session_id.clone();
+        let sid = runtime.session_tx.borrow().clone();
         if !sid.is_empty() && !fresh.is_empty() {
             tokio::select! {
                 () = stop.cancelled() => return,

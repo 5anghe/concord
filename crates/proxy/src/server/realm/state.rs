@@ -31,7 +31,6 @@ pub(super) struct Session {
     expires: Instant,
     events_tx: mpsc::Sender<SessionEvent>,
     events_rx: Option<mpsc::Receiver<SessionEvent>>,
-    events_gen: u64,
     pub(super) done: CancellationToken,
     closed: bool,
     client_ip: String,
@@ -118,7 +117,6 @@ impl RealmState {
             expires: now + SESSION_TTL,
             events_tx,
             events_rx: Some(events_rx),
-            events_gen: 0,
             done: CancellationToken::new(),
             closed: false,
             client_ip: client_ip.clone(),
@@ -158,18 +156,15 @@ impl RealmState {
         addresses: Option<Vec<String>>,
         now: Instant,
     ) -> bool {
-        let tx = {
-            let mut guard = lock(sess);
-            if guard.closed {
-                return false;
-            }
-            guard.expires = now + SESSION_TTL;
-            if let Some(addrs) = addresses {
-                guard.addresses = addrs;
-            }
-            guard.events_tx.clone()
-        };
-        let _ = tx.try_send(SessionEvent {
+        let mut guard = lock(sess);
+        if guard.closed {
+            return false;
+        }
+        guard.expires = now + SESSION_TTL;
+        if let Some(addrs) = addresses {
+            guard.addresses = addrs;
+        }
+        let _ = guard.events_tx.try_send(SessionEvent {
             kind: "heartbeat_ack",
             data: json!({ "ttl": SESSION_TTL.as_secs() }),
         });
@@ -183,7 +178,7 @@ impl RealmState {
     pub(super) fn take_events(
         &self,
         sess: &Arc<Mutex<Session>>,
-    ) -> Option<(u64, mpsc::Receiver<SessionEvent>, CancellationToken)> {
+    ) -> Option<(mpsc::Receiver<SessionEvent>, CancellationToken)> {
         let mut guard = lock(sess);
         if guard.closed {
             return None;
@@ -191,26 +186,22 @@ impl RealmState {
         let rx = match guard.events_rx.take() {
             Some(rx) => rx,
             None => {
-                guard.events_gen = guard.events_gen.wrapping_add(1);
                 let (tx, rx) = mpsc::channel(EVENTS_BUFFER);
                 guard.events_tx = tx;
                 rx
             }
         };
-        Some((guard.events_gen, rx, guard.done.clone()))
+        Some((rx, guard.done.clone()))
     }
 
     pub(super) fn return_events(
         &self,
         sess: &Arc<Mutex<Session>>,
-        epoch: u64,
         rx: mpsc::Receiver<SessionEvent>,
     ) {
         let mut guard = lock(sess);
-        if guard.closed || guard.events_gen != epoch {
-            return;
-        }
-        if guard.events_rx.is_none() {
+        // The session owns the only sender, so replacement closes the old channel.
+        if !guard.closed && !rx.is_closed() {
             guard.events_rx = Some(rx);
         }
     }

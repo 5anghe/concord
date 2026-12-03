@@ -15,12 +15,12 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::dispatch::{
-    BodyRead, PacketUpOutcome, Route, SimpleResponse, classify, prepare_download,
+    BodyRead, RequestRejection, Route, SimpleResponse, classify, prepare_download,
     prepare_stream_up, process_packet_up, push_date_if_absent, simple_route_response,
     write_keepalive,
 };
 use super::parse::RequestView;
-use super::{ChargeOutcome, PreAuthLease, XhttpServer, XhttpServerStream};
+use super::{ChargeError, HttpSession, PacketUpload, XhttpServer, XhttpServerStream};
 use crate::h2io::{H2Body, H2Reader, H2Writer, Incoming};
 use crate::http1::percent_decode;
 use crate::server::{AuthHandle, OnStream};
@@ -92,7 +92,7 @@ pub(crate) async fn handle_h2_request(
     conn_cancel: CancellationToken,
     on_close: impl FnOnce() + Send + 'static,
 ) {
-    let (body, classified, content_length) = {
+    let (body, classified) = {
         let (parts, body) = request.into_parts();
         let Some(meta) = h2_request_meta(&parts) else {
             let resp = SimpleResponse::error(400, "Bad Request", Vec::new(), b"bad request\n");
@@ -107,8 +107,8 @@ pub(crate) async fn handle_h2_request(
             host: &meta.host,
             headers: &meta.headers,
         };
-        let classified = classify(&view, &server);
-        (body, classified, meta.content_length)
+        let classified = classify(&view, &server, meta.content_length);
+        (body, classified)
     };
     let ctx = H2Ctx {
         server,
@@ -155,19 +155,21 @@ pub(crate) async fn handle_h2_request(
         Route::PacketUp(data) => {
             let outcome = tokio::select! {
                 biased;
-                () = ctx.conn_cancel.cancelled() => PacketUpOutcome::Evicted,
+                () = ctx.conn_cancel.cancelled() => Err(ChargeError::Evicted),
                 outcome = process_packet_up(
                     data,
-                    content_length,
                     classified.resp_headers,
                     &ctx.server,
                     &ctx.tasks,
-                    |body_limit, lease| read_h2_body_bounded(body, body_limit, lease),
+                    async move |body_limit, upload| read_h2_body_bounded(body, body_limit, upload).await,
                 ) => outcome,
             };
             match outcome {
-                PacketUpOutcome::Response(resp) => send_h2_simple(&mut respond, resp),
-                PacketUpOutcome::Evicted => respond.send_reset(h2::Reason::CANCEL),
+                Ok(resp) => send_h2_simple(&mut respond, resp),
+                Err(ChargeError::BudgetExceeded) => {
+                    send_h2_rejection(&mut respond, RequestRejection::BudgetExceeded);
+                }
+                Err(ChargeError::Evicted) => respond.send_reset(h2::Reason::CANCEL),
             }
             on_close();
         }
@@ -265,38 +267,20 @@ async fn watch_h2_reset(writer: &Arc<Mutex<H2Writer>>, wakers: &Arc<SendWakers>)
 }
 
 async fn handle_h2_download(
-    mut respond: SendResponse<Bytes>,
+    respond: SendResponse<Bytes>,
     session_id: Arc<str>,
     resp_headers: Vec<(String, String)>,
     ctx: H2Ctx,
     on_close: impl FnOnce() + Send + 'static,
 ) {
-    let mut ready = match prepare_download(Arc::clone(&session_id), resp_headers, &ctx.server) {
-        Ok(ready) => ready,
-        Err(resp) => {
-            send_h2_simple(&mut respond, resp);
-            on_close();
-            return;
-        }
-    };
-    let session = ready.session;
-    push_date_if_absent(&mut ready.resp_headers);
-    let response = build_h2_response(200, &ready.resp_headers);
-    drop(ready.resp_headers);
-    let Ok(response) = response else {
-        ctx.server.delete_session_if_same(&session_id, &session);
-        on_close();
-        return;
-    };
-    let Ok(send) = respond.send_response(response, false) else {
-        ctx.server.delete_session_if_same(&session_id, &session);
+    let ready = prepare_download(session_id, resp_headers, &ctx.server, encode_h2_stream_head);
+    let Some((session, send)) = send_session_head(respond, ready, &ctx.server) else {
         on_close();
         return;
     };
     let done = CancellationToken::new();
     let done_drop = done.clone();
     let cleanup_server = ctx.server.clone();
-    let cleanup_sid = Arc::clone(&session_id);
     let cleanup_session = session.clone();
     let shared_writer = Arc::new(Mutex::new(H2Writer::new(send)));
     let wakers = Arc::new(SendWakers::default());
@@ -310,7 +294,7 @@ async fn handle_h2_download(
     (ctx.on_stream)(
         Box::new(XhttpServerStream::new(reader, writer, move || {
             done_drop.cancel();
-            cleanup_server.delete_session_if_same(&cleanup_sid, &cleanup_session);
+            cleanup_server.delete_session_if_same(&cleanup_session);
             on_close();
         })),
         auth,
@@ -319,7 +303,7 @@ async fn handle_h2_download(
     tokio::select! {
         () = ctx.conn_cancel.cancelled() => {
             lock(&shared_writer).send_reset(h2::Reason::CANCEL);
-            ctx.server.delete_session_if_same(&session_id, &session);
+            ctx.server.delete_session_if_same(&session);
         }
         () = stop.cancelled() => {
             if !session.is_authenticated() {
@@ -327,7 +311,7 @@ async fn handle_h2_download(
             }
         }
         () = watch_h2_reset(&shared_writer, &wakers) => {
-            ctx.server.delete_session_if_same(&session_id, &session);
+            ctx.server.delete_session_if_same(&session);
         }
         () = done.cancelled() => {
             if !session.is_authenticated() {
@@ -339,7 +323,7 @@ async fn handle_h2_download(
 
 async fn handle_h2_stream_up(
     body: RecvStream,
-    mut respond: SendResponse<Bytes>,
+    respond: SendResponse<Bytes>,
     session_id: Arc<str>,
     keepalive: bool,
     resp_headers: Vec<(String, String)>,
@@ -347,34 +331,20 @@ async fn handle_h2_stream_up(
     on_close: impl FnOnce() + Send + 'static,
 ) {
     let reader = Box::new(H2Reader::new(Incoming::Body(body)));
-    let mut ready = match prepare_stream_up(
+    let ready = prepare_stream_up(
         session_id,
-        keepalive,
         reader,
         resp_headers,
         &ctx.server,
         &ctx.tasks,
-    ) {
-        Ok(ready) => ready,
-        Err(resp) => {
-            send_h2_simple(&mut respond, resp);
-            on_close();
-            return;
-        }
-    };
-    push_date_if_absent(&mut ready.resp_headers);
-    let response = build_h2_response(200, &ready.resp_headers);
-    drop(ready.resp_headers);
-    let Ok(response) = response else {
+        encode_h2_stream_head,
+    );
+    let Some((session, mut send)) = send_session_head(respond, ready, &ctx.server) else {
         on_close();
         return;
     };
-    let Ok(mut send) = respond.send_response(response, false) else {
-        on_close();
-        return;
-    };
-    let stop = ready.session.queue.closed_token();
-    if ready.keepalive {
+    let stop = session.queue.closed_token();
+    if keepalive {
         let shared_writer = Arc::new(Mutex::new(H2Writer::new(send)));
         let wakers = Arc::new(SendWakers::default());
         let mut writer = H2DownloadWriter {
@@ -389,12 +359,12 @@ async fn handle_h2_stream_up(
                 &mut writer,
                 ctx.server.config.x_padding_bytes,
                 ctx.server.config.sc_stream_up_server_secs,
-                &stop,
+                stop,
             ) => {}
             () = watch_h2_reset(&shared_writer, &wakers) => {}
             () = ctx.conn_cancel.cancelled() => {}
         }
-        if !ready.session.is_authenticated() || ctx.conn_cancel.is_cancelled() {
+        if !session.is_authenticated() || ctx.conn_cancel.is_cancelled() {
             lock(&shared_writer).send_reset(h2::Reason::CANCEL);
         } else {
             let _ = writer.shutdown().await;
@@ -405,7 +375,7 @@ async fn handle_h2_stream_up(
             () = ctx.conn_cancel.cancelled() => {}
             _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => {}
         }
-        if !ready.session.is_authenticated() || ctx.conn_cancel.is_cancelled() {
+        if !session.is_authenticated() || ctx.conn_cancel.is_cancelled() {
             send.send_reset(h2::Reason::CANCEL);
         } else {
             let _ = send.send_data(Bytes::new(), true);
@@ -417,14 +387,14 @@ async fn handle_h2_stream_up(
 async fn read_h2_body_bounded(
     mut body: RecvStream,
     max_bytes: usize,
-    mut lease: PreAuthLease,
-) -> (BodyRead, PreAuthLease) {
+    upload: &mut PacketUpload<'_>,
+) -> BodyRead {
     let mut out = Vec::new();
-    let res = timeout(HANDSHAKE_TIMEOUT, async {
+    timeout(HANDSHAKE_TIMEOUT, async {
         loop {
             let next = tokio::select! {
                 biased;
-                () = lease.cancelled() => return BodyRead::Evicted,
+                () = upload.cancelled() => return BodyRead::Charge(ChargeError::Evicted),
                 next = body.data() => next,
             };
             let Some(chunk) = next else {
@@ -436,21 +406,38 @@ async fn read_h2_body_bounded(
             if out.len().saturating_add(chunk.len()) > max_bytes {
                 return BodyRead::TooLarge;
             }
-            match lease.charge(chunk.len()) {
-                ChargeOutcome::Ok => {}
-                ChargeOutcome::Evicted => return BodyRead::Evicted,
-                ChargeOutcome::BudgetExceeded => return BodyRead::BudgetExceeded,
+            if let Err(err) = upload.charge(chunk.len()) {
+                return BodyRead::Charge(err);
             }
             out.extend_from_slice(&chunk);
             let _ = body.flow_control().release_capacity(chunk.len());
         }
     })
-    .await;
-    let outcome = match res {
-        Ok(inner) => inner,
-        Err(_) => BodyRead::Err,
-    };
-    (outcome, lease)
+    .await
+    .unwrap_or(BodyRead::Err)
+}
+
+type H2Head = Result<http::Response<()>, http::Error>;
+
+fn send_session_head(
+    mut respond: SendResponse<Bytes>,
+    ready: Result<(Arc<HttpSession>, H2Head), RequestRejection>,
+    server: &XhttpServer,
+) -> Option<(Arc<HttpSession>, h2::SendStream<Bytes>)> {
+    let (session, response) = ready
+        .map_err(|err| send_h2_rejection(&mut respond, err))
+        .ok()?;
+    let send = response
+        .ok()
+        .and_then(|head| respond.send_response(head, false).ok());
+    if send.is_none() {
+        server.delete_session_if_same(&session);
+    }
+    send.map(|send| (session, send))
+}
+
+fn encode_h2_stream_head(headers: &[(String, String)]) -> (H2Head, usize) {
+    (build_h2_response(200, headers), 0)
 }
 
 fn build_h2_response(
@@ -479,5 +466,20 @@ fn send_h2_simple(respond: &mut SendResponse<Bytes>, mut resp: SimpleResponse) {
         && !end_stream
     {
         let _ = send.send_data(Bytes::from(resp.body), true);
+    }
+}
+
+fn send_h2_rejection(respond: &mut SendResponse<Bytes>, rejection: RequestRejection) {
+    match rejection {
+        RequestRejection::Response(resp) => send_h2_simple(respond, resp),
+        RequestRejection::BudgetExceeded => send_h2_simple(
+            respond,
+            SimpleResponse::error(
+                500,
+                "Internal Server Error",
+                Vec::new(),
+                b"xhttp pre-auth buffer exceeded\n",
+            ),
+        ),
     }
 }

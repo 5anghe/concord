@@ -137,13 +137,8 @@ impl RealmRuntime {
     ) -> Result<u64, super::control::ControlError> {
         let addrs = self.discover_addresses(false, stop).await?;
         let (sid, ttl) = self.control.register(&addrs).await?;
-        {
-            let mut s = lock(&self.session);
-            s.session_id = sid.clone();
-            s.ttl_secs = ttl;
-            s.last_published = addrs;
-        }
-        let _ = self.session_tx.send(sid);
+        *lock(&self.last_published) = addrs;
+        self.session_tx.send_replace(sid);
         Ok(ttl)
     }
 
@@ -151,28 +146,23 @@ impl RealmRuntime {
         &self,
         stop: &CancellationToken,
     ) -> Result<u64, super::control::ControlError> {
-        let (sid, prev) = {
-            let s = lock(&self.session);
-            (s.session_id.clone(), s.last_published.clone())
-        };
+        let sid = self.session_tx.borrow().clone();
         if sid.is_empty() {
             return self.register_once(stop).await;
         }
         let updated = match self.discover_addresses(false, stop).await {
-            Ok(fresh) if fresh != prev => Some(fresh),
+            Ok(fresh) if fresh != *lock(&self.last_published) => Some(fresh),
             _ => None,
         };
         let ttl = self.control.heartbeat(&sid, updated.as_deref()).await?;
-        let mut s = lock(&self.session);
-        s.ttl_secs = ttl;
         if let Some(addrs) = updated {
-            s.last_published = addrs;
+            *lock(&self.last_published) = addrs;
         }
         Ok(ttl)
     }
 
     async fn deregister(&self) {
-        let sid = lock(&self.session).session_id.clone();
+        let sid = self.session_tx.borrow().clone();
         self.control.deregister(&sid).await;
     }
 
@@ -226,8 +216,7 @@ impl RealmRuntime {
                 Ok(ttl) => wait = Duration::from_secs((ttl / 2).max(1)),
                 Err(err) if err.is_session_lost() => {
                     warn!("hysteria2 realm session lost ({err}), re-registering");
-                    lock(&self.session).session_id.clear();
-                    let _ = self.session_tx.send(String::new());
+                    self.session_tx.send_replace(String::new());
                     return true;
                 }
                 Err(err) => {

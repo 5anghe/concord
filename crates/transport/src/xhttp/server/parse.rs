@@ -661,6 +661,10 @@ pub(crate) fn base_response_headers(
             allow_headers.to_string(),
         ));
     }
+    out
+}
+
+pub(crate) fn append_response_padding(out: &mut Vec<(String, String)>, cfg: &ResolvedConfig) {
     let length = cfg.x_padding_bytes.rand();
     if cfg.x_padding_obfs_mode {
         let val = padding::generate(&cfg.x_padding_method, length);
@@ -686,7 +690,6 @@ pub(crate) fn base_response_headers(
         let val = padding::generate("", length);
         out.push(("X-Padding".to_string(), val));
     }
-    out
 }
 
 pub(crate) fn needs_body_payload(cfg: &ResolvedConfig) -> bool {
@@ -778,6 +781,6 @@ pub fn fuzz_parse(data: &[u8]) {
         );
         let _ = extract_meta(&view, &cfg);
         let _ = extract_header_cookie_payload(&view, &cfg);
-        let _ = base_response_headers(&view, &cfg);
+        append_response_padding(&mut base_response_headers(&view, &cfg), &cfg);
     }
 }

@@ -407,7 +407,6 @@ async fn handle_heartbeat(req: Request<Incoming>, raw_id: &str, state: &RealmSta
 struct SseStream {
     state: Arc<RealmState>,
     sess: Arc<Mutex<Session>>,
-    epoch: u64,
     rx: Option<mpsc::Receiver<SessionEvent>>,
     done: CancellationToken,
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
@@ -416,7 +415,7 @@ struct SseStream {
 impl Drop for SseStream {
     fn drop(&mut self) {
         if let Some(rx) = self.rx.take() {
-            self.state.return_events(&self.sess, self.epoch, rx);
+            self.state.return_events(&self.sess, rx);
         }
     }
 }
@@ -454,7 +453,7 @@ fn handle_events(req: &Request<Incoming>, raw_id: &str, state: &Arc<RealmState>)
             "invalid session token",
         );
     };
-    let Some((epoch, rx, done)) = state.take_events(&sess) else {
+    let Some((rx, done)) = state.take_events(&sess) else {
         return err_resp(
             StatusCode::UNAUTHORIZED,
             "invalid_token",
@@ -472,7 +471,6 @@ fn handle_events(req: &Request<Incoming>, raw_id: &str, state: &Arc<RealmState>)
     let stream = SseStream {
         state: state.clone(),
         sess,
-        epoch,
         rx: Some(rx),
         done,
         cancelled,

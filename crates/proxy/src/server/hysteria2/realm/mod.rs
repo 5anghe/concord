@@ -85,7 +85,7 @@ impl RealmConfig {
             control: ControlClient::new(self.clone(), cx.clone()),
             shared: shared.clone(),
             cx: cx.clone(),
-            session: Mutex::new(SessionState::default()),
+            last_published: Mutex::default(),
             session_tx,
             stun: AsyncMutex::new(StunState {
                 rx: stun_rx,
@@ -104,19 +104,12 @@ impl RealmConfig {
     }
 }
 
-#[derive(Default)]
-struct SessionState {
-    session_id: String,
-    ttl_secs: u64,
-    last_published: Vec<SocketAddr>,
-}
-
 struct RealmRuntime {
     cfg: Arc<RealmConfig>,
     control: ControlClient,
     shared: Arc<PunchShared>,
     cx: Arc<InboundCx>,
-    session: Mutex<SessionState>,
+    last_published: Mutex<Vec<SocketAddr>>,
     session_tx: watch::Sender<String>,
     stun: AsyncMutex<StunState>,
 }

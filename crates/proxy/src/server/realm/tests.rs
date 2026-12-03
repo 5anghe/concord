@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::state::{EVENTS_BUFFER, MAX_PENDING, RealmState, SESSION_TTL};
+use super::state::{MAX_PENDING, RealmState, SESSION_TTL};
 use super::*;
 use crate::server::{Carried, Keep, ServerEnv};
 
@@ -370,7 +370,7 @@ fn state_bounds_pending_events_and_reaps_expired_sessions() {
         Regex::new("^[a-z0-9]+$").unwrap(),
     );
     let now = Instant::now();
-    let _sid = state
+    let sid = state
         .register(
             "r1".into(),
             vec!["1.2.3.4:1000".into()],
@@ -379,15 +379,17 @@ fn state_bounds_pending_events_and_reaps_expired_sessions() {
         )
         .unwrap();
 
-    // Fill all MAX_PENDING (= EVENTS_BUFFER = 16) slots -> 17th fails with RateLimited.
+    let session = state.session_for("r1", &sid, now).unwrap();
+    let (mut events, _) = state.take_events(&session).unwrap();
     let mut guards = Vec::new();
-    for i in 0..MAX_PENDING.min(EVENTS_BUFFER) {
+    for i in 0..MAX_PENDING {
         let nonce = format!("{i:032x}");
         let obfs = "a".repeat(64);
         let started = state
             .start_connect("r1", vec!["1.2.3.5:2000".into()], &nonce, &obfs, now)
             .unwrap();
         guards.push(started);
+        assert_eq!(events.try_recv().unwrap().kind, "punch");
     }
     assert!(matches!(
         state.start_connect(
@@ -397,7 +399,9 @@ fn state_bounds_pending_events_and_reaps_expired_sessions() {
             &"a".repeat(64),
             now,
         ),
-        Err(ConnectStartError::RateLimited(_))
+        Err(ConnectStartError::RateLimited(
+            "too many in-flight connect attempts"
+        ))
     ));
 
     // Reaping past SESSION_TTL frees both realm and IP quota.
@@ -615,20 +619,18 @@ fn stale_sse_drop_does_not_overwrite_replacement_channel() {
         .unwrap();
     let sess = state.session_for("r1", &sid, now).unwrap();
 
-    // First consumer takes the initial channel; a concurrent replacement gets a new epoch.
-    let (epoch1, rx1, _) = state.take_events(&sess).unwrap();
-    let (epoch2, mut rx2, _) = state.take_events(&sess).unwrap();
-    assert_ne!(epoch1, epoch2);
+    // First consumer takes the initial channel; a concurrent replacement gets a new channel.
+    let (mut rx1, _) = state.take_events(&sess).unwrap();
+    let (mut rx2, _) = state.take_events(&sess).unwrap();
+    assert!(rx1.is_closed());
+    assert!(rx1.try_recv().is_err());
 
-    // Dropping/returning the stale receiver must NOT replace the active channel slot.
-    state.return_events(&sess, epoch1, rx1);
     assert!(state.heartbeat(&sess, None, now));
     assert_eq!(rx2.try_recv().unwrap().kind, "heartbeat_ack");
 
-    // Returning the live receiver and re-taking preserves delivery.
-    state.return_events(&sess, epoch2, rx2);
-    let (epoch3, mut rx3, _) = state.take_events(&sess).unwrap();
-    assert_eq!(epoch3, epoch2);
+    state.return_events(&sess, rx2);
+    state.return_events(&sess, rx1);
+    let (mut rx3, _) = state.take_events(&sess).unwrap();
     assert!(state.heartbeat(&sess, None, now));
     assert_eq!(rx3.try_recv().unwrap().kind, "heartbeat_ack");
 }

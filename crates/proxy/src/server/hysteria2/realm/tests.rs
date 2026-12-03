@@ -462,7 +462,7 @@ async fn heartbeat_keeps_session_on_500_and_reregisters_on_401_and_404() {
         control: ControlClient::new(cfg, cx.clone()),
         shared,
         cx,
-        session: Mutex::new(SessionState::default()),
+        last_published: Mutex::default(),
         session_tx,
         stun: AsyncMutex::new(StunState {
             rx: stun_rx,
@@ -512,7 +512,7 @@ async fn heartbeat_keeps_session_on_500_and_reregisters_on_401_and_404() {
         1,
         "HTTP 500 on heartbeat must NOT trigger re-registration"
     );
-    assert_eq!(lock(&runtime.session).session_id, "sid-1");
+    assert_eq!(*runtime.session_tx.borrow(), "sid-1");
 
     // Verify handle_punch still posts connects with sid-1 after the transient 500!
     let punch_stop = CancellationToken::new();
@@ -549,7 +549,7 @@ async fn heartbeat_keeps_session_on_500_and_reregisters_on_401_and_404() {
     .await
     .expect("401 and 404 heartbeats must trigger re-registration");
     assert_eq!(state.registers.load(Ordering::SeqCst), 3);
-    assert_eq!(lock(&runtime.session).session_id, "sid-3");
+    assert_eq!(*runtime.session_tx.borrow(), "sid-3");
 
     // Cancelling stop sends DELETE with sid-3.
     stop.cancel();
@@ -582,17 +582,13 @@ async fn handle_punch_aborts_immediately_on_stop_during_unresponsive_stun() {
         tasks,
     });
     let cfg = make_realm_config("127.0.0.1:1".parse().unwrap(), blackhole_addr);
-    let (session_tx, _session_rx) = watch::channel(String::new());
+    let (session_tx, _session_rx) = watch::channel("sid-live".into());
     let runtime = Arc::new(RealmRuntime {
         cfg: cfg.clone(),
         control: ControlClient::new(cfg, cx.clone()),
         shared,
         cx,
-        session: Mutex::new(SessionState {
-            session_id: "sid-live".into(),
-            ttl_secs: 60,
-            last_published: Vec::new(),
-        }),
+        last_published: Mutex::default(),
         session_tx,
         stun: AsyncMutex::new(StunState {
             rx: stun_rx,

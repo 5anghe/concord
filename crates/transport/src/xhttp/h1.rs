@@ -108,15 +108,10 @@ impl<R: AsyncRead + Unpin> H1Body<R> {
         }
     }
 
-    pub(crate) fn into_parts(self) -> Option<(R, Vec<u8>)> {
-        (self.kind == Kind::Done).then(|| {
-            let rest = self.inbuf.get(self.pos..).unwrap_or_default().to_vec();
-            (self.io, rest)
-        })
-    }
-
-    pub(crate) fn into_inner(self) -> R {
-        self.io
+    pub(crate) fn into_parts(self) -> (R, Option<Vec<u8>>) {
+        let rest = (self.kind == Kind::Done)
+            .then(|| self.inbuf.get(self.pos..).unwrap_or_default().to_vec());
+        (self.io, rest)
     }
 
     fn new(io: R, rest: Vec<u8>, head: &ResponseHead) -> H1Body<R> {
