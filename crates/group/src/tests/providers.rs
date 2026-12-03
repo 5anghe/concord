@@ -346,6 +346,39 @@ async fn a_restart_reads_the_cached_file_and_info_without_the_network() {
     assert!(lock(&second.fetcher.requests).is_empty());
 }
 
+#[test]
+fn cancelled_proxy_replace_repairs_the_cache_when_the_live_body_is_retried() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let rig = Rig::new(HTTP_PROVIDER);
+            let provider = rig.out.provider("p").unwrap();
+            let path = provider.path();
+            let a = list(&["published"]);
+            let b = list(&["interrupted"]);
+            provider.side_load(a.as_bytes()).await.unwrap();
+            let version = provider.version();
+            let mut replace = Box::pin(provider.side_load(b.as_bytes()));
+            concord_test_support::finish_blocking_steps(replace.as_mut(), 2).await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), b);
+            assert_eq!(names(&rig, "g"), ["published"]);
+            drop(replace);
+
+            provider.side_load(a.as_bytes()).await.unwrap();
+            assert_eq!(provider.version(), version);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), a);
+            let fresh = Rig::new(HTTP_PROVIDER);
+            let reloaded = fresh.out.provider("p").unwrap();
+            std::fs::copy(&path, reloaded.path()).unwrap();
+            reloaded.initial().await.unwrap();
+            assert_eq!(names(&fresh, "g"), ["published"]);
+            assert!(lock(&fresh.fetcher.requests).is_empty());
+        });
+}
+
 #[tokio::test]
 async fn an_http_error_status_carries_its_code() {
     let rig = Rig::new(HTTP_PROVIDER);
@@ -705,6 +738,35 @@ async fn http_provider_initial_warns_on_oversized_cache_and_falls_back_to_networ
         }),
         "expected oversized cache warning, got {:?}",
         warns.messages()
+    );
+}
+
+#[tokio::test]
+async fn http_provider_initial_warns_on_bad_cache_and_falls_back_to_network() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let rig = Rig::new(HTTP_PROVIDER);
+    write_file(&rig, "proxies: [");
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &list(&["from-http"]));
+    let warns = WarnCapture::default();
+    rig.out
+        .provider("p")
+        .unwrap()
+        .initial()
+        .with_subscriber(warns.clone())
+        .await
+        .unwrap();
+    assert_eq!(names(&rig, "g"), ["from-http"]);
+    assert_eq!(
+        warns
+            .messages()
+            .iter()
+            .filter(|m| m.contains("[Provider] p read local file:"))
+            .count(),
+        1,
+        "{:?}",
+        warns.messages(),
     );
 }
 

@@ -582,58 +582,6 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
 }
 
 #[cfg(unix)]
-fn minimal_mmdb_bytes() -> Vec<u8> {
-    fn ctrl(out: &mut Vec<u8>, kind: u8, size: usize) {
-        let (ext, bits) = if kind > 7 { (kind - 7, 0) } else { (0, kind) };
-        out.push((bits << 5) | (size as u8));
-        if kind > 7 {
-            out.push(ext);
-        }
-    }
-    fn s(out: &mut Vec<u8>, text: &str) {
-        ctrl(out, 2, text.len());
-        out.extend_from_slice(text.as_bytes());
-    }
-    fn uint(out: &mut Vec<u8>, kind: u8, val: u64) {
-        let bytes: Vec<u8> = val
-            .to_be_bytes()
-            .into_iter()
-            .skip_while(|b| *b == 0)
-            .collect();
-        ctrl(out, kind, bytes.len());
-        out.extend_from_slice(&bytes);
-    }
-
-    // 1 node (6 bytes for 24-bit records pointing to node_count=1 = empty) + 16-byte separator.
-    let mut out = vec![0, 0, 1, 0, 0, 1];
-    out.extend_from_slice(&[0u8; 16]);
-    out.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
-    ctrl(&mut out, 7, 9);
-    s(&mut out, "binary_format_major_version");
-    uint(&mut out, 5, 2);
-    s(&mut out, "binary_format_minor_version");
-    uint(&mut out, 5, 0);
-    s(&mut out, "build_epoch");
-    uint(&mut out, 9, 1);
-    s(&mut out, "database_type");
-    s(&mut out, "GeoLite2-Country");
-    s(&mut out, "description");
-    ctrl(&mut out, 7, 1);
-    s(&mut out, "en");
-    s(&mut out, "test");
-    s(&mut out, "ip_version");
-    uint(&mut out, 5, 4);
-    s(&mut out, "languages");
-    ctrl(&mut out, 11, 1);
-    s(&mut out, "en");
-    s(&mut out, "node_count");
-    uint(&mut out, 6, 1);
-    s(&mut out, "record_size");
-    uint(&mut out, 5, 24);
-    out
-}
-
-#[cfg(unix)]
 fn minimal_geosite_bytes() -> Vec<u8> {
     // GeoSiteList { entry: [GeoSiteEntry { country_code: "CN", domain: [Domain { type: 2, value: "baidu.com" }] }] }
     let mut domain = vec![0x08, 0x02, 0x12, 9];
@@ -655,7 +603,7 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
 
     use crate::resources::file_digest;
 
-    let mmdb = minimal_mmdb_bytes();
+    let mmdb = crate::resources::minimal_mmdb_bytes();
     let geosite = minimal_geosite_bytes();
 
     // 1. Unprivileged Engine::init keeps symlink support (e.g. Nix store / shared system dirs).

@@ -191,19 +191,9 @@ impl<R: Read> BoundedReader<R> {
             match self.read(&mut chunk) {
                 Ok(0) => return Ok(out),
                 Ok(n) => {
-                    let want = out.len().checked_add(n).ok_or_else(|| {
-                        BudgetExceeded {
-                            limit: cap as u64,
-                            attempted: u64::MAX,
-                        }
-                        .into_io()
-                    })?;
+                    let want = out.len().saturating_add(n);
                     if want > cap {
-                        return Err(BudgetExceeded {
-                            limit: cap as u64,
-                            attempted: want as u64,
-                        }
-                        .into_io());
+                        return Err(AllocFailed { requested: want }.into_io());
                     }
                     reserve_vec_bounded(&mut out, want, cap)?;
                     out.extend_from_slice(chunk.get(..n).unwrap_or_default());
@@ -261,7 +251,7 @@ pub fn read_chunks_bounded<R: Read>(
 /// Reads an entire stream into a `Vec<u8>` up to `limit` bytes (capped at `isize::MAX`),
 /// failing recoverably on `limit + 1` or allocation cap overflow.
 pub fn read_to_vec_bounded<R: Read>(reader: R, limit: u64) -> io::Result<Vec<u8>> {
-    BoundedReader::new(reader, limit.min(max_slice_bytes())).read_to_vec()
+    BoundedReader::new(reader, limit).read_to_vec()
 }
 
 #[cfg(test)]
@@ -333,12 +323,10 @@ mod tests {
         let mut over_reader = BoundedReader::new(over.as_slice(), (cap * 2) as u64);
         let err = over_reader.read_to_vec_with_cap(cap).unwrap_err();
         assert_eq!(
-            BudgetExceeded::from_io(&err),
-            Some(BudgetExceeded {
-                limit: cap as u64,
-                attempted: (cap + 1) as u64,
-            })
+            AllocFailed::from_io(&err),
+            Some(AllocFailed { requested: cap + 1 })
         );
+        assert_eq!(BudgetExceeded::from_io(&err), None);
     }
 
     #[test]
@@ -360,6 +348,18 @@ mod tests {
             "Vec growth overshot remaining budget: remaining={} got_cap={}",
             body_len,
             out.capacity()
+        );
+
+        input.push(0);
+        let limit = (prefix_len + body_len) as u64;
+        let mut over = BoundedReader::new(input.as_slice(), limit);
+        over.read_exact(&mut header).unwrap();
+        assert_eq!(
+            BudgetExceeded::from_io(&over.read_to_vec().unwrap_err()),
+            Some(BudgetExceeded {
+                limit,
+                attempted: limit + 1
+            })
         );
     }
 

@@ -12,6 +12,56 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 pub mod tap;
 
+/// Drives blocking joins without polling the tested future past the last completed join.
+/// Run on an otherwise idle test runtime with one blocking worker.
+pub async fn finish_blocking_steps(
+    mut future: std::pin::Pin<&mut impl std::future::Future>,
+    steps: usize,
+) {
+    use std::sync::{Arc, mpsc};
+    use std::task::{Context, Wake, Waker};
+    use tokio::sync::{Notify, oneshot};
+    use tokio::time::timeout;
+
+    struct WakeOnJoin(Notify);
+
+    impl Wake for WakeOnJoin {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let signal = Arc::new(WakeOnJoin(Notify::new()));
+    let waker = Waker::from(signal.clone());
+    for _ in 0..steps {
+        let (entered, parked) = oneshot::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        });
+        timeout(Duration::from_secs(5), parked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(release);
+        blocker.await.unwrap();
+        timeout(Duration::from_secs(5), signal.0.notified())
+            .await
+            .unwrap();
+    }
+}
+
 /// A loopback TCP port that was free a moment ago.
 pub fn free_port() -> u16 {
     std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

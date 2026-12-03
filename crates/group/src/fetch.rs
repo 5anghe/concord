@@ -8,8 +8,9 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::budget::{
-    BudgetExceeded, ByteBudget, DEFAULT_GEO_LIMIT, DEFAULT_RESOURCE_LIMIT,
+    BudgetExceeded, ByteBudget, DEFAULT_GEO_LIMIT, DEFAULT_RESOURCE_LIMIT, read_chunks_bounded,
 };
+use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_platform::mmap::MappedFile;
 use concord_platform::{HomeDir, ReplaceError};
 use md5::{Digest as _, Md5};
@@ -159,6 +160,13 @@ pub enum CacheSync<T> {
     Updated { hash: [u8; 16], value: T },
 }
 
+#[derive(Default)]
+pub struct CacheGate {
+    needs_verification: bool,
+}
+
+pub type CacheGuard = tokio::sync::OwnedMutexGuard<CacheGate>;
+
 enum PersistBody {
     Downloaded(Spilled),
     SideLoad(Bytes),
@@ -170,6 +178,24 @@ struct CommitPayload {
 }
 
 impl CommitPayload {
+    fn matches_cache(&self, home: &HomeDir, hash: [u8; 16]) -> io::Result<bool> {
+        let file = match home.open_read(&self.dest) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let len = match &self.body {
+            PersistBody::Downloaded(spilled) => spilled.len,
+            PersistBody::SideLoad(bytes) => bytes.len() as u64,
+        };
+        let mut digest = Md5::new();
+        match read_chunks_bounded(file, len, COPY_BUFFER_SIZE, |chunk| digest.update(chunk)) {
+            Ok(()) => Ok(<[u8; 16]>::from(digest.finalize()) == hash),
+            Err(err) if BudgetExceeded::from_io(&err).is_some() => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn with_bytes<R>(&self, limit: u64, parse: impl FnOnce(&[u8]) -> R) -> io::Result<R> {
         match &self.body {
             PersistBody::Downloaded(spilled) => {
@@ -194,8 +220,7 @@ enum PayloadRefInner {
     Commit(Arc<CommitPayload>),
 }
 
-/// Read-only payload handle passed to [`PayloadSource::sync_cache`] parse callbacks so parsing
-/// can run on a blocking thread while the cache coordinator retains ownership of the commit source.
+/// Read-only input for a parser while the source retains ownership of the cache write.
 #[derive(Clone)]
 pub struct PayloadRef(PayloadRefInner);
 
@@ -208,6 +233,7 @@ impl PayloadRef {
     }
 }
 
+#[derive(Clone)]
 enum PayloadInner {
     Local {
         bytes: Bytes,
@@ -221,6 +247,7 @@ enum PayloadInner {
 
 /// A loaded provider payload whose constructors couple content bytes with their MD5 digest,
 /// admission limit (for side-loads), and disk commit target (absent for read-only local reads).
+#[derive(Clone)]
 pub struct PayloadSource(PayloadInner);
 
 impl PayloadSource {
@@ -270,91 +297,99 @@ impl PayloadSource {
         }
     }
 
-    /// Runs the shared cache decision: on a matching digest, touches the destination (for commit
-    /// sources) and returns [`CacheSync::Unchanged`]; otherwise runs `parse` against a read-only
-    /// [`PayloadRef`] and atomically commits this exact source before returning [`CacheSync::Updated`].
-    ///
-    /// Moves `gate` into the blocking commit task so cancelling the awaiting caller cannot
-    /// release serialization while an atomic rename is in flight, then returns `gate` to the
-    /// caller so publication and digest recording finish under the same lock.
-    ///
-    /// Pre-rename failures (`ReplaceError::Kept`) and commit task join failures abort without
-    /// publishing; post-rename parent-dir sync failures (`ReplaceError::Unsynced`) emit the
-    /// shared persistence warning and return `Updated` so callers publish what is on disk.
-    pub async fn sync_cache<T, E>(
+    pub async fn prepare<T, E>(
         self,
-        provider_name: &str,
-        gate: tokio::sync::OwnedMutexGuard<()>,
-        current_hash: Option<[u8; 16]>,
-        home: &Arc<HomeDir>,
+        current: Option<[u8; 16]>,
         parse: impl AsyncFnOnce(PayloadRef) -> Result<T, E>,
-        map_io: impl FnOnce(io::Error) -> E,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, CacheSync<T>), E> {
+    ) -> Result<PreparedPayload<T>, E> {
         let hash = self.hash();
-        if current_hash == Some(hash) {
-            let gate = if let PayloadInner::Commit { payload, .. } = self.0 {
-                let home = home.clone();
-                let dest = payload.dest.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _ = home.touch(&dest);
-                    gate
-                })
-                .await
-                .map_err(|err| {
-                    map_io(io::Error::other(format!("cache touch task failed: {err}")))
-                })?
-            } else {
-                gate
-            };
-            return Ok((gate, CacheSync::Unchanged));
-        }
-        match self.0 {
-            PayloadInner::Local { bytes, .. } => {
-                let value = parse(PayloadRef(PayloadRefInner::Local(bytes))).await?;
-                Ok((gate, CacheSync::Updated { hash, value }))
+        let outcome = if current == Some(hash) {
+            CacheSync::Unchanged
+        } else {
+            let source = PayloadRef(match &self.0 {
+                PayloadInner::Local { bytes, .. } => PayloadRefInner::Local(bytes.clone()),
+                PayloadInner::Commit { payload, .. } => PayloadRefInner::Commit(payload.clone()),
+            });
+            CacheSync::Updated {
+                hash,
+                value: parse(source).await?,
             }
-            PayloadInner::Commit { payload, .. } => {
-                let value = parse(PayloadRef(PayloadRefInner::Commit(payload.clone()))).await?;
-                let home = home.clone();
-                let (gate, committed) = match tokio::task::spawn_blocking(move || {
-                    let res = payload.commit(&home);
-                    (gate, res)
-                })
-                .await
-                {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        return Err(map_io(io::Error::other(format!(
-                            "cache commit task failed (disk state unknown): {err}"
-                        ))));
-                    }
-                };
-                match committed {
-                    Ok(()) => {}
-                    Err(ReplaceError::Unsynced(err)) => {
-                        tracing::warn!(
-                            "[Provider] {provider_name} cache replaced but directory sync failed: {err}"
-                        );
-                    }
-                    Err(ReplaceError::Kept(err)) => return Err(map_io(err)),
-                }
-                Ok((gate, CacheSync::Updated { hash, value }))
-            }
-        }
+        };
+        Ok(PreparedPayload(self, outcome))
     }
 }
 
-/// Runs a blocking local read while keeping ownership of the provider's serialization gate so
-/// cancelling the awaiting caller cannot release the gate before the blocking read completes.
-pub async fn read_local_locked<T: Send + 'static>(
-    gate: tokio::sync::OwnedMutexGuard<()>,
-    read: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> Result<(tokio::sync::OwnedMutexGuard<()>, io::Result<T>), tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || {
-        let res = read();
-        (gate, res)
-    })
-    .await
+/// A cache decision produced from a particular body.
+pub struct PreparedPayload<T>(PayloadSource, CacheSync<T>);
+
+impl<T> PreparedPayload<T> {
+    pub fn parsed(&self) -> Option<&T> {
+        match &self.1 {
+            CacheSync::Unchanged => None,
+            CacheSync::Updated { value, .. } => Some(value),
+        }
+    }
+
+    /// Persists this body, then publishes the outcome through `finish` under the same gate.
+    pub async fn sync_cache<E, R>(
+        self,
+        provider_name: &str,
+        mut gate: CacheGuard,
+        home: &Arc<HomeDir>,
+        finish: impl FnOnce(CacheSync<T>) -> R,
+        map_io: impl FnOnce(io::Error) -> E,
+    ) -> Result<R, E> {
+        let Self(source, outcome) = self;
+        let PayloadInner::Commit { payload, hash } = source.0 else {
+            return Ok(finish(outcome));
+        };
+        let unchanged = matches!(outcome, CacheSync::Unchanged);
+        let verify = gate.needs_verification;
+        gate.needs_verification = true;
+        let home = home.clone();
+        let (mut gate, committed) = match with_cache_gate(gate, move || {
+            if unchanged
+                && (!verify
+                    || payload
+                        .matches_cache(&home, hash)
+                        .map_err(ReplaceError::Kept)?)
+            {
+                let _ = home.touch(&payload.dest);
+                return Ok(());
+            }
+            payload.commit(&home)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Err(map_io(io::Error::other(format!(
+                    "cache commit task failed (disk state unknown): {err}"
+                ))));
+            }
+        };
+        match committed {
+            Ok(()) => {}
+            Err(ReplaceError::Unsynced(err)) => tracing::warn!(
+                "[Provider] {provider_name} cache replaced but directory sync failed: {err}"
+            ),
+            Err(ReplaceError::Kept(err)) => {
+                gate.needs_verification = verify;
+                return Err(map_io(err));
+            }
+        }
+        let result = finish(outcome);
+        gate.needs_verification = false;
+        Ok(result)
+    }
+}
+
+/// Keeps the gate in the blocking task until its I/O completes, including on cancellation.
+pub async fn with_cache_gate<T: Send + 'static>(
+    gate: CacheGuard,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(CacheGuard, T), tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || (gate, work())).await
 }
 
 /// True when a local cache file's modification time is older than `interval`.
@@ -385,6 +420,22 @@ impl<E> LocalMiss<E> {
         match self {
             LocalMiss::Missing(err) | LocalMiss::Unreadable(err) => map_io(err),
             LocalMiss::Failed(err) => err,
+        }
+    }
+
+    pub fn warn(&self, provider: &str, path: &Path)
+    where
+        E: std::fmt::Display,
+    {
+        match self {
+            LocalMiss::Missing(_) => {}
+            LocalMiss::Unreadable(err) => tracing::warn!(
+                "[Provider] {provider} local cache unreadable ({}): {err}",
+                path.display()
+            ),
+            LocalMiss::Failed(err) => {
+                tracing::warn!("[Provider] {provider} read local file: {err}")
+            }
         }
     }
 }
@@ -556,22 +607,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = Arc::new(HomeDir::new(dir.path()));
 
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let gate = Arc::new(tokio::sync::Mutex::new(CacheGate::default()));
         let local_vec = b"zero-copy local payload".to_vec();
         let local_ptr = local_vec.as_ptr();
         let local_source = PayloadSource::local(local_vec);
         let observed_local_ptr = match local_source
+            .prepare(None, async |payload| {
+                payload.with_bytes(1024, |bytes| bytes.as_ptr() as usize)
+            })
+            .await
+            .unwrap()
             .sync_cache(
                 "local",
                 gate.clone().lock_owned().await,
-                None,
                 &home,
-                async |payload| payload.with_bytes(1024, |bytes| bytes.as_ptr() as usize),
-                |err| err,
+                std::convert::identity,
+                std::convert::identity,
             )
             .await
             .unwrap()
-            .1
         {
             CacheSync::Updated { value, .. } => value,
             CacheSync::Unchanged => panic!("expected Updated"),
@@ -586,17 +640,20 @@ mod tests {
         let side_source =
             PayloadSource::side_load(side_vec, 1024, PathBuf::from("providers/side.yaml")).unwrap();
         let observed_side_ptr = match side_source
+            .prepare(None, async |payload| {
+                payload.with_bytes(1024, |bytes| bytes.as_ptr() as usize)
+            })
+            .await
+            .unwrap()
             .sync_cache(
                 "side",
                 gate.clone().lock_owned().await,
-                None,
                 &home,
-                async |payload| payload.with_bytes(1024, |bytes| bytes.as_ptr() as usize),
-                |err| err,
+                std::convert::identity,
+                std::convert::identity,
             )
             .await
             .unwrap()
-            .1
         {
             CacheSync::Updated { value, .. } => value,
             CacheSync::Unchanged => panic!("expected Updated"),

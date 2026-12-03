@@ -24,8 +24,8 @@ use crate::check::{Check, CheckParams, Source};
 use crate::deps::{Built, NodeFactory};
 use crate::error::{GroupError, ProviderError};
 use crate::fetch::{
-    CacheSync, FetchBudget, FetchRequest, LocalMiss, PayloadRef, PayloadSource, download_spilled,
-    is_stale, read_local_locked,
+    CacheGate, CacheGuard, CacheSync, FetchBudget, FetchRequest, LocalMiss, PayloadRef,
+    PayloadSource, download_spilled, is_stale, with_cache_gate,
 };
 use crate::health::StatusRanges;
 use crate::node::{Ghost, Item, Leaf, Node};
@@ -94,7 +94,7 @@ pub struct ProxyProvider {
     vehicle: Vehicle,
     nodes: ArcSwap<ProviderNodes>,
     state: Mutex<State>,
-    gate: Arc<tokio::sync::Mutex<()>>,
+    gate: Arc<tokio::sync::Mutex<CacheGate>>,
     updating: AtomicBool,
     check: Arc<Check>,
     shared: Arc<Shared>,
@@ -245,7 +245,7 @@ impl ProxyProvider {
                         .then(SystemTime::now),
                     ..State::default()
                 }),
-                gate: Arc::new(tokio::sync::Mutex::new(())),
+                gate: Arc::new(tokio::sync::Mutex::new(CacheGate::default())),
                 updating: AtomicBool::new(false),
                 check: Check::new(params, Source::Provider(weak.clone())),
                 shared,
@@ -425,34 +425,34 @@ impl ProxyProvider {
 
     async fn load_source_locked(
         &self,
-        gate: tokio::sync::OwnedMutexGuard<()>,
+        gate: CacheGuard,
         source: PayloadSource,
         updated_at: Option<SystemTime>,
     ) -> Result<Refresh, ProviderError> {
         let current = self.state().hash;
-        let (_gate, outcome) = source
+        source
+            .prepare(current, async |payload| self.parse_source(payload).await)
+            .await?
             .sync_cache(
                 &self.name,
                 gate,
-                current,
                 &self.shared.home,
-                async |source| self.parse_source(source).await,
+                |outcome| match outcome {
+                    CacheSync::Unchanged => {
+                        self.state().updated_at = Some(SystemTime::now());
+                        Refresh::Unchanged
+                    }
+                    CacheSync::Updated { hash, value: items } => {
+                        self.apply(items);
+                        let mut state = self.state();
+                        state.updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
+                        state.hash = Some(hash);
+                        Refresh::Updated
+                    }
+                },
                 ProviderError::from_io,
             )
-            .await?;
-        match outcome {
-            CacheSync::Unchanged => {
-                self.state().updated_at = Some(SystemTime::now());
-                Ok(Refresh::Unchanged)
-            }
-            CacheSync::Updated { hash, value: items } => {
-                self.apply(items);
-                let mut state = self.state();
-                state.updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
-                state.hash = Some(hash);
-                Ok(Refresh::Updated)
-            }
-        }
+            .await
     }
 
     async fn pull(&self) -> Result<Refresh, ProviderError> {
@@ -464,7 +464,7 @@ impl ProxyProvider {
                     path.clone(),
                     self.budget().decoded_bytes,
                 );
-                let (gate, res) = read_local_locked(gate, move || home.read_bounded(&path, limit))
+                let (gate, res) = with_cache_gate(gate, move || home.read_bounded(&path, limit))
                     .await
                     .map_err(|err| ProviderError::Io(err.to_string()))?;
                 let bytes = res.map_err(ProviderError::from_io)?;
@@ -516,12 +516,12 @@ impl ProxyProvider {
     /// to network).
     async fn load_local_initial(
         &self,
-        gate: tokio::sync::OwnedMutexGuard<()>,
+        gate: CacheGuard,
         path: PathBuf,
     ) -> Result<bool, LocalMiss<ProviderError>> {
         let (home, limit) = (self.shared.home.clone(), self.budget().decoded_bytes);
         let (gate, local) =
-            read_local_locked(gate, move || home.read_bounded_with_mtime(&path, limit))
+            with_cache_gate(gate, move || home.read_bounded_with_mtime(&path, limit))
                 .await
                 .map_err(|err| LocalMiss::Unreadable(std::io::Error::other(err)))?;
         let (bytes, modified) = local.map_err(LocalMiss::from_io)?;
@@ -542,13 +542,7 @@ impl ProxyProvider {
             match self.load_local_initial(gate, path.clone()).await {
                 Ok(stale) => return Ok(stale),
                 Err(miss) => {
-                    if let LocalMiss::Unreadable(err) = &miss {
-                        tracing::warn!(
-                            "[Provider] {} local cache unreadable ({}): {err}",
-                            self.name,
-                            path.display()
-                        );
-                    }
+                    miss.warn(&self.name, &path);
                     if matches!(self.vehicle, Vehicle::File { .. }) {
                         return Err(miss.into_error(ProviderError::from_io));
                     }
