@@ -681,6 +681,7 @@ async fn two_hundred_concurrent_streams_drop_and_reset_cleanly() {
     let server = tokio::spawn(async move {
         let mut sb = h2::server::Builder::new();
         sb.max_concurrent_streams(256);
+        sb.max_pending_accept_reset_streams(256);
         let mut conn = sb.handshake::<_, Bytes>(server_io).await.unwrap();
         while let Some(Ok((req, mut respond))) = conn.accept().await {
             let _ = respond.send_response(http::Response::new(()), true);

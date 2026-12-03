@@ -873,7 +873,12 @@ mod tests {
         assert_eq!(undone(&recorder), WHOLE_PLAN_UNDONE);
     }
 
-    struct Warnings(Arc<AtomicUsize>);
+    thread_local! {
+        static WARNINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    // Global test subscriber avoids tracing-core caching INTEREST_NEVER from parallel tests.
+    struct Warnings;
 
     impl tracing::Subscriber for Warnings {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
@@ -890,7 +895,7 @@ mod tests {
 
         fn event(&self, event: &tracing::Event<'_>) {
             if *event.metadata().level() <= tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                let _ = WARNINGS.try_with(|n| n.set(n.get() + 1));
             }
         }
 
@@ -899,15 +904,28 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
+    fn reset_warnings() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            tracing::subscriber::set_global_default(Warnings)
+                .expect("concord-tun unit tests should not install another global subscriber");
+            tracing::callsite::rebuild_interest_cache();
+        });
+        WARNINGS.with(|n| n.set(0));
+    }
+
+    fn warnings() -> usize {
+        WARNINGS.with(std::cell::Cell::get)
+    }
+
     #[tokio::test]
     async fn a_teardown_failure_is_logged_once_however_the_report_ends() {
-        let logged = Arc::new(AtomicUsize::new(0));
-        let _subscriber = tracing::subscriber::set_default(Warnings(Arc::clone(&logged)));
+        reset_warnings();
         let starting = start(&options(), Recorder::default());
         let finished = starting.finished();
         drop(starting.wait().await.unwrap());
         ended(finished).await;
-        assert_eq!(logged.load(Ordering::SeqCst), 0);
+        assert_eq!(warnings(), 0);
 
         for ending in ["dropped", "sent but not read", "read"] {
             let recorder = Recorder {
@@ -917,7 +935,7 @@ mod tests {
             let starting = start(&options(), recorder);
             let finished = starting.finished();
             let runner = starting.wait().await.unwrap();
-            let before = logged.load(Ordering::SeqCst);
+            let before = warnings();
             match ending {
                 "dropped" => drop(runner),
                 "sent but not read" => {
@@ -928,7 +946,7 @@ mod tests {
                 _ => assert_eq!(runner.stop().await.route_failures.len(), 1),
             }
             ended(finished).await;
-            assert_eq!(logged.load(Ordering::SeqCst) - before, 1, "{ending}");
+            assert_eq!(warnings() - before, 1, "{ending}");
         }
     }
 
@@ -944,8 +962,7 @@ mod tests {
             }
         }
 
-        let logged = Arc::new(AtomicUsize::new(0));
-        let _subscriber = tracing::subscriber::set_default(Warnings(Arc::clone(&logged)));
+        reset_warnings();
         let (device, _net) = fake_device(8, 2048);
         let platform = Platform {
             backend: Box::new(UndoPanics),
@@ -962,7 +979,7 @@ mod tests {
         let runner = starting.wait().await.unwrap();
         let report = runner.stop().await;
         assert!(report.stack.is_err());
-        assert_eq!(logged.load(Ordering::SeqCst), 1);
+        assert_eq!(warnings(), 1);
     }
 
     struct Held(Arc<AtomicUsize>);
