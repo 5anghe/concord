@@ -629,8 +629,8 @@ impl TcpStack {
                     }
                 }
                 let aborted = conn.tcb.on_app_dropped(now, &mut state, &mut self.wakes);
-                if !aborted && conn.tcb.window_update_due(&state) {
-                    conn.tcb.request_ack();
+                if !aborted {
+                    conn.tcb.on_window_update(&mut state);
                 }
             }
             self.settle(id, conn, egress);
@@ -736,8 +736,11 @@ impl TcpStack {
         if gather.is_empty() {
             return;
         }
-        let queued = gather.write(&mut owner.lock(), &self.pool);
-        if queued {
+        let notify = {
+            let mut state = owner.lock();
+            gather.write(&mut state, &self.pool) || state.window_update_due()
+        };
+        if notify {
             owner.notify();
         }
     }

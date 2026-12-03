@@ -135,8 +135,7 @@ pub struct FragmentView<'a> {
     pub proto: u8,
     pub offset: usize,
     pub more: bool,
-    /// Header bytes of the first fragment, including any IPv6 extension headers before the
-    /// fragment header, with the fragment header itself removed.
+    /// The fragment's full IPv4 header or fixed IPv6 header.
     pub header: &'a [u8],
     pub payload: &'a [u8],
 }

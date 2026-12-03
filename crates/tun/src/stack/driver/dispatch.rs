@@ -69,9 +69,20 @@ fn echo_reply(pool: &TxPool, stats: &StackStats, view: &IpView<'_>) {
 
 impl<D: Device> Driver<D> {
     pub(super) fn handle_packet<'a>(&mut self, packet: &'a [u8], gather: &mut Gather<'a>) {
-        match parse_packet(packet) {
-            Ok(Parsed::Packet(view)) => self.dispatch(&view, gather),
-            Ok(Parsed::Fragment(frag)) => {
+        let parsed = match parse_packet(packet) {
+            Ok(parsed) => parsed,
+            Err(reason) => return self.stats.count_drop(reason),
+        };
+        let dst = match &parsed {
+            Parsed::Packet(view) => view.dst,
+            Parsed::Fragment(view) => view.dst,
+        };
+        if self.options.broadcast == Some(dst) {
+            return self.stats.count_drop(DropReason::Martian);
+        }
+        match parsed {
+            Parsed::Packet(view) => self.dispatch(&view, gather),
+            Parsed::Fragment(frag) => {
                 self.tcp.flush(gather);
                 let mut whole = std::mem::take(&mut self.reassembled);
                 if self.fragments.push(&frag, self.tcp.now(), &mut whole) {
@@ -87,7 +98,6 @@ impl<D: Device> Driver<D> {
                 }
                 self.reassembled = whole;
             }
-            Err(reason) => self.stats.count_drop(reason),
         }
     }
 
@@ -99,9 +109,6 @@ impl<D: Device> Driver<D> {
     }
 
     fn dispatch<'a>(&mut self, view: &IpView<'a>, gather: &mut Gather<'a>) {
-        if self.options.broadcast == Some(view.dst) {
-            return self.stats.count_drop(DropReason::Martian);
-        }
         match view.kind {
             L4Kind::Icmp => self.on_icmp(view),
             L4Kind::Udp => match self.parse_udp(view) {

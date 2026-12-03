@@ -135,6 +135,110 @@ async fn a_closed_receive_window_takes_no_more_payload() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn consuming_a_full_window_publishes_room_without_transmit_space() {
+    let mut config = StackConfig::default();
+    config.tcp.recv_buffer = 4 * MSS;
+    let mut stack = TcpStack::new(config);
+    let mut out = Wire::default();
+    let (mut stream, start, peer) = established(&mut stack, &mut out);
+    let next = peer + 4 * MSS as u32;
+    send_from_peer(&mut stack, &mut out, start, peer, 4 * MSS, 0);
+    assert_eq!(last_ack(&mut stack, &mut out), Some((next, 0)));
+
+    let mut consumed = vec![0; MSS];
+    stream.read_exact(&mut consumed).await.unwrap();
+    out.limit = Some(0);
+    stack.poll(&mut out);
+    assert!(out.packets.is_empty());
+    send_from_peer(&mut stack, &mut out, start, next, MSS, 0);
+
+    out.limit = None;
+    assert_eq!(last_ack(&mut stack, &mut out), Some((next + MSS as u32, 0)));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn data_output_uses_the_published_window_when_a_read_is_below_the_update_threshold() {
+    let mut config = StackConfig::default();
+    config.tcp.recv_buffer = 4 * MSS;
+    let mut stack = TcpStack::new(config);
+    let mut out = Wire::default();
+    let (mut stream, start, peer) = established(&mut stack, &mut out);
+    send_from_peer(&mut stack, &mut out, start, peer, MSS, 0);
+    assert_eq!(
+        last_ack(&mut stack, &mut out),
+        Some((peer + MSS as u32, (3 * MSS) as u16))
+    );
+
+    stream.read_exact(&mut vec![0; MSS]).await.unwrap();
+    stream.write_all(b"reply").await.unwrap();
+    stack.poll(&mut out);
+    let packet = out.packets.pop().unwrap();
+    let reply = segment(&packet);
+    assert_eq!(reply.payload, b"reply");
+    assert_eq!(reply.window, (3 * MSS) as u16);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn consuming_a_full_window_after_fin_still_schedules_a_window_update() {
+    let mut config = StackConfig::default();
+    config.tcp.recv_buffer = 4 * MSS;
+    let mut stack = TcpStack::new(config);
+    let mut out = Wire::default();
+    let (mut stream, start, peer) = established(&mut stack, &mut out);
+    let ack = peer + (4 * MSS) as u32 + 1;
+    send_from_peer(&mut stack, &mut out, start, peer, 4 * MSS, FLAG_FIN);
+    assert_eq!(last_ack(&mut stack, &mut out), Some((ack, 0)));
+    stream.read_exact(&mut vec![0; MSS]).await.unwrap();
+    assert_eq!(last_ack(&mut stack, &mut out), Some((ack, MSS as u16 - 1)));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn passive_scaled_window_publishes_its_capacity_before_the_first_data() {
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Wire::default();
+    let (local, remote) = addrs();
+    let peer = 1000;
+    let syn = TcpHeader {
+        src: remote,
+        dst: local,
+        seq: peer - 1,
+        ack: 0,
+        flags: FLAG_SYN,
+        window: 65_535,
+    };
+    let options = TcpOptions {
+        window_scale: Some(0),
+        mss: Some(MSS as u16),
+        ..TcpOptions::default()
+    };
+    let mut packet = [0; 128];
+    let len = emit_tcp(&mut packet, &syn, &options, 0, L4Checksum::Full, |_| {
+        Some(())
+    })
+    .unwrap();
+    let Ok(Parsed::Packet(view)) = parse_packet(&packet[..len]) else {
+        panic!("invalid SYN");
+    };
+    stack.input(view.src, view.dst, view.l4, &mut out, |_, _| {
+        Admit::Accept(0)
+    });
+    stack.poll(&mut out);
+    let handshake = out.packets.pop().unwrap();
+    let syn_ack = segment(&handshake);
+    assert_eq!(syn_ack.window, 65_535);
+
+    send_from_peer(
+        &mut stack,
+        &mut out,
+        syn_ack.seq.wrapping_add(1),
+        peer,
+        65_536,
+        0,
+    );
+    assert_eq!(last_ack(&mut stack, &mut out), Some((peer + 65_536, 0)));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn an_ack_for_unsent_data_in_fin_wait_1_drops_the_whole_segment() {
     let mut stack = TcpStack::new(StackConfig::default());
     let mut out = Wire::default();

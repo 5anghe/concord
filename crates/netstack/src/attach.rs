@@ -329,8 +329,8 @@ impl Attachment {
                 Err(err) => return Err(err),
             }
         }
-        if wrote && tcb.window_update_due(state) {
-            tcb.request_ack();
+        if wrote {
+            tcb.on_window_update(state);
         }
         if state.recv.is_empty() && state.recv_eof && !self.write_shut {
             self.write_shut = true;

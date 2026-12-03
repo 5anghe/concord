@@ -108,6 +108,7 @@ impl Tcb {
                         state.recv_consumed + state.recv.len() as u64 + gather.bytes() as u64
                     );
                     self.measure_receive(now, state);
+                    self.update_receive_window(state);
                 } else {
                     let end = seq + data.len() as u32;
                     let stored = self.ooo.insert(seq, data);
@@ -137,6 +138,7 @@ impl Tcb {
             self.rcv_nxt = self.rcv_nxt + 1;
             self.ack_now = true;
             state.recv_eof = true;
+            self.update_receive_window(state);
             wakes.add(state.wake_reader());
             match self.state {
                 State::Established => self.state = State::CloseWait,
@@ -200,8 +202,7 @@ impl Tcb {
                 self.rcv_rtt_mark = None;
             }
             None => {
-                let window = self.rcv_adv.since(self.rcv_nxt).max(self.mss);
-                self.rcv_rtt_mark = Some((self.rcv_nxt + window, now));
+                self.rcv_rtt_mark = Some((self.rcv_nxt + self.rcv_cap, now));
             }
             _ => {}
         }
@@ -226,41 +227,106 @@ impl Tcb {
         }
     }
 
-    /// The window field to advertise, moving the right edge forward but never back, and only
-    /// in steps worth a segment.
-    pub(super) fn window_field(&mut self, state: &SharedState) -> u16 {
-        let used = (state.recv.len() + self.ooo.bytes()) as u32;
-        let free = self.rcv_cap.saturating_sub(used);
-        let edge = self.rcv_nxt + free;
-        let step = self.mss.min(self.rcv_cap / 2);
-        if edge.gt(self.rcv_adv)
-            && (edge.since(self.rcv_adv) >= step || self.rcv_adv.le(self.rcv_nxt))
-            && (free >= step || self.rcv_adv.gt(self.rcv_nxt))
+    pub(super) fn initialize_receive_window(&mut self, next: Seq) {
+        self.rcv_nxt = next;
+        self.rcv_published = next + self.rcv_cap;
+        self.rcv_adv = self.rcv_published;
+    }
+
+    fn received_data_end(&self, state: &SharedState) -> Seq {
+        self.rcv_nxt - u32::from(state.recv_eof)
+    }
+
+    pub(super) fn update_receive_window(&mut self, state: &mut SharedState) {
+        let unread = (self.delivered_total - state.recv_consumed) as u32;
+        let base = self.received_data_end(state) - unread;
+        let edge = base + self.rcv_cap;
+        if edge.gt(self.rcv_published)
+            && (base.ge(self.rcv_nxt) || edge.since(self.rcv_adv) >= self.window_update_threshold())
         {
-            self.rcv_adv = edge;
+            self.rcv_published = edge;
         }
-        if self.rcv_adv.lt(self.rcv_nxt) {
-            self.rcv_adv = self.rcv_nxt;
-        }
-        let window = self.rcv_adv.since(self.rcv_nxt) >> self.rcv_shift;
-        window.min(65_535) as u16
+        self.refresh_window_update_at(state);
     }
 
-    /// True when the application read enough that the peer should hear about the window now.
-    pub fn window_update_due(&self, state: &SharedState) -> bool {
-        if !matches!(
-            self.state,
-            State::Established | State::FinWait1 | State::FinWait2
-        ) {
-            return false;
-        }
-        let used = (state.recv.len() + self.ooo.bytes()) as u32;
-        let free = self.rcv_cap.saturating_sub(used);
-        let advertised = self.rcv_adv.since(self.rcv_nxt);
-        free >= advertised + 2 * self.mss || (advertised < self.mss && free >= self.mss)
+    fn window_update_threshold(&self) -> u32 {
+        self.mss.min(self.rcv_cap / 2)
     }
 
-    pub fn request_ack(&mut self) {
-        self.ack_now = true;
+    // Convert the next update's sequence threshold to the application's consumed byte count.
+    pub(super) fn refresh_window_update_at(&self, state: &mut SharedState) {
+        let available = self.received_data_end(state);
+        let window = self.rcv_adv.since(available);
+        let threshold = self.rcv_adv + self.window_update_threshold();
+        let mut advance = i64::from(threshold.0.wrapping_sub(available.0) as i32);
+        if 2 * window > self.rcv_cap {
+            state.window_update_at = u64::MAX;
+            return;
+        }
+        if window > 0 {
+            advance = advance.max(i64::from(2 * window));
+        }
+        state.window_update_at = self
+            .delivered_total
+            .saturating_add_signed(advance - i64::from(self.rcv_cap));
+    }
+
+    pub(crate) fn on_window_update(&mut self, state: &mut SharedState) {
+        if state.established
+            && !matches!(self.state, State::Closed | State::TimeWait)
+            && state.window_update_due()
+        {
+            self.update_receive_window(state);
+            self.ack_now |= self.rcv_published.gt(self.rcv_adv) || self.ack_pending;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tcp::TcpConfig;
+
+    fn receiver() -> Tcb {
+        Tcb::blank(
+            ([10, 0, 0, 1], 80).into(),
+            ([10, 0, 0, 2], 5000).into(),
+            State::Established,
+            TcpConfig::default(),
+            Seq(1),
+            0,
+        )
+    }
+
+    #[test]
+    fn receive_rtt_mark_uses_capacity_independently_of_the_encoded_edge() {
+        let state = SharedState::default();
+        let next = Seq(u32::MAX - 100);
+        let mut tcb = receiver();
+        tcb.initialize_receive_window(next);
+        let mark = next + tcb.rcv_cap;
+        for advertised in [mark, next + tcb.mss] {
+            tcb.rcv_adv = advertised;
+            tcb.rcv_rtt_mark = None;
+            tcb.measure_receive(10, &state);
+            assert_eq!(tcb.rcv_rtt_mark, Some((mark, 10)));
+        }
+    }
+
+    #[test]
+    fn fin_does_not_count_toward_window_publication_or_the_consume_threshold() {
+        let mut tcb = receiver();
+        tcb.initialize_receive_window(Seq(1000));
+        let full_edge = tcb.rcv_adv;
+        tcb.state = State::CloseWait;
+        tcb.rcv_nxt = full_edge + 1;
+        tcb.delivered_total = u64::from(tcb.rcv_cap);
+        let mut state = SharedState::default();
+        state.recv_eof = true;
+        tcb.update_receive_window(&mut state);
+        assert_eq!(state.window_update_at, u64::from(tcb.mss));
+        state.recv_consumed = u64::from(tcb.mss);
+        tcb.update_receive_window(&mut state);
+        assert_eq!(tcb.rcv_published, full_edge + tcb.mss);
     }
 }

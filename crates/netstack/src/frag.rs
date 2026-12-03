@@ -1,10 +1,10 @@
 use std::net::IpAddr;
 
-use crate::wire::{FragmentView, IPV4_HEADER, IPV6_HEADER, finish, put16, sum_bytes};
+use crate::wire::{FragmentView, IPV4_HEADER, IPV6_HEADER, be16, finish, put16, sum_bytes};
 
-const MAX_ENTRIES: usize = 8;
+const MAX_ENTRIES: usize = if cfg!(target_os = "ios") { 4 } else { 8 };
 const MAX_RANGES: usize = 8;
-const MAX_PAYLOAD: usize = 65_535 - IPV4_HEADER;
+const MAX_PAYLOAD: usize = u16::MAX as usize;
 const TIMEOUT: u64 = 3_000_000;
 
 type Key = (IpAddr, IpAddr, u32, u8);
@@ -19,6 +19,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn expires_at(&self) -> u64 {
+        self.started.saturating_add(TIMEOUT)
+    }
+
     /// Whole only when the ranges have merged into exactly `[0, total)`; a range past the end a
     /// last fragment set leaves the entry to expire (sing-tun `stack_go_engine.go:994-996`).
     fn complete(&self) -> bool {
@@ -48,8 +52,16 @@ impl Reassembler {
     pub fn push(&mut self, frag: &FragmentView<'_>, now: u64, out: &mut Vec<u8>) -> bool {
         self.expire(now);
         let key = (frag.src, frag.dst, frag.id, frag.proto);
-        let end = frag.offset + frag.payload.len();
-        if end > MAX_PAYLOAD || (frag.more && !frag.payload.len().is_multiple_of(8)) {
+        let v6 = frag.src.is_ipv6();
+        let Some(end) = frag
+            .offset
+            .checked_add(frag.payload.len())
+            .filter(|&end| end <= MAX_PAYLOAD)
+        else {
+            self.entries.retain(|entry| entry.key != key);
+            return false;
+        };
+        if v6 && frag.more && !frag.payload.len().is_multiple_of(8) {
             return false;
         }
         let index = match self.entries.iter().position(|e| e.key == key) {
@@ -80,7 +92,12 @@ impl Reassembler {
             self.entries.remove(index);
             return false;
         }
-        if frag.offset == 0 {
+        let take_header = if v6 {
+            entry.header.is_empty()
+        } else {
+            frag.offset == 0
+        };
+        if take_header {
             entry.header = frag.header.to_vec();
         }
         if !frag.more {
@@ -99,9 +116,12 @@ impl Reassembler {
         build(&entry, out)
     }
 
-    fn expire(&mut self, now: u64) {
-        self.entries
-            .retain(|entry| now.saturating_sub(entry.started) < TIMEOUT);
+    pub fn expire(&mut self, now: u64) {
+        self.entries.retain(|entry| now < entry.expires_at());
+    }
+
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.entries.iter().map(Entry::expires_at).min()
     }
 }
 
@@ -141,24 +161,25 @@ fn build(entry: &Entry, out: &mut Vec<u8>) -> bool {
     };
     match entry.key.0 {
         IpAddr::V4(_) => {
-            let Some(header) = entry.header.get(..IPV4_HEADER) else {
+            let header = &entry.header;
+            if header.len() < IPV4_HEADER {
+                return false;
+            }
+            let Ok(len) = u16::try_from(header.len() + payload.len()) else {
+                return false;
+            };
+            let Some(flags) = be16(header, 6) else {
                 return false;
             };
             out.extend_from_slice(header);
             out.extend_from_slice(payload);
-            let Ok(len) = u16::try_from(out.len()) else {
-                return false;
-            };
-            if let Some(first) = out.first_mut() {
-                *first = 0x45;
-            }
             let ok = put16(out, 2, len).is_some()
-                && put16(out, 6, 0).is_some()
+                && put16(out, 6, flags & 0xc000).is_some()
                 && put16(out, 10, 0).is_some();
             if !ok {
                 return false;
             }
-            let sum = finish(sum_bytes(0, out.get(..IPV4_HEADER).unwrap_or_default()));
+            let sum = finish(sum_bytes(0, out.get(..header.len()).unwrap_or_default()));
             put16(out, 10, sum).is_some()
         }
         IpAddr::V6(_) => {
@@ -375,8 +396,166 @@ mod tests {
         let Ok(Parsed::Fragment(second)) = parse_packet(&frags[1]) else {
             panic!()
         };
-        assert!(!reassembler.push(&second, TIMEOUT + 1, &mut out));
+        assert!(!reassembler.push(&second, TIMEOUT, &mut out));
         assert_eq!(reassembler.len(), 1);
         assert_eq!(reassembler.entries[0].ranges, [(16, 32)]);
+    }
+
+    #[test]
+    fn the_saturated_deadline_also_expires_the_entry() {
+        let mut table = Reassembler::default();
+        let mut out = Vec::new();
+        let first = fragment(false, &[], &[0; 8]);
+        let start = u64::MAX - 1;
+        assert!(!table.push(&first, start, &mut out));
+        assert_eq!(table.next_deadline(), Some(u64::MAX));
+        table.expire(start);
+        assert_eq!(table.len(), 1);
+        table.expire(u64::MAX);
+        assert!(table.is_empty());
+        assert_eq!(table.next_deadline(), None);
+    }
+
+    fn fragment<'a>(v6: bool, header: &'a [u8], payload: &'a [u8]) -> FragmentView<'a> {
+        let (src, dst) = if v6 {
+            ("fd00::1", "fd00::2")
+        } else {
+            ("10.0.0.1", "10.0.0.2")
+        };
+        FragmentView {
+            src: src.parse().unwrap(),
+            dst: dst.parse().unwrap(),
+            id: 1,
+            proto: 17,
+            offset: 0,
+            more: true,
+            header,
+            payload,
+        }
+    }
+
+    #[test]
+    fn only_ipv6_requires_aligned_nonfinal_fragment_length() {
+        for v6 in [false, true] {
+            let mut table = Reassembler::default();
+            let mut out = Vec::new();
+            let frag = fragment(v6, &[], &[0; 9]);
+            assert!(!table.push(&frag, 0, &mut out));
+            assert_eq!(table.is_empty(), v6);
+        }
+    }
+
+    #[test]
+    fn an_oversize_fragment_discards_only_its_datagram() {
+        for (v6, payload) in [
+            (false, &[0; 8][..]),
+            (true, &[0; 8][..]),
+            (true, &[0; 9][..]),
+        ] {
+            let mut table = Reassembler::default();
+            let mut out = Vec::new();
+            let first = fragment(v6, &[], &[0; 8]);
+            let excess = FragmentView {
+                offset: 65_528,
+                payload,
+                ..first
+            };
+            for id in 1..=MAX_ENTRIES as u32 {
+                assert!(!table.push(&FragmentView { id, ..first }, 0, &mut out));
+            }
+            let unmatched = FragmentView {
+                id: MAX_ENTRIES as u32 + 1,
+                ..excess
+            };
+            assert!(!table.push(&unmatched, 0, &mut out));
+            assert_eq!(table.len(), MAX_ENTRIES);
+            assert_eq!(table.entries[0].key.2, first.id);
+            assert!(!table.push(&excess, 0, &mut out));
+            assert_eq!(table.len(), MAX_ENTRIES - 1);
+            assert_eq!(table.entries[0].key.2, first.id + 1);
+        }
+    }
+
+    #[test]
+    fn ipv4_rebuild_preserves_options_and_checks_total_length() {
+        let mut header = [0u8; 24];
+        header[0] = 0x46;
+        header[6] = 0x60;
+        header[9] = 17;
+        let src = [10, 0, 0, 1];
+        let dst = [10, 0, 0, 2];
+        header[12..16].copy_from_slice(&src);
+        header[16..20].copy_from_slice(&dst);
+        header[20..24].copy_from_slice(&[1, 1, 0, 0]);
+        for (payload_len, fits) in [(65_511, true), (65_512, false)] {
+            let mut table = Reassembler::default();
+            let mut out = Vec::new();
+            let payload = vec![7; payload_len];
+            let first = fragment(false, &header, &payload[..1024]);
+            let last = FragmentView {
+                offset: 1024,
+                more: false,
+                payload: &payload[1024..],
+                ..first
+            };
+            assert!(!table.push(&first, 0, &mut out));
+            assert_eq!(table.push(&last, 0, &mut out), fits);
+            assert!(table.is_empty());
+            if fits {
+                assert_eq!(out.len(), 65_535);
+                assert_eq!(out[0], 0x46);
+                assert_eq!(&out[6..8], &[0x40, 0]);
+                assert_eq!(&out[20..24], &header[20..24]);
+                let Ok(Parsed::Packet(view)) = parse_packet(&out) else {
+                    panic!("the full IPv4 header must have a valid checksum");
+                };
+                assert_eq!(view.l4, &payload);
+            }
+        }
+    }
+
+    #[test]
+    fn ipv6_rebuild_uses_first_arrival_and_allows_a_full_length_payload() {
+        let mut first_header = [0u8; IPV6_HEADER];
+        first_header[0] = 0x60;
+        first_header[6] = 44;
+        first_header[7] = 31;
+        let mut zero_offset_header = first_header;
+        zero_offset_header[7] = 63;
+        let payload = vec![7; 65_535];
+        let head = fragment(true, &zero_offset_header, &payload[..1024]);
+        let last = FragmentView {
+            header: &first_header,
+            offset: 1024,
+            more: false,
+            payload: &payload[1024..],
+            ..head
+        };
+        let mut table = Reassembler::default();
+        let mut out = Vec::new();
+        assert!(!table.push(&last, 0, &mut out));
+        assert!(table.push(&head, 0, &mut out));
+        assert_eq!(out[6], 17);
+        assert_eq!(out[7], 31);
+        assert_eq!(u16::from_be_bytes([out[4], out[5]]), 65_535);
+        assert_eq!(&out[IPV6_HEADER..], &payload);
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn the_platform_limit_evicts_the_oldest_datagram() {
+        #[cfg(target_os = "ios")]
+        const _: () = assert!(MAX_ENTRIES == 4);
+
+        let capacity = if cfg!(target_os = "ios") { 4 } else { 8 };
+        let mut table = Reassembler::default();
+        let mut out = Vec::new();
+        let frag = fragment(false, &[], &[0; 8]);
+        for id in 0..=capacity {
+            assert!(!table.push(&FragmentView { id, ..frag }, u64::from(id), &mut out));
+        }
+        assert_eq!(table.len(), capacity as usize);
+        assert!(table.entries.iter().all(|entry| entry.key.2 != 0));
+        assert!(table.entries.iter().any(|entry| entry.key.2 == capacity));
     }
 }

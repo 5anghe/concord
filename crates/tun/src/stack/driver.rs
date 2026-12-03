@@ -350,6 +350,7 @@ impl<D: Device> Driver<D> {
             busy |= self.tcp.has_blocked() && self.pool.free_count() > 0;
         }
         let now = self.tcp.now();
+        self.fragments.expire(now);
         if now >= self.next_sweep {
             let now_i = i64::try_from(now).unwrap_or(i64::MAX);
             self.udp.sweep(now_i);
@@ -380,7 +381,10 @@ impl<D: Device> Driver<D> {
     }
 
     fn arm_timer(&mut self, cx: &mut Context<'_>, deadline: Option<u64>) {
-        let next = deadline.map_or(self.next_sweep, |at| at.min(self.next_sweep));
+        let next = [deadline, self.fragments.next_deadline()]
+            .into_iter()
+            .flatten()
+            .fold(self.next_sweep, u64::min);
         self.sleep.as_mut().reset(self.tcp.instant_at(next));
         if self.sleep.as_mut().poll(cx).is_ready() {
             cx.waker().wake_by_ref();
@@ -414,6 +418,75 @@ mod owner_tests {
     impl FlowSink for Idle {
         fn tcp(&self, _: concord_common::FlowKey, _: concord_common::BoxStream) {}
         fn udp(&self, _: concord_common::FlowKey, _: &[u8], _: &Arc<dyn concord_common::UdpReply>) {
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directed_broadcast_fragment_does_not_enter_reassembly() {
+        use concord_netstack::wire::{emit_ip, finish, sum_bytes};
+
+        let dst = "198.18.0.1".parse().unwrap();
+        let mut options = StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ));
+        options.broadcast = Some(dst);
+        let mut driver = Driver::new(options, Silent, Arc::new(Idle), QueueRole::Single);
+        let mut frame = [0; 28];
+        emit_ip(&mut frame, "10.0.0.1".parse().unwrap(), dst, 17, 8).unwrap();
+        frame[6] = 0x20;
+        frame[10..12].fill(0);
+        let checksum = finish(sum_bytes(0, &frame[..20]));
+        frame[10..12].copy_from_slice(&checksum.to_be_bytes());
+        driver.handle_packet(&frame, &mut concord_netstack::Gather::default());
+        assert!(driver.fragments.is_empty());
+        assert_eq!(driver.stats.snapshot().rx_dropped, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fragment_entries_expire_while_the_device_is_idle() {
+        use concord_netstack::wire::FragmentView;
+
+        let mut driver = Driver::new(
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
+            Silent,
+            Arc::new(Idle),
+            QueueRole::Single,
+        );
+        let first = FragmentView {
+            src: "10.0.0.1".parse().unwrap(),
+            dst: "10.0.0.2".parse().unwrap(),
+            id: 1,
+            proto: 17,
+            offset: 0,
+            more: true,
+            header: &[0; 20],
+            payload: &[0; 8],
+        };
+        let mut out = Vec::new();
+        assert!(!driver.fragments.push(&first, driver.tcp.now(), &mut out));
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        let second = FragmentView { id: 2, ..first };
+        assert!(!driver.fragments.push(&second, driver.tcp.now(), &mut out));
+
+        for remaining in [1, 0] {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(Duration::from_secs(2)) => {
+                    panic!("the driver did not wake at the next fragment expiry");
+                }
+                () = std::future::poll_fn(|cx| {
+                    assert!(driver.poll_run(cx).is_pending());
+                    if driver.fragments.len() == remaining {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }) => {}
+            }
         }
     }
 

@@ -291,7 +291,6 @@ impl ByteQueue {
 #[derive(Default)]
 pub(crate) struct Reassembly {
     ranges: Vec<(Seq, Vec<u8>)>,
-    bytes: usize,
     /// Start of the range that took the latest segment, reported first in SACK.
     latest: Option<Seq>,
 }
@@ -299,10 +298,6 @@ pub(crate) struct Reassembly {
 pub(crate) const MAX_RANGES: usize = 32;
 
 impl Reassembly {
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
@@ -334,7 +329,6 @@ impl Reassembly {
         if overlapping.is_empty() && self.ranges.len() >= MAX_RANGES {
             return false;
         }
-        let old: usize = overlapping.iter().map(|(_, d)| d.len()).sum();
         let mut absorbed = self.ranges.drain(first..last);
         let (start, mut merged) = match absorbed.next() {
             Some((s, d)) if s.le(seq) => (s, d),
@@ -358,7 +352,6 @@ impl Reassembly {
         if held.lt(end) {
             merged.extend_from_slice(data.get(held.since(seq) as usize..).unwrap_or_default());
         }
-        self.bytes = self.bytes - old + merged.len();
         self.ranges.insert(first, (start, merged));
         self.latest = Some(start);
         true
@@ -375,7 +368,6 @@ impl Reassembly {
     pub fn take_ready(&mut self, rcv_nxt: Seq) -> Option<Vec<u8>> {
         while let Some((start, len)) = self.ranges.first().map(|(s, d)| (*s, d.len())) {
             if (start + len as u32).le(rcv_nxt) {
-                self.bytes -= len;
                 self.ranges.remove(0);
                 continue;
             }
@@ -383,7 +375,6 @@ impl Reassembly {
                 return None;
             }
             let (_, mut data) = self.ranges.remove(0);
-            self.bytes -= len;
             if self.latest == Some(start) {
                 self.latest = None;
             }
@@ -416,6 +407,10 @@ impl Reassembly {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reassembled_bytes(ooo: &Reassembly) -> usize {
+        ooo.ranges.iter().map(|(_, data)| data.len()).sum()
+    }
 
     #[test]
     fn queue_reads_across_chunks_and_returns_them() {
@@ -498,7 +493,7 @@ mod tests {
         ooo.sack_blocks(&mut blocks, 3);
         assert_eq!(blocks, [(Seq(400), Seq(500)), (Seq(200), Seq(300))]);
         assert!(ooo.insert(Seq(250), &[3; 200]));
-        assert_eq!(ooo.bytes(), 300);
+        assert_eq!(reassembled_bytes(&ooo), 300);
         ooo.sack_blocks(&mut blocks, 3);
         assert_eq!(blocks, [(Seq(200), Seq(500))]);
         assert!(ooo.take_ready(Seq(100)).is_none());
@@ -507,7 +502,7 @@ mod tests {
         assert_eq!(ready[0], 2);
         assert_eq!(ready[100], 3);
         assert!(ooo.is_empty());
-        assert_eq!(ooo.bytes(), 0);
+        assert_eq!(reassembled_bytes(&ooo), 0);
     }
 
     #[test]
@@ -534,7 +529,7 @@ mod tests {
             }
         }
         assert_eq!(ooo.ranges.len(), 1);
-        assert_eq!(ooo.bytes(), 1000 * 1460);
+        assert_eq!(reassembled_bytes(&ooo), 1000 * 1460);
         assert!(reallocations <= 12, "{reallocations} reallocations");
     }
 
@@ -570,7 +565,7 @@ mod tests {
                 held[range].fill(true);
             }
             let runs = runs_of(&held);
-            assert_eq!(ooo.bytes(), held.iter().filter(|h| **h).count());
+            assert_eq!(reassembled_bytes(&ooo), held.iter().filter(|h| **h).count());
             let mut blocks = Vec::new();
             ooo.sack_blocks(&mut blocks, MAX_RANGES);
             blocks.sort_by_key(|(start, _)| start.since(base));

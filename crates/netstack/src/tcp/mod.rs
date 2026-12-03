@@ -214,6 +214,7 @@ pub(crate) struct Tcb {
     fin_seq: Option<Seq>,
 
     rcv_nxt: Seq,
+    rcv_published: Seq,
     rcv_adv: Seq,
     rcv_cap: u32,
     ooo: Reassembly,
@@ -345,6 +346,7 @@ impl Tcb {
             syn_pending: true,
             fin_seq: None,
             rcv_nxt: Seq(0),
+            rcv_published: Seq(0),
             rcv_adv: Seq(0),
             rcv_cap: config.recv_buffer as u32,
             ooo: Reassembly::default(),
@@ -410,10 +412,10 @@ impl Tcb {
         now: u64,
     ) -> Tcb {
         let mut tcb = Tcb::blank(local, remote, State::SynReceived, config, iss, now);
-        tcb.rcv_nxt = Seq(syn.seq) + 1;
         tcb.snd_wnd = u32::from(syn.window);
         tcb.snd_wl1 = Seq(syn.seq);
         tcb.negotiate(&syn.options);
+        tcb.initialize_receive_window(Seq(syn.seq) + 1);
         tcb.rto_at = Some(now + tcb.handshake_timeout());
         tcb
     }
@@ -488,10 +490,9 @@ impl Tcb {
         self.rcv_nxt
     }
 
-    /// The right edge of the receive window, counted when a segment carrying it is built; nothing
-    /// past it is taken (sing-tun `stack_go_tcp_input.go:390-403`, `:600-602`).
+    /// The published right edge bounds input independently of the last encoded window.
     pub(super) fn right_edge(&self) -> Seq {
-        self.rcv_adv.max(self.rcv_nxt)
+        self.rcv_published.max(self.rcv_nxt)
     }
 
     pub fn receive_window_room(&self, seq: Seq) -> usize {
@@ -660,6 +661,7 @@ impl Tcb {
         self.drs_time = now;
         self.last_recv = now;
         self.keepalive_at = Some(now + KEEPALIVE_IDLE);
+        self.refresh_window_update_at(state);
     }
 
     fn input_syn_sent(
@@ -686,9 +688,8 @@ impl Tcb {
         if !seg.has(FLAG_SYN) || !seg.has(FLAG_ACK) {
             return;
         }
-        self.rcv_nxt = Seq(seg.seq) + 1;
         self.negotiate(&seg.options);
-        self.rcv_adv = self.rcv_nxt + self.rcv_cap.min(65_535);
+        self.initialize_receive_window(Seq(seg.seq) + 1);
         self.snd_una = self.iss + 1;
         self.snd_wnd = u32::from(seg.window);
         self.snd_wl1 = Seq(seg.seq);

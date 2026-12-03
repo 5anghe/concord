@@ -60,6 +60,7 @@ pub(crate) struct SharedState {
     pub recv: ByteQueue,
     /// In-order bytes already read by the application or written to an attached socket.
     pub recv_consumed: u64,
+    pub window_update_at: u64,
     pub recv_eof: bool,
     pub error: Option<io::ErrorKind>,
     pub dropped: bool,
@@ -78,6 +79,21 @@ pub(crate) struct SharedState {
 const UNSENT_LIMIT: usize = 512 * 1024;
 
 impl SharedState {
+    pub fn window_update_due(&self) -> bool {
+        self.recv_consumed >= self.window_update_at
+    }
+
+    fn notify_after_read(&mut self, bytes: usize) -> bool {
+        self.unannounced_read += bytes;
+        let notify = self.window_update_due()
+            || self.unannounced_read >= WINDOW_NOTIFY
+            || self.recv.is_empty();
+        if notify {
+            self.unannounced_read = 0;
+        }
+        notify
+    }
+
     pub fn send_room(&self) -> usize {
         let unsent = self.send.len().saturating_sub(self.transmitted);
         self.send_cap
@@ -257,11 +273,7 @@ fn poll_read_from(
     }
     let n = state.read_recv(&shared.pool, buf.initialize_unfilled());
     buf.advance(n);
-    state.unannounced_read += n;
-    let notify = state.unannounced_read >= WINDOW_NOTIFY || state.recv.is_empty();
-    if notify {
-        state.unannounced_read = 0;
-    }
+    let notify = state.notify_after_read(n);
     drop(state);
     if notify {
         shared.notify();
@@ -410,11 +422,7 @@ impl DirectIo for NetStream {
             }
         };
         state.consume_recv(&shared.pool, written);
-        state.unannounced_read += written;
-        let notify = state.unannounced_read >= WINDOW_NOTIFY || state.recv.is_empty();
-        if notify {
-            state.unannounced_read = 0;
-        }
+        let notify = state.notify_after_read(written);
         drop(state);
         if notify {
             shared.notify();
