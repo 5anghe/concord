@@ -917,14 +917,17 @@ async fn udp_query_a(server: std::net::SocketAddr, host: &str) -> Ipv4Addr {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "reserve an ephemeral localhost UDP port for dns.listen"
+    reason = "reserve an ephemeral localhost UDP+TCP port for dns.listen"
 )]
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+fn free_udp_and_tcp_port() -> u16 {
+    for _ in 0..64 {
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("failed to find a free localhost port for both UDP and TCP");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -935,25 +938,21 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
     use std::future::poll_fn;
 
     let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 99)).await;
-    let dns_listen_port = free_udp_port();
-    let dns_listen_addr: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, dns_listen_port).into();
 
     let asked_a = Arc::new(AtomicUsize::new(0));
     let asked_b = Arc::new(AtomicUsize::new(0));
     let packets_a = Arc::new(AtomicUsize::new(0));
     let packets_b = Arc::new(AtomicUsize::new(0));
-    let started_count = Arc::new(AtomicUsize::new(0));
 
     let starter: TestNodeStarter = {
-        let (aa, ab, pa, pb, sc) = (
+        let (aa, ab, pa, pb) = (
             asked_a.clone(),
             asked_b.clone(),
             packets_a.clone(),
             packets_b.clone(),
-            started_count.clone(),
         );
         Arc::new(move |start, tasks, _cancel| {
-            let (aa, ab, pa, pb, sc) = (aa.clone(), ab.clone(), pa.clone(), pb.clone(), sc.clone());
+            let (aa, ab, pa, pb) = (aa.clone(), ab.clone(), pa.clone(), pb.clone());
             Box::pin(async move {
                 let is_b = start.config().contains("ts-b");
                 let (sentinel_ip, peer_ip, asked, packets) = if is_b {
@@ -983,33 +982,71 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
                 })
                 .to_string();
                 bridge.emit_netmap(&digest);
-                sc.fetch_add(1, Ordering::SeqCst);
                 Ok(node)
             })
         })
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let cfg_for = |state_dir: &str| {
+    let cfg_for = |state_dir: &str, listen_port: u16| {
         format!(
-            "dns:\n  enable: true\n  listen: 127.0.0.1:{dns_listen_port}\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+            "dns:\n  enable: true\n  listen: 127.0.0.1:{listen_port}\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
              mesh:\n  tailscale:\n    enable: true\n    state-dir: {state_dir}\n\
              rules:\n  - MATCH,DIRECT\n"
         )
     };
-    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
-    let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
-    engine.setup(setup_request()).await.unwrap();
-    engine.start_listeners().await;
-
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while started_count.load(Ordering::SeqCst) < 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let (engine, dns_listen_port) = 'bind: {
+        for _ in 0..8 {
+            let port = free_udp_and_tcp_port();
+            std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a", port)).unwrap();
+            let candidate = engine_with_mesh_starter(quiet_config(), starter.clone());
+            candidate.init(dir.path().to_str().unwrap(), 0).unwrap();
+            candidate.setup(setup_request()).await.unwrap();
+            candidate.start_listeners().await;
+            if candidate.dns_server.lock().await.is_some() {
+                break 'bind (candidate, port);
+            }
+            let addr_in_use = candidate.faults.list().iter().any(|f| {
+                f.service == crate::faults::Service::Dns && f.kind == std::io::ErrorKind::AddrInUse
+            });
+            assert!(
+                addr_in_use,
+                "dns.listen failed to bind for a non-AddrInUse reason: {:?}",
+                candidate.faults.list()
+            );
+            candidate.shutdown().await;
         }
-    })
-    .await
-    .expect("node A did not start");
+        panic!("dns.listen hit AddrInUse on 8 consecutive free UDP+TCP ports");
+    };
+    let dns_listen_addr: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, dns_listen_port).into();
+
+    let wait_node_ready = |expected_peer: Ipv4Addr| {
+        let engine = engine.clone();
+        async move {
+            let mut watch = engine.shared.mesh.watch();
+            let peer_ip = IpAddr::V4(expected_peer);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let _ = watch.borrow_and_update();
+                    let snap = engine.shared.mesh.snapshot();
+                    if snap.digest.running()
+                        && snap.digest.dns.forward.iter().any(|s| s == "corp.example")
+                        && snap.digest.peers.iter().any(|p| p.addrs.contains(&peer_ip))
+                    {
+                        break;
+                    }
+                    watch
+                        .changed()
+                        .await
+                        .expect("mesh watch closed before netmap became ready");
+                }
+            })
+            .await
+            .expect("mesh generation did not publish running netmap");
+        }
+    };
+
+    wait_node_ready(Ipv4Addr::new(100, 64, 10, 1)).await;
 
     // Before reload: dns.listen and TAILSCALE outbound both hit Node A only.
     assert_eq!(
@@ -1042,15 +1079,13 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
     assert_eq!(packets_b.load(Ordering::SeqCst), 0);
 
     // Live reload A -> B on the same dns.listen port and same claimed suffix corp.example.
-    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-b")).unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        cfg_for("ts-b", dns_listen_port),
+    )
+    .unwrap();
     engine.setup(setup_request()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while started_count.load(Ordering::SeqCst) < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("node B did not start after reload");
+    wait_node_ready(Ipv4Addr::new(100, 64, 20, 2)).await;
 
     // After reload: dns.listen serves Node B's sentinel IP.
     assert_eq!(

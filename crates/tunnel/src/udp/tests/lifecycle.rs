@@ -2825,7 +2825,7 @@ async fn concurrent_second_assoc_close_waits_for_cleanup_and_cancel_runs_last() 
     t2.join().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn assoc_close_unwind_still_cancels_gate_and_closes_remaining_sessions() {
     struct PanicFirstCloseWire {
         panicked_once: Arc<AtomicBool>,
@@ -3521,6 +3521,7 @@ async fn assoc_close_waits_for_in_flight_announce_before_returning() {
     struct BlockingRequestSink {
         entered: std::sync::mpsc::SyncSender<()>,
         release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        closed: std::sync::mpsc::SyncSender<()>,
         finished: AtomicBool,
         events: Mutex<Vec<&'static str>>,
     }
@@ -3541,14 +3542,17 @@ async fn assoc_close_waits_for_in_flight_announce_before_returning() {
         }
         fn closed(&self, _record: &ConnRecord) {
             lock(&self.events).push("closed");
+            let _ = self.closed.try_send(());
         }
     }
 
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
     let sink = Arc::new(BlockingRequestSink {
         entered: entered_tx,
         release: Mutex::new(Some(release_rx)),
+        closed: closed_tx,
         finished: AtomicBool::new(false),
         events: Mutex::new(Vec::new()),
     });
@@ -3614,6 +3618,9 @@ async fn assoc_close_waits_for_in_flight_announce_before_returning() {
     t_close.join().unwrap();
     let sess = dial_task.await.unwrap();
     drop(sess);
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("receive loop must drop final session reference and emit closed");
     assert_eq!(*lock(&sink.events), vec!["request", "closed"]);
 }
 

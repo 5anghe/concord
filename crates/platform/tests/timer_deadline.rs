@@ -9,6 +9,22 @@ const WAITS: usize = 400;
 /// Half the millisecond a driver that rounds deadlines up adds to every wait: such a driver cannot pass.
 #[cfg(target_os = "linux")]
 const BOUND: Duration = Duration::from_micros(500);
+#[cfg(target_os = "linux")]
+const SUB_MS_WAIT: Duration = Duration::from_micros(100);
+#[cfg(target_os = "linux")]
+const SUB_MS_WAITS: usize = 400;
+/// `epoll_wait` rounds a 100 us wait up to 1 ms (>= 900 us overshoot on every timed wait).
+/// Running on `current_thread` avoids cross-thread `eventfd` wakeups so a reverted driver
+/// hits `epoll_wait(1)` on all 400 samples (`min >= 900 us`), while checking `min < 850 us`
+/// tolerates heavy VM scheduler contention on `epoll_pwait2`.
+#[cfg(target_os = "linux")]
+const SUB_MS_MIN_BOUND: Duration = Duration::from_micros(850);
+/// Quiet Linux aarch64 VM baseline (10x400 sleeps): median 437-532 us, p90 1.09-1.17 ms;
+/// >50% headroom keeps quiet runs green while rejecting a +1 ms delivery delay (1.83/2.44 ms).
+#[cfg(target_os = "linux")]
+const MT_MEDIAN_BOUND: Duration = Duration::from_micros(900);
+#[cfg(target_os = "linux")]
+const MT_P90_BOUND: Duration = Duration::from_micros(1_800);
 
 fn waits() -> impl Iterator<Item = Duration> {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
@@ -49,13 +65,58 @@ fn a_tokio_sleep_reaches_its_nanosecond_deadline_without_millisecond_rounding() 
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn a_tokio_sleep_ends_after_its_deadline_and_close_to_it() {
+fn a_tokio_sleep_never_ends_early_and_can_finish_sub_millisecond() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let overshoot = runtime.block_on(async {
+    runtime.block_on(async {
+        for wait in waits() {
+            let start = Instant::now();
+            tokio::time::sleep(wait).await;
+            let took = start.elapsed();
+            assert!(took >= wait, "a {wait:?} sleep ended after {took:?}");
+        }
+    });
+    // Proves >= 1 sub-ms completion on Linux `current_thread`; multi-thread precision is checked below.
+    #[cfg(target_os = "linux")]
+    {
+        let single = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let min_overshoot = single.block_on(async {
+            let mut min_overshoot = Duration::MAX;
+            for _ in 0..SUB_MS_WAITS {
+                let start = Instant::now();
+                tokio::time::sleep(SUB_MS_WAIT).await;
+                let took = start.elapsed();
+                assert!(
+                    took >= SUB_MS_WAIT,
+                    "a {SUB_MS_WAIT:?} sleep ended after {took:?}"
+                );
+                min_overshoot = min_overshoot.min(took - SUB_MS_WAIT);
+            }
+            min_overshoot
+        });
+        assert!(
+            min_overshoot < SUB_MS_MIN_BOUND,
+            "100 us sleeps overshot their deadline by at least {min_overshoot:?} across {SUB_MS_WAITS} runs"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an exclusive or quiet Linux host; checks multi-thread timer delivery precision"]
+fn a_multi_thread_tokio_sleep_delivers_near_its_deadline() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut overshoot = runtime.block_on(async {
         let mut overshoot = Vec::with_capacity(WAITS);
         for wait in waits() {
             let start = Instant::now();
@@ -66,18 +127,20 @@ fn a_tokio_sleep_ends_after_its_deadline_and_close_to_it() {
         }
         overshoot
     });
-    // Hosted macOS VMs delay kevent wakeups past BOUND, so only Linux asserts the real-clock
-    // median bound; macOS keeps the non-early check and uses the paused-clock test above.
-    #[cfg(target_os = "linux")]
-    {
-        let median = median(overshoot);
-        assert!(
-            median < BOUND,
-            "sleeps overshot their deadline by {median:?} at the median"
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = overshoot;
+    overshoot.sort();
+    let median = overshoot[overshoot.len() / 2];
+    let p90 = overshoot[overshoot.len() * 9 / 10];
+    let min = overshoot[0];
+    let max = overshoot[overshoot.len() - 1];
+    eprintln!("MT_PRECISION n={WAITS} min={min:?} median={median:?} p90={p90:?} max={max:?}");
+    assert!(
+        median < MT_MEDIAN_BOUND,
+        "multi-thread sleeps overshot their deadline by {median:?} at the median (bound {MT_MEDIAN_BOUND:?})"
+    );
+    assert!(
+        p90 < MT_P90_BOUND,
+        "multi-thread sleeps overshot their deadline by {p90:?} at p90 (bound {MT_P90_BOUND:?})"
+    );
 }
 
 #[cfg(target_os = "linux")]

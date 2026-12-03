@@ -342,9 +342,10 @@ async fn split_queued_data_flushed_for_a_dropped_writer_half_still_reaches_the_p
     server.abort();
 }
 
-/// Copies client-to-server bytes through, counting the WINDOW_UPDATE frames in them.
+/// Copies client-to-server bytes through, recording initial window settings and WINDOW_UPDATE frames.
 #[derive(Default, Debug, PartialEq, Eq)]
 struct WindowUpdates {
+    settings_initial_window: Option<u32>,
     conn_frames: usize,
     conn_increment: u64,
     stream_frames: usize,
@@ -372,7 +373,15 @@ fn tap(client_far: DuplexStream) -> (DuplexStream, oneshot::Receiver<WindowUpdat
                 if from_client.read_exact(&mut payload).await.is_err() {
                     break;
                 }
-                if header[3] == 0x8 && len == 4 {
+                if header[3] == 0x4 && (header[4] & 0x1) == 0 {
+                    for pair in payload.as_chunks::<6>().0 {
+                        let id = u16::from_be_bytes([pair[0], pair[1]]);
+                        if id == 0x4 {
+                            let val = u32::from_be_bytes([pair[2], pair[3], pair[4], pair[5]]);
+                            counts.settings_initial_window = Some(val);
+                        }
+                    }
+                } else if header[3] == 0x8 && len == 4 {
                     let stream = u32::from_be_bytes(header[5..9].try_into().unwrap()) & !(1 << 31);
                     let increment = u64::from(
                         u32::from_be_bytes(payload[..4].try_into().unwrap()) & !(1 << 31),
@@ -402,8 +411,11 @@ const DOWNLOAD: usize = 32 << 20;
 
 async fn download_window_updates(split: bool) -> WindowUpdates {
     const CHUNK: usize = 16 << 10;
+    const BATCH: usize = (STREAM_WINDOW as usize) / 2;
+    const ROUNDS: usize = DOWNLOAD / BATCH;
     let (client_io, client_far, _ctrl) = controlled_duplex(1 << 20);
     let (server_io, counts) = tap(client_far);
+    let (next_tx, mut next_rx) = mpsc::unbounded_channel::<()>();
     let server = tokio::spawn(async move {
         let mut conn = h2::server::handshake(server_io).await.unwrap();
         if let Some(Ok((_req, mut respond))) = conn.accept().await {
@@ -411,18 +423,23 @@ async fn download_window_updates(split: bool) -> WindowUpdates {
                 .send_response(http::Response::new(()), false)
                 .unwrap();
             tokio::spawn(async move {
-                let mut left = DOWNLOAD;
-                while left > 0 {
-                    send.reserve_capacity(left.min(CHUNK));
-                    let Some(Ok(cap)) = std::future::poll_fn(|cx| send.poll_capacity(cx)).await
-                    else {
+                for round in 0..ROUNDS {
+                    let mut left = BATCH;
+                    while left > 0 {
+                        send.reserve_capacity(left.min(CHUNK));
+                        let Some(Ok(cap)) = std::future::poll_fn(|cx| send.poll_capacity(cx)).await
+                        else {
+                            return;
+                        };
+                        let n = cap.min(left);
+                        left -= n;
+                        let end = round + 1 == ROUNDS && left == 0;
+                        send.send_data(Bytes::from(vec![9u8; n]), end).unwrap();
+                    }
+                    if round + 1 < ROUNDS && next_rx.recv().await.is_none() {
                         return;
-                    };
-                    let n = cap.min(left);
-                    left -= n;
-                    send.send_data(Bytes::from(vec![9u8; n]), false).unwrap();
+                    }
                 }
-                std::future::pending::<()>().await;
             });
         }
         while conn.accept().await.is_some() {}
@@ -430,28 +447,40 @@ async fn download_window_updates(split: bool) -> WindowUpdates {
 
     let (mut body, driver) = if split {
         let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let driver = tokio::spawn(conn);
         (open(&sender).await, driver)
     } else {
         let (sender, conn) = client_builder().handshake(client_io).await.unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let driver = tokio::spawn(conn);
         (open(&sender).await, driver)
     };
     body.shutdown().await.unwrap();
     let mut got = 0;
     let mut buf = vec![0u8; 64 << 10];
-    while got < DOWNLOAD {
-        let n = body.read(&mut buf).await.unwrap();
-        assert!(n > 0, "the body ended after {got} bytes");
-        got += n;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for round in 0..ROUNDS {
+            let target = (round + 1) * BATCH;
+            while got < target {
+                let want = (target - got).min(buf.len());
+                let n = body.read(&mut buf[..want]).await.unwrap();
+                assert!(n > 0, "the body ended after {got} bytes");
+                got += n;
+            }
+            if round + 1 < ROUNDS {
+                let _ = next_tx.send(());
+            }
+        }
+        assert_eq!(body.read(&mut buf).await.unwrap(), 0, "expected EOF");
+    })
+    .await
+    .expect("download should complete without stalling on flow control");
+    assert_eq!(got, DOWNLOAD, "the body ended after {got} bytes");
     drop(body);
-    driver.abort();
+    tokio::time::timeout(Duration::from_secs(3), driver)
+        .await
+        .expect("the client connection should close once its only stream ends")
+        .expect("the client connection task should not panic")
+        .expect("the client connection should close without error");
     server.abort();
     tokio::time::timeout(Duration::from_secs(3), counts)
         .await
@@ -459,19 +488,28 @@ async fn download_window_updates(split: bool) -> WindowUpdates {
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn split_and_plain_clients_send_matching_window_updates_on_download() {
     let plain = download_window_updates(false).await;
     let split = download_window_updates(true).await;
     let released = (DOWNLOAD - STREAM_WINDOW as usize) as u64;
+    let min_stream_frames = (DOWNLOAD - STREAM_WINDOW as usize) / STREAM_WINDOW as usize;
+    let max_stream_frames = DOWNLOAD / (STREAM_WINDOW as usize / 8);
+    assert_eq!(plain.settings_initial_window, Some(STREAM_WINDOW));
+    assert_eq!(split.settings_initial_window, Some(STREAM_WINDOW));
     assert!(plain.stream_increment >= released, "{plain:?}");
     assert!(split.stream_increment >= released, "{split:?}");
     assert_eq!(
         (split.conn_frames, split.conn_increment),
         (plain.conn_frames, plain.conn_increment)
     );
+    assert_eq!(split.conn_frames, 1, "{split:?}");
     assert!(
-        split.stream_frames.abs_diff(plain.stream_frames) <= (plain.stream_frames / 5).max(2),
+        (min_stream_frames..=max_stream_frames).contains(&plain.stream_frames),
+        "plain {plain:?} outside expected coalesced range {min_stream_frames}..={max_stream_frames}"
+    );
+    assert!(
+        split.stream_frames.abs_diff(plain.stream_frames) <= 2,
         "split {split:?} against plain {plain:?}"
     );
 }

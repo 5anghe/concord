@@ -581,16 +581,20 @@ async fn setup_as_reload_revokes_old_watchdog_before_install_and_drop_stops_task
 }
 
 #[cfg(feature = "mitm")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrading() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let dir2 = tempfile::tempdir().unwrap();
     let dir3 = tempfile::tempdir().unwrap();
     let fx = EngineFixture::new_async().await;
-    fx.engine.set_pressure_hold(Duration::from_millis(80));
+    let hold = Duration::from_secs(60);
+    fx.engine.set_pressure_hold(hold);
+
+    let timer_exited = fx.engine.pressure.hooks.timer_exited.notified();
+    tokio::pin!(timer_exited);
+    timer_exited.as_mut().enable();
 
     fx.engine.set_pressure(3);
-    #[cfg(feature = "mitm")]
     assert_eq!(fx.engine.mitm().pressure(), 3);
 
     fx.engine.set_pressure(1);
@@ -598,21 +602,21 @@ async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrad
         .init_async(dir2.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    #[cfg(feature = "mitm")]
     assert_eq!(fx.engine.mitm().pressure(), 3);
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::advance(hold + Duration::from_secs(1)).await;
+    tokio::time::timeout(GATE_TIMEOUT, timer_exited)
+        .await
+        .expect("host pressure hold timer exited after expiry");
     assert_eq!(
         concord_common::pressure::memory_pressure(),
         MemoryPressure::None
     );
-    #[cfg(feature = "mitm")]
     assert_eq!(fx.engine.mitm().pressure(), 0);
     fx.engine
         .init_async(dir3.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    #[cfg(feature = "mitm")]
     assert_eq!(fx.engine.mitm().pressure(), 0);
 
     fx.engine.shutdown().await;
