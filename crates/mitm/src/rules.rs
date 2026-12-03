@@ -308,7 +308,7 @@ impl BodyRewrite {
         &self,
         body: &str,
         max_bytes: usize,
-        mut lease: Option<&mut crate::body::BodyLease>,
+        lease: &mut crate::body::WorkLease,
     ) -> RuleRewrite {
         match &self.action {
             BodyAction::Replace(replacements) => {
@@ -320,7 +320,7 @@ impl BodyRewrite {
                         &replacement.with,
                         true,
                         max_bytes,
-                        lease.as_deref_mut(),
+                        lease,
                     ) {
                         crate::pattern::ReplaceOutcome::Replaced(replaced) => {
                             current = Some(replaced);
@@ -1013,8 +1013,9 @@ mod tests {
         )
         .unwrap();
         assert!(jq.conditions.response.is_some() && jq.conditions.request.is_some());
+        let mut lease = crate::body::WorkLease::for_test(4096);
         assert_eq!(
-            jq.apply(r#"{"ad":true}"#, usize::MAX, None),
+            jq.apply(r#"{"ad":true}"#, usize::MAX, &mut lease),
             RuleRewrite::Rewritten(r#"{"ad":false}"#.to_string())
         );
         for line in [
@@ -1077,7 +1078,8 @@ mod tests {
             r#"http-response ^https://a\.test "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
         )
         .unwrap();
-        let got = rule.apply("{\"ad\":true}\nline\nkeep line", usize::MAX, None);
+        let mut lease = crate::body::WorkLease::for_test(4096);
+        let got = rule.apply("{\"ad\":true}\nline\nkeep line", usize::MAX, &mut lease);
         assert_eq!(
             got,
             RuleRewrite::Rewritten("{\"ad\":false}\nreplaced\nkeep line".to_string())

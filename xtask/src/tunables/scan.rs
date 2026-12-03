@@ -99,7 +99,10 @@ fn test_module_files(file: &str, syntax: &syn::File) -> Vec<String> {
         .items
         .iter()
         .filter_map(|item| match item {
-            syn::Item::Mod(module) if module.content.is_none() && test_only(&module.attrs) => {
+            syn::Item::Mod(module)
+                if module.content.is_none()
+                    && test_only(&module.attrs, TestCfg::TestOrTestingFeature) =>
+            {
                 Some(format!("{dir}/{}", module.ident))
             }
             _ => None,
@@ -169,7 +172,7 @@ impl Finder<'_> {
 
 impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if test_only(&item.attrs) {
+        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
             return;
         }
         self.nested(item.ident.to_string(), |this| {
@@ -178,7 +181,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if test_only(&item.attrs) {
+        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
             return;
         }
         self.nested(item.sig.ident.to_string(), |this| {
@@ -187,7 +190,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if test_only(&item.attrs) {
+        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
             return;
         }
         self.nested(item.sig.ident.to_string(), |this| {
@@ -196,7 +199,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        if test_only(&item.attrs) {
+        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
             return;
         }
         let owner = leaf(&item.self_ty).unwrap_or_else(|| "impl".to_string());
@@ -210,7 +213,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-        if test_only(&item.attrs) {
+        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
             return;
         }
         self.record(&item.ident, &item.ty, &item.expr);
@@ -218,7 +221,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-        if test_only(&item.attrs) {
+        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
             return;
         }
         self.record(&item.ident, &item.ty, &item.expr);
@@ -226,7 +229,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        if test_only(&item.attrs) {
+        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
             return;
         }
         self.record(&item.ident, &item.ty, &item.expr);
@@ -241,14 +244,20 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 }
 
-/// Whether the attributes compile the item only for tests: `#[test]`, or a `cfg` that needs
-/// `test` or the `testing` feature. `any(test, windows)` does not.
-fn test_only(attrs: &[syn::Attribute]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestCfg {
+    TestOnly,
+    TestOrTestingFeature,
+}
+
+/// Whether the attributes compile the item only for tests: `#[test]`, or a `cfg` that requires
+/// `test` (and `feature = "testing"` when `policy` allows it). `any(test, windows)` does not.
+pub(crate) fn test_only(attrs: &[syn::Attribute], policy: TestCfg) -> bool {
     attrs.iter().any(|attr| {
         let path = attr.path();
         if path.is_ident("cfg") {
             attr.parse_args::<syn::Meta>()
-                .is_ok_and(|meta| needs_test(&meta))
+                .is_ok_and(|meta| needs_test(&meta, policy))
         } else {
             path.segments
                 .last()
@@ -257,11 +266,12 @@ fn test_only(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-fn needs_test(meta: &syn::Meta) -> bool {
+fn needs_test(meta: &syn::Meta, policy: TestCfg) -> bool {
     match meta {
         syn::Meta::Path(path) => path.is_ident("test"),
         syn::Meta::NameValue(pair) => {
-            pair.path.is_ident("feature")
+            policy == TestCfg::TestOrTestingFeature
+                && pair.path.is_ident("feature")
                 && matches!(&pair.value, syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) if s.value() == "testing")
         }
         syn::Meta::List(list) => {
@@ -271,9 +281,9 @@ fn needs_test(meta: &syn::Meta) -> bool {
                 return false;
             };
             if list.path.is_ident("all") {
-                inner.iter().any(needs_test)
+                inner.iter().any(|m| needs_test(m, policy))
             } else if list.path.is_ident("any") {
-                !inner.is_empty() && inner.iter().all(needs_test)
+                !inner.is_empty() && inner.iter().all(|m| needs_test(m, policy))
             } else {
                 false
             }

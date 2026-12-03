@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use concord_config::mitm::{IssueKind, LineError, parses, regex_source};
 use fancy_regex::{Captures, Regex};
 
-use crate::body::{BodyLease, BoundedText};
+use crate::body::{BoundedText, WorkLease};
 
 pub(crate) enum ReplaceOutcome {
     Unchanged,
@@ -90,30 +90,40 @@ impl Pattern {
     }
 
     /// `None` when the pattern fails to run; `Some(None)` when nothing matched (no allocation);
-    /// `Some(Some(out))` when at least one match was replaced.
+    /// `Some(Some(out))` when at least one match was replaced. Used for header/URL rewrites.
     pub fn replace_if_matched(
         &self,
         text: &str,
         template: &str,
         all: bool,
     ) -> Option<Option<String>> {
-        match self.replace_if_matched_bounded(text, template, all, usize::MAX, None) {
+        match self.replace_impl(text, template, all, usize::MAX, None) {
             ReplaceOutcome::Unchanged => Some(None),
             ReplaceOutcome::Replaced(out) => Some(Some(out)),
             ReplaceOutcome::Overflow | ReplaceOutcome::Failed => None,
         }
     }
 
-    /// Like [`Self::replace_if_matched`], clamping output length and buffer capacity to
-    /// `max_bytes` and charging `lease` before capacity growth; distinguishes `Overflow` from
-    /// `Unchanged` and regex runtime failure.
+    /// Body-rewrite replacement: clamps output length and buffer capacity to `max_bytes` and
+    /// charges `lease` before capacity growth.
     pub(crate) fn replace_if_matched_bounded(
         &self,
         text: &str,
         template: &str,
         all: bool,
         max_bytes: usize,
-        mut lease: Option<&mut BodyLease>,
+        lease: &mut WorkLease,
+    ) -> ReplaceOutcome {
+        self.replace_impl(text, template, all, max_bytes, Some(lease))
+    }
+
+    fn replace_impl(
+        &self,
+        text: &str,
+        template: &str,
+        all: bool,
+        max_bytes: usize,
+        mut lease: Option<&mut WorkLease>,
     ) -> ReplaceOutcome {
         let Some(regex) = self.regex() else {
             return ReplaceOutcome::Failed;
@@ -127,22 +137,25 @@ impl Pattern {
             let Some(whole) = caps.get(0) else {
                 return ReplaceOutcome::Failed;
             };
-            if out.is_none() {
-                match BoundedText::new(text.len(), max_bytes, lease.take()) {
-                    Ok(buf) => out = Some(buf),
-                    Err(()) => return ReplaceOutcome::Overflow,
+            let buf = match &mut out {
+                Some(buf) => buf,
+                None => {
+                    let created = match lease.take() {
+                        Some(lease) => match BoundedText::new(text.len(), max_bytes, lease) {
+                            Ok(buf) => buf,
+                            Err(()) => return ReplaceOutcome::Overflow,
+                        },
+                        None => BoundedText::for_header(text.len()),
+                    };
+                    out.insert(created)
                 }
-            }
-            let Some(buf) = out.as_mut() else {
-                return ReplaceOutcome::Failed;
             };
             let Some(prefix) = text.get(last..whole.start()) else {
                 return ReplaceOutcome::Failed;
             };
-            if buf.push_str(prefix).is_err() {
-                return ReplaceOutcome::Overflow;
-            }
-            if Self::expand(regex, &caps, template, text, buf).is_err() {
+            if buf.push_str(prefix).is_err()
+                || Self::expand(regex, &caps, template, text, buf).is_err()
+            {
                 return ReplaceOutcome::Overflow;
             }
             last = whole.end();
@@ -150,18 +163,16 @@ impl Pattern {
                 break;
             }
         }
-        if let Some(buf) = &mut out {
-            let Some(tail) = text.get(last..) else {
-                return ReplaceOutcome::Failed;
-            };
-            if buf.push_str(tail).is_err() {
-                return ReplaceOutcome::Overflow;
-            }
+        let Some(mut buf) = out else {
+            return ReplaceOutcome::Unchanged;
+        };
+        let Some(tail) = text.get(last..) else {
+            return ReplaceOutcome::Failed;
+        };
+        if buf.push_str(tail).is_err() {
+            return ReplaceOutcome::Overflow;
         }
-        match out {
-            Some(buf) => ReplaceOutcome::Replaced(buf.into_string()),
-            None => ReplaceOutcome::Unchanged,
-        }
+        ReplaceOutcome::Replaced(buf.into_string())
     }
 
     /// .NET replacement syntax: `$1`, `${name}`, `$&`, `` $` ``, `$'`, `$_`, `$$`.

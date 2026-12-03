@@ -12,11 +12,11 @@ use concord_common::sync::lock;
 use concord_common::{BoxStream, CoreEvent, EventSink, PeekedStream, ScriptNotification};
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
-use tokio::sync::Semaphore;
 use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+use crate::body_pool::BodyPool;
 use crate::ca::{Authority, Ca, PreparedCa};
 use crate::capture::CaptureStore;
 use crate::clienthello::{ClientHello, Peeker, RECORD_TYPE_HANDSHAKE, peek_client_hello};
@@ -64,6 +64,8 @@ pub(crate) struct Shared {
     pub script_pool: ScriptPool,
     /// Cross-reload concurrency gate for dedicated `"mitm-jq"` OS threads.
     pub jq_slots: Arc<JqSlots>,
+    /// Cross-reload dynamic byte budget shared across winding-down and active engines.
+    pub bodies: Arc<BodyPool>,
 }
 
 #[derive(Default)]
@@ -93,7 +95,6 @@ impl QuicCache {
 pub(crate) struct Core {
     pub config: Config,
     pub shared: Arc<Shared>,
-    pub bodies: Arc<Semaphore>,
     /// Where this section's sessions, scripts and schedule run; the engine stops them.
     pub tasks: concord_common::Tasks,
     /// Cancelled once another section's engine takes over or MITM is turned off: each
@@ -386,14 +387,14 @@ impl MitmEngine {
             .script_pool
             .configure(limits.script_memory as usize, limits.script_concurrency);
         shared.jq_slots.set_limit(limits.script_concurrency);
+        shared
+            .bodies
+            .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));
         let core = Arc::new(Core {
             config,
             shared,
             trust,
             _pin: pin,
-            bodies: Arc::new(Semaphore::new(
-                usize::try_from(limits.body_buffer).unwrap_or(1),
-            )),
             tasks,
             replaced: CancellationToken::new(),
             sessions: AtomicUsize::new(0),
@@ -483,23 +484,27 @@ impl MitmEngine {
             return declined(peeker);
         }
         let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
-        let config =
-            match timeout_at(deadline, ca.server_config_async(&server_name, protocols)).await {
-                Ok(Ok(config)) => config,
-                Ok(Err(err)) => {
-                    tracing::debug!("[MITM] no certificate for {server_name}: {err}");
-                    session.release();
-                    return Offer::Taken;
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        "[MITM] certificate for {} ({server_name}) timed out",
-                        flow.meta.src
-                    );
-                    session.release();
-                    return Offer::Taken;
-                }
-            };
+        let config = match timeout_at(
+            deadline,
+            ca.server_config_async(&server_name, protocols, &core.tasks),
+        )
+        .await
+        {
+            Ok(Ok(config)) => config,
+            Ok(Err(err)) => {
+                tracing::debug!("[MITM] no certificate for {server_name}: {err}");
+                session.release();
+                return Offer::Taken;
+            }
+            Err(_) => {
+                tracing::debug!(
+                    "[MITM] certificate for {} ({server_name}) timed out",
+                    flow.meta.src
+                );
+                session.release();
+                return Offer::Taken;
+            }
+        };
         let io = PeekedStream::new(peeker.buf, peeker.stream);
         let accepted = timeout_at(deadline, TlsAcceptor::from(config).accept(io)).await;
         match accepted {

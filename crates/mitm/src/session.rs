@@ -225,14 +225,11 @@ impl Session {
                 .map_err(|failure| failure.error)?;
             self.per_request
                 .store(route.http_pending, Ordering::Relaxed);
-            if route.reject.is_some() && route.http_pending {
+            if route.reject_kind().is_some() && route.http_pending {
                 return Ok(());
             }
             let hop = Hop::of(&route);
-            let upstream = dialer
-                .dial_routed(request, route)
-                .await
-                .map_err(|failure| failure.error)?;
+            let upstream = route.dial(request).await.map_err(|failure| failure.error)?;
             let conn = upstream
                 .conn
                 .clone()
@@ -348,10 +345,7 @@ impl Session {
         let dialed = match route {
             Ok(route) => {
                 let hop = Hop::of(&route);
-                dialer
-                    .dial_routed(request, route)
-                    .await
-                    .map(|upstream| (upstream, hop))
+                route.dial(request).await.map(|upstream| (upstream, hop))
             }
             Err(failure) => Err(failure),
         };

@@ -1186,11 +1186,11 @@ async fn a_full_body_buffer_passes_bodies_on() {
         "body-rewrite": [r#"http-response ^https://example\.test/api "\"ad\":true" "\"ad\":false""#],
         "limits": {"max-body-size": 1024, "body-buffer": 1024},
     })).await;
-    let bodies = rig.mitm.engine().unwrap().core.bodies.clone();
+    let bodies = rig.mitm.engine().unwrap().core.shared.bodies.clone();
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await
         .unwrap();
-    let taken = bodies.clone().try_acquire_many_owned(1024).unwrap();
+    let taken = bodies.try_acquire(1024).unwrap();
     assert_eq!(
         client.get("/api").await.text(),
         r#"{"ad":true,"items":[]}"#,
@@ -1202,7 +1202,7 @@ async fn a_full_body_buffer_passes_bodies_on() {
         r#"{"ad":false,"items":[]}"#
     );
     assert!(
-        bodies.try_acquire_many(1024).is_ok(),
+        bodies.try_acquire(1024).is_some(),
         "the exchange gave its room back"
     );
 }
@@ -2139,4 +2139,135 @@ fn leaf_signing_times_out_when_the_blocking_pool_is_full() {
             .unwrap();
         assert_eq!(client.get("/ok").await.text(), "example.test|/ok||");
     });
+}
+
+#[tokio::test]
+async fn request_permits_release_before_long_streaming_response_ends() {
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    struct ChanBody(Mutex<tokio::sync::mpsc::Receiver<Bytes>>);
+    impl hyper::body::Body for ChanBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+            lock(&self.0)
+                .poll_recv(cx)
+                .map(|opt| opt.map(|chunk| Ok(hyper::body::Frame::data(chunk))))
+        }
+    }
+
+    let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel::<Bytes>();
+    let req_seen_tx = Arc::new(Mutex::new(Some(req_seen_tx)));
+    let (stream_tx, stream_rx) = tokio::sync::mpsc::channel::<Bytes>(2);
+    let stream_rx = Arc::new(Mutex::new(Some(stream_rx)));
+
+    let service: Service = Arc::new(move |request| {
+        let req_seen_tx = Arc::clone(&req_seen_tx);
+        let stream_rx = Arc::clone(&stream_rx);
+        Box::pin(async move {
+            let path = request.uri().path().to_string();
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            if path == "/stream" {
+                if let Some(tx) = lock(&req_seen_tx).take() {
+                    let _ = tx.send(body);
+                }
+                let rx = lock(&stream_rx)
+                    .take()
+                    .expect("stream endpoint called once");
+                return http::Response::builder()
+                    .status(200)
+                    .body(ChanBody(Mutex::new(rx)).boxed())
+                    .unwrap();
+            }
+            http::Response::builder()
+                .status(200)
+                .body(full_body(body))
+                .unwrap()
+        })
+    });
+
+    let server = start_service(&["http/1.1"], service).await;
+    let rig = rig_for(&server, None);
+    rig.config(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "body-rewrite": [r"http-request ^https://example\.test/ a A"],
+        "limits": {"max-body-size": 64, "body-buffer": 64},
+    }))
+    .await;
+
+    let bodies = rig.mitm.engine().unwrap().core.shared.bodies.clone();
+    let payload = "a".repeat(40);
+    let expected = "A".repeat(40);
+
+    // 1. Exchange 1 sends a 40-byte rewritten request and receives an open streaming response.
+    let mut client1 = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let req1 = http::Request::builder()
+        .method("POST")
+        .uri("/stream")
+        .header("Host", "example.test")
+        .header("Content-Length", payload.len())
+        .body(http_body_util::Full::new(Bytes::from(payload.clone())))
+        .unwrap();
+    let Wire::H1(ref mut sender1) = client1.wire else {
+        panic!("expected h1");
+    };
+    stream_tx.send(Bytes::from_static(b"part1-")).await.unwrap();
+    let mut resp1 = sender1.send_request(req1).await.unwrap();
+    assert_eq!(resp1.status(), http::StatusCode::OK);
+    let seen = req_seen_rx.await.unwrap();
+    assert_eq!(&seen[..], expected.as_bytes());
+    let first_chunk = resp1
+        .body_mut()
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(&first_chunk[..], b"part1-");
+
+    // 2. While Exchange 1's streaming response is STILL OPEN AND PAUSED, its 40-byte request
+    //    permits MUST already be released so Exchange 2 rewrites immediately without BODY_WAIT.
+    assert!(
+        eventually(|| bodies.used() == 0).await,
+        "request permits must be released once request send completes, not held until streaming response ends (used={})",
+        bodies.used()
+    );
+    let mut client2 = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let answer2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        client2.send(
+            http::Request::builder()
+                .method("POST")
+                .uri("/second")
+                .header("Host", "example.test")
+                .header("Content-Length", payload.len())
+                .body(http_body_util::Full::new(Bytes::from(payload)))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("second exchange must not stall on BODY_WAIT while first streaming response is open")
+    .unwrap();
+    assert_eq!(answer2.text(), expected);
+
+    // 3. Finish Exchange 1's streaming response cleanly.
+    stream_tx.send(Bytes::from_static(b"part2")).await.unwrap();
+    drop(stream_tx);
+    let tail = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&tail[..], b"part2");
+    assert_eq!(bodies.used(), 0);
 }

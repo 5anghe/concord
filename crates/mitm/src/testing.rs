@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::intercept::{
     ConnInterceptor, ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Offer, Reject, Route,
-    RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
+    RouteDecision, RoutePlan, RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
 };
 use concord_common::sync::lock;
 use concord_common::{
@@ -78,6 +78,7 @@ impl HeldConn for TestHeld {
 }
 
 pub(crate) struct TestDialer {
+    self_ref: Weak<TestDialer>,
     target: SocketAddr,
     pub flows: Mutex<Vec<(InterceptFlow, bool)>>,
     pub closed: Mutex<Vec<(String, Vec<String>)>>,
@@ -95,7 +96,8 @@ pub(crate) struct TestDialer {
 
 impl TestDialer {
     pub fn new(target: SocketAddr) -> Arc<TestDialer> {
-        Arc::new(TestDialer {
+        Arc::new_cyclic(|self_ref| TestDialer {
+            self_ref: self_ref.clone(),
             target,
             flows: Mutex::default(),
             closed: Mutex::default(),
@@ -145,6 +147,43 @@ impl TestDialer {
     }
 }
 
+struct TestPlan {
+    dialer: Weak<TestDialer>,
+    target: SocketAddr,
+}
+
+#[async_trait]
+impl RoutePlan for TestPlan {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test dialer reaches a loopback server"
+    )]
+    async fn dial(self: Box<Self>, request: UpstreamRequest) -> Result<Upstream, DialFailure> {
+        let dialer = self
+            .dialer
+            .upgrade()
+            .ok_or_else(|| io::Error::other("test dialer dropped"))?;
+        lock(&dialer.flows).push((request.flow.clone(), request.hold));
+        let stream = tokio::net::TcpStream::connect(self.target).await?;
+        let seq = dialer.next.fetch_add(1, Ordering::SeqCst);
+        let conn = test_conn(format!("conn-{seq}"), seq);
+        let held = request.hold.then(|| {
+            let held = Arc::new(TestHeld {
+                conn: conn.clone(),
+                mark: Mutex::new(None),
+                steps: Mutex::default(),
+            });
+            lock(&dialer.held).push(held.clone());
+            held as Arc<dyn HeldConn>
+        });
+        Ok(Upstream {
+            stream: Box::new(stream),
+            conn: Some(conn),
+            held,
+        })
+    }
+}
+
 #[async_trait]
 impl UpstreamDialer for TestDialer {
     async fn route(&self, request: &UpstreamRequest) -> Result<Route, DialFailure> {
@@ -163,17 +202,19 @@ impl UpstreamDialer for TestDialer {
                 payload: Arc::from(needle.as_str()),
                 index: None,
             });
-            let reject = match (target, name.as_str()) {
-                (Some(_), _) => None,
-                (None, "REJECT-DROP") => Some(Reject::Drop),
-                (None, _) => Some(Reject::Reply),
+            let decision = match (target, name.as_str()) {
+                (Some(target), _) => RouteDecision::Dial(Box::new(TestPlan {
+                    dialer: self.self_ref.clone(),
+                    target,
+                })),
+                (None, "REJECT-DROP") => RouteDecision::Reject(Reject::Drop),
+                (None, _) => RouteDecision::Reject(Reject::Reply),
             };
             return Ok(Route::new(
                 Arc::from([Arc::from(name.as_str())]),
                 rule,
-                reject,
                 false,
-                Box::new(target),
+                decision,
             ));
         }
         let pending = !lock(&self.url_routes).is_empty() && url.is_none();
@@ -187,59 +228,23 @@ impl UpstreamDialer for TestDialer {
             return Ok(Route::new(
                 Arc::from([Arc::from("REJECT")]),
                 rule,
-                Some(Reject::Reply),
                 pending,
-                Box::new(None::<SocketAddr>),
+                RouteDecision::Reject(Reject::Reply),
             ));
         }
-        let target = lock(&self.routes).get(&host).copied();
+        let target = lock(&self.routes)
+            .get(&host)
+            .copied()
+            .unwrap_or(self.target);
         Ok(Route::new(
             Arc::from([Arc::from("DIRECT")]),
             None,
-            None,
             pending,
-            Box::new(Some(target.unwrap_or(self.target))),
+            RouteDecision::Dial(Box::new(TestPlan {
+                dialer: self.self_ref.clone(),
+                target,
+            })),
         ))
-    }
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test dialer reaches a loopback server"
-    )]
-    async fn dial_routed(
-        &self,
-        request: UpstreamRequest,
-        mut route: Route,
-    ) -> Result<Upstream, DialFailure> {
-        if route.reject.is_some() {
-            return Err(DialFailure {
-                error: io::Error::other("rejected by the rules"),
-                ..route.rejected()
-            });
-        }
-        lock(&self.flows).push((request.flow.clone(), request.hold));
-        let target = route
-            .take_plan()
-            .and_then(|plan| plan.downcast::<Option<SocketAddr>>().ok())
-            .and_then(|target| *target)
-            .unwrap_or(self.target);
-        let stream = tokio::net::TcpStream::connect(target).await?;
-        let seq = self.next.fetch_add(1, Ordering::SeqCst);
-        let conn = test_conn(format!("conn-{seq}"), seq);
-        let held = request.hold.then(|| {
-            let held = Arc::new(TestHeld {
-                conn: conn.clone(),
-                mark: Mutex::new(None),
-                steps: Mutex::default(),
-            });
-            lock(&self.held).push(held.clone());
-            held as Arc<dyn HeldConn>
-        });
-        Ok(Upstream {
-            stream: Box::new(stream),
-            conn: Some(conn),
-            held,
-        })
     }
 
     fn reads_http(&self, _flow: &InterceptFlow) -> bool {

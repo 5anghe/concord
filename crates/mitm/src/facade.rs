@@ -310,6 +310,9 @@ impl Mitm {
             trusted_ca: ArcSwapOption::empty(),
             script_pool,
             jq_slots: JqSlots::new(defaults.script_concurrency),
+            bodies: crate::body_pool::BodyPool::new(
+                usize::try_from(defaults.body_buffer).unwrap_or(1),
+            ),
         });
         Mitm {
             #[cfg(feature = "script")]

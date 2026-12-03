@@ -12,8 +12,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use async_trait::async_trait;
 use concord_common::intercept::{
-    ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, Upstream, UpstreamDialer,
-    UpstreamRequest,
+    ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, UpstreamDialer, UpstreamRequest,
 };
 use concord_mitm::{Mitm, MitmEnv, RawConfig, UtcClock};
 use concord_platform::HomeDir;
@@ -56,10 +55,6 @@ struct NoDial;
 #[async_trait]
 impl UpstreamDialer for NoDial {
     async fn route(&self, _: &UpstreamRequest) -> Result<Route, DialFailure> {
-        Err(io::Error::other("these tests send no traffic").into())
-    }
-
-    async fn dial_routed(&self, _: UpstreamRequest, _: Route) -> Result<Upstream, DialFailure> {
         Err(io::Error::other("these tests send no traffic").into())
     }
 

@@ -1245,7 +1245,7 @@ async fn response_precheck_preserves_identity_fallback_sent_headers_and_response
 async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let avail_during = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
-    let bodies_slot: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
+    let bodies_slot: Arc<std::sync::Mutex<Option<Arc<crate::body_pool::BodyPool>>>> =
         Arc::new(std::sync::Mutex::new(None));
     let program = {
         let seen = seen.clone();
@@ -1286,7 +1286,7 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
         ],
     })).await;
     assert!(errors.is_empty(), "{errors:?}");
-    let bodies = rig.mitm.engine().unwrap().core.bodies.clone();
+    let bodies = rig.mitm.engine().unwrap().core.shared.bodies.clone();
     *lock(&bodies_slot) = Some(bodies.clone());
 
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
@@ -1318,7 +1318,7 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
     // With only 56 permits free, expanding 21 B -> 84 B overflows the body lease so the rewrite
     // discards the expansion and bypasses further body processing in this direction (downstream
     // requires-body scripts do not re-buffer), forwarding the original 21 B body untouched.
-    let taken = bodies.clone().try_acquire_many_owned(200).unwrap();
+    let taken = bodies.try_acquire(200).unwrap();
     let count_before = lock(&seen).len();
     let req = client.request("POST", "/grow", &[], "X");
     let reply = client.send(req).await.unwrap();
@@ -1332,7 +1332,7 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
     assert_eq!(bodies.available_permits(), 256);
 
     // With only 10 permits free (< 21 B response), both rewrite and script pass through untouched.
-    let taken = bodies.clone().try_acquire_many_owned(246).unwrap();
+    let taken = bodies.try_acquire(246).unwrap();
     let count_before = lock(&seen).len();
     let req = client.request("POST", "/grow", &[], "X");
     let reply = client.send(req).await.unwrap();
@@ -3333,6 +3333,529 @@ async fn outbound_framing_clears_or_renames_trailers_and_preserves_trailers_when
     assert_eq!(payload, bin_bytes);
     assert_eq!(trailers, vec![("x-bin-tr".to_string(), "ok".to_string())]);
     assert_eq!(consumed, wire_bin[split + 4..].len());
+
+    h1_srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn rest_fallback_hands_prefix_permit_to_larger_script_without_body_wait() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use concord_config::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+
+    use crate::testing::{Notices, TestDialer};
+    use crate::{Mitm, MitmEnv, RawConfig, UtcClock};
+
+    let expected_body: Vec<u8> = [b'a'; 40]
+        .into_iter()
+        .chain([b'b'; 40])
+        .chain([b'c'; 16])
+        .collect();
+    assert_eq!(expected_body.len(), 96);
+
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let h1_srv = tokio::spawn(async move {
+        let (mut sock, _) = h1_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        for chunk in [&[b'a'; 40][..], &[b'b'; 40][..], &[b'c'; 16][..]] {
+            sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await
+                .unwrap();
+            sock.write_all(chunk).await.unwrap();
+            sock.write_all(b"\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        }
+        sock.write_all(b"0\r\n\r\n").await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let script_ran = Arc::new(AtomicUsize::new(0));
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert(
+        "rewrite".to_string(),
+        sync_program({
+            let script_ran = script_ran.clone();
+            let expected_body = expected_body.clone();
+            move |invocation| {
+                script_ran.fetch_add(1, Ordering::SeqCst);
+                let got = invocation
+                    .response
+                    .as_ref()
+                    .and_then(|resp| resp.body.as_deref())
+                    .unwrap_or_default();
+                assert_eq!(got, expected_body.as_slice());
+                Ok(ScriptResult {
+                    body: Some(b"script-rewrote-96b".to_vec()),
+                    ..ScriptResult::default()
+                })
+            }
+        }),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mitm = Mitm::new(MitmEnv {
+        home,
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer: TestDialer::new(h1_addr),
+        clock: Arc::new(UtcClock),
+        runtime: Some(Arc::new(runtime)),
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    });
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    std::fs::write(
+        mitm.authority().resources_dir().join("rewrite.js"),
+        "rewrite",
+    )
+    .unwrap();
+    let raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "limits": { "max-body-size": 64, "body-buffer": 128 },
+        "body-rewrite": [
+            r"http-response ^http://example\.test/chunked never_matches replaced",
+        ],
+        "script": [
+            r"R = type=http-response, pattern=^http://example\.test/chunked, requires-body=1, max-size=-1, script-path=rewrite.js",
+        ],
+    }))
+    .unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::testing::target_from_def(MitmDef::read(&raw), false, mitm.current_trust()),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+
+    let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
+    let offer = mitm
+        .interceptor()
+        .offer(
+            &flow("example.test", 80),
+            Box::new(mitm_side),
+            b"GET /chunked HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+    assert!(matches!(offer, Offer::Taken));
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).await.unwrap();
+
+    assert_eq!(script_ran.load(Ordering::SeqCst), 1);
+    let text = String::from_utf8_lossy(&wire);
+    let split = text.find("\r\n\r\n").unwrap();
+    assert_eq!(&wire[split + 4..], b"script-rewrote-96b");
+
+    h1_srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn gzip_unchanged_reuses_permit_for_script_and_request_script_101_is_rejected() {
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use concord_config::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+
+    use crate::testing::{Notices, TestDialer};
+    use crate::{Mitm, MitmEnv, RawConfig, UtcClock};
+
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"hello-gzip-unchanged-body").unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let h1_srv = tokio::spawn({
+        let gz_bytes = gz_bytes.clone();
+        async move {
+            let (mut sock, _) = h1_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz_bytes.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&gz_bytes).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let script_ran = Arc::new(AtomicUsize::new(0));
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert(
+        "gzip_script".to_string(),
+        sync_program({
+            let script_ran = script_ran.clone();
+            move |invocation| {
+                script_ran.fetch_add(1, Ordering::SeqCst);
+                let got = invocation
+                    .response
+                    .as_ref()
+                    .and_then(|resp| resp.body.as_deref())
+                    .unwrap_or_default();
+                assert_eq!(got, b"hello-gzip-unchanged-body");
+                Ok(ScriptResult {
+                    body: Some(b"gzip-script-ok".to_vec()),
+                    ..ScriptResult::default()
+                })
+            }
+        }),
+    );
+    runtime.0.insert(
+        "bad_101".to_string(),
+        sync_program(|_| {
+            Ok(ScriptResult {
+                response: Some(ScriptResponse {
+                    status: 101,
+                    header: Default::default(),
+                    body: None,
+                    trailers: None,
+                }),
+                ..ScriptResult::default()
+            })
+        }),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mitm = Mitm::new(MitmEnv {
+        home,
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer: TestDialer::new(h1_addr),
+        clock: Arc::new(UtcClock),
+        runtime: Some(Arc::new(runtime)),
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    });
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    for name in ["gzip_script", "bad_101"] {
+        std::fs::write(
+            mitm.authority().resources_dir().join(format!("{name}.js")),
+            name,
+        )
+        .unwrap();
+    }
+    // Tight 64 B pool equal to max-body-size: if gzip Unchanged kept permits in `permits` while
+    // handing `Read` to the script, the script would deadlock BODY_WAIT and be skipped.
+    let raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "limits": { "max-body-size": 64, "body-buffer": 64 },
+        "body-rewrite": [
+            r"http-response ^http://example\.test/gz never_matches replaced",
+        ],
+        "script": [
+            r"G = type=http-response, pattern=^http://example\.test/gz, requires-body=1, max-size=64, script-path=gzip_script.js",
+            r"S = type=http-request, pattern=^http://example\.test/upgrade101, script-path=bad_101.js",
+        ],
+    }))
+    .unwrap();
+    let prepared = mitm
+        .prepare(
+            crate::testing::target_from_def(MitmDef::read(&raw), false, mitm.current_trust()),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+
+    // 1. Gzip Unchanged hands permit to response script without BODY_WAIT deadlock.
+    let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
+    let offer = mitm
+        .interceptor()
+        .offer(
+            &flow("example.test", 80),
+            Box::new(mitm_side),
+            b"GET /gz HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+    assert!(matches!(offer, Offer::Taken));
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).await.unwrap();
+    assert_eq!(script_ran.load(Ordering::SeqCst), 1);
+    let text = String::from_utf8_lossy(&wire);
+    let split = text.find("\r\n\r\n").unwrap();
+    assert_eq!(&wire[split + 4..], b"gzip-script-ok");
+    h1_srv.await.unwrap();
+
+    // 2. Request script directly returning 101 Switching Protocols must still fail with 502.
+    let (mut client2, mitm_side2) = tokio::io::duplex(64 * 1024);
+    let offer2 = mitm
+        .interceptor()
+        .offer(
+            &flow("example.test", 80),
+            Box::new(mitm_side2),
+            b"GET /upgrade101 HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+    assert!(matches!(offer2, Offer::Taken));
+    let mut wire2 = Vec::new();
+    client2.read_to_end(&mut wire2).await.unwrap();
+    let text2 = String::from_utf8_lossy(&wire2);
+    assert!(
+        text2.starts_with("HTTP/1.1 502 "),
+        "request script returning 101 without upstream upgrade must yield 502: {text2}"
+    );
+}
+
+#[tokio::test]
+async fn rest_topup_across_reload_shrink_does_not_wait_and_pressure_is_checked_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    use concord_config::MitmDef;
+    use concord_platform::HomeDir;
+    use concord_tls::TrustStore;
+
+    use crate::testing::{Notices, TestDialer};
+    use crate::{Mitm, MitmEnv, RawConfig, UtcClock};
+
+    let reload_done = Arc::new(Notify::new());
+    let pressure_raised = Arc::new(Notify::new());
+    let chunk1_sent_p = Arc::new(Notify::new());
+
+    let expected_96: Vec<u8> = [b'a'; 40]
+        .into_iter()
+        .chain([b'b'; 40])
+        .chain([b'c'; 16])
+        .collect();
+
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let h1_srv = tokio::spawn({
+        let reload_done = Arc::clone(&reload_done);
+        let pressure_raised = Arc::clone(&pressure_raised);
+        let chunk1_sent_p = Arc::clone(&chunk1_sent_p);
+        async move {
+            for _ in 0..2 {
+                let (mut sock, _) = h1_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                if head.starts_with("GET /reload-shrink ") {
+                    sock.write_all(b"28\r\n").await.unwrap();
+                    sock.write_all(&[b'a'; 40]).await.unwrap();
+                    sock.write_all(b"\r\n").await.unwrap();
+                    sock.flush().await.unwrap();
+                    reload_done.notified().await;
+                    for chunk in [&[b'b'; 40][..], &[b'c'; 16][..]] {
+                        sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                            .await
+                            .unwrap();
+                        sock.write_all(chunk).await.unwrap();
+                        sock.write_all(b"\r\n").await.unwrap();
+                    }
+                    sock.write_all(b"0\r\n\r\n").await.unwrap();
+                } else {
+                    sock.write_all(b"5\r\nhello\r\n").await.unwrap();
+                    sock.flush().await.unwrap();
+                    chunk1_sent_p.notify_one();
+                    pressure_raised.notified().await;
+                    sock.write_all(b"6\r\n-world\r\n0\r\n\r\n").await.unwrap();
+                }
+                let _ = sock.shutdown().await;
+            }
+        }
+    });
+
+    let script_runs = Arc::new(AtomicUsize::new(0));
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert(
+        "s".to_string(),
+        sync_program({
+            let script_runs = Arc::clone(&script_runs);
+            move |invocation| {
+                script_runs.fetch_add(1, Ordering::SeqCst);
+                let got = invocation
+                    .response
+                    .as_ref()
+                    .and_then(|resp| resp.body.as_deref())
+                    .unwrap_or_default();
+                let mut out = got.to_vec();
+                out.extend_from_slice(b"+script");
+                Ok(ScriptResult {
+                    body: Some(out),
+                    ..ScriptResult::default()
+                })
+            }
+        }),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mitm = Mitm::new(MitmEnv {
+        home,
+        trust: TrustStore::new(&[], Vec::new()),
+        dialer: TestDialer::new(h1_addr),
+        clock: Arc::new(UtcClock),
+        runtime: Some(Arc::new(runtime)),
+        events: Arc::new(Notices::default()),
+        tasks: tasks.clone(),
+        android: false,
+    });
+    std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
+    std::fs::write(mitm.authority().resources_dir().join("s.js"), "s").unwrap();
+
+    let apply_cfg = |body_buffer: i64| {
+        let mitm = &mitm;
+        let tasks = tasks.clone();
+        async move {
+            let raw: RawConfig = serde_json::from_value(json!({
+                "enable": true,
+                "hostname": ["example.test"],
+                "limits": { "max-body-size": 64, "body-buffer": body_buffer },
+                "body-rewrite": [
+                    r"http-response ^http://example\.test/reload-shrink never_matches replaced",
+                ],
+                "script": [
+                    r"R = type=http-response, pattern=^http://example\.test/reload-shrink, requires-body=1, max-size=-1, script-path=s.js",
+                    r"P = type=http-response, pattern=^http://example\.test/pressure-once, requires-body=1, max-size=64, script-path=s.js",
+                ],
+            }))
+            .unwrap();
+            let prepared = mitm
+                .prepare(
+                    crate::testing::target_from_def(
+                        MitmDef::read(&raw),
+                        false,
+                        mitm.current_trust(),
+                    ),
+                    &tasks,
+                )
+                .await
+                .unwrap();
+            assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+        }
+    };
+
+    // 1. Cross-reload shrink: Gen 1 rewrite holds 64 B, reload shrinks pool 128 -> 96 while Gen 1
+    //    script wants 128; top-up must fail immediately without BODY_WAIT and stream 96 B untouched.
+    apply_cfg(128).await;
+    let engine1 = mitm.engine().unwrap();
+    let (mut client1, mitm_side1) = tokio::io::duplex(64 * 1024);
+    let interceptor1 = mitm.interceptor();
+    let serve1 = tokio::spawn(async move {
+        let offer1 = interceptor1
+            .offer(
+                &flow("example.test", 80),
+                Box::new(mitm_side1),
+                b"GET /reload-shrink HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )
+            .await;
+        assert!(matches!(offer1, Offer::Taken));
+    });
+    assert!(eventually(|| engine1.core.shared.bodies.used() == 64).await);
+    apply_cfg(96).await;
+    assert_eq!(engine1.core.shared.bodies.limit(), 96);
+    reload_done.notify_one();
+
+    let mut wire1 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client1.read_to_end(&mut wire1))
+        .await
+        .expect("cross-reload shrink top-up must not wait on BODY_WAIT")
+        .unwrap();
+    serve1.await.unwrap();
+    assert_eq!(script_runs.load(Ordering::SeqCst), 0);
+    let split1 = String::from_utf8_lossy(&wire1).find("\r\n\r\n").unwrap();
+    let (payload1, _, _) = parse_h1_chunked(&wire1[split1 + 4..]);
+    assert_eq!(payload1, expected_96);
+    assert!(eventually(|| engine1.core.shared.bodies.used() == 0).await);
+
+    // 2. Single pressure admission: pressure raised mid-body-read does NOT revoke an admitted script.
+    let (mut client2, mitm_side2) = tokio::io::duplex(64 * 1024);
+    let interceptor2 = mitm.interceptor();
+    let serve2 = tokio::spawn(async move {
+        let offer2 = interceptor2
+            .offer(
+                &flow("example.test", 80),
+                Box::new(mitm_side2),
+                b"GET /pressure-once HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )
+            .await;
+        assert!(matches!(offer2, Offer::Taken));
+    });
+    chunk1_sent_p.notified().await;
+    assert!(eventually(|| engine1.core.shared.bodies.used() == 64).await);
+    mitm.set_pressure(PRESSURE_NO_SCRIPTS);
+    pressure_raised.notify_one();
+
+    let mut wire2 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client2.read_to_end(&mut wire2))
+        .await
+        .unwrap()
+        .unwrap();
+    serve2.await.unwrap();
+    assert_eq!(script_runs.load(Ordering::SeqCst), 1);
+    let split2 = String::from_utf8_lossy(&wire2).find("\r\n\r\n").unwrap();
+    assert_eq!(&wire2[split2 + 4..], b"hello-world+script");
 
     h1_srv.await.unwrap();
 }

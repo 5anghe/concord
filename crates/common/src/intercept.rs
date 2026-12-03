@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -98,6 +97,19 @@ pub enum Reject {
     Drop,
 }
 
+/// A typed, one-shot dial capability produced by [`UpstreamDialer::route`].
+#[async_trait]
+pub trait RoutePlan: Send + Sync {
+    async fn dial(self: Box<Self>, request: UpstreamRequest) -> Result<Upstream, DialFailure>;
+}
+
+/// What a decided [`Route`] does when executed: either reject without dialing, or dial via a
+/// typed one-shot [`RoutePlan`].
+pub enum RouteDecision {
+    Reject(Reject),
+    Dial(Box<dyn RoutePlan>),
+}
+
 /// Where the rules send a request, decided before it is dialed so that connections can
 /// be pooled by it.
 pub struct Route {
@@ -105,40 +117,51 @@ pub struct Route {
     /// chains may share a connection.
     pub chain: Arc<[Arc<str>]>,
     pub rule: Option<RuleLabel>,
-    pub reject: Option<Reject>,
     /// A rule ahead of the deciding one was left undecided for want of the request, so
     /// routing again with it may end elsewhere.
     pub http_pending: bool,
-    plan: Option<Box<dyn Any + Send + Sync>>,
+    decision: RouteDecision,
 }
 
 impl Route {
-    /// `plan` is what the dialer needs to dial the route it decided.
+    /// Constructs a decided route from an exclusive [`RouteDecision`].
     pub fn new(
         chain: Arc<[Arc<str>]>,
         rule: Option<RuleLabel>,
-        reject: Option<Reject>,
         http_pending: bool,
-        plan: Box<dyn Any + Send + Sync>,
+        decision: RouteDecision,
     ) -> Route {
         Route {
             chain,
             rule,
-            reject,
             http_pending,
-            plan: Some(plan),
+            decision,
         }
     }
 
-    pub fn take_plan(&mut self) -> Option<Box<dyn Any + Send + Sync>> {
-        self.plan.take()
+    /// Returns the rejection policy if this route rejects, or `None` if it dials.
+    pub fn reject_kind(&self) -> Option<Reject> {
+        match &self.decision {
+            RouteDecision::Reject(reject) => Some(*reject),
+            RouteDecision::Dial(_) => None,
+        }
     }
 
-    pub fn rejected(&self) -> DialFailure {
-        DialFailure {
-            chain: self.chain.to_vec(),
-            rule: self.rule.clone(),
-            error: CoreError::Rejected("rejected by the rules".to_string()).into(),
+    /// Dials this decided route once; a rejecting route fails without dialing.
+    pub async fn dial(self, request: UpstreamRequest) -> Result<Upstream, DialFailure> {
+        let Route {
+            chain,
+            rule,
+            decision,
+            ..
+        } = self;
+        match decision {
+            RouteDecision::Reject(_) => Err(DialFailure {
+                chain: chain.to_vec(),
+                rule,
+                error: CoreError::Rejected("rejected by the rules".to_string()).into(),
+            }),
+            RouteDecision::Dial(plan) => plan.dial(request).await,
         }
     }
 }
@@ -201,16 +224,9 @@ impl From<io::Error> for DialFailure {
 pub trait UpstreamDialer: Send + Sync {
     async fn route(&self, request: &UpstreamRequest) -> Result<Route, DialFailure>;
 
-    /// Dials a route `route` decided for the same request; a rejecting route fails.
-    async fn dial_routed(
-        &self,
-        request: UpstreamRequest,
-        route: Route,
-    ) -> Result<Upstream, DialFailure>;
-
     async fn dial(&self, request: UpstreamRequest) -> Result<Upstream, DialFailure> {
         let route = self.route(&request).await?;
-        self.dial_routed(request, route).await
+        route.dial(request).await
     }
 
     /// The rules `flow` is routed by read HTTP requests, so each of its requests needs a
@@ -226,4 +242,91 @@ pub trait UpstreamDialer: Send + Sync {
         chain: &[Arc<str>],
         rule: Option<&RuleLabel>,
     ) -> Option<Arc<ConnTag>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{InboundInfo, Network, io_error};
+
+    struct CountingPlan(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl RoutePlan for CountingPlan {
+        async fn dial(self: Box<Self>, _request: UpstreamRequest) -> Result<Upstream, DialFailure> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(io_error("dialed-typed-plan").into())
+        }
+    }
+
+    fn dummy_request() -> UpstreamRequest {
+        UpstreamRequest {
+            flow: InterceptFlow {
+                meta: FlowMeta {
+                    network: Network::Tcp,
+                    inbound: InboundInfo::new(InboundKind::Http),
+                    src: "127.0.0.1:12345".parse().unwrap(),
+                    dst: Address::new("example.test", 443),
+                    dscp: 0,
+                },
+                host: Some("example.test".into()),
+                sniffed: false,
+                dst_ip: None,
+                port: 443,
+                timing: ConnTiming::default(),
+                dns_queries: Vec::new(),
+            },
+            hold: false,
+            http: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn route_decision_dials_typed_plan_and_distinguishes_reject_kinds() {
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Dial route exposes reject_kind() == None and invokes its typed RoutePlan directly.
+        let route = Route::new(
+            Arc::from([Arc::from("DIRECT")]),
+            None,
+            false,
+            RouteDecision::Dial(Box::new(CountingPlan(Arc::clone(&calls)))),
+        );
+        assert_eq!(route.reject_kind(), None);
+        let err = route
+            .dial(dummy_request())
+            .await
+            .err()
+            .expect("plan returns sentinel error");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(err.error.to_string().contains("dialed-typed-plan"));
+
+        // 2. Reject routes preserve Reply vs Drop via reject_kind() and fail with Rejected.
+        for reject in [Reject::Reply, Reject::Drop] {
+            let route = Route::new(
+                Arc::from([Arc::from("REJECT")]),
+                None,
+                false,
+                RouteDecision::Reject(reject),
+            );
+            assert_eq!(route.reject_kind(), Some(reject));
+            let err = route
+                .dial(dummy_request())
+                .await
+                .err()
+                .expect("rejecting route must fail");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(err.error.to_string().contains("rejected by the rules"));
+        }
+
+        // 3. Guard against re-introducing type-erased Any into Route / intercept.rs.
+        let src = include_str!("intercept.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains("std::any::Any") && !prod.contains("dyn Any"),
+            "intercept.rs production code must not use type-erased Any"
+        );
+    }
 }

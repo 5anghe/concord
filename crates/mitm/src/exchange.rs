@@ -11,9 +11,9 @@ use hyper::body::{Body as HttpBody, Incoming};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use rand::Rng;
-use tokio::sync::OwnedSemaphorePermit;
 
 use crate::body::{Body, DataHook, EndHook, Tap, empty, file_body, from_incoming, full};
+use crate::body_pool::BodyPermit;
 use crate::capture::{AnsweredBy, Cap};
 use crate::forward::request_text;
 use crate::headers::{remove_hop_by_hop, text, to_list, version_text, with_host};
@@ -66,8 +66,6 @@ pub(crate) struct Target {
     pub id: String,
     pub answer: Option<Answer>,
     pub abort: bool,
-    /// Room in the body buffer, held until the exchange ends.
-    pub reserved: Vec<OwnedSemaphorePermit>,
     pub cap: Cap,
 }
 
@@ -90,6 +88,9 @@ pub(crate) struct OutRequest {
     pub has_body: bool,
     pub length: Option<u64>,
     pub body_meta: crate::rewrite::OutboundBodyMeta,
+    /// Request-phase body-pool permits, attached to `body` when sent upstream so they release as
+    /// soon as the request finishes sending instead of lingering across the response phase.
+    pub reserved: Vec<Arc<BodyPermit>>,
 }
 
 impl OutRequest {
@@ -178,12 +179,13 @@ async fn answer_local(
     mut headers: HeaderMap,
     body: LocalBody,
     guard: ActivityGuard,
+    tasks: &concord_common::Tasks,
 ) -> Response<Body> {
     let (home, path) = match body {
         LocalBody::Bytes(bytes) => return local(cap, status, headers, bytes, guard),
         LocalBody::File { home, path } => (home, path),
     };
-    let (body, len) = match file_body(home, path.clone()).await {
+    let (body, len) = match file_body(home, path.clone(), tasks).await {
         Ok(opened) => opened,
         Err(err) => {
             let message = format!("map-local {} cannot be read: {err}", path.display());
@@ -401,7 +403,7 @@ impl Session {
                 return Err(Unsent::Failed(failure.error.to_string()));
             }
         };
-        let Some(reject) = route.reject else {
+        let Some(reject) = route.reject_kind() else {
             return Ok(Some(Routed {
                 route: Some(route),
                 http,
@@ -594,7 +596,6 @@ impl Session {
             id: String::new(),
             answer: None,
             abort: false,
-            reserved: Vec::new(),
             cap: cap.clone(),
         };
         let mut out = OutRequest {
@@ -606,68 +607,92 @@ impl Session {
             has_body,
             length,
             body_meta: crate::rewrite::OutboundBodyMeta::default(),
+            reserved: Vec::new(),
         };
         let mut scan = self.core.config.rules.scan_request(&out.url.raw);
         if let Some((status, headers, data)) = self.rewrite_head(&mut out, &mut target, &mut scan) {
-            return Ok(answer_local(&cap, status, headers, data, guard).await);
+            return Ok(answer_local(&cap, status, headers, data, guard, &self.core.tasks).await);
         }
         tracing::debug!("[MITM] {} {}", out.method, target.url.raw);
         let resp_plan = self.rewrite_request(&mut out, &mut target, &scan).await;
         if target.abort {
             return Err(aborted(&cap, "aborted by a script"));
         }
-        let sent = Sent::of(&out, resp_plan.needs_sent_headers);
-        let (mut head, body, upstream_upgrade, resp_meta) = match target.answer.take() {
-            Some(answer) => {
-                let mut head = Response::new(()).into_parts().0;
-                head.status = answer.status;
-                head.headers = answer.headers;
-                (
-                    head,
-                    full(answer.body),
-                    None,
-                    crate::rewrite::OutboundBodyMeta::default(),
+        let (response, meta, upgrades, permits) = if let Some(answer) = target.answer.take() {
+            drop(out);
+            let mut res = Response::new(full(answer.body));
+            *res.status_mut() = answer.status;
+            *res.headers_mut() = answer.headers;
+            (
+                res,
+                crate::rewrite::OutboundBodyMeta::default(),
+                None,
+                Vec::new(),
+            )
+        } else {
+            let sent = Sent::of(&out, resp_plan.needs_sent_headers);
+            let (response, upstream_upgrade) = match self.round_trip(out, &target).await {
+                Ok(reply) => reply,
+                Err(unsent) => return self.unsent(unsent, &cap, guard),
+            };
+            let (mut head, incoming) = response.into_parts();
+            let mut body = from_incoming(incoming);
+            let mut permits = Vec::new();
+            let meta = match self
+                .rewrite_response(
+                    &mut head,
+                    &mut body,
+                    &sent,
+                    &mut target,
+                    &resp_plan,
+                    &mut permits,
                 )
-            }
-            None => {
-                let (response, upgrade) = match self.round_trip(out, &target).await {
-                    Ok(reply) => reply,
-                    Err(unsent) => return self.unsent(unsent, &cap, guard),
-                };
-                let (mut head, incoming) = response.into_parts();
-                let mut body = from_incoming(incoming);
-                let meta = match self
-                    .rewrite_response(&mut head, &mut body, &sent, &mut target, &resp_plan)
-                    .await
-                {
-                    Ok(meta) => meta,
-                    Err(ReplyError::Abort) => return Err(aborted(&cap, "aborted by a script")),
-                    Err(ReplyError::Failed(message)) => {
-                        return self.proxy_error(&cap, &message, guard);
-                    }
-                };
-                (head, body, upgrade, meta)
-            }
+                .await
+            {
+                Ok(meta) => meta,
+                Err(ReplyError::Abort) => return Err(aborted(&cap, "aborted by a script")),
+                Err(ReplyError::Failed(message)) => return self.proxy_error(&cap, &message, guard),
+            };
+            (
+                Response::from_parts(head, body),
+                meta,
+                client_upgrade.zip(upstream_upgrade),
+                permits,
+            )
         };
-        let mut body = body;
+        self.finalize_response(response, &meta, upgrades, &cap, permits, guard)
+    }
+
+    fn finalize_response(
+        &self,
+        response: Response<Body>,
+        meta: &crate::rewrite::OutboundBodyMeta,
+        upgrades: Option<(OnUpgrade, OnUpgrade)>,
+        cap: &Cap,
+        permits: Vec<Arc<BodyPermit>>,
+        guard: ActivityGuard,
+    ) -> Result<Response<Body>, Abort> {
+        let (mut head, mut body) = response.into_parts();
         if head.status == StatusCode::SWITCHING_PROTOCOLS {
-            let Some((client, upstream)) = client_upgrade.zip(upstream_upgrade) else {
-                return self.proxy_error(&cap, "unexpected 101 Switching Protocols", guard);
+            let Some((client, upstream)) = upgrades else {
+                return self.proxy_error(cap, "unexpected 101 Switching Protocols", guard);
             };
             self.spawn_relay(relay(client, upstream));
             body = empty();
         } else {
             remove_hop_by_hop(&mut head.headers, false);
-            crate::rewrite::finalize_outbound_headers(&mut head.headers, &resp_meta);
+            crate::rewrite::finalize_outbound_headers(&mut head.headers, meta);
         }
         head.version = Version::HTTP_11;
         head.extensions = Extensions::new();
-        let permits = std::mem::take(&mut target.reserved);
-        let response = Response::from_parts(head, body);
-        Ok(tap_response(&cap, response, move || {
-            drop(permits);
-            drop(guard);
-        }))
+        Ok(tap_response(
+            cap,
+            Response::from_parts(head, body),
+            move || {
+                drop(permits);
+                drop(guard);
+            },
+        ))
     }
 
     fn proxy_error(

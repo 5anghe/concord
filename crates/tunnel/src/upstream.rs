@@ -7,8 +7,8 @@ use concord_common::{ConnRecord, ConnStep, OutboundKind, io_error};
 
 use crate::flow::FlowState;
 use crate::intercept::{
-    ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Reject, Route, RuleLabel, Upstream,
-    UpstreamDialer, UpstreamRequest,
+    ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Reject, Route, RouteDecision,
+    RoutePlan, RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
 };
 use crate::route::Decision;
 use crate::runtime::{Inner, Runtime};
@@ -97,6 +97,7 @@ impl Drop for Held {
 
 /// What [TunnelUpstream::route] decided, kept for the dial.
 struct Plan {
+    inner: Weak<Inner>,
     flow: FlowState,
     decision: Decision,
     runtime: Arc<Runtime>,
@@ -104,61 +105,16 @@ struct Plan {
 }
 
 #[async_trait]
-impl UpstreamDialer for TunnelUpstream {
-    async fn route(&self, request: &UpstreamRequest) -> Result<Route, DialFailure> {
-        let inner = self
-            .inner
-            .upgrade()
-            .ok_or_else(|| io_error("the tunnel is gone"))?;
-        let closes = inner.table.closes();
-        let runtime = inner
-            .runtime_for(request.flow.meta.inbound.kind)
-            .ok_or_else(|| io_error("the core is not running"))?;
-        let mut flow = FlowState::of_intercept(&request.flow);
-        flow.http = request.http.clone();
-        let decision = route_traced(&runtime, &mut flow, &inner.live()).await?;
-        let reject = match decision.leaf.info().kind {
-            OutboundKind::Reject => Some(Reject::Reply),
-            OutboundKind::RejectDrop => Some(Reject::Drop),
-            _ => None,
-        };
-        let chain = Arc::from(decision.chain.clone());
-        let rule = label_of(&decision);
-        let http_pending = decision.http_pending;
-        let plan = Plan {
-            flow,
-            decision,
-            runtime,
-            closes,
-        };
-        Ok(Route::new(
-            chain,
-            rule,
-            reject,
-            http_pending,
-            Box::new(plan),
-        ))
-    }
-
-    async fn dial_routed(
-        &self,
-        request: UpstreamRequest,
-        mut route: Route,
-    ) -> Result<Upstream, DialFailure> {
-        if route.reject.is_some() {
-            return Err(route.rejected());
-        }
+impl RoutePlan for Plan {
+    async fn dial(self: Box<Self>, request: UpstreamRequest) -> Result<Upstream, DialFailure> {
         let Plan {
+            inner,
             mut flow,
             decision,
             runtime,
             closes,
-        } = *route
-            .take_plan()
-            .and_then(|plan| plan.downcast::<Plan>().ok())
-            .ok_or_else(|| io_error("a route is dialed once"))?;
-        let inner = self
-            .inner
+        } = *self;
+        let inner = inner
             .upgrade()
             .ok_or_else(|| io_error("the tunnel is gone"))?;
         let (remote, decision) = dial_decided(&inner, &runtime, &mut flow, decision).await?;
@@ -201,6 +157,38 @@ impl UpstreamDialer for TunnelUpstream {
             conn: Some(conn),
             held: None,
         })
+    }
+}
+
+#[async_trait]
+impl UpstreamDialer for TunnelUpstream {
+    async fn route(&self, request: &UpstreamRequest) -> Result<Route, DialFailure> {
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| io_error("the tunnel is gone"))?;
+        let closes = inner.table.closes();
+        let runtime = inner
+            .runtime_for(request.flow.meta.inbound.kind)
+            .ok_or_else(|| io_error("the core is not running"))?;
+        let mut flow = FlowState::of_intercept(&request.flow);
+        flow.http = request.http.clone();
+        let decision = route_traced(&runtime, &mut flow, &inner.live()).await?;
+        let chain = Arc::from(decision.chain.clone());
+        let rule = label_of(&decision);
+        let http_pending = decision.http_pending;
+        let decision = match decision.leaf.info().kind {
+            OutboundKind::Reject => RouteDecision::Reject(Reject::Reply),
+            OutboundKind::RejectDrop => RouteDecision::Reject(Reject::Drop),
+            _ => RouteDecision::Dial(Box::new(Plan {
+                inner: self.inner.clone(),
+                flow,
+                decision,
+                runtime,
+                closes,
+            })),
+        };
+        Ok(Route::new(chain, rule, http_pending, decision))
     }
 
     fn reads_http(&self, flow: &InterceptFlow) -> bool {

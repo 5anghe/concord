@@ -10,7 +10,7 @@ use jaq_core::load::{Arena, File, Loader, lex, parse};
 use jaq_core::{Bind, Compiler, Ctx, Native, Vars, data, native, unwrap_valr};
 use jaq_json::{Num, Val, read};
 
-use crate::body::{BodyLease, BoundedText};
+use crate::body::{BoundedText, WorkLease};
 
 /// Maximum JSON container nesting depth counter aligned with `serde_json 1.0.154`
 /// `src/de.rs:63,1375-1378` (`remaining_depth: 128`, decrementing before checking `== 0`, so up to
@@ -92,7 +92,8 @@ impl Jq {
     /// Runs on `body` and keeps the first value it gives, as the body that replaces it.
     #[cfg(test)]
     pub(crate) fn run(&self, body: &str) -> JqOutcome {
-        self.run_bounded(body, usize::MAX, None)
+        let mut lease = WorkLease::for_test(1 << 20);
+        self.run_bounded(body, 1 << 20, &mut lease)
     }
 
     /// Runs on `body`, pre-checking JSON nesting depth against [`MAX_PARSE_DEPTH`], capping the
@@ -102,7 +103,7 @@ impl Jq {
         &self,
         body: &str,
         max_bytes: usize,
-        lease: Option<&mut BodyLease>,
+        lease: &mut WorkLease,
     ) -> JqOutcome {
         let Some(filter) = self.filter.get_or_init(|| build(&self.code).ok()) else {
             return JqOutcome::Failed("the filter no longer compiles");
@@ -818,7 +819,8 @@ mod tests {
         ];
         for val in samples {
             let expected = val.to_string();
-            let mut out = BoundedText::new(0, 1024, None).unwrap();
+            let mut lease = WorkLease::for_test(1024);
+            let mut out = BoundedText::new(0, 1024, &mut lease).unwrap();
             format_val_bounded(&mut out, &val).unwrap();
             assert_eq!(out.into_string(), expected, "mismatch for {val:?}");
         }
@@ -836,23 +838,27 @@ mod tests {
         // Exact formatting for positive and negative BigInts that fit within limit.
         let id = Jq::compile(".").unwrap();
         let big_pos = "1234567890123456789012345678901234567890";
+        let mut lease = WorkLease::for_test(256);
         assert_eq!(
-            id.run_bounded(big_pos, 64, None),
+            id.run_bounded(big_pos, 64, &mut lease),
             JqOutcome::Rewritten(big_pos.to_string())
         );
         let big_neg = "-9876543210987654321098765432109876543210";
         assert_eq!(
-            id.run_bounded(big_neg, 64, None),
+            id.run_bounded(big_neg, 64, &mut lease),
             JqOutcome::Rewritten(big_neg.to_string())
         );
-        assert_eq!(id.run_bounded(big_neg, 16, None), JqOutcome::Overflow);
+        assert_eq!(id.run_bounded(big_neg, 16, &mut lease), JqOutcome::Overflow);
 
         // Construct a ~5.2M-digit BigInt and assert both output and error paths reject fast
         // without allocating a multi-megabyte string via `BigInt::to_str_radix`.
         let huge_out =
             Jq::compile("reduce range(18) as $_ (100000000000000000000; . * .)").unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(huge_out.run_bounded("0", 64, None), JqOutcome::Overflow);
+        assert_eq!(
+            huge_out.run_bounded("0", 64, &mut lease),
+            JqOutcome::Overflow
+        );
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
 
         let huge_err =
@@ -860,7 +866,7 @@ mod tests {
                 .unwrap();
         let started = std::time::Instant::now();
         assert!(matches!(
-            huge_err.run_bounded("0", 64, None),
+            huge_err.run_bounded("0", 64, &mut lease),
             JqOutcome::Failed(_)
         ));
         assert!(started.elapsed() < std::time::Duration::from_secs(2));

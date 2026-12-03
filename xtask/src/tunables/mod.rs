@@ -10,6 +10,8 @@
 mod scan;
 mod value;
 
+pub(crate) use scan::{TestCfg, test_only};
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

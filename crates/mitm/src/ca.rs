@@ -225,8 +225,9 @@ impl Ca {
         self: &Arc<Self>,
         host: &str,
         alpn: &[&str],
+        tasks: &concord_common::Tasks,
     ) -> Result<Arc<ServerConfig>, CaError> {
-        let leaf = self.leaf_async(host).await?;
+        let leaf = self.leaf_async(host, tasks).await?;
         self.build_server_config(&leaf, alpn)
     }
 
@@ -267,7 +268,11 @@ impl Ca {
         Ok(leaf)
     }
 
-    async fn leaf_async(self: &Arc<Self>, host: &str) -> Result<Arc<Leaf>, CaError> {
+    async fn leaf_async(
+        self: &Arc<Self>,
+        host: &str,
+        tasks: &concord_common::Tasks,
+    ) -> Result<Arc<Leaf>, CaError> {
         let host = host.to_ascii_lowercase();
         let now = OffsetDateTime::now_utc();
         if let Some(leaf) = lock(&self.leaves).get(&host, now) {
@@ -292,7 +297,7 @@ impl Ca {
                 host: host.clone(),
             };
             let ca = self.clone();
-            tokio::task::spawn_blocking(move || {
+            tasks.spawn_blocking(move || {
                 let outcome = match ca.issue(&host, now) {
                     Ok(leaf) => {
                         let leaf = Arc::new(leaf);
@@ -955,15 +960,20 @@ mod tests {
     async fn async_leaf_coalesces_same_sni_handles_errors_renewal_and_cancellation() {
         let (_dir, home) = home();
         let ca = Arc::new(generate_ca(&home).unwrap());
+        let own = concord_common::Tasks::current(
+            tokio_util::task::TaskTracker::new(),
+            tokio_util::sync::CancellationToken::new(),
+        );
 
         let barrier = Arc::new(tokio::sync::Barrier::new(16));
         let mut tasks = Vec::new();
         for _ in 0..16 {
             let ca = ca.clone();
             let barrier = barrier.clone();
+            let own = own.clone();
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                ca.leaf_async("Coalesce.Example.Test").await.unwrap()
+                ca.leaf_async("Coalesce.Example.Test", &own).await.unwrap()
             }));
         }
         let mut results = Vec::new();
@@ -986,8 +996,12 @@ mod tests {
         let mut handles = Vec::new();
         for host in distinct {
             let ca = ca.clone();
+            let own = own.clone();
             handles.push(tokio::spawn(async move {
-                (host, ca.server_config_async(host, &["h2"]).await.unwrap())
+                (
+                    host,
+                    ca.server_config_async(host, &["h2"], &own).await.unwrap(),
+                )
             }));
         }
         for handle in handles {
@@ -997,7 +1011,7 @@ mod tests {
         }
 
         assert!(matches!(
-            ca.leaf_async("bad\u{00ff}.test").await,
+            ca.leaf_async("bad\u{00ff}.test", &own).await,
             Err(CaError::Invalid(_))
         ));
         assert!(lock(&ca.inflight).is_empty());
@@ -1008,15 +1022,18 @@ mod tests {
             expires: OffsetDateTime::now_utc(),
         });
         ca.cache_leaf("renew.example.test".into(), expired.clone());
-        let renewed = ca.leaf_async("renew.example.test").await.unwrap();
+        let renewed = ca.leaf_async("renew.example.test", &own).await.unwrap();
         assert!(!Arc::ptr_eq(&expired, &renewed));
         assert!(lock(&ca.inflight).is_empty());
 
         let ca2 = ca.clone();
-        let leader = tokio::spawn(async move { ca2.leaf_async("cancel.example.test").await });
+        let own2 = own.clone();
+        let leader =
+            tokio::spawn(async move { ca2.leaf_async("cancel.example.test", &own2).await });
         let follower = {
             let ca = ca.clone();
-            tokio::spawn(async move { ca.leaf_async("cancel.example.test").await })
+            let own = own.clone();
+            tokio::spawn(async move { ca.leaf_async("cancel.example.test", &own).await })
         };
         leader.abort();
         let got = follower.await.unwrap().unwrap();
@@ -1090,5 +1107,53 @@ mod tests {
             external.fingerprint()
         );
         assert!(ca_b.retired().is_cancelled());
+    }
+
+    #[test]
+    fn leaf_async_tracks_blocking_signing_in_tasks_tracker() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_dir, home) = home();
+            let ca = Authority::new(home).renew().unwrap();
+
+            // Occupy the sole blocking worker so leaf_async's Tasks::spawn_blocking call stays
+            // deterministically queued in the tracker until released.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            entered_rx.await.unwrap();
+
+            let tracker = tokio_util::task::TaskTracker::new();
+            let tasks = concord_common::Tasks::current(
+                tracker.clone(),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let ca_task = ca.clone();
+            let fut =
+                tokio::spawn(
+                    async move { ca_task.leaf_async("tracked.example.test", &tasks).await },
+                );
+            tokio::task::yield_now().await;
+            assert_eq!(
+                tracker.len(),
+                1,
+                "leaf_async must register its blocking leaf signing in Tasks::tracker"
+            );
+
+            drop(release_tx);
+            blocker.await.unwrap();
+            let leaf = fut.await.unwrap().unwrap();
+            assert!(!leaf.der.is_empty());
+            tracker.close();
+            tracker.wait().await;
+            assert_eq!(tracker.len(), 0);
+        });
     }
 }

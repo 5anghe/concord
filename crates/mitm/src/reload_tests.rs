@@ -896,11 +896,11 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
 
     // Launch a slow timed-out jq job on gen 1's shared JqSlots (stays in_flight == 1 until exit).
     let slow_rules = engine1.core.config.rules.body_rewrites.clone();
-    let pool = Arc::new(tokio::sync::Semaphore::new(2048));
+    let pool = crate::body_pool::BodyPool::new(2048);
     let mut raw_buf = VecDeque::new();
     raw_buf.push_back(Bytes::from_static(b"{}"));
     let work1 = crate::rewrite::RewriteWork {
-        lease: crate::rewrite::BodyLease::new(pool.clone(), None, 0),
+        lease: crate::rewrite::BodyLease::empty(pool.clone()).into_work().0,
         raw: raw_buf,
         decoded: None,
         trailers: None,
@@ -913,6 +913,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
         slow_rules,
         Duration::from_millis(1),
         engine1.core.shared.jq_slots.clone(),
+        &tasks,
     )
     .await;
     assert!(timed.is_none());
@@ -962,7 +963,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
     let mut raw_buf2 = VecDeque::new();
     raw_buf2.push_back(Bytes::from_static(br#"{"a":"1","b":"2"}"#));
     let work2 = crate::rewrite::RewriteWork {
-        lease: crate::rewrite::BodyLease::new(pool, None, 0),
+        lease: crate::rewrite::BodyLease::empty(pool).into_work().0,
         raw: raw_buf2,
         decoded: None,
         trailers: None,
@@ -975,6 +976,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
         fast_rules,
         Duration::from_millis(20),
         engine2.core.shared.jq_slots.clone(),
+        &engine2.core.tasks,
     )
     .await;
     assert!(
@@ -1002,4 +1004,110 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
     );
     let text = client.send(request).await.unwrap().text();
     assert_eq!(text.rsplit('|').next().unwrap_or_default(), r#""two""#);
+}
+
+#[tokio::test]
+async fn body_pool_is_shared_across_reloads_and_tightens_limit_without_overlap() {
+    let (_server, rig) = rig_knowing(Vec::new()).await;
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+
+    // Gen 1: body-buffer = 1024; hold the entire 1024-byte budget across reload.
+    let raw_gen1: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "limits": {
+            "max-body-size": 512,
+            "body-buffer": 1024,
+            "capture-bytes": 1048576,
+        },
+        "body-rewrite": [r"http-response ^https://example\.test/a foo bar"],
+    }))
+    .unwrap();
+    let p1 = rig
+        .mitm
+        .prepare(
+            crate::testing::target_from_def(
+                MitmDef::read(&raw_gen1),
+                false,
+                rig.mitm.current_trust(),
+            ),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(
+        rig.mitm
+            .commit(p1, tasks.clone())
+            .unwrap()
+            .errors
+            .is_empty()
+    );
+    let engine1 = rig.mitm.engine().unwrap();
+    assert_eq!(engine1.core.shared.bodies.limit(), 1024);
+    let held_g1 = engine1.core.shared.bodies.try_acquire(1024).unwrap();
+    assert_eq!(engine1.core.shared.bodies.used(), 1024);
+    assert_eq!(engine1.core.shared.bodies.available_permits(), 0);
+
+    // Gen 2: reload tightening body-buffer to 512 while Gen 1 still holds 1024 bytes.
+    let raw_gen2: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "limits": {
+            "max-body-size": 256,
+            "body-buffer": 512,
+            "capture-bytes": 1048576,
+        },
+        "body-rewrite": [r"http-response ^https://example\.test/b foo bar"],
+    }))
+    .unwrap();
+    let p2 = rig
+        .mitm
+        .prepare(
+            crate::testing::target_from_def(
+                MitmDef::read(&raw_gen2),
+                false,
+                rig.mitm.current_trust(),
+            ),
+            &tasks,
+        )
+        .await
+        .unwrap();
+    assert!(rig.mitm.commit(p2, tasks).unwrap().errors.is_empty());
+    let engine2 = rig.mitm.engine().unwrap();
+    assert!(!Arc::ptr_eq(&engine1, &engine2));
+    assert!(
+        Arc::ptr_eq(&engine1.core.shared.bodies, &engine2.core.shared.bodies),
+        "body pool must be shared across MitmEngine reloads"
+    );
+    assert_eq!(engine2.core.shared.bodies.limit(), 512);
+    assert_eq!(engine2.core.shared.bodies.used(), 1024);
+    assert!(
+        engine2.core.shared.bodies.try_acquire(1).is_none(),
+        "gen 2 must not overlap past shared limit while gen 1 holds body permits"
+    );
+
+    // Async waiter on Gen 2 stays blocked until Gen 1 drops its permit, then acquires immediately.
+    let g2_waiter = tokio::spawn({
+        let pool = engine2.core.shared.bodies.clone();
+        async move { pool.acquire(256).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !g2_waiter.is_finished(),
+        "gen 2 acquire must wait while gen 1 holds shared pool"
+    );
+    drop(held_g1);
+    let g2_permit = tokio::time::timeout(Duration::from_secs(2), g2_waiter)
+        .await
+        .expect("gen 2 waiter woke after gen 1 permit dropped")
+        .unwrap();
+    assert_eq!(engine2.core.shared.bodies.used(), 256);
+    assert!(engine2.core.shared.bodies.try_acquire(257).is_none());
+    drop(g2_permit);
+    assert_eq!(engine2.core.shared.bodies.used(), 0);
 }
