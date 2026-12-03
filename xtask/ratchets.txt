@@ -5,7 +5,7 @@ fn-lines crates/config/src/profile.rs::load_raw 170
 fn-lines crates/config/src/profile.rs::resolve_groups 144 raised from 142: a group in `use` and GLOBAL as a member are refused at load, as mihomo does
 fn-lines crates/config/src/rule.rs::build_cond 124
 fn-lines crates/dns/src/build.rs::Resolver::assemble 147 raised from 144: this entry replaces Resolver::new 149, whose body measured 144; the body moved here under a new name and takes the resolver a joined network's own lookups use; back down when the nameserver groups are assembled apart from the resolver
-fn-lines crates/rules/src/compile.rs::node_for_cond 169 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
+fn-lines crates/rules/src/compile.rs::node_for_cond 160 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
 fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
 fn-lines crates/tun/src/route/linux.rs::rules_for 164
 fn-lines tools/bench/src/cases.rs::build 280

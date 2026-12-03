@@ -797,6 +797,80 @@ fn compile_errors_read_like_mihomo() {
 }
 
 #[test]
+fn a_classical_provider_can_refer_to_domain_sets_but_not_classical_sets() {
+    let kit = Kit::new();
+    let classical = kit.sets.declare("classical", Behavior::Classical);
+    fill(&kit, "names", Behavior::Domain, &["a.example"]);
+    let entries = [
+        "AND,((RULE-SET,classical),(DOMAIN,b.example))".to_string(),
+        "AND,((RULE-SET,names),(DOMAIN,a.example))".to_string(),
+    ];
+    let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8));
+    assert_eq!(parsed.warnings.len(), 1);
+    assert_eq!(parsed.set.count(), 1);
+    assert!(classical.store(parsed.set));
+    assert!(classical.match_domain("a.example", &kit.geo));
+}
+
+#[test]
+fn sub_rule_verification_preserves_the_cycle_path() {
+    let kit = Kit::new();
+    let rules = IndexMap::from([
+        ("root".to_string(), defs(&["SUB-RULE,(DOMAIN,a.com),a"])),
+        ("a".to_string(), defs(&["SUB-RULE,(DOMAIN,a.com),b"])),
+        ("b".to_string(), defs(&["SUB-RULE,(DOMAIN,a.com),a"])),
+    ]);
+    let result = RouteProgram::compile(&[], &rules, &kit.env(8));
+    assert!(matches!(result, Err(CompileError::SubRuleCycle(path)) if path == "root->a->b->a"));
+}
+
+#[test]
+fn sub_rule_verification_reports_the_first_missing_target_before_a_cycle() {
+    let kit = Kit::new();
+    let rules = IndexMap::from([(
+        "a".to_string(),
+        defs(&[
+            "SUB-RULE,(DOMAIN,a.com),missing",
+            "SUB-RULE,(DOMAIN,a.com),a",
+        ]),
+    )]);
+    let result = RouteProgram::compile(&[], &rules, &kit.env(8));
+    assert!(
+        matches!(result, Err(CompileError::UnknownSubRule { index: 0, name, .. }) if name == "missing")
+    );
+}
+
+#[test]
+fn compilation_bounds_nesting_in_typed_rules() {
+    let kit = Kit::new();
+    let mut rules = defs(&["DOMAIN,example.com,DIRECT"]);
+    rules[0].cond = (0..64).fold(rules[0].cond.clone(), |inner, _| Cond::Not(Box::new(inner)));
+    match RouteProgram::compile(&rules, &Default::default(), &kit.env(8)) {
+        Err(CompileError::Invalid { message, .. }) => assert!(message.contains("nesting")),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("accepted an over-depth typed rule"),
+    }
+}
+
+#[test]
+fn a_long_sub_rule_chain_can_share_a_verified_suffix() {
+    let kit = Kit::new();
+    let count = 256;
+    let mut subs: IndexMap<String, Vec<RuleDef>> = (0..count)
+        .map(|i| {
+            let line = format!("SUB-RULE,(DOMAIN,a.com),sub-{}", i + 1);
+            (format!("sub-{i}"), defs(&[&line]))
+        })
+        .collect();
+    subs.insert(format!("sub-{count}"), defs(&["DOMAIN,a.com,DIRECT"]));
+    subs.insert(
+        "share".to_string(),
+        defs(&["SUB-RULE,(DOMAIN,a.com),sub-128"]),
+    );
+    assert!(RouteProgram::compile(&[], &subs, &kit.env(8)).is_ok());
+}
+
+#[test]
 fn demands_and_rule_info() {
     let kit = Kit::new();
     let program = kit.compile(&["DOMAIN-SUFFIX,a.com,A", "NETWORK,udp,B"], 8);

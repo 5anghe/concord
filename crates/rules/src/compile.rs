@@ -5,7 +5,9 @@ use std::sync::Arc;
 use concord_common::{InboundKind, Network};
 use concord_config::filter::{Matcher, compile_pattern};
 use concord_config::mitm::{delegatable_within_nfa_limit, regex_source};
-use concord_config::rule::{Cond, NetworkKind, RuleDef, RuleLines, parse_rule};
+use concord_config::rule::{
+    Cond, NetworkKind, RuleDef, RuleLines, SubRuleError, parse_rule, verify_sub_rules,
+};
 use indexmap::IndexMap;
 
 use crate::Behavior;
@@ -13,7 +15,7 @@ use crate::eval::{GeoIpSource, Node, PortKind, ProcessMode, inbound_bit};
 use crate::geo::{GeoError, GeoFile};
 use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
 use crate::ruleset::RuleSetHandle;
-use crate::runs::{CompiledUrl, UrlNode, UrlSet, UrlSlots};
+use crate::runs::{CompiledUrl, UrlNode, UrlSlots};
 use crate::text::go_lower;
 
 mod classical;
@@ -48,6 +50,11 @@ impl Loc<'_> {
     }
 }
 
+enum CompileMode<'s> {
+    Program(&'s mut UrlSlots),
+    Classical,
+}
+
 struct Cx<'e> {
     env: &'e CompileEnv,
     targets: Vec<Box<str>>,
@@ -56,22 +63,21 @@ struct Cx<'e> {
     empty_sub: u32,
     demands: Demands,
     rule_sets: Vec<(Arc<RuleSetHandle>, bool, bool)>,
-    check_targets: bool,
+    mode: CompileMode<'e>,
     deferred_geo: Vec<GeoFile>,
     scripts: Vec<Box<str>>,
-    url_slots: Option<UrlSlots>,
 }
 
 impl<'e> Cx<'e> {
-    fn for_program(env: &'e CompileEnv) -> Self {
-        Self::with_mode(env, true, Some(UrlSlots::default()))
+    fn for_program(env: &'e CompileEnv, slots: &'e mut UrlSlots) -> Self {
+        Self::with_mode(env, CompileMode::Program(slots))
     }
 
     fn for_classical(env: &'e CompileEnv) -> Self {
-        Self::with_mode(env, false, None)
+        Self::with_mode(env, CompileMode::Classical)
     }
 
-    fn with_mode(env: &'e CompileEnv, check_targets: bool, url_slots: Option<UrlSlots>) -> Self {
+    fn with_mode(env: &'e CompileEnv, mode: CompileMode<'e>) -> Self {
         Cx {
             env,
             targets: Vec::new(),
@@ -80,23 +86,39 @@ impl<'e> Cx<'e> {
             empty_sub: 0,
             demands: Demands::default(),
             rule_sets: Vec::new(),
-            check_targets,
+            mode,
             deferred_geo: Vec::new(),
             scripts: Vec::new(),
-            url_slots,
         }
     }
 
     fn add_url_leaf(&mut self, url: CompiledUrl, loc: &Loc<'_>) -> Result<UrlNode, CompileError> {
-        match &mut self.url_slots {
-            Some(slots) => Ok(slots.alloc(url, loc.section, loc.index, loc.line)),
-            None => match url {
+        match &mut self.mode {
+            CompileMode::Program(slots) => Ok(slots.alloc(url, loc.section, loc.index, loc.line)),
+            CompileMode::Classical => match url {
                 CompiledUrl::Fancy(regex) => Ok(UrlNode::Fancy(Box::new(regex))),
                 CompiledUrl::Delegated { source, .. } => fancy_regex::Regex::new(&source)
                     .map(|regex| UrlNode::Fancy(Box::new(regex)))
                     .map_err(|err| loc.invalid(err.to_string())),
             },
         }
+    }
+
+    fn rule_set(&self, name: &str, loc: &Loc<'_>) -> Result<Arc<RuleSetHandle>, CompileError> {
+        let handle = self
+            .env
+            .rule_sets
+            .get(name)
+            .ok_or_else(|| CompileError::UnknownRuleSet {
+                section: loc.section.to_string(),
+                index: loc.index,
+                line: loc.line.to_string(),
+                name: name.to_string(),
+            })?;
+        if matches!(self.mode, CompileMode::Classical) && handle.behavior() == Behavior::Classical {
+            return Err(loc.invalid("classical rule sets cannot reference classical rule sets"));
+        }
+        Ok(handle.clone())
     }
 
     fn intern(&mut self, target: &str) -> Result<u16, CompileError> {
@@ -142,8 +164,21 @@ fn compile_from<D: Borrow<RuleDef>>(
     if sub_rules.keys().any(String::is_empty) {
         return Err(CompileError::EmptySubRuleName);
     }
-    verify_sub_rules(sub_rules)?;
-    let mut cx = Cx::for_program(env);
+    verify_sub_rules(sub_rules).map_err(|err| match err {
+        SubRuleError::Cycle(path) => CompileError::SubRuleCycle(path),
+        SubRuleError::Unknown {
+            source,
+            index,
+            rule,
+        } => CompileError::UnknownSubRule {
+            section: format!("sub-rules[{source}]"),
+            index,
+            line: rule.text.clone(),
+            name: rule.target.clone(),
+        },
+    })?;
+    let mut url_slots = UrlSlots::default();
+    let mut cx = Cx::for_program(env, &mut url_slots);
     for (id, name) in sub_rules.keys().enumerate() {
         cx.sub_ids.insert(name, id as u32);
     }
@@ -163,15 +198,6 @@ fn compile_from<D: Borrow<RuleDef>>(
             classical.push(handle.clone());
         }
     }
-    let url_set = match cx.url_slots {
-        Some(slots) => slots.build().map_err(|err| CompileError::Invalid {
-            section: err.section,
-            index: err.index,
-            line: err.line,
-            message: err.message,
-        })?,
-        None => UrlSet::empty(),
-    };
     let pass_target = cx
         .targets
         .iter()
@@ -186,40 +212,17 @@ fn compile_from<D: Borrow<RuleDef>>(
         demands: cx.demands,
         deferred_geo: cx.deferred_geo.into_boxed_slice(),
         scripts: cx.scripts.into_boxed_slice(),
-        url_set,
+        url_set: url_slots.build().map_err(|err| CompileError::Invalid {
+            section: err.section,
+            index: err.index,
+            line: err.line,
+            message: err.message,
+        })?,
         pass_target,
         stats_active: std::sync::atomic::AtomicBool::new(false),
         stats: arc_swap::ArcSwapOption::empty(),
         stats_toggle: std::sync::Mutex::new(()),
     })
-}
-
-fn verify_sub_rules(sub_rules: &IndexMap<String, Vec<RuleDef>>) -> Result<(), CompileError> {
-    for name in sub_rules.keys() {
-        let mut path = Vec::new();
-        verify_from(name, sub_rules, &mut path)?;
-    }
-    Ok(())
-}
-
-fn verify_from<'a>(
-    name: &'a str,
-    sub_rules: &'a IndexMap<String, Vec<RuleDef>>,
-    path: &mut Vec<&'a str>,
-) -> Result<(), CompileError> {
-    path.push(name);
-    for rule in sub_rules.get(name).into_iter().flatten() {
-        if !matches!(rule.cond, Cond::SubRule(_)) || !sub_rules.contains_key(&rule.target) {
-            continue;
-        }
-        if path.contains(&rule.target.as_str()) {
-            path.push(&rule.target);
-            return Err(CompileError::SubRuleCycle(path.join("->")));
-        }
-        verify_from(&rule.target, sub_rules, path)?;
-    }
-    path.pop();
-    Ok(())
 }
 
 /// mihomo runs a top-level `SUB-RULE` aimed at a proxy as a rule that never matches.
@@ -319,7 +322,7 @@ fn script(
     resolves: bool,
     loc: &Loc<'_>,
 ) -> Result<Node, CompileError> {
-    if !cx.check_targets {
+    if matches!(cx.mode, CompileMode::Classical) {
         return Err(loc.invalid("unsupported rule type on classical rule-set: SCRIPT"));
     }
     let id = match cx.scripts.iter().position(|known| **known == *name) {
@@ -470,16 +473,7 @@ fn node_for_cond(
         Cond::RuleSet(name) => {
             cx.demands.domain = true;
             ip_view(cx, src, resolves && !src);
-            let handle =
-                cx.env
-                    .rule_sets
-                    .get(name)
-                    .ok_or_else(|| CompileError::UnknownRuleSet {
-                        section: loc.section.to_string(),
-                        index: loc.index,
-                        line: loc.line.to_string(),
-                        name: name.clone(),
-                    })?;
+            let handle = cx.rule_set(name, loc)?;
             cx.rule_sets.push((handle.clone(), src, resolves && !src));
             Node::RuleSet {
                 handle,

@@ -1,3 +1,4 @@
+use concord_common::budget::{ByteBudget, DEFAULT_RESOURCE_LIMIT, max_slice_bytes};
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -284,6 +285,11 @@ impl ProxyProviderDef {
             .collect::<Result<Vec<_>>>()?;
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
+        let limit = match &self.source {
+            ProxySource::Http(source) if source.size_limit > 0 => source.size_limit as u64,
+            _ => DEFAULT_RESOURCE_LIMIT,
+        };
+        let mut name_bytes = ByteBudget::new(limit.min(max_slice_bytes()));
         for mut mapping in proxies {
             let Some(Value::String(name)) = mapping.get("name") else {
                 continue;
@@ -312,7 +318,7 @@ impl ProxyProviderDef {
                     Value::String(self.dialer_proxy.clone()),
                 );
             }
-            self.apply_override(&mut mapping, &rewrites);
+            self.apply_override(&mut mapping, &rewrites, &mut name_bytes)?;
             out.push(mapping);
         }
         if out.is_empty() {
@@ -325,7 +331,12 @@ impl ProxyProviderDef {
         Ok(out)
     }
 
-    fn apply_override(&self, mapping: &mut Map, rewrites: &[(filter::Matcher, &str)]) {
+    fn apply_override(
+        &self,
+        mapping: &mut Map,
+        rewrites: &[(filter::Matcher, &str)],
+        name_bytes: &mut ByteBudget,
+    ) -> Result<()> {
         let o = &self.override_;
         let flags = [
             ("tfo", o.tfo),
@@ -355,20 +366,34 @@ impl ProxyProviderDef {
         if let Some(mark) = o.routing_mark {
             put(mapping, "routing-mark", Value::from(mark));
         }
+        if rewrites.is_empty() && o.additional_prefix.is_none() && o.additional_suffix.is_none() {
+            return Ok(());
+        }
         let mut name = mapping
             .get("name")
             .and_then(scalar_text)
             .unwrap_or_default();
         for (matcher, target) in rewrites {
-            name = matcher.replace_all(&name, target);
+            name = matcher
+                .replace_all(&name, target, name_bytes.used() + name_bytes.remaining())
+                .map_err(|err| err.prefixed("proxy name replace error: "))?;
         }
-        if let Some(prefix) = &o.additional_prefix {
-            name = format!("{prefix}{name}");
-        }
-        if let Some(suffix) = &o.additional_suffix {
-            name.push_str(suffix);
-        }
-        mapping.insert("name".into(), Value::String(name));
+        let prefix = o.additional_prefix.as_deref().unwrap_or_default();
+        let suffix = o.additional_suffix.as_deref().unwrap_or_default();
+        let length = prefix
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(suffix.len());
+        name_bytes
+            .charge_usize(length)
+            .map_err(|err| ConfigError::new(err.to_string()))?;
+        let value = if prefix.is_empty() && suffix.is_empty() {
+            name
+        } else {
+            format!("{prefix}{name}{suffix}")
+        };
+        mapping.insert("name".into(), Value::String(value));
+        Ok(())
     }
 }
 
@@ -606,6 +631,59 @@ mod tests {
             panic!("{parsed:?}");
         };
         assert!(!trojan.tls.skip_cert_verify);
+    }
+
+    #[test]
+    fn provider_name_expansion_is_bounded_by_the_resource_limit() {
+        let provider = |limit| {
+            parse_proxy_provider(
+                "p",
+                &map(json!({"type": "http", "url": "https://example.com/nodes",
+                    "size-limit": limit, "override": {"additional-suffix": "!",
+                    "proxy-name": [{"pattern": "(blue)", "target": "$1-$1"}]}})),
+            )
+            .unwrap()
+        };
+        let nodes = || vec![map(json!({"name": "blue", "type": "direct"}))];
+        assert_eq!(
+            provider(10).select_proxies(nodes()).unwrap()[0]["name"],
+            "blue-blue!"
+        );
+        assert!(provider(9).select_proxies(nodes()).is_err());
+    }
+
+    #[test]
+    fn provider_rewrites_bound_intermediate_names_and_the_published_sum() {
+        let provider = |limit, rewrites: Value| {
+            parse_proxy_provider(
+                "p",
+                &map(json!({"type": "http", "url": "https://example.com/nodes",
+                    "size-limit": limit, "override": {"proxy-name": rewrites}})),
+            )
+            .unwrap()
+        };
+        let nodes = || {
+            vec![
+                map(json!({"name": "green", "type": "direct"})),
+                map(json!({"name": "blue", "type": "direct"})),
+            ]
+        };
+        let grow_then_shrink = json!([
+            {"pattern": "^blue$", "target": "blue-blue"},
+            {"pattern": "^blue-blue$", "target": "blue"},
+        ]);
+        assert!(
+            provider(9, grow_then_shrink.clone())
+                .select_proxies(nodes())
+                .is_ok()
+        );
+        assert!(
+            provider(8, grow_then_shrink)
+                .select_proxies(nodes())
+                .is_err()
+        );
+        let growing = json!([{"pattern": "^(.*)$", "target": "$1$1"}]);
+        assert!(provider(17, growing).select_proxies(nodes()).is_err());
     }
 
     #[test]

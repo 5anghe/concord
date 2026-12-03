@@ -1,3 +1,7 @@
+use std::ops::Range;
+
+use concord_common::budget::ByteBudget;
+
 use crate::error::{ConfigError, Result};
 
 #[derive(Clone, Debug)]
@@ -13,15 +17,143 @@ impl Matcher {
             Matcher::Fancy(re) => re.is_match(text).unwrap_or(false),
         }
     }
-}
 
-impl Matcher {
-    pub fn replace_all(&self, text: &str, replacement: &str) -> String {
+    pub(crate) fn replace_all(&self, text: &str, replacement: &str, limit: u64) -> Result<String> {
         match self {
-            Matcher::Plain(re) => re.replace_all(text, replacement).into_owned(),
-            Matcher::Fancy(re) => re.replace_all(text, replacement).into_owned(),
+            Matcher::Plain(re) => replace_captures(
+                text,
+                replacement,
+                limit,
+                re.captures_iter(text)
+                    .filter_map(|c| c.get(0).map(|m| Ok((m.range(), c)))),
+                regex::Captures::len,
+                |c, i| c.get(i).map(|m| m.as_str()),
+                |c, n| c.name(n).map(|m| m.as_str()),
+            ),
+            Matcher::Fancy(re) => replace_captures(
+                text,
+                replacement,
+                limit,
+                re.captures_iter(text).map(|result| {
+                    let c = result.map_err(|err| ConfigError::new(err.to_string()))?;
+                    let m = c.get(0).ok_or_else(|| ConfigError::new("missing match"))?;
+                    Ok((m.range(), c))
+                }),
+                fancy_regex::Captures::len,
+                |c, i| c.get(i).map(|m| m.as_str()),
+                |c, n| c.name(n).map(|m| m.as_str()),
+            ),
         }
     }
+}
+
+struct Replacement {
+    budget: ByteBudget,
+    text: String,
+}
+
+impl Replacement {
+    fn append(&mut self, text: &str) -> Result<()> {
+        self.budget
+            .charge_usize(text.len())
+            .map_err(|err| ConfigError::new(err.to_string()))?;
+        self.text
+            .try_reserve(text.len())
+            .map_err(|err| ConfigError::new(err.to_string()))?;
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+fn replace_captures<'t, C>(
+    text: &'t str,
+    replacement: &str,
+    limit: u64,
+    matches: impl Iterator<Item = Result<(Range<usize>, C)>>,
+    groups: impl Fn(&C) -> usize,
+    by_index: impl Fn(&C, usize) -> Option<&'t str>,
+    by_name: impl Fn(&C, &str) -> Option<&'t str>,
+) -> Result<String> {
+    let mut out = Replacement {
+        budget: ByteBudget::new(limit),
+        text: String::new(),
+    };
+    let mut end = 0;
+    for result in matches {
+        let (matched, caps) = result?;
+        out.append(text.get(end..matched.start).unwrap_or_default())?;
+        end = matched.end;
+        write_expansion(
+            &mut out,
+            replacement,
+            text,
+            matched,
+            groups(&caps),
+            |i| by_index(&caps, i),
+            |n| by_name(&caps, n),
+        )?;
+    }
+    out.append(text.get(end..).unwrap_or_default())?;
+    Ok(out.text)
+}
+
+fn write_expansion<'a>(
+    out: &mut Replacement,
+    mut template: &str,
+    input: &'a str,
+    matched: Range<usize>,
+    groups: usize,
+    by_index: impl Fn(usize) -> Option<&'a str>,
+    by_name: impl Fn(&str) -> Option<&'a str>,
+) -> Result<()> {
+    while let Some((literal, tail)) = template.split_once('$') {
+        out.append(literal)?;
+        if let Some((first, rest)) = tail.split_at_checked(1) {
+            let special = match first {
+                "$" => Some("$"),
+                "&" => Some(input.get(matched.clone()).unwrap_or_default()),
+                "`" => Some(input.get(..matched.start).unwrap_or_default()),
+                "'" => Some(input.get(matched.end..).unwrap_or_default()),
+                "+" => Some(groups.checked_sub(1).and_then(&by_index).unwrap_or("")),
+                "_" => Some(input),
+                _ => None,
+            };
+            if let Some(text) = special {
+                out.append(text)?;
+                template = rest;
+                continue;
+            }
+        }
+        let reference = if let Some(braced) = tail.strip_prefix('{') {
+            braced.split_once('}')
+        } else {
+            let end = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            tail.split_at_checked(end)
+                .filter(|(name, _)| !name.is_empty())
+        };
+        if let Some((name, rest)) = reference {
+            let digits = name.bytes().all(|b| b.is_ascii_digit());
+            let captured = if digits {
+                name.parse()
+                    .ok()
+                    .filter(|&i| i < groups)
+                    .and_then(&by_index)
+            } else {
+                by_name(name)
+            };
+            if let Some(captured) = captured {
+                out.append(captured)?;
+            }
+            template = rest;
+        } else {
+            out.append("$")?;
+            template = tail;
+        }
+    }
+    out.append(template)
 }
 
 pub fn compile_pattern(pattern: &str, ignore_case: bool) -> Result<Matcher> {
@@ -147,6 +279,76 @@ mod tests {
         let filter = CompiledFilter::compile("(?i)(?<![a-z])hk(?![a-z])").unwrap();
         assert!(filter.is_match("HK 01"));
         assert!(!filter.is_match("CHKS 1"));
+    }
+
+    #[test]
+    fn replacement_preserves_literal_and_named_capture_syntax() {
+        let text = "blue and red";
+        let plain = regex::Regex::new(r"(?P<word>blue|red)").unwrap();
+        let replacement = r"${word}/$1/$$/$missing";
+        let expected = plain.replace_all(text, replacement).into_owned();
+        assert_eq!(
+            Matcher::Plain(plain)
+                .replace_all(text, replacement, 64)
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn replacement_looks_up_only_in_range_capture_indices() {
+        let mut out = Replacement {
+            budget: ByteBudget::new(64),
+            text: String::new(),
+        };
+        write_expansion(
+            &mut out,
+            "$0/${1}/$2/${2}",
+            "blue",
+            0..4,
+            2,
+            |index| Some(["match", "group"][index]),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(out.text, "match/group//");
+
+        let half_plus_one = usize::MAX / 2 + 1;
+        let template = format!("$1/${half_plus_one}/${{{half_plus_one}}}/${}", usize::MAX);
+        for pattern in [r"(blue)", r"(?=blue)(blue)"] {
+            let matcher = compile_pattern(pattern, false).unwrap();
+            assert_eq!(
+                matcher.replace_all("blue", &template, 64).unwrap(),
+                "blue///"
+            );
+        }
+    }
+
+    #[test]
+    fn go_replacement_expansions_work_in_both_matchers() {
+        for pattern in [r"(blue)", r"(?=blue)(blue)"] {
+            let matcher = compile_pattern(pattern, false).unwrap();
+            assert_eq!(
+                matcher
+                    .replace_all("a blue b", "$&/$`/$'/$+/$_/$$", 128)
+                    .unwrap(),
+                "a blue/a / b/blue/a blue b/$ b",
+            );
+        }
+    }
+
+    #[test]
+    fn fancy_capture_errors_are_returned() {
+        let re = fancy_regex::RegexBuilder::new(r"(?=a)(a+)\1b")
+            .backtrack_limit(0)
+            .build()
+            .unwrap();
+        let matcher = Matcher::Fancy(re);
+        let error = matcher.replace_all("aaaa", "color", 64).unwrap_err();
+        assert!(
+            error.message().to_ascii_lowercase().contains("backtrack"),
+            "{error}"
+        );
     }
 
     #[test]

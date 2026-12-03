@@ -1,5 +1,9 @@
 use std::fmt;
 
+mod composition;
+
+pub use composition::{SubRuleError, verify_sub_rules};
+
 use crate::error::{ConfigError, Result};
 use crate::filter;
 use crate::net::{IpCidr, PortRange, parse_port_ranges, parse_unsigned_ranges};
@@ -155,6 +159,22 @@ impl Cond {
             Cond::Flagged { cond, .. } => cond.scripts(out),
             _ => {}
         }
+    }
+
+    pub fn validate_nesting(&self) -> Result<()> {
+        fn check(cond: &Cond, remaining: usize) -> Result<()> {
+            let remaining = remaining.checked_sub(1).ok_or_else(nesting_error)?;
+            match cond {
+                Cond::And(children) | Cond::Or(children) => {
+                    children.iter().try_for_each(|c| check(c, remaining))
+                }
+                Cond::SubRule(inner) | Cond::Not(inner) | Cond::Flagged { cond: inner, .. } => {
+                    check(inner, remaining)
+                }
+                _ => Ok(()),
+            }
+        }
+        check(self, MAX_RULE_NESTING)
     }
 }
 
@@ -394,7 +414,8 @@ pub fn parse_rule(line: &str) -> Result<RuleDef> {
     if parts.target.is_empty() {
         return Err(ConfigError::new("format invalid"));
     }
-    let (cond, src, no_resolve) = build_cond(&parts)?;
+    let (cond, src, no_resolve) = build_cond(&parts, MAX_RULE_NESTING)?;
+    cond.validate_nesting()?;
     let extended = parts.params.iter().any(|p| p == EXTENDED_MATCHING)
         && matches!(
             cond,
@@ -415,6 +436,13 @@ pub fn parse_rule(line: &str) -> Result<RuleDef> {
 
 pub const EXTENDED_MATCHING: &str = "extended-matching";
 pub const REQUIRES_RESOLVE: &str = "requires-resolve";
+// Two rule trees can share the worker stack across a provider lookup. Half of the
+// default 2 MiB stack, at 16 KiB of headroom per level, leaves 32 levels per tree.
+const MAX_RULE_NESTING: usize = 32;
+
+fn nesting_error() -> ConfigError {
+    ConfigError::new("rule nesting limit exceeded")
+}
 
 fn flags(params: &[String]) -> (bool, bool) {
     let src = params.iter().any(|p| p == "src");
@@ -481,9 +509,9 @@ const IN_TYPES: &[&str] = &[
     "SOCKS",
 ];
 
-fn build_cond(parts: &Parts) -> Result<(Cond, bool, bool)> {
-    let kind = parts.kind.as_str();
-    let payload = parts.payload.as_str();
+fn build_cond(parts: &Parts, remaining: usize) -> Result<(Cond, bool, bool)> {
+    let remaining = remaining.checked_sub(1).ok_or_else(nesting_error)?;
+    let (kind, payload) = (parts.kind.as_str(), parts.payload.as_str());
     if kind != "MATCH" && payload.is_empty() {
         return Err(ConfigError::new(format!(
             "missing subsequent parameters: {kind}"
@@ -590,11 +618,11 @@ fn build_cond(parts: &Parts) -> Result<(Cond, bool, bool)> {
             name: owned(),
             requires_resolve: parts.params.iter().any(|p| p == REQUIRES_RESOLVE),
         },
-        "AND" => Cond::And(parse_logic(payload)?),
-        "OR" => Cond::Or(parse_logic(payload)?),
-        "NOT" => Cond::Not(only_one(parse_logic(payload)?, "not rule")?),
+        "AND" => Cond::And(parse_logic(payload, remaining)?),
+        "OR" => Cond::Or(parse_logic(payload, remaining)?),
+        "NOT" => Cond::Not(only_one(parse_logic(payload, remaining)?, "not rule")?),
         "SUB-RULE" => Cond::SubRule(only_one(
-            parse_logic(&format!("({payload})"))?,
+            parse_logic(&format!("({payload})"), remaining)?,
             "Sub-Rule rule",
         )?),
         "RULE-SET" => Cond::RuleSet(owned()),
@@ -613,7 +641,7 @@ fn only_one(mut inner: Vec<Cond>, what: &str) -> Result<Box<Cond>> {
     }
 }
 
-fn parse_logic(payload: &str) -> Result<Vec<Cond>> {
+fn parse_logic(payload: &str, remaining: usize) -> Result<Vec<Cond>> {
     if !payload.starts_with('(') || !payload.ends_with(')') {
         return Err(ConfigError::new("payload format error"));
     }
@@ -632,7 +660,7 @@ fn parse_logic(payload: &str) -> Result<Vec<Cond>> {
     let mut rules = Vec::with_capacity(top.len());
     for (start, end) in top {
         let sub = payload.get(start + 1..end).unwrap_or_default();
-        rules.push(sub_rule(sub)?);
+        rules.push(sub_rule(sub, remaining)?);
     }
     Ok(rules)
 }
@@ -660,7 +688,7 @@ fn paren_ranges(payload: &str) -> Result<Vec<(usize, usize)>> {
     Ok(ranges)
 }
 
-fn sub_rule(text: &str) -> Result<Cond> {
+fn sub_rule(text: &str, remaining: usize) -> Result<Cond> {
     let parts = split_rule(text, false);
     match parts.kind.as_str() {
         "MATCH" | "SUB-RULE" => Err(ConfigError::new(format!(
@@ -668,7 +696,7 @@ fn sub_rule(text: &str) -> Result<Cond> {
             parts.kind
         ))),
         "" => Err(ConfigError::new(format!("[{text}] format is error"))),
-        _ => build_cond(&parts).map(|(cond, src, no_resolve)| {
+        _ => build_cond(&parts, remaining).map(|(cond, src, no_resolve)| {
             let source_variant = matches!(
                 cond,
                 Cond::SrcGeoIp(_) | Cond::SrcIpAsn(_) | Cond::SrcIpCidr(_) | Cond::SrcIpSuffix(_)
@@ -859,6 +887,26 @@ mod tests {
         ));
         assert!(matches!(&items[2], Cond::IpCidr(_)));
         assert_eq!(items[0].type_name(), "IP-CIDR");
+    }
+
+    #[test]
+    fn logic_depth_is_checked_during_parsing() {
+        fn rule(depth: usize) -> String {
+            let text = "DOMAIN,example.com";
+            format!(
+                "{}{text}{},DIRECT",
+                "NOT,((".repeat(depth),
+                "))".repeat(depth)
+            )
+        }
+
+        assert!(parse_rule(&rule(MAX_RULE_NESTING - 1)).is_ok());
+        assert!(
+            parse_rule(&rule(MAX_RULE_NESTING))
+                .unwrap_err()
+                .message()
+                .contains("nesting")
+        );
     }
 
     #[test]

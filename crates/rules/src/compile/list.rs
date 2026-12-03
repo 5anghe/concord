@@ -235,8 +235,11 @@ pub(super) fn compile_list<D: Borrow<RuleDef>>(
             index,
             line: &rule.text,
         };
+        rule.cond
+            .validate_nesting()
+            .map_err(|err| loc.invalid(err.to_string()))?;
         let target = cx.intern(&rule.target)?;
-        if cx.check_targets {
+        if matches!(cx.mode, super::CompileMode::Program(_)) {
             check_target(cx, rule, &loc)?;
         }
         list.table.push(

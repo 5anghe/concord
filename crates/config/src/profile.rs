@@ -923,6 +923,28 @@ rules:
     }
 
     #[test]
+    fn profile_load_reports_a_missing_sub_rule_before_a_later_cycle_edge() {
+        let yaml =
+            "sub-rules:\n  a: ['SUB-RULE,(DOMAIN,x.com),missing', 'SUB-RULE,(DOMAIN,x.com),a']\n";
+        assert_eq!(
+            error(yaml),
+            "sub-rules[a][0] [SUB-RULE,(DOMAIN,x.com),missing] error: sub-rule [missing] not found"
+        );
+    }
+
+    #[test]
+    fn profile_load_checks_a_sub_rule_chain_with_shared_successors() {
+        let mut yaml = String::from("sub-rules:\n");
+        for index in 0..12 {
+            let next = index + 1;
+            let rule = format!("\"SUB-RULE,(DOMAIN,example.com),sub-{next}\"");
+            yaml.push_str(&format!("  sub-{index}: [{rule}, {rule}]\n"));
+        }
+        yaml.push_str("  sub-12: ['MATCH,DIRECT']\nrules: ['MATCH,DIRECT']\n");
+        assert!(load_text(&yaml).is_ok());
+    }
+
+    #[test]
     fn dialer_proxy_can_name_a_group() {
         let text = "\
 proxies:
