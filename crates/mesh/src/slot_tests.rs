@@ -59,7 +59,7 @@ impl TailnetSlot {
 
     pub(crate) fn new_for_unit(tailnet: Arc<Tailnet>) -> Self {
         let tracked = crate::testing::Tracked::new();
-        Self::for_mesh(
+        Self::for_test(
             tailnet,
             PathBuf::new(),
             DirReceipts::default(),
@@ -412,7 +412,7 @@ impl Drop for HoldDrop {
 
 fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<()>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    let detached = TailnetSlot::for_mesh(
+    let detached = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::new(),
         DirReceipts::default(),
@@ -449,7 +449,7 @@ fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<
 }
 
 fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel> {
-    let detached = TailnetSlot::for_mesh(
+    let detached = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::new(),
         DirReceipts::default(),
@@ -610,7 +610,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             (1, SlotPhase::Retired { receipt: Some(lr) }, 0)
         }
     };
-    let slot = TailnetSlot::for_mesh(tailnet, canon_dir, receipts.clone(), tasks.clone());
+    let slot = TailnetSlot::for_test(tailnet, canon_dir, receipts.clone(), tasks.clone());
     {
         let mut state = lock(&slot.0.state);
         state.generation = generation;
@@ -1756,7 +1756,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     }"#;
 
     // 1. Build running slot A with peer, subnet, host record, and suffix, then retire A.
-    let slot_a = TailnetSlot::for_mesh(
+    let slot_a = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/auth-a"),
         DirReceipts::default(),
@@ -1783,7 +1783,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
 
     // 2. Slot B1 adopts A, receives Running digest WITHOUT Ready tunnel -> MUST NOT confirm.
     //    Halt declares Closing{Sealed}; late Ready is rejected; Step 3 seals with A U B.
-    let slot_b1 = TailnetSlot::for_mesh(
+    let slot_b1 = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/auth-a"),
         DirReceipts::default(),
@@ -1836,7 +1836,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
 
     // 3. Slot B2 adopts A, gets BOTH Running digest AND Ready usable tunnel -> confirms to Own,
     //    dropping A's frozen subnet/peer/host; subsequent Halt yields ordinary Stopped (NOT Sealed).
-    let slot_b2 = TailnetSlot::for_mesh(
+    let slot_b2 = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/auth-a"),
         DirReceipts::default(),
@@ -1901,7 +1901,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
 
     // 5. Slot B3 adopts A, gets Running digest, then Fail declares Closing{Sealed} BEFORE Ready ->
     //    late Ready is rejected and Step 3 publishes Sealed{GoFailed} preserving A's frozen claims.
-    let slot_b3 = TailnetSlot::for_mesh(
+    let slot_b3 = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/auth-a"),
         DirReceipts::default(),
@@ -2018,7 +2018,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     }
 
     let tasks = Tasks::current(Default::default(), Default::default());
-    let slot_a = TailnetSlot::for_mesh(
+    let slot_a = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/v5-8"),
         DirReceipts::default(),
@@ -2040,7 +2040,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
 
     // (b) + (e): Slot B adopts A's frozen host, gets Ready + Running(shared) -> then NeedsLogin
     // arrives BEFORE Ready is cleared.
-    let slot_b = TailnetSlot::for_mesh(
+    let slot_b = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/v5-8"),
         DirReceipts::default(),
@@ -2095,7 +2095,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     // pause an admitted call right before Go FFI, trigger NeedsLogin on a worker thread, verify
     // the Refuse view is NOT published until the paused call finishes, and verify 0 new FFI calls
     // after the Refuse view becomes visible.
-    let slot_e = TailnetSlot::for_mesh(
+    let slot_e = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/v5-8e"),
         DirReceipts::default(),
@@ -2427,7 +2427,7 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
     // --- Part B: Driver/RX task remains inside `node_tasks` after Go `CloseTicket` finishes ---
     let receipts_b = DirReceipts::default();
     let dir_b = PathBuf::from("/tmp/r16-5-driver-scope");
-    let slot_b = TailnetSlot::for_mesh(
+    let slot_b = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         dir_b.clone(),
         receipts_b.clone(),
@@ -2552,7 +2552,7 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
     let tracked = crate::testing::Tracked::new();
     let ready_stop = tracked.tasks.child_token();
     let ready_tunnel = stub_tunnel(&tracked.tasks, &ready_stop);
-    let slot_a = TailnetSlot::for_mesh(
+    let slot_a = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/v5-9-bridge"),
         DirReceipts::default(),
@@ -2571,7 +2571,7 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
     });
     let frozen_a = slot_a.retire();
 
-    let slot_b = TailnetSlot::for_mesh(
+    let slot_b = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/v5-9-bridge"),
         DirReceipts::default(),
@@ -2659,7 +2659,7 @@ async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254()
     use std::time::Duration;
 
     let tracked = crate::testing::Tracked::new();
-    let slot = TailnetSlot::for_mesh(
+    let slot = TailnetSlot::for_test(
         Arc::new(Tailnet::ephemeral()),
         PathBuf::from("/tmp/ts-f254-apply-rev"),
         DirReceipts::default(),
@@ -2805,7 +2805,7 @@ async fn undrained_netmap_does_not_leak_remembered_suffix_before_stage2_drain_f2
     let tailnet = Arc::new(Tailnet::from_store(
         crate::remembered::SuffixStore::from_loaded(file, loaded, None),
     ));
-    let slot = TailnetSlot::for_mesh(
+    let slot = TailnetSlot::for_test(
         tailnet,
         PathBuf::new(),
         DirReceipts::default(),

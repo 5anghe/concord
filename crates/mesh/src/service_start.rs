@@ -108,6 +108,17 @@ impl TailscaleSpec {
     pub(crate) fn disarm_stage(&self) {
         self.token.guard.disarm();
     }
+
+    /// Updates `exit_node` in place and recomputes `NodeIdentity` so a subsequent `config.apply`
+    /// carrying the persisted exit-node change reuses the running node without rebuilding it.
+    pub(crate) fn update_exit_node(&mut self, exit_node: &str) {
+        self.token.config.exit_node = exit_node.to_string();
+        self.token.identity = NodeIdentity::new(
+            &self.token.config,
+            &self.token.canonical_dir,
+            &self.token.custom_root_cas,
+        );
+    }
 }
 
 /// Target state submitted to `Mesh::reconcile`.

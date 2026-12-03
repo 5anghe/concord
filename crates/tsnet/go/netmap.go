@@ -214,6 +214,18 @@ func (n *node) digestChanged() {
 	}
 }
 
+func (n *node) readStatus(ctx context.Context) (*ipnstate.Status, error) {
+	if n.statusReader != nil {
+		status, _, err := n.statusReader(ctx)
+		return status, err
+	}
+	lc, err := n.server.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	return lc.Status(ctx)
+}
+
 func (n *node) readStatusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
 	if n.statusReader != nil {
 		return n.statusReader(ctx)
@@ -260,6 +272,7 @@ func checkedDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs
 
 func (n *node) digestLoop() {
 	defer n.wg.Done()
+	exitPending := n.exitNodeByIP()
 	var last []byte
 	for {
 		select {
@@ -268,6 +281,14 @@ func (n *node) digestLoop() {
 		case <-n.digestDue:
 		}
 		status, prefs, err := n.readStatusAndPrefs(n.ctx)
+		if err == nil && exitPending && status.BackendState == ipn.Running.String() && n.effectiveDNS.Load() != nil {
+			exitPending = false
+			if exitErr := n.applyExitNodeIP(); exitErr != nil {
+				n.emit(C.CTS_EVENT_ERROR, "exit node: "+exitErr.Error())
+			} else if s2, p2, err2 := n.readStatusAndPrefs(n.ctx); err2 == nil {
+				status, prefs = s2, p2
+			}
+		}
 		if err == nil {
 			last, err = n.emitDigestIfChanged(last, status, prefs)
 		}

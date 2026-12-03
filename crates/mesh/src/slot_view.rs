@@ -5,12 +5,13 @@ use std::sync::atomic::AtomicBool;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use concord_common::mesh::{MeshClaims, NameClaim};
+use concord_common::mesh::{MeshClaims, MeshState, MeshStatus, NameClaim};
 use concord_common::{DialEnv, SockOpts};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::claims::under_any;
+use crate::digest::Digest;
 use crate::launch::{Attempt, Launch};
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::receipts::WaitDrainingHook;
@@ -115,6 +116,38 @@ pub(crate) enum SlotPhase {
 }
 
 impl SlotPhase {
+    pub(crate) fn view_status(&self) -> ViewStatus {
+        match self {
+            Self::Failed { reason, .. } | Self::Sealed { reason, .. } => {
+                ViewStatus::Simple(MeshState::Failed, reason.clone())
+            }
+            Self::Closing {
+                target: ClosingTarget::Failed | ClosingTarget::Sealed,
+                reason,
+                ..
+            } => ViewStatus::Simple(
+                MeshState::Failed,
+                reason
+                    .as_ref()
+                    .map_or_else(String::new, |r| r.as_str().into()),
+            ),
+            Self::Active {
+                sub: ActiveSub::Starting,
+                ..
+            } => ViewStatus::Simple(MeshState::Starting, String::new()),
+            Self::Active {
+                sub: ActiveSub::Running { .. },
+                tunnel: TunnelState::NeedsLogin(url),
+                ..
+            } => ViewStatus::NeedsLogin(url.clone()),
+            Self::Active {
+                sub: ActiveSub::Running { .. },
+                ..
+            } => ViewStatus::Digest,
+            _ => ViewStatus::Simple(MeshState::Stopped, String::new()),
+        }
+    }
+
     pub(crate) fn claims_state(&self) -> ClaimsState {
         match self {
             Self::Staged => ClaimsState::Unsettled,
@@ -172,6 +205,18 @@ impl SlotPhase {
                 tunnel_ver, tunnel, ..
             } => Some((tunnel_ver, tunnel)),
             _ => None,
+        }
+    }
+
+    pub(crate) fn follow_login(&mut self, digest: &Digest) {
+        if let Some((_, t)) = self.tunnel_mut()
+            && let TunnelState::NeedsLogin(url) = t
+        {
+            match digest.state.as_str() {
+                "NeedsLogin" if !digest.auth_url.is_empty() => url.clone_from(&digest.auth_url),
+                "NeedsMachineAuth" | "Running" | "Stopped" => *t = TunnelState::Starting,
+                _ => {}
+            }
         }
     }
 }
@@ -444,7 +489,15 @@ pub(crate) enum AddrVerdict {
     NotMine,
 }
 
-/// Lock-free atomic snapshot read by `ScopedClaims`, `TailscaleOutbound`, and `Mesh::snapshot`.
+/// Public lifecycle projection captured atomically inside `PublishedView`.
+#[derive(Clone, Debug)]
+pub(crate) enum ViewStatus {
+    Simple(MeshState, String),
+    NeedsLogin(String),
+    Digest,
+}
+
+/// Lock-free atomic snapshot read by `ScopedClaims`, `TailscaleOutbound`, and `Mesh::status`.
 pub(crate) struct PublishedView {
     pub(crate) generation: u64,
     pub(crate) rev: u64,
@@ -453,11 +506,35 @@ pub(crate) struct PublishedView {
     pub(crate) authority: Authority,
     pub(crate) waiting_guarded: bool,
     pub(crate) is_needs_login: bool,
+    pub(crate) status: ViewStatus,
     pub(crate) snapshot: Arc<Snapshot>,
     pub(crate) remembered_suffixes: Arc<Vec<String>>,
 }
 
 impl PublishedView {
+    pub(crate) fn mesh_status(&self) -> MeshStatus {
+        match &self.status {
+            ViewStatus::Simple(state, error) => MeshStatus {
+                state: *state,
+                error: error.clone(),
+                ..Default::default()
+            },
+            ViewStatus::Digest => self.snapshot.digest.status(),
+            ViewStatus::NeedsLogin(url) => {
+                let mut status = self.snapshot.digest.status();
+                status.state = MeshState::NeedsLogin;
+                if !url.is_empty() {
+                    status.login_url = url.clone();
+                }
+                status
+            }
+        }
+    }
+
+    pub(crate) fn is_controllable(&self) -> bool {
+        matches!(self.status, ViewStatus::Digest) && self.snapshot.digest.running()
+    }
+
     pub(crate) fn permit(&self) -> ViewPermit {
         ViewPermit {
             generation: self.generation,

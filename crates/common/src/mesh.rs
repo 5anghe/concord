@@ -6,6 +6,10 @@ pub const TAILSCALE: &str = "TAILSCALE";
 
 #[cfg(feature = "io")]
 pub use claims::{MeshClaims, NameClaim, NameClaimOutcome, policy_for, resolve_name_claim};
+#[cfg(feature = "io")]
+pub use control::{
+    CONTROL_TIMEOUT, MeshControl, MeshPath, MeshPeer, MeshPing, MeshState, MeshStatus, timeout_ms,
+};
 
 /// A file a network keeps what it remembers in. The engine gives one that reads and replaces
 /// it inside the home directory, under that directory's checks. One network writes it, from
@@ -111,5 +115,96 @@ mod claims {
             Address::Domain(host, _) => mesh.name(host) == NameClaim::Yes,
         };
         held.then_some(super::TAILSCALE)
+    }
+}
+
+#[cfg(feature = "io")]
+mod control {
+    use std::io;
+    use std::net::IpAddr;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio::sync::watch;
+
+    /// Upper bound on a single runtime control call (`setExitNode`, `logout`, `ping`, `traffic`).
+    pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Converts a duration to non-zero milliseconds for wire `timeout_ms` fields.
+    pub fn timeout_ms(wait: Duration) -> u64 {
+        u64::try_from(wait.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(u64::from(!wait.is_zero()))
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum MeshState {
+        #[default]
+        Starting,
+        /// The user has to open `MeshStatus::login_url`.
+        NeedsLogin,
+        /// Logged in, and waiting for the network's admin to let the device in.
+        NeedsApproval,
+        Running,
+        Stopped,
+        /// The network could not be started; `MeshStatus::error` says why.
+        Failed,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct MeshPeer {
+        pub id: String,
+        pub name: String,
+        pub dns_name: String,
+        pub addrs: Vec<IpAddr>,
+        pub os: String,
+        pub online: bool,
+        pub exit_option: bool,
+        /// Unix milliseconds, zero when unknown.
+        pub last_seen: i64,
+        /// Unix milliseconds, zero when the key does not expire.
+        pub key_expiry: i64,
+        pub routes: Vec<String>,
+        pub rx: u64,
+        pub tx: u64,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct MeshStatus {
+        pub state: MeshState,
+        pub login_url: String,
+        pub error: String,
+        pub network: String,
+        pub own: Option<MeshPeer>,
+        pub exit_node: String,
+        pub peers: Vec<MeshPeer>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum MeshPath {
+        Direct(String),
+        Relay(String),
+        Peer(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct MeshPing {
+        pub latency: Duration,
+        pub path: MeshPath,
+    }
+
+    /// The host's view of a joined network and the runtime controls on it.
+    #[async_trait]
+    pub trait MeshControl: Send + Sync {
+        async fn status(&self) -> MeshStatus;
+
+        /// Bumps whenever `status` may have changed (excluding live traffic counters).
+        fn changes(&self) -> watch::Receiver<u64>;
+
+        async fn set_exit_node(&self, exit_node: &str) -> io::Result<()>;
+
+        async fn logout(&self) -> io::Result<()>;
+
+        async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing>;
     }
 }

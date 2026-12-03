@@ -2,6 +2,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use concord_common::mesh::MeshControl;
 use concord_common::sync::lock;
 use concord_engine::{ControllerCors, Engine, Failure, LifeTicket};
 use concord_proto::ApiError;
@@ -18,6 +19,7 @@ use crate::fds::AdoptedFds;
 
 mod config;
 mod lifecycle;
+mod mesh;
 mod mitm;
 mod network;
 mod profile;
@@ -53,6 +55,7 @@ pub struct ControllerSettings {
 pub struct Control {
     this: std::sync::Weak<Control>,
     engine: Arc<Engine>,
+    mesh: Arc<dyn MeshControl>,
     bus: Arc<EventBus>,
     options: ControlOptions,
     status: watch::Sender<EngineStatus>,
@@ -75,6 +78,16 @@ fn core_error(failure: Failure) -> ApiError {
 impl Control {
     /// `engine` must have been built with `bus` as its sink.
     pub fn new(engine: Arc<Engine>, bus: Arc<EventBus>, options: ControlOptions) -> Arc<Self> {
+        let mesh = engine.mesh_control();
+        Self::with_mesh(engine, mesh, bus, options)
+    }
+
+    fn with_mesh(
+        engine: Arc<Engine>,
+        mesh: Arc<dyn MeshControl>,
+        bus: Arc<EventBus>,
+        options: ControlOptions,
+    ) -> Arc<Self> {
         bus.attach(&engine);
         engine.set_profile_controller(options.profile_controller);
         let (status, _) = watch::channel(EngineStatus {
@@ -93,6 +106,7 @@ impl Control {
             Control {
                 this,
                 engine,
+                mesh,
                 bus,
                 options,
                 status,

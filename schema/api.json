@@ -690,6 +690,67 @@
       }
     },
     {
+      "name": "mesh.status",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/MeshParams"
+      },
+      "result": {
+        "$ref": "#/$defs/MeshStatus"
+      }
+    },
+    {
+      "name": "mesh.watch",
+      "kind": "stream",
+      "exec": "inline",
+      "params": {
+        "$ref": "#/$defs/MeshWatchParams"
+      },
+      "snapshot": {
+        "$ref": "#/$defs/MeshStatus"
+      },
+      "stream": {
+        "policy": "latest",
+        "event": {
+          "$ref": "#/$defs/MeshStatus"
+        }
+      }
+    },
+    {
+      "name": "mesh.setExitNode",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/MeshExitNodeParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "mesh.logout",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/MeshParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "mesh.ping",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/MeshPingParams"
+      },
+      "result": {
+        "$ref": "#/$defs/MeshPingResult"
+      }
+    },
+    {
       "name": "route.check",
       "kind": "unary",
       "exec": "concurrent",
@@ -4204,27 +4265,6 @@
           "properties": {
             "type": {
               "type": "string",
-              "const": "nodeLogin"
-            },
-            "name": {
-              "type": "string"
-            },
-            "url": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "name",
-            "url"
-          ],
-          "description": "The node of that name can carry nothing until its user logs in at `url`: a tailscale\nnode with no auth key and no saved login. Sent each time the node asks, which is on\nits first dial and again if the login expires."
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
               "const": "delay"
             },
             "name": {
@@ -4657,6 +4697,280 @@
         }
       ],
       "description": "A device the core creates itself, or a descriptor the host opened and\nregistered beforehand."
+    },
+    "MeshParams": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/MeshNetwork"
+        }
+      },
+      "required": [
+        "network"
+      ]
+    },
+    "MeshNetwork": {
+      "type": "string",
+      "enum": [
+        "tailscale"
+      ],
+      "description": "The kind of network a `mesh.*` call is about."
+    },
+    "MeshStatus": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/MeshNetwork"
+        },
+        "state": {
+          "$ref": "#/$defs/MeshState"
+        },
+        "loginUrl": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "description": "The network's own name, a tailnet's for tailscale."
+        },
+        "own": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MeshPeer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exitNode": {
+          "type": "string",
+          "description": "The `id` of the exit node in use, empty for none."
+        },
+        "peers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MeshPeer"
+          }
+        }
+      },
+      "required": [
+        "network",
+        "state",
+        "name",
+        "exitNode",
+        "peers"
+      ]
+    },
+    "MeshState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "starting",
+            "running",
+            "stopped"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "needsLogin",
+          "description": "The user has to open `loginUrl`."
+        },
+        {
+          "type": "string",
+          "const": "needsApproval",
+          "description": "Logged in, and waiting for the network's admin to let the device in."
+        },
+        {
+          "type": "string",
+          "const": "failed",
+          "description": "The network could not be started; `error` says why."
+        }
+      ]
+    },
+    "MeshPeer": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "dnsName": {
+          "type": "string"
+        },
+        "addrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "os": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "exitOption": {
+          "type": "boolean",
+          "description": "The peer offers itself as an exit node."
+        },
+        "lastSeen": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Unix milliseconds; zero when unknown."
+        },
+        "keyExpiry": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Unix milliseconds; zero when the key does not expire."
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The subnets the peer routes for this device."
+        },
+        "rx": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Bytes since the network started, as of this reading: they change without a\n`mesh.watch` delivery."
+        },
+        "tx": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "dnsName",
+        "addrs",
+        "os",
+        "online",
+        "exitOption",
+        "lastSeen",
+        "keyExpiry",
+        "routes",
+        "rx",
+        "tx"
+      ]
+    },
+    "MeshWatchParams": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/MeshNetwork"
+        },
+        "credit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Batches the server may send before the next `$/credit`. Default 4."
+        },
+        "maxBatchMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "How long a batch may collect events. Default 16."
+        },
+        "maxBatchBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Size at which a batch is sent at once. Default 51200."
+        }
+      },
+      "required": [
+        "network"
+      ],
+      "description": "Options every stream method accepts beside its own parameters."
+    },
+    "MeshExitNodeParams": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/MeshNetwork"
+        },
+        "exitNode": {
+          "type": "string",
+          "description": "A peer's address or name, `auto:any`, or empty for none."
+        }
+      },
+      "required": [
+        "network",
+        "exitNode"
+      ]
+    },
+    "MeshPingParams": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/MeshNetwork"
+        },
+        "addr": {
+          "type": "string",
+          "description": "A peer's address in the network."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Positive timeout in milliseconds; capped at the core's control timeout."
+        }
+      },
+      "required": [
+        "network",
+        "addr",
+        "timeoutMs"
+      ]
+    },
+    "MeshPingResult": {
+      "type": "object",
+      "properties": {
+        "latencyUs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "path": {
+          "$ref": "#/$defs/MeshPath"
+        },
+        "via": {
+          "type": "string",
+          "description": "The peer's address for `direct`, the relay's region for `relay`, the relaying peer\nfor `peer`."
+        }
+      },
+      "required": [
+        "latencyUs",
+        "path",
+        "via"
+      ]
+    },
+    "MeshPath": {
+      "type": "string",
+      "enum": [
+        "direct",
+        "relay",
+        "peer"
+      ],
+      "description": "How a ping reached its peer."
     },
     "RouteCheckParams": {
       "type": "object",

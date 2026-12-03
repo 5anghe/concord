@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::Tasks;
+use concord_common::mesh::CONTROL_TIMEOUT;
 #[cfg(test)]
 use concord_common::sync::lock;
 use concord_proxy::stack::{DirectRx, RxReturn};
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::inbox::RingRx;
 use super::slot::{ExitReason, SlotEvent, TailnetSlot, TunnelUpdate};
-use super::tunnel::{Bridge, CONTROL_TIMEOUT, DesiredStack, Start, Tunnel, VersionedTarget};
+use super::tunnel::{Bridge, DesiredStack, Start, Tunnel, VersionedTarget};
 pub(crate) use crate::attempt::{Attempt, AttemptExit, AttemptExitSlot, NodeSlot};
 
 const SWAP_GRACE: Duration = Duration::from_secs(5);
@@ -231,23 +232,78 @@ impl Launch {
     }
 
     pub(super) async fn control(&self, request: &str) -> io::Result<String> {
-        let generation = self.bridge.attempt().generation;
+        let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
         let (id, rx) = self.bridge.next_control();
-        if !self
-            .node
-            .with_admitted(generation, |node| node.control(id, request))
-            .unwrap_or(false)
-        {
-            self.bridge.cancel_control(id);
-            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        }
-        let reply = tokio::time::timeout(CONTROL_TIMEOUT, rx).await;
-        self.bridge.cancel_control(id);
-        match reply {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
-            Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
-        }
+        let _cancel = CancelControl(self.bridge.clone(), id);
+        self.admit_control(id, deadline, |_| request.to_string())?;
+        await_control(rx, deadline).await
+    }
+
+    pub(super) async fn control_slot_until(
+        slot: TailnetSlot,
+        tasks: &Tasks,
+        deadline: tokio::time::Instant,
+        build_req: impl FnOnce(Duration) -> String + Send + 'static,
+    ) -> io::Result<String> {
+        let admit = tasks.spawn_blocking(move || {
+            let (_, launch) = slot.controllable()?;
+            let (id, rx) = launch.bridge.next_control();
+            let cancel = CancelControl(launch.bridge.clone(), id);
+            launch.admit_control(id, deadline, build_req)?;
+            Ok::<_, io::Error>((cancel, rx))
+        });
+        let (_cancel, rx) = match tokio::time::timeout_at(deadline, admit).await {
+            Ok(Ok(res)) => res?,
+            Ok(Err(_)) => return Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            Err(_) => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+        };
+        await_control(rx, deadline).await
+    }
+
+    fn admit_control(
+        &self,
+        id: u64,
+        deadline: tokio::time::Instant,
+        build_req: impl FnOnce(Duration) -> String,
+    ) -> io::Result<()> {
+        let generation = self.bridge.attempt().generation;
+        self.node.with_admitted(generation, |node| {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            node.control(id, &build_req(left))
+                .then_some(())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+        })??;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_control_count(&self) -> usize {
+        self.bridge.pending_control_count()
+    }
+}
+
+struct CancelControl(Arc<Bridge>, u64);
+
+impl Drop for CancelControl {
+    fn drop(&mut self) {
+        self.0.cancel_control(self.1);
+    }
+}
+
+async fn await_control(
+    rx: oneshot::Receiver<io::Result<String>>,
+    deadline: tokio::time::Instant,
+) -> io::Result<String> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    match tokio::time::timeout_at(deadline, rx).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(_)) => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+        Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
     }
 }
 
@@ -767,6 +823,7 @@ pub(super) mod tests {
     }
 
     pub(in super::super) type SendHook = Box<dyn Fn(&[u8]) + Send + Sync>;
+    pub(in super::super) type ControlHook = Box<dyn Fn(u64, &str) -> bool + Send + Sync>;
 
     #[derive(Default)]
     pub(in super::super) struct MockState {
@@ -777,6 +834,7 @@ pub(super) mod tests {
         pub(in super::super) block_send: AtomicBool,
         pub(in super::super) no_rx: AtomicBool,
         pub(in super::super) on_send: Mutex<Option<SendHook>>,
+        pub(in super::super) on_control: Mutex<Option<ControlHook>>,
     }
 
     pub(in super::super) struct MockNode {
@@ -814,8 +872,10 @@ pub(super) mod tests {
             false
         }
 
-        fn control(&self, _id: u64, _request: &str) -> bool {
-            false
+        fn control(&self, id: u64, request: &str) -> bool {
+            lock(&self.state.on_control)
+                .as_ref()
+                .is_some_and(|cb| cb(id, request))
         }
 
         fn link_changed(&self) {
@@ -1317,7 +1377,7 @@ pub(super) mod tests {
             let tracked = crate::testing::Tracked::new();
             let state = Arc::new(MockState::default());
             state.block_send.store(true, Ordering::SeqCst);
-            let slot = TailnetSlot::for_mesh(
+            let slot = TailnetSlot::for_test(
                 Arc::new(Tailnet::ephemeral()),
                 PathBuf::from("/tmp/launch-bp-direct"),
                 DirReceipts::default(),
@@ -1461,7 +1521,7 @@ pub(super) mod tests {
     async fn pre_poll_parent_cancel_on_launch_fails_slot_and_drops_node() {
         let tracked = crate::testing::Tracked::new();
         let state = Arc::new(MockState::default());
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/launch-pre-poll"),
             DirReceipts::default(),
@@ -1754,7 +1814,7 @@ pub(super) mod tests {
         let tracked = crate::testing::Tracked::new();
         let receipts = DirReceipts::default();
         let dir = PathBuf::from("/tmp/r16-4-ringless");
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             dir.clone(),
             receipts.clone(),

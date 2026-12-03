@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use concord_common::mesh::MeshClaims;
+use concord_common::mesh::{MeshClaims, MeshControl};
 use concord_common::sync::lock;
 use concord_common::{Change, ClockOffset, CoreOptions, EventSink, Origin, RouteView, Tasks};
 use concord_config::Profile;
@@ -225,6 +225,12 @@ impl Engine {
     pub fn with_mesh(config: EngineConfig, mesh: Arc<dyn MeshClaims>) -> Arc<Self> {
         let loopback_enabled = !config.android;
         Self::build(config, loopback_enabled, Some(mesh))
+    }
+
+    /// The device's mesh controller for `mesh.*` status, watch, and runtime controls.
+    /// Always available: reports `Stopped` when `mesh.tailscale` is not enabled.
+    pub fn mesh_control(&self) -> Arc<dyn MeshControl> {
+        self.shared.mesh.clone()
     }
 
     fn build(

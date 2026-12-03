@@ -750,7 +750,7 @@ mod tests {
     #[tokio::test]
     async fn gate3_stack_swap_rejects_old_stack_and_rebinds_udp_session_to_new_stack_v5_8f() {
         let tasks = Tasks::current(Default::default(), Default::default());
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/v5-8f"),
             DirReceipts::default(),
@@ -899,7 +899,7 @@ mod tests {
     #[tokio::test]
     async fn domain_resolving_into_frozen_subnet_is_refused_even_with_exit_node_v5_11() {
         let tasks = Tasks::current(Default::default(), Default::default());
-        let slot_a = TailnetSlot::for_mesh(
+        let slot_a = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/v5-11"),
             DirReceipts::default(),
@@ -922,7 +922,7 @@ mod tests {
         // Slot B adopts A's subnet, has an exit_node configured in its own digest, and is Ready
         // on a different tailnet (without 10.99.0.0/24) while B is still Guarded & NeedsLogin
         // (or Sealed), OR directly Guarded with NeedsLogin + exit_node.
-        let slot_b = TailnetSlot::for_mesh(
+        let slot_b = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/v5-11"),
             DirReceipts::default(),
@@ -1135,7 +1135,7 @@ mod tests {
     #[tokio::test]
     async fn domain_udp_resolves_once_and_gate3_refuses_actual_ip_on_same_gen_change_r16_3() {
         let tasks = Tasks::current(Default::default(), Default::default());
-        let slot_a = TailnetSlot::for_mesh(
+        let slot_a = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r16-3-udp"),
             DirReceipts::default(),
@@ -1154,7 +1154,7 @@ mod tests {
         });
         let frozen_a = slot_a.retire();
 
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r16-3-udp"),
             DirReceipts::default(),
@@ -1248,7 +1248,7 @@ mod tests {
 
         // (b) Same-gen netmap revision before Gate 3 drops subnet `10.99.0.0/24` (Dial -> NotMine
         //     with no exit node) -> Gate 3 MUST reject the resolved concrete IP `10.99.0.11`.
-        let slot_g = TailnetSlot::for_mesh(
+        let slot_g = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r16-3-udp-g"),
             DirReceipts::default(),
@@ -1285,7 +1285,7 @@ mod tests {
             links: &[],
         });
         let frozen_g = slot_g.retire();
-        let slot_refuse = TailnetSlot::for_mesh(
+        let slot_refuse = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r16-3-udp-refuse"),
             DirReceipts::default(),
@@ -1369,7 +1369,7 @@ mod tests {
     async fn tcp_winning_ip_uses_own_admission_and_handshake_stack_swap_retries_on_new_stack_r16_3()
     {
         let tasks = Tasks::current(Default::default(), Default::default());
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r16-3-tcp"),
             DirReceipts::default(),
@@ -1587,7 +1587,7 @@ mod tests {
     async fn domain_udp_gate3_stack_swap_retries_same_resolved_ip_without_reresolving_r17_1() {
         let tracked = crate::testing::Tracked::new();
         let tasks = tracked.tasks.clone();
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r17-1-udp-swap"),
             DirReceipts::default(),
@@ -1764,7 +1764,7 @@ mod tests {
 
         let tracked = crate::testing::Tracked::new();
         let tasks = tracked.tasks.clone();
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r17-2-mapped-aaaa"),
             DirReceipts::default(),
@@ -1874,7 +1874,7 @@ mod tests {
         use std::future::poll_fn;
         let tracked = crate::testing::Tracked::new();
         let tasks = tracked.tasks.clone();
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r18-1-udp-exit-retry"),
             DirReceipts::default(),
@@ -2077,7 +2077,7 @@ mod tests {
 
         let tracked = crate::testing::Tracked::new();
         let tasks = tracked.tasks.clone();
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::from("/tmp/r18-2-bare-mapped-socket"),
             DirReceipts::default(),

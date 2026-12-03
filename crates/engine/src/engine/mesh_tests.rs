@@ -790,13 +790,10 @@ async fn exit_node_filtered_split_route_hands_back_to_concord_dns() {
     assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
     assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
 
-    // Trigger real ipnlocal EditPrefs(ExitNodeID) over production FFI cts_control.
+    // Trigger real ipnlocal EditPrefs(ExitNodeID) over production MeshControl::set_exit_node -> FFI cts_control.
     // This runs dnsConfigForNetmap + useWithExitNodeRoutes -> manager.Set -> attachDNSConfigHook
     // -> digestLoop -> CTS_EVENT_NETMAP -> Rust on_event -> Bridge -> Tailnet.
-    engine
-        .shared
-        .mesh
-        .control(r#"{"op":"set_exit_node","exit_node":"exit-node-1"}"#)
+    concord_common::mesh::MeshControl::set_exit_node(&*engine.shared.mesh, "exit-node-1")
         .await
         .unwrap();
 

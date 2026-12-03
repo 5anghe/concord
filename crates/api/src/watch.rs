@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::ConnRecord;
+use concord_common::mesh::MeshControl;
 use concord_engine::{Engine, GroupView, NodeView, ProxyView, ProxyViews, StatusRanges};
 use concord_proto::types::{
-    ConnectionSnapshot, DelayRunEvent, EngineStatus, GroupInfo, NodeInfo, ProxyDelta, ProxyGroups,
-    Traffic,
+    ConnectionSnapshot, DelayRunEvent, EngineStatus, GroupInfo, MeshStatus, NodeInfo, ProxyDelta,
+    ProxyGroups, Traffic,
 };
 use futures_util::stream::{self, Stream};
 use futures_util::{FutureExt, StreamExt};
@@ -104,6 +105,26 @@ pub fn engine_state(rx: watch::Receiver<EngineStatus>) -> Subscription<EngineSta
         let data = rx.borrow_and_update().clone();
         Some((Delivery::Event { data, dropped: 0 }, rx))
     });
+    Subscription::new(Some(snapshot), events.boxed())
+}
+
+pub async fn mesh(mesh: Arc<dyn MeshControl>) -> Subscription<MeshStatus, MeshStatus> {
+    let changes = mesh.changes();
+    let snapshot = convert::mesh_status(mesh.status().await);
+    let last = snapshot.clone();
+    let events = stream::unfold(
+        (mesh, changes, last),
+        |(mesh, mut changes, mut last)| async move {
+            loop {
+                changes.changed().await.ok()?;
+                let data = convert::mesh_status(mesh.status().await);
+                if data != last {
+                    last = data.clone();
+                    return Some((Delivery::Event { data, dropped: 0 }, (mesh, changes, last)));
+                }
+            }
+        },
+    );
     Subscription::new(Some(snapshot), events.boxed())
 }
 

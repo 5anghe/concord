@@ -147,11 +147,11 @@ func (n *node) ping(ctx context.Context, addr string) ([]byte, error) {
 }
 
 func (n *node) traffic(ctx context.Context) ([]byte, error) {
-	lc, err := n.server.LocalClient()
-	if err != nil {
-		return nil, err
+	if !n.trafficBusy.CompareAndSwap(false, true) {
+		return nil, errors.New("traffic sample already in progress")
 	}
-	status, err := lc.Status(ctx)
+	defer n.trafficBusy.Store(false)
+	status, err := n.readStatus(ctx)
 	if err != nil {
 		return nil, err
 	}

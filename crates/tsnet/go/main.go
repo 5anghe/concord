@@ -75,6 +75,7 @@ type node struct {
 	stopping          bool
 	links             sync.WaitGroup
 	linkChanges       atomic.Int64
+	trafficBusy       atomic.Bool
 	// digestDue holds at most one request to read the tailnet again; see netmap.go.
 	digestDue chan struct{}
 	// effectiveDNS is the last DNS configuration installed on dns.Manager.
@@ -218,6 +219,9 @@ func (n *node) exitNodeByIP() bool {
 func (n *node) applyExitNodeIP() error {
 	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
 	defer cancel()
+	if n.editExitNode != nil {
+		return n.editExitNode(ctx, n.cfg.ExitNode)
+	}
 	return n.setExitNodeIP(ctx, n.cfg.ExitNode)
 }
 
@@ -429,7 +433,7 @@ func (n *node) run() {
 		n.wg.Add(1)
 		go n.digestLoop()
 	}
-	exitPending := n.exitNodeByIP()
+	exitPending := !n.cfg.Netmap && n.exitNodeByIP()
 	var tracker addrsTracker
 	for {
 		msg, err := watcher.Next()
@@ -449,25 +453,24 @@ func (n *node) run() {
 		if msg.State != nil {
 			n.emit(C.CTS_EVENT_STATE, msg.State.String())
 		}
-		n.digestChanged()
 		act := tracker.onNotify(msg.State)
 		if act.startLogin {
 			n.startLoginInteractive(lc.StartLoginInteractive)
 		}
-		if !act.checkAddrs {
-			continue
-		}
-		v4, v6 := n.server.TailscaleIPs()
-		if addrs, emit := tracker.onAddrs(v4, v6); emit {
-			text, _ := json.Marshal(addrs)
-			n.emit(C.CTS_EVENT_ADDRS, string(text))
-		}
-		if exitPending {
-			exitPending = false
-			if err := n.applyExitNodeIP(); err != nil {
-				n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
+		if act.checkAddrs {
+			if exitPending {
+				exitPending = false
+				if err := n.applyExitNodeIP(); err != nil {
+					n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
+				}
+			}
+			v4, v6 := n.server.TailscaleIPs()
+			if addrs, emit := tracker.onAddrs(v4, v6); emit {
+				text, _ := json.Marshal(addrs)
+				n.emit(C.CTS_EVENT_ADDRS, string(text))
 			}
 		}
+		n.digestChanged()
 	}
 }
 

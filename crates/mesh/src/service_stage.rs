@@ -41,6 +41,7 @@ impl Mesh {
                 canonical_dir.to_path_buf(),
                 self.inner.receipts.clone(),
                 self.tasks.clone(),
+                self.inner.changes.clone(),
             );
             let guard = slot.stage_lease();
             (slot, guard)

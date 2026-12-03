@@ -345,7 +345,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   (`rule`, `global`, `direct`) and rules, and tailnet DNS queries are answered from the node's effective DNS snapshot
   without falling back to the tailnet's default resolvers. A node without `hostname` uses the device's system hostname
   (matching the official Tailscale client) rather than the executable name. A node with no `auth-key` and no saved
-  login fails its dials at once with the login URL and logs it at warning level. Reloading a profile with unchanged
+  login fails its dials at once with the login URL and logs it at warning level; hosts observe node state, login URLs,
+  peers and traffic counters through `mesh.status` and `mesh.watch` (reporting `stopped` when disabled; this replaces
+  the removed `nodeLogin` event on `events.watch`, so hosts migrate from `events.watch`/`nodeLogin` to `mesh.watch`
+  and `mesh.status`), and steer the running node with `mesh.setExitNode`, `mesh.logout` and `mesh.ping`. Reloading a profile with unchanged
   `mesh.tailscale` settings keeps the running node without re-logging in; `ephemeral: true` keeps state in memory;
   `state-dir` is confined to a subdirectory of the home directory outside protected host state. When the device's
   network changes or the TUN comes up, the node keeps its login and address and opens its UDP sockets again on the

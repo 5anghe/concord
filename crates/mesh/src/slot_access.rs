@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::mesh::NameClaim;
+use concord_common::mesh::{MeshStatus, NameClaim};
 use concord_common::sync::lock;
 use concord_platform::Platform;
 use tokio::sync::watch;
@@ -81,17 +81,45 @@ impl SlotDeferred {
 }
 
 impl TailnetSlot {
-    /// Constructs a staged slot bound to a pre-canonicalized `canonical_dir` (zero FS syscalls).
-    pub(crate) fn for_mesh(
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn for_test(
         tailnet: Arc<Tailnet>,
         canonical_dir: PathBuf,
         receipts: DirReceipts,
         tasks: Tasks,
     ) -> Self {
-        Self::with_state(tailnet, SlotPhase::Staged, canonical_dir, receipts, tasks)
+        Self::for_mesh(
+            tailnet,
+            canonical_dir,
+            receipts,
+            tasks,
+            watch::Sender::new(0),
+        )
     }
 
-    pub(crate) fn stopped(tailnet: Arc<Tailnet>, receipts: DirReceipts, tasks: Tasks) -> Self {
+    pub(crate) fn for_mesh(
+        tailnet: Arc<Tailnet>,
+        canonical_dir: PathBuf,
+        receipts: DirReceipts,
+        tasks: Tasks,
+        events: watch::Sender<u64>,
+    ) -> Self {
+        Self::with_state(
+            tailnet,
+            SlotPhase::Staged,
+            canonical_dir,
+            receipts,
+            tasks,
+            events,
+        )
+    }
+
+    pub(crate) fn stopped(
+        tailnet: Arc<Tailnet>,
+        receipts: DirReceipts,
+        tasks: Tasks,
+        events: watch::Sender<u64>,
+    ) -> Self {
         Self::with_state(
             tailnet,
             SlotPhase::Stopped {
@@ -101,6 +129,7 @@ impl TailnetSlot {
             PathBuf::new(),
             receipts,
             tasks,
+            events,
         )
     }
 
@@ -110,6 +139,7 @@ impl TailnetSlot {
         canonical_dir: PathBuf,
         receipts: DirReceipts,
         tasks: Tasks,
+        events: watch::Sender<u64>,
     ) -> Self {
         #[cfg(feature = "test-support")]
         let receipts_copy = receipts.clone();
@@ -133,7 +163,9 @@ impl TailnetSlot {
             view,
             store,
             notify: Notify::new(),
-            events: watch::Sender::new(0),
+            events,
+            traffic: ArcSwap::from_pointee((0, Vec::new())),
+            traffic_sampling: Arc::new(Semaphore::new(1)),
             tasks,
             #[cfg(feature = "test-support")]
             receipts: receipts_copy,
@@ -351,16 +383,7 @@ impl TailnetSlot {
         let (outcome, old_view) = {
             let mut state = self.lock_state();
             let outcome = state.finish_close(attempt_id);
-            let old_view = if outcome.effect.republish() {
-                let _ = state.bump_rev();
-                state.published_rev = state.rev;
-                let prev = self.0.view.swap(Arc::new(state.view()));
-                bump_watch(&self.0.events);
-                Some(prev)
-            } else {
-                None
-            };
-            (outcome, old_view)
+            self.finish_deferred_locked(&mut state, outcome)
         };
         self.split_outcome(outcome, old_view).1
     }
@@ -451,23 +474,75 @@ impl TailnetSlot {
         io::Error::new(io::ErrorKind::NotConnected, fallback)
     }
 
-    pub(crate) async fn control(&self, request: &str) -> io::Result<String> {
-        let launch = match &lock(&self.0.state).phase {
+    fn active_launch(&self) -> io::Result<(u64, Arc<Launch>)> {
+        let state = self.lock_state();
+        match &state.phase {
             SlotPhase::Active {
                 sub: ActiveSub::Running { launch },
                 ..
-            } => launch.clone(),
+            } => Ok((state.generation, launch.clone())),
             SlotPhase::Failed { reason, .. } | SlotPhase::Sealed { reason, .. } => {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, reason.clone()));
+                Err(io::Error::new(io::ErrorKind::Unsupported, reason.clone()))
             }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "tailscale mesh is not running",
-                ));
+            _ => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "tailscale mesh is not running",
+            )),
+        }
+    }
+
+    pub(crate) fn is_live_gen(&self, generation: u64) -> bool {
+        self.active_launch().is_ok_and(|(cur, _)| cur == generation)
+    }
+
+    pub(crate) fn controllable(&self) -> io::Result<(u64, Arc<Launch>)> {
+        let (generation, launch) = self.active_launch()?;
+        let view = self.view();
+        if view.generation != generation || !view.is_controllable() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "tailscale mesh is not running",
+            ));
+        }
+        Ok((generation, launch))
+    }
+
+    pub(crate) fn status(&self) -> MeshStatus {
+        let view = self.view();
+        let mut status = view.mesh_status();
+        if status.state == concord_common::mesh::MeshState::Running && !status.peers.is_empty() {
+            let cached = self.0.traffic.load();
+            if cached.0 == view.generation {
+                crate::control::apply_traffic(&mut status, &cached.1);
             }
+            self.request_traffic_sample(view.generation);
+        }
+        status
+    }
+
+    fn request_traffic_sample(&self, generation: u64) {
+        let Ok(permit) = self.0.traffic_sampling.clone().try_acquire_owned() else {
+            return;
         };
-        launch.control(request).await
+        let weak = Arc::downgrade(&self.0);
+        self.0.tasks.spawn_detached(async move {
+            let _permit = permit;
+            if let Some(slot) = weak.upgrade().map(TailnetSlot)
+                && let Ok((cur, launch)) = slot.controllable()
+                && cur == generation
+            {
+                let req = crate::control::traffic(concord_common::mesh::CONTROL_TIMEOUT);
+                let counts = launch
+                    .control(&req)
+                    .await
+                    .ok()
+                    .and_then(|reply| crate::control::parse_traffic(&reply).ok())
+                    .unwrap_or_default();
+                if slot.is_live_gen(generation) {
+                    slot.0.traffic.store(Arc::new((generation, counts)));
+                }
+            }
+        });
     }
 
     pub(crate) fn view(&self) -> Arc<PublishedView> {
@@ -498,6 +573,7 @@ impl TailnetSlot {
         self.0.view.load().snapshot.claims.completions(host)
     }
 
+    #[cfg(test)]
     pub(crate) fn watch(&self) -> watch::Receiver<u64> {
         self.0.events.subscribe()
     }

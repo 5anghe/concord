@@ -14,6 +14,7 @@ macro_rules! dto {
 mod common;
 mod config;
 mod live;
+mod mesh;
 mod mitm;
 mod module;
 mod module_status;
@@ -24,6 +25,7 @@ mod state;
 pub use common::*;
 pub use config::*;
 pub use live::*;
+pub use mesh::*;
 pub use mitm::*;
 pub use module::*;
 pub use module_status::*;

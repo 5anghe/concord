@@ -3,6 +3,7 @@
 
 mod attempt;
 mod claims;
+mod control;
 pub mod digest;
 mod inbox;
 #[cfg(test)]

@@ -12,14 +12,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/ipn/store/mem"
+	"github.com/metacubex/tailscale/net/dns"
+	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/tsnet"
+	"github.com/metacubex/tailscale/types/key"
 	"github.com/metacubex/tailscale/util/dnsname"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -1293,5 +1298,236 @@ func TestResolveHostnameUsesSystemHostnameWhenUnset(t *testing.T) {
 	}
 	if got := resolveHostname(""); got != want {
 		t.Fatalf("empty hostname = %q, want %q", got, want)
+	}
+}
+
+func TestStartupExitNodeAppliesBeforeFirstRunningDigestAndSurvivesFailedRuntimeSelect(t *testing.T) {
+	testReset()
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	backendState := ipn.NeedsLogin.String()
+	activeExit := ""
+	var applied []string
+	var emittedExitOnFirstRunning string
+
+	n := &node{
+		cb:        testCallbacks(),
+		gate:      newGate(),
+		cfg:       nodeConfig{Netmap: true, ExitNode: "100.64.0.10"},
+		ctx:       ctx,
+		cancel:    cancel,
+		startDone: make(chan struct{}),
+		started:   true,
+		digestDue: make(chan struct{}, 1),
+	}
+	close(n.startDone)
+	eff := dns.Config{}
+	n.effectiveDNS.Store(&eff)
+	pk := key.NewNode().Public()
+	n.statusReader = func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+		mu.Lock()
+		st, exit := backendState, activeExit
+		mu.Unlock()
+		return &ipnstate.Status{
+			BackendState: st,
+			Self: &ipnstate.PeerStatus{
+				ID:           tailcfg.StableNodeID("self"),
+				HostName:     "laptop",
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+			},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				pk: {
+					ID:           tailcfg.StableNodeID("p1"),
+					HostName:     "exit-a",
+					TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.10")},
+					ExitNode:     exit == "100.64.0.10",
+				},
+			},
+		}, &ipn.Prefs{}, nil
+	}
+	n.editExitNode = func(_ context.Context, exit string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if exit == "nonexistent" {
+			return errors.New("unknown exit node")
+		}
+		applied = append(applied, exit)
+		activeExit = exit
+		return nil
+	}
+
+	n.wg.Add(1)
+	go n.digestLoop()
+	t.Cleanup(func() {
+		cancel()
+		n.wg.Wait()
+		n.gate.close()
+	})
+
+	waitDigest := func(wantState string) digest {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw := testLastNetmap(); raw != "" {
+				var d digest
+				if err := json.Unmarshal([]byte(raw), &d); err == nil && d.State == wantState {
+					return d
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for digest state=%q (last=%s)", wantState, testLastNetmap())
+		return digest{}
+	}
+
+	// NeedsLogin digest must not apply startup exit node yet.
+	n.digestChanged()
+	waitDigest(ipn.NeedsLogin.String())
+	mu.Lock()
+	if len(applied) != 0 {
+		t.Fatalf("startup exit node applied during NeedsLogin: %v", applied)
+	}
+	backendState = ipn.Running.String()
+	mu.Unlock()
+
+	// Transition to Running: startup exit node must apply BEFORE the first Running digest is emitted.
+	n.digestChanged()
+	firstRunning := waitDigest(ipn.Running.String())
+	emittedExitOnFirstRunning = firstRunning.ExitNode
+	if emittedExitOnFirstRunning != "p1" {
+		t.Fatalf("first Running digest exit_node = %q, want %q (startup exit must run before publish)",
+			emittedExitOnFirstRunning, "p1")
+	}
+
+	// A failing runtime setExitNode must return error without losing the startup exit node.
+	if err := n.setExitNode(context.Background(), "nonexistent"); err == nil {
+		t.Fatal("expected failing runtime setExitNode to return error")
+	}
+	// A succeeding runtime clear followed by another digest must not re-apply startup exit node.
+	if err := n.setExitNode(context.Background(), ""); err != nil {
+		t.Fatalf("runtime clear failed: %v", err)
+	}
+	n.digestChanged()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var d digest
+		if json.Unmarshal([]byte(testLastNetmap()), &d) == nil && d.ExitNode == "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(applied) != 2 || applied[0] != "100.64.0.10" || applied[1] != "" {
+		t.Fatalf("applied exit nodes = %v, want [100.64.0.10 \"\"]", applied)
+	}
+}
+
+func TestPrefsFailureStillClosesStartedServerOnStop(t *testing.T) {
+	testReset()
+	ctx, cancel := context.WithCancel(context.Background())
+	accept := true
+	n := &node{
+		cb:        testCallbacks(),
+		gate:      newGate(),
+		cfg:       nodeConfig{AcceptRoutes: &accept},
+		ctx:       ctx,
+		cancel:    cancel,
+		startDone: make(chan struct{}),
+		digestDue: make(chan struct{}, 1),
+	}
+	n.tun = newPacketTun(n.cb, n.gate, func(string) {})
+	if n.tun == nil {
+		t.Fatal("newPacketTun failed")
+	}
+	n.server = &tsnet.Server{
+		Dir:                  t.TempDir(),
+		Hostname:             "prefs-fail",
+		ControlURL:           deadControl,
+		Ephemeral:            true,
+		Store:                new(mem.Store),
+		Tun:                  n.tun,
+		SystemDialer:         n.dial,
+		SystemPacketListener: n.listenPacket,
+		Logf: func(string, ...any) {
+			cancel()
+		},
+	}
+	t.Cleanup(func() { _ = n.server.Close() })
+	id := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[id] = n
+	nodesMu.Unlock()
+	n.wg.Add(1)
+	go n.run()
+	<-n.startDone
+	n.wg.Wait()
+	testStop(id)
+	if !n.started {
+		t.Fatal("started must remain true after server.Start succeeded even when prefs failed")
+	}
+	if err := n.server.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("server.Close after cts_stop = %v, want net.ErrClosed (server leaked on prefs failure)", err)
+	}
+}
+
+func TestTrafficRequestRespectsTimeoutAndBoundsInFlightReads(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n := &node{
+		ctx:       ctx,
+		cancel:    cancel,
+		startDone: make(chan struct{}),
+		started:   true,
+	}
+	close(n.startDone)
+
+	// Part 1: timeout_ms cancels Go Status read via ctx.
+	n.statusReader = func(rctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+		<-rctx.Done()
+		return nil, nil, rctx.Err()
+	}
+	start := time.Now()
+	_, err := n.request([]byte(`{"op":"traffic","timeout_ms":25}`))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("traffic timeout err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("traffic timeout took %v, expected prompt ctx cancel", elapsed)
+	}
+
+	// Part 2: even if an in-flight read ignores ctx, repeated traffic calls cannot pile up reads.
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	n.statusReader = func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+		c := calls.Add(1)
+		if c == 1 {
+			entered <- struct{}{}
+			<-release
+		}
+		return &ipnstate.Status{}, &ipn.Prefs{}, nil
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`))
+		firstDone <- err
+	}()
+	<-entered
+	if _, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`)); err == nil {
+		t.Fatal("second concurrent traffic call must be rejected while first read is in flight")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("in-flight statusReader calls = %d, want 1", got)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first traffic call failed: %v", err)
+	}
+	if _, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`)); err != nil {
+		t.Fatalf("traffic call after first completed failed: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("total statusReader calls = %d, want 2", got)
 	}
 }

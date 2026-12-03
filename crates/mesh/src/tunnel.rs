@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
-use concord_common::{CoreEvent, Initiator, IpVersion, LookupIps, RawSocket, Tasks};
+use concord_common::{Initiator, IpVersion, LookupIps, RawSocket, Tasks};
 use concord_platform::Platform;
 use concord_proxy::stack::dns;
 use concord_proxy::stack::{
@@ -31,7 +31,6 @@ const _: () = assert!(GSO_MAX_SEGMENTS <= BATCH);
 /// lookup of a control or DERP host.
 pub(super) const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const LOOKUP_TIMEOUT: Duration = DNS_TIMEOUT;
-pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Input-only stack target forwarded from Go callbacks to `supervise` (no `Failed` variant:
 /// all lifecycle exits settle exclusively through `AttemptExit` / `SlotEvent::Fail`).
@@ -279,6 +278,11 @@ impl Bridge {
     pub(super) fn cancel_control(&self, id: u64) {
         lock(&self.controls).remove(&id);
     }
+
+    #[cfg(test)]
+    pub(super) fn pending_control_count(&self) -> usize {
+        lock(&self.controls).len()
+    }
 }
 
 impl Host for Bridge {
@@ -335,13 +339,6 @@ impl Host for Bridge {
         match event {
             Event::LoginUrl(url) => {
                 tracing::warn!("[Tailscale]({}) to authenticate, visit: {url}", self.name);
-                let env = self.gen_env.env.load();
-                if env.events.enabled() {
-                    env.events.publish(CoreEvent::NodeLogin {
-                        name: self.name.clone(),
-                        url: url.to_string(),
-                    });
-                }
                 let url = url.to_string();
                 self.publish_target(
                     DesiredStack::NeedsLogin(url.clone()),
@@ -391,7 +388,7 @@ impl Host for Bridge {
 
     fn control_reply(&self, id: u64, reply: Result<&str, &str>) {
         if let Some(waiter) = lock(&self.controls).remove(&id) {
-            let _ = waiter.send(reply.map(str::to_string).map_err(io::Error::other));
+            let _ = waiter.send(reply.map(str::to_string).map_err(control_reply_err));
         }
     }
 
@@ -417,6 +414,14 @@ impl Host for Bridge {
 
     fn conns(&self) -> &dyn Conns {
         &*self.via
+    }
+}
+
+fn control_reply_err(msg: &str) -> io::Error {
+    if msg.contains("deadline exceeded") || msg.contains("i/o timeout") {
+        io::Error::new(io::ErrorKind::TimedOut, msg)
+    } else {
+        io::Error::other(msg)
     }
 }
 
@@ -764,30 +769,12 @@ pub(crate) mod tests {
     use crate::slot::{ApplyResult, DirReceipts, StartRequest};
     use crate::tailnet::Tailnet;
     use crate::testing::test_env;
-    use concord_common::EventSink;
-
-    #[derive(Default)]
-    struct Logins(Mutex<Vec<(String, String)>>);
-
-    impl EventSink for Logins {
-        fn enabled(&self) -> bool {
-            true
-        }
-
-        fn publish(&self, event: CoreEvent) {
-            if let CoreEvent::NodeLogin { name, url } = event {
-                lock(&self.0).push((name.to_string(), url));
-            }
-        }
-    }
 
     #[tokio::test]
     async fn a_login_url_is_published_and_held_for_the_next_dial() {
-        let logins = Arc::new(Logins::default());
-        let mut env = test_env();
-        env.events = logins.clone();
+        let env = test_env();
         let tracked = crate::testing::Tracked::new();
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             PathBuf::new(),
             DirReceipts::default(),
@@ -820,15 +807,14 @@ pub(crate) mod tests {
             version: IpVersion::default(),
         };
         let (bridge, desired) = Bridge::new(start, &node_tasks);
+        let watch = slot.watch();
         bridge.event(Event::LoginUrl("https://login.test/a"));
         assert_eq!(
             *desired.borrow(),
             (1, DesiredStack::NeedsLogin("https://login.test/a".into()))
         );
-        assert_eq!(
-            *lock(&logins.0),
-            [("ts".to_string(), "https://login.test/a".to_string())]
-        );
+        assert!(watch.has_changed().unwrap());
+        assert!(slot.view().is_needs_login);
         let err = match slot.tunnel_for_gen(1, Duration::from_millis(50)).await {
             Err(crate::slot::TunnelGenErr::Io(err)) => err,
             _ => panic!("NeedsLogin must fail tunnel wait with PermissionDenied"),
@@ -842,7 +828,7 @@ pub(crate) mod tests {
         dir: PathBuf,
         tasks: &Tasks,
     ) -> (Start, TailnetSlot, Attempt, Tasks) {
-        let slot = TailnetSlot::for_mesh(
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             dir,
             DirReceipts::default(),
