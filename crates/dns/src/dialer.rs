@@ -14,8 +14,9 @@ use concord_quic::SessionSocket;
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-use crate::resolver::Group;
+use crate::resolver::{DNS_TIMEOUT, Group};
 
 /// The name `respect-rules` hands to `UpstreamDialer`: the route the rules pick
 /// for the upstream's own address.
@@ -124,6 +125,16 @@ impl Shared {
 #[derive(Clone, Copy)]
 pub(crate) struct Cx {
     pub initiator: Initiator,
+    pub deadline: Instant,
+}
+
+impl Cx {
+    pub(crate) fn new(initiator: Initiator) -> Self {
+        Self {
+            initiator,
+            deadline: Instant::now() + DNS_TIMEOUT,
+        }
+    }
 }
 
 pub(crate) enum UdpLink {

@@ -141,7 +141,7 @@ enum Backend {
     Windows(win_secure::Guard),
 }
 
-pub(super) enum Resolved<'a> {
+enum Resolved<'a> {
     Plain(PathBuf),
     #[cfg(unix)]
     Unix {
@@ -455,7 +455,7 @@ impl HomeDir {
         Ok((base, names))
     }
 
-    pub(super) fn resolve(&self, path: impl AsRef<Path>) -> io::Result<Resolved<'_>> {
+    fn resolve(&self, path: impl AsRef<Path>) -> io::Result<Resolved<'_>> {
         self.resolve_confined(self.confine(path)?)
     }
 

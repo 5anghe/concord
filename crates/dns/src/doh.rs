@@ -81,11 +81,7 @@ impl DohTarget {
 
 pub(crate) type Body = Full<Bytes>;
 
-#[derive(Default)]
-struct H2Slot {
-    next_id: u64,
-    current: Option<(u64, http2::SendRequest<Body>)>,
-}
+type H2Sender = Arc<http2::SendRequest<Body>>;
 
 /// `https://` and `http://` upstreams over HTTP/2, or HTTP/1.1 when the server
 /// does not negotiate h2. The connection is dialed through the `Connector`, so
@@ -94,7 +90,7 @@ pub(crate) struct DohClient {
     target: DohTarget,
     connector: Arc<Connector>,
     tls: Option<TlsConnector>,
-    h2: Mutex<H2Slot>,
+    h2: Mutex<Option<H2Sender>>,
     h1: Mutex<Vec<http1::SendRequest<Body>>>,
     resets: Resets,
 }
@@ -105,10 +101,7 @@ enum Dialed {
 }
 
 enum Sender {
-    H2 {
-        id: u64,
-        sender: http2::SendRequest<Body>,
-    },
+    H2(H2Sender),
     H1(http1::SendRequest<Body>),
 }
 
@@ -127,7 +120,7 @@ impl DohClient {
             target,
             connector,
             tls,
-            h2: Mutex::new(H2Slot::default()),
+            h2: Mutex::new(None),
             h1: Mutex::new(Vec::new()),
             resets: Resets::new(),
         })
@@ -137,38 +130,17 @@ impl DohClient {
         if let Some(idle) = self.idle_h1().await {
             return Ok((idle, true));
         }
-        {
-            let mut cached = lock(&self.h2);
-            cached.current.take_if(|(_, sender)| sender.is_closed());
-            if let Some((id, sender)) = &cached.current {
-                return Ok((
-                    Sender::H2 {
-                        id: *id,
-                        sender: sender.clone(),
-                    },
-                    true,
-                ));
-            }
+        if let Some(sender) = lock(&self.h2).as_ref().filter(|sender| !sender.is_closed()) {
+            return Ok((Sender::H2(sender.clone()), true));
         }
         let sender = match self.resets.dial(ticket, self.dial(cx)).await? {
-            Dialed::H2(mut sender) => {
+            Dialed::H2(sender) => {
                 let mut cached = lock(&self.h2);
                 if !self.resets.none_since(ticket) {
                     return Err(overtaken());
                 }
-                let id = match cached.current.as_ref().filter(|(_, s)| !s.is_closed()) {
-                    Some((cur_id, current)) => {
-                        sender = current.clone();
-                        *cur_id
-                    }
-                    None => {
-                        cached.next_id = cached.next_id.wrapping_add(1);
-                        let id = cached.next_id;
-                        cached.current = Some((id, sender.clone()));
-                        id
-                    }
-                };
-                Sender::H2 { id, sender }
+                cached.take_if(|sender| sender.is_closed());
+                Sender::H2(cached.get_or_insert_with(|| Arc::new(sender)).clone())
             }
             Dialed::H1(sender) => Sender::H1(sender),
         };
@@ -224,15 +196,11 @@ impl DohClient {
     }
 
     fn drop_connections(&self) {
-        lock(&self.h2).current.take();
+        lock(&self.h2).take();
         {
             let mut idle = lock(&self.h1);
             idle.clear();
         }
-    }
-
-    fn evict_h2(&self, id: u64) {
-        lock(&self.h2).current.take_if(|(cur_id, _)| *cur_id == id);
     }
 
     fn request(&self, query: &[u8], h2: bool) -> io::Result<Request<Body>> {
@@ -246,8 +214,9 @@ impl DohClient {
         ticket: Ticket,
     ) -> io::Result<Message> {
         let (response, keep) = match sender {
-            Sender::H2 { mut sender, .. } => {
-                let response = sender
+            Sender::H2(sender) => {
+                let response = (*sender)
+                    .clone()
                     .send_request(self.request(query, true)?)
                     .await
                     .map_err(io::Error::other)?;
@@ -304,8 +273,8 @@ impl Client for DohClient {
                 let ticket = self.resets.ticket();
                 let (sender, from_pool) = self.sender(cx, ticket).await?;
                 reused &= from_pool;
-                let h2_id = match &sender {
-                    Sender::H2 { id, .. } => Some(*id),
+                let h2_sender = match &sender {
+                    Sender::H2(sender) => Some(sender.clone()),
                     Sender::H1(_) => None,
                 };
                 let answer = self
@@ -318,8 +287,8 @@ impl Client for DohClient {
                         return Ok(resp);
                     }
                     Err(err) => {
-                        if let Some(id) = h2_id {
-                            self.evict_h2(id);
+                        if let Some(sender) = h2_sender {
+                            lock(&self.h2).take_if(|current| Arc::ptr_eq(current, &sender));
                         }
                         if !reused {
                             return Err(err);

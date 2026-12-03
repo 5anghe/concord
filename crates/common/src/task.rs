@@ -146,12 +146,21 @@ impl Tasks {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        drop(self.spawn_to_end_join(task));
+        true
+    }
+
+    /// Like `spawn_to_end`, with a handle for a caller that needs the result.
+    pub fn spawn_to_end_join<F>(&self, task: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         let tokens = self.tokens();
         self.handle.spawn(async move {
             let _tokens = tokens;
-            task.await;
-        });
-        true
+            task.await
+        })
     }
 
     /// Spawns a task on this runtime handle without registering it on `self.tracker`, for

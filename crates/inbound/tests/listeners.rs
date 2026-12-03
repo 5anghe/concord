@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use common::*;
 use concord_common::sync::lock;
-use concord_common::{Address, InboundKind, Tasks};
+use concord_common::{
+    Address, BoxStream, FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpPayload, UdpReply,
+};
 use concord_inbound::{Cidr, ListenSpec, ListenerKind, Listeners, TproxyDatagram, Transparent};
 use concord_test_support::port_to_bind_later;
 use socket2::Socket;
@@ -464,10 +466,37 @@ impl Transparent for Interposed {
     }
 }
 
+struct TproxyEcho {
+    fake: Arc<Fake>,
+    session: Mutex<Option<Arc<dyn UdpReply>>>,
+}
+
+impl TproxyEcho {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fake: Fake::echo(),
+            session: Mutex::new(None),
+        })
+    }
+}
+
+impl FlowHandler for TproxyEcho {
+    fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
+        self.fake.handle_tcp(meta, stream);
+    }
+
+    fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        let writer = lock(&self.session)
+            .get_or_insert_with(|| reply.open_session().unwrap())
+            .clone();
+        self.fake.handle_udp(flow, payload, &writer);
+    }
+}
+
 async fn answer_from(kind: ListenerKind) {
     let transparent = Interposed::new("203.0.113.9:5353");
     let listeners = Listeners::with_transparent(transparent.clone());
-    let fake = Fake::echo();
+    let echo = TproxyEcho::new();
     let mut spec = ListenSpec::default();
     match kind {
         ListenerKind::Redir => spec.redir_port = Some(0),
@@ -477,7 +506,7 @@ async fn answer_from(kind: ListenerKind) {
         listeners
             .reconcile(
                 &spec,
-                fake.clone(),
+                echo.clone(),
                 Tasks::current(Default::default(), Default::default())
             )
             .await
@@ -494,7 +523,7 @@ async fn answer_from(kind: ListenerKind) {
         .unwrap();
     assert_eq!(&buf[..len], b"ping");
 
-    let (meta, payload) = lock(&fake.datagrams)[0].clone();
+    let (meta, payload) = lock(&echo.fake.datagrams)[0].clone();
     assert_eq!(payload, b"ping");
     assert_eq!(meta.network, concord_common::Network::Udp);
     assert_eq!(meta.inbound.kind, InboundKind::TProxy);
@@ -507,7 +536,11 @@ async fn answer_from(kind: ListenerKind) {
     );
 
     client.send_to(b"again", port).await.unwrap();
-    wait_for(|| fake.datagram_count() == 2).await;
+    let (len, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+        .await
+        .expect("no answer to the second packet")
+        .unwrap();
+    assert_eq!(&buf[..len], b"again");
     assert_eq!(lock(&transparent.answered_as).len(), 1);
 }
 
@@ -520,7 +553,7 @@ async fn tproxy_udp_hands_over_the_original_destination_and_answers_as_it() {
 async fn tproxy_closes_the_sockets_it_answered_from_when_the_session_ends() {
     let transparent = Interposed::new("203.0.113.9:5353");
     let listeners = Listeners::with_transparent(transparent.clone());
-    let fake = Fake::echo();
+    let echo = TproxyEcho::new();
     let spec = ListenSpec {
         tproxy_port: Some(0),
         ..Default::default()
@@ -529,7 +562,7 @@ async fn tproxy_closes_the_sockets_it_answered_from_when_the_session_ends() {
         listeners
             .reconcile(
                 &spec,
-                fake.clone(),
+                echo.clone(),
                 Tasks::current(Default::default(), Default::default())
             )
             .await
@@ -545,7 +578,7 @@ async fn tproxy_closes_the_sockets_it_answered_from_when_the_session_ends() {
             .expect("no answer")
             .unwrap();
         assert_eq!(lock(&transparent.answered_as).len(), round);
-        let reply = lock(&fake.replies).last().unwrap().clone();
+        let reply = lock(&echo.session).take().unwrap();
         reply.session_ended();
     }
 }

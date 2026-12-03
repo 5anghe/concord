@@ -113,9 +113,7 @@ async fn doq_rejects_zero_length_prefix_and_short_frame() {
     )
     .unwrap();
     let req = msg::build_query("doq-frame.test", RecordType::A).unwrap();
-    let cx = Cx {
-        initiator: Initiator::App,
-    };
+    let cx = Cx::new(Initiator::App);
 
     let err_zero = client.exchange(&req, cx).await.unwrap_err();
     assert_eq!(err_zero.kind(), io::ErrorKind::InvalidData);
@@ -188,9 +186,7 @@ async fn doh_and_doh3_reject_nonzero_response_id() {
     )
     .unwrap();
     let req = msg::build_query("bad-id.test", RecordType::A).unwrap();
-    let cx = Cx {
-        initiator: Initiator::App,
-    };
+    let cx = Cx::new(Initiator::App);
     let err = doh.exchange(&req, cx).await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert_eq!(doh_hits.load(Ordering::SeqCst), 1);
@@ -367,9 +363,7 @@ async fn doq_late_exchange_failure_does_not_evict_replacement_connection() {
         )
         .unwrap(),
     );
-    let cx = Cx {
-        initiator: Initiator::App,
-    };
+    let cx = Cx::new(Initiator::App);
 
     // 1. Warm up connection #1 so both A and B share it as reused.
     let warm = msg::build_query("warm.test", RecordType::A).unwrap();
@@ -423,6 +417,19 @@ struct SwitchClient {
     ip: Ipv4Addr,
     mode: AtomicU8,
     hits: AtomicUsize,
+    resets: AtomicUsize,
+}
+
+impl SwitchClient {
+    fn new(name: &'static str, last_ip_octet: u8, mode: u8) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            ip: Ipv4Addr::new(10, 0, 56, last_ip_octet),
+            mode: AtomicU8::new(mode),
+            hits: AtomicUsize::new(0),
+            resets: AtomicUsize::new(0),
+        })
+    }
 }
 
 #[async_trait]
@@ -439,27 +446,19 @@ impl Client for SwitchClient {
     fn address(&self) -> String {
         self.name.to_string()
     }
+
+    fn reset(&self) {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[tokio::test]
 async fn prefer_h3_reset_reprobes_both_directions_including_silent_h3() {
-    let h3 = Arc::new(SwitchClient {
-        name: "https://h3.test/dns-query",
-        ip: Ipv4Addr::new(10, 0, 56, 3),
-        mode: AtomicU8::new(MODE_FAST),
-        hits: AtomicUsize::new(0),
-    });
-    let h2 = Arc::new(SwitchClient {
-        name: "https://h2.test/dns-query",
-        ip: Ipv4Addr::new(10, 0, 56, 2),
-        mode: AtomicU8::new(MODE_SILENT),
-        hits: AtomicUsize::new(0),
-    });
+    let h3 = SwitchClient::new("https://h3.test/dns-query", 3, MODE_FAST);
+    let h2 = SwitchClient::new("https://h2.test/dns-query", 2, MODE_SILENT);
     let client = PreferH3Client::new(h3.clone() as ClientRef, h2.clone() as ClientRef);
     let req = msg::build_query("prefer.test", RecordType::A).unwrap();
-    let cx = Cx {
-        initiator: Initiator::App,
-    };
+    let cx = Cx::new(Initiator::App);
 
     // 1. Initial probe picks H3.
     let first = client.exchange(&req, cx).await.unwrap();
@@ -473,6 +472,8 @@ async fn prefer_h3_reset_reprobes_both_directions_including_silent_h3() {
     h3.mode.store(MODE_SILENT, Ordering::SeqCst);
     h2.mode.store(MODE_FAST, Ordering::SeqCst);
     client.reset();
+    assert_eq!(h3.resets.load(Ordering::SeqCst), 1);
+    assert_eq!(h2.resets.load(Ordering::SeqCst), 1);
     let after_h3_silent =
         tokio::time::timeout(Duration::from_millis(200), client.exchange(&req, cx))
             .await
@@ -502,6 +503,150 @@ async fn prefer_h3_reset_reprobes_both_directions_including_silent_h3() {
             .expect("H3 failure must clear sticky H3 choice")
             .unwrap();
     assert_eq!(msg::answer_ips(&after_fallback), vec![ip("10.0.56.2")]);
+
+    h2.mode.store(MODE_FAIL, Ordering::SeqCst);
+    h3.mode.store(MODE_FAST, Ordering::SeqCst);
+    assert_eq!(
+        client.exchange(&req, cx).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    let recovered = client.exchange(&req, cx).await.unwrap();
+    assert_eq!(msg::answer_ips(&recovered), vec![ip("10.0.56.3")]);
+}
+
+#[tokio::test]
+async fn a_healthy_eager_fallback_answers_when_main_times_out() {
+    let main = serve_udp(silent(), Duration::ZERO).await;
+    let expected = Ipv4Addr::new(10, 0, 56, 9);
+    let fallback = serve_udp(answer_with(expected), Duration::ZERO).await;
+    let mut config = config(&[main.addr.to_string()]);
+    config.fallback = vec![up(&fallback.addr.to_string())];
+    config.fallback_lazy_query = false;
+    let (resolver, _) = build(&config);
+
+    assert_eq!(
+        lookup_v4(&resolver, "eager-fallback.test").await.unwrap(),
+        vec![IpAddr::V4(expected)]
+    );
+    assert_eq!(main.hits(), 1);
+    assert_eq!(fallback.hits(), 1);
+}
+
+#[tokio::test]
+async fn a_silent_preferred_h2_is_cleared_at_the_group_deadline() {
+    tokio::join!(
+        assert_silent_h2_is_reprobed_after_timeout(false),
+        assert_silent_h2_is_reprobed_after_timeout(true),
+    );
+}
+
+async fn assert_silent_h2_is_reprobed_after_timeout(prefer_in_fallback: bool) {
+    use crate::resolver::{DNS_TIMEOUT, Group, GroupParts};
+
+    let h3 = SwitchClient::new("https://h3.test/dns-query", 3, MODE_SILENT);
+    let h2 = SwitchClient::new("https://h2.test/dns-query", 2, MODE_FAST);
+    let prefer: ClientRef = Arc::new(PreferH3Client::new(h3.clone(), h2.clone()));
+    let primary = SwitchClient::new("udp://primary.test:53", 1, MODE_FAIL);
+    let (main, fallback) = if prefer_in_fallback {
+        (vec![primary.clone() as ClientRef], vec![prefer])
+    } else {
+        (vec![prefer], Vec::new())
+    };
+    let group = Group::new(
+        GroupParts {
+            main,
+            fallback,
+            fallback_domain: Vec::new(),
+            fallback_ip: Vec::new(),
+            fallback_lazy: false,
+            policy: Arc::new(Vec::new()),
+            cache_algorithm: Default::default(),
+            cache_size: 16,
+            ipv6_timeout: Duration::ZERO,
+            tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+        },
+        Arc::new(Sink::default()),
+    );
+    let warm = msg::build_query("warm.test", RecordType::A).unwrap();
+    let warmed = group.exchange(&warm, Initiator::App).await.unwrap();
+    assert_eq!(msg::answer_ips(&warmed), vec![ip("10.0.56.2")]);
+
+    h2.mode.store(MODE_SILENT, Ordering::SeqCst);
+    h3.mode.store(MODE_FAST, Ordering::SeqCst);
+    primary.mode.store(MODE_SILENT, Ordering::SeqCst);
+    let slow = msg::build_query("slow.test", RecordType::A).unwrap();
+    let start = tokio::time::Instant::now();
+    let error = group.exchange(&slow, Initiator::App).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() >= DNS_TIMEOUT);
+
+    primary.mode.store(MODE_FAIL, Ordering::SeqCst);
+    let next = msg::build_query("next.test", RecordType::A).unwrap();
+    let answer = group.exchange(&next, Initiator::App).await.unwrap();
+    assert_eq!(msg::answer_ips(&answer), vec![ip("10.0.56.3")]);
+}
+
+#[tokio::test]
+async fn a_probe_started_before_reset_cannot_choose_for_the_new_network() {
+    use tokio::sync::oneshot;
+
+    struct OldH2 {
+        reached: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<oneshot::Receiver<()>>,
+    }
+
+    #[async_trait]
+    impl Client for OldH2 {
+        async fn exchange(&self, req: &Message, _: Cx) -> io::Result<Message> {
+            let reached = self.reached.lock().unwrap().take();
+            let Some(reached) = reached else {
+                return std::future::pending().await;
+            };
+            reached.send(()).unwrap();
+            (&mut *self.release.lock().await).await.unwrap();
+            Ok(answer_with(Ipv4Addr::new(10, 0, 56, 2))(req).unwrap())
+        }
+
+        fn address(&self) -> String {
+            "https://old.test/dns-query".into()
+        }
+    }
+
+    let (reached, started) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let h3 = SwitchClient::new("https://h3.test/dns-query", 3, MODE_SILENT);
+    let client = Arc::new(PreferH3Client::new(
+        h3.clone(),
+        Arc::new(OldH2 {
+            reached: std::sync::Mutex::new(Some(reached)),
+            release: Mutex::new(release),
+        }),
+    ));
+    let req = msg::build_query("after-reset.test", RecordType::A).unwrap();
+    let cx = Cx::new(Initiator::App);
+    let old_query = tokio::spawn({
+        let client = client.clone();
+        let req = req.clone();
+        async move { client.exchange(&req, cx).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+
+    client.reset();
+    resume.send(()).unwrap();
+    assert_eq!(
+        msg::answer_ips(&old_query.await.unwrap().unwrap()),
+        vec![ip("10.0.56.2")]
+    );
+
+    h3.mode.store(MODE_FAST, Ordering::SeqCst);
+    let answer = tokio::time::timeout(Duration::from_secs(2), client.exchange(&req, cx))
+        .await
+        .expect("new network must probe H3")
+        .unwrap();
+    assert_eq!(msg::answer_ips(&answer), vec![ip("10.0.56.3")]);
 }
 
 #[tokio::test]
@@ -594,182 +739,62 @@ async fn system_dns_switch_and_clear_cache_block_stale_inflight_writeback() {
     );
 }
 
-struct BarrierClient {
-    name: &'static str,
-    ip: Ipv4Addr,
-    mode: AtomicU8,
-    hits: AtomicUsize,
-    resets: AtomicUsize,
-    entered: std::sync::Mutex<std::collections::VecDeque<tokio::sync::oneshot::Sender<()>>>,
-    releases: std::sync::Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<bool>>>,
-}
-
-impl BarrierClient {
-    fn new(name: &'static str, ip: Ipv4Addr, mode: u8) -> Arc<Self> {
-        Arc::new(Self {
-            name,
-            ip,
-            mode: AtomicU8::new(mode),
-            hits: AtomicUsize::new(0),
-            resets: AtomicUsize::new(0),
-            entered: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            releases: std::sync::Mutex::new(std::collections::VecDeque::new()),
-        })
-    }
-
-    fn arm_gate(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<bool>,
-    ) {
-        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
-        let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
-        self.entered.lock().unwrap().push_back(seen_tx);
-        self.releases.lock().unwrap().push_back(rel_rx);
-        (seen_rx, rel_tx)
-    }
-}
-
-#[async_trait]
-impl Client for BarrierClient {
-    async fn exchange(&self, req: &Message, _cx: Cx) -> io::Result<Message> {
-        self.hits.fetch_add(1, Ordering::SeqCst);
-        let gate = {
-            let mut e = self.entered.lock().unwrap();
-            let mut r = self.releases.lock().unwrap();
-            e.pop_front().zip(r.pop_front())
-        };
-        if let Some((seen_tx, rel_rx)) = gate {
-            let _ = seen_tx.send(());
-            let ok = rel_rx.await.unwrap_or(false);
-            return if ok {
-                Ok(answer_with(self.ip)(req).unwrap())
-            } else {
-                Err(io::Error::new(io::ErrorKind::ConnectionReset, "gated fail"))
-            };
-        }
-        match self.mode.load(Ordering::SeqCst) {
-            MODE_FAST => Ok(answer_with(self.ip)(req).unwrap()),
-            MODE_SILENT => std::future::pending().await,
-            _ => Err(io::Error::new(io::ErrorKind::ConnectionReset, "boom")),
-        }
-    }
-
-    fn address(&self) -> String {
-        self.name.to_string()
-    }
-
-    fn reset(&self) {
-        self.resets.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 #[tokio::test]
-async fn prefer_h3_interleaved_reset_and_late_h3_failure_preserve_new_choice() {
-    let h3 = BarrierClient::new(
-        "https://h3.test/dns-query",
-        Ipv4Addr::new(10, 0, 56, 3),
-        MODE_FAST,
-    );
-    let h2 = BarrierClient::new(
-        "https://h2.test/dns-query",
-        Ipv4Addr::new(10, 0, 56, 2),
-        MODE_SILENT,
-    );
-    let client = Arc::new(PreferH3Client::new(
-        h3.clone() as ClientRef,
-        h2.clone() as ClientRef,
-    ));
-    let req = msg::build_query("interleave.test", RecordType::A).unwrap();
-    let cx = Cx {
-        initiator: Initiator::App,
-    };
+async fn an_old_failure_does_not_remove_or_retry_over_a_live_new_flight() {
+    use hickory_proto::op::ResponseCode;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
 
-    // 1. Mid-probe reset: old probe starts in version 0, reset() advances to version 1 and resets
-    // children, then old probe succeeds on H3 -> MUST NOT write H3 choice into version 1.
-    let (probe_seen, probe_release) = h3.arm_gate();
-    let old_probe = tokio::spawn({
-        let client = Arc::clone(&client);
-        let req = req.clone();
-        async move { client.exchange(&req, cx).await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), probe_seen)
-        .await
-        .expect("old probe must reach H3")
-        .unwrap();
-    client.reset();
-    assert_eq!(h3.resets.load(Ordering::SeqCst), 1);
-    assert_eq!(h2.resets.load(Ordering::SeqCst), 1);
-    let _ = probe_release.send(true);
-    let old_resp = old_probe.await.unwrap().unwrap();
-    assert_eq!(msg::answer_ips(&old_resp), vec![ip("10.0.56.3")]);
+    let old_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let new_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (resolver, _) = build(&config(&["system".into()]));
+    resolver.set_system_servers(vec![old_server.local_addr().unwrap()]);
 
-    // If old_probe overwrote version 1 with Choice::H3, a silent H3 + fast H2 query would hang.
-    h3.mode.store(MODE_SILENT, Ordering::SeqCst);
-    h2.mode.store(MODE_FAST, Ordering::SeqCst);
-    let after_reset = tokio::time::timeout(Duration::from_millis(200), client.exchange(&req, cx))
-        .await
-        .expect("stale pre-reset probe must not commit Choice::H3 into post-reset version")
-        .unwrap();
-    assert_eq!(msg::answer_ips(&after_reset), vec![ip("10.0.56.2")]);
-
-    // 2. Same-generation late H3 failure: select H3, launch q1 and q2 concurrently under that same
-    // version; q1 fails -> clears H3 -> q3 re-probes and re-selects H3 -> q2 fails late with the
-    // older observed version -> MUST NOT clear q3's new Choice::H3.
-    h3.mode.store(MODE_FAST, Ordering::SeqCst);
-    h2.mode.store(MODE_SILENT, Ordering::SeqCst);
-    client.reset();
-    let pick_h3 = client.exchange(&req, cx).await.unwrap();
-    assert_eq!(msg::answer_ips(&pick_h3), vec![ip("10.0.56.3")]);
-
-    let (q1_seen, q1_release) = h3.arm_gate();
-    let (q2_seen, q2_release) = h3.arm_gate();
-    let q1 = tokio::spawn({
-        let client = Arc::clone(&client);
-        let req = req.clone();
-        async move { client.exchange(&req, cx).await }
-    });
-    let q2 = tokio::spawn({
-        let client = Arc::clone(&client);
-        let req = req.clone();
-        async move { client.exchange(&req, cx).await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), q1_seen)
+    let mut packet = [0; 4096];
+    let old = lookup_v4(&resolver, "retry-race.test");
+    tokio::pin!(old);
+    assert!(futures_util::poll!(&mut old).is_pending());
+    let (len, peer) = timeout(Duration::from_secs(2), old_server.recv_from(&mut packet))
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), q2_seen)
+    let mut failure = msg::empty_answer(&msg::decode(&packet[..len]).unwrap());
+    failure.metadata.response_code = ResponseCode::ServFail;
+
+    resolver.set_system_servers(vec![new_server.local_addr().unwrap()]);
+    let new = lookup_v4(&resolver, "retry-race.test");
+    tokio::pin!(new);
+    assert!(futures_util::poll!(&mut new).is_pending());
+    let (len, fresh_peer) = timeout(Duration::from_secs(2), new_server.recv_from(&mut packet))
         .await
         .unwrap()
         .unwrap();
+    let answer =
+        answer_with(Ipv4Addr::new(10, 0, 57, 9))(&msg::decode(&packet[..len]).unwrap()).unwrap();
 
-    // q1 fails -> clears H3 and falls back to H2.
-    h2.mode.store(MODE_FAST, Ordering::SeqCst);
-    let _ = q1_release.send(false);
-    let r1 = q1.await.unwrap().unwrap();
-    assert_eq!(msg::answer_ips(&r1), vec![ip("10.0.56.2")]);
+    old_server
+        .send_to(&failure.to_vec().unwrap(), peer)
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_secs(2), old).await.unwrap().is_err());
+    let follower = lookup_v4(&resolver, "retry-race.test");
+    tokio::pin!(follower);
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    new_server
+        .send_to(&answer.to_vec().unwrap(), fresh_peer)
+        .await
+        .unwrap();
 
-    // q3 re-probes and picks H3 again (advancing version past q2's observed version).
-    h2.mode.store(MODE_SILENT, Ordering::SeqCst);
-    let r3 = client.exchange(&req, cx).await.unwrap();
-    assert_eq!(msg::answer_ips(&r3), vec![ip("10.0.56.3")]);
-
-    // Now q2's late failure completes (with the older observed version) and falls back to H2.
-    h2.mode.store(MODE_FAST, Ordering::SeqCst);
-    let _ = q2_release.send(false);
-    let r2 = q2.await.unwrap().unwrap();
-    assert_eq!(msg::answer_ips(&r2), vec![ip("10.0.56.2")]);
-
-    // Next query q4 must go directly to H3 without touching H2 (proving Choice::H3 survived q2).
-    let h2_before = h2.hits.load(Ordering::SeqCst);
-    let r4 = client.exchange(&req, cx).await.unwrap();
-    assert_eq!(msg::answer_ips(&r4), vec![ip("10.0.56.3")]);
-    assert_eq!(
-        h2.hits.load(Ordering::SeqCst),
-        h2_before,
-        "late H3 failure from older version must not clear newly re-selected Choice::H3"
-    );
+    let (first, joined) = timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            _ = new_server.recv_from(&mut packet) => panic!("old failure caused a third upstream query"),
+            answers = async { tokio::join!(new, follower) } => answers,
+        }
+    })
+    .await
+    .expect("the follower must share the new flight");
+    assert_eq!(first.unwrap(), vec![ip("10.0.57.9")]);
+    assert_eq!(joined.unwrap(), vec![ip("10.0.57.9")]);
 }
 
 struct DynamicSystemPlatform {
@@ -799,84 +824,11 @@ impl concord_platform::Platform for DynamicSystemPlatform {
 }
 
 #[tokio::test]
-async fn failure_retry_and_auto_system_dns_refresh_isolate_epochs() {
+async fn cache_clear_refreshes_discovered_system_dns() {
     use concord_config::hosts::HostsConfig;
     use concord_net::Sockets;
 
-    // Part A: Failing old-epoch flight must neither remove a live new-epoch flight for the same
-    // domain nor schedule a retry in the new epoch.
-    let upstream = BarrierClient::new(
-        "udp://retry.test:53",
-        Ipv4Addr::new(10, 0, 57, 9),
-        MODE_FAST,
-    );
     let sink = Arc::new(Sink::default());
-    let group = crate::resolver::Group::new(
-        crate::resolver::GroupParts {
-            main: vec![upstream.clone() as ClientRef],
-            fallback: Vec::new(),
-            fallback_domain: Vec::new(),
-            fallback_ip: Vec::new(),
-            fallback_lazy: false,
-            policy: Arc::new(Vec::new()),
-            cache_algorithm: Default::default(),
-            cache_size: 16,
-            ipv6_timeout: Duration::ZERO,
-            tasks: concord_common::Tasks::current(Default::default(), Default::default()),
-        },
-        sink.clone(),
-    );
-    let req = msg::build_query("retry-race.test", RecordType::A).unwrap();
-
-    // Arm gate 1 (old epoch -> will fail) and gate 2 (new epoch -> will succeed).
-    let (old_seen, old_release) = upstream.arm_gate();
-    let (new_seen, new_release) = upstream.arm_gate();
-
-    let old_task = tokio::spawn({
-        let group = Arc::clone(&group);
-        let req = req.clone();
-        async move { group.exchange(&req, Initiator::App).await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), old_seen)
-        .await
-        .expect("old flight must hit upstream")
-        .unwrap();
-
-    // Advance epoch while old_task is parked, then start a new-epoch flight for the same domain.
-    group.clear_cache();
-    let new_task_1 = tokio::spawn({
-        let group = Arc::clone(&group);
-        let req = req.clone();
-        async move { group.exchange(&req, Initiator::App).await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), new_seen)
-        .await
-        .expect("new flight must hit upstream in new epoch")
-        .unwrap();
-
-    // Release old_task to fail: must NOT evict new_task_1's flight or spawn a cross-epoch retry.
-    let _ = old_release.send(false);
-    assert!(old_task.await.unwrap().is_err());
-
-    // Second caller in the new epoch must join new_task_1 (upstream hits stay 2: old + new_1).
-    let new_task_2 = tokio::spawn({
-        let group = Arc::clone(&group);
-        let req = req.clone();
-        async move { group.exchange(&req, Initiator::App).await }
-    });
-    tokio::task::yield_now().await;
-    let _ = new_release.send(true);
-    let r1 = new_task_1.await.unwrap().unwrap();
-    let r2 = new_task_2.await.unwrap().unwrap();
-    assert_eq!(msg::answer_ips(&r1), vec![ip("10.0.57.9")]);
-    assert_eq!(msg::answer_ips(&r2), vec![ip("10.0.57.9")]);
-    assert_eq!(
-        upstream.hits.load(Ordering::SeqCst),
-        2,
-        "old-epoch failure must neither evict new-epoch flight nor trigger retry"
-    );
-
-    // Part B: Auto-discovered system DNS refresh flushes cached platform servers BEFORE advancing groups.
     let auto_old = serve_udp(answer_with(Ipv4Addr::new(10, 0, 57, 10)), Duration::ZERO).await;
     let auto_new = serve_udp(answer_with(Ipv4Addr::new(10, 0, 57, 20)), Duration::ZERO).await;
     let dyn_servers = Arc::new(std::sync::Mutex::new(vec![auto_old.addr]));

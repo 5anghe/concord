@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::accept::accept_loop;
 use crate::bind::{BindHost, BindKey, bind_tcp, bind_udp, bind_udp_alone, resolve_host};
@@ -46,33 +46,20 @@ struct Port {
     local: SocketAddr,
     slot: Arc<Slot>,
     tasks: Tasks,
-    cancel: CancellationToken,
-    handles: Vec<JoinHandle<()>>,
-    /// Live owner of the protocol that took the UDP socket whole.
     endpoint: Option<RunningUdpEndpoint>,
+    cancel: DropGuard,
+    handles: Vec<JoinHandle<()>>,
 }
 
-impl Port {
-    fn begin_stop(&mut self) -> Vec<JoinHandle<()>> {
-        self.endpoint = None;
-        self.cancel.cancel();
-        std::mem::take(&mut self.handles)
+async fn drain_stops(ports: Vec<Port>) {
+    let mut handles = Vec::new();
+    for port in ports {
+        drop(port.endpoint);
+        drop(port.cancel);
+        handles.extend(port.handles);
     }
-}
-
-impl Drop for Port {
-    fn drop(&mut self) {
-        let _ = self.begin_stop();
-    }
-}
-
-async fn drain_stops(ports: &mut Vec<Port>, handles: &mut Vec<JoinHandle<()>>) {
-    for mut port in ports.drain(..) {
-        handles.extend(port.begin_stop());
-    }
-    while let Some(handle) = handles.last_mut() {
+    for handle in handles {
         let _ = handle.await;
-        handles.pop();
     }
 }
 
@@ -106,9 +93,7 @@ struct Want {
 }
 
 fn default_handshake_quota() -> Arc<Quota> {
-    let ceiling = concord_platform::fd_limit()
-        .map(|limit| limit / 4 * 3)
-        .unwrap_or(u64::MAX);
+    let ceiling = concord_platform::fd_pressure_ceiling().unwrap_or(u64::MAX);
     Arc::new(Quota::new(ceiling))
 }
 
@@ -118,100 +103,6 @@ struct ListenerRuntime {
     assoc_gate: AssocGate,
     fd_pressure: Arc<FdPressure>,
     handshake_quota: Arc<Quota>,
-}
-
-enum ReconcileStage {
-    StopRemoved {
-        dropped: Vec<Port>,
-        stopping: Vec<JoinHandle<()>>,
-    },
-    StopRebinds {
-        dropped: Vec<Port>,
-        stopping: Vec<JoinHandle<()>>,
-    },
-}
-
-type KeptItem = (Arc<Want>, Port, Arc<Live>);
-
-struct ReconcileTx {
-    runtime: Arc<ListenerRuntime>,
-    running: tokio::sync::OwnedMutexGuard<HashMap<ListenerId, Vec<Port>>>,
-    kept: Vec<KeptItem>,
-    pending: Vec<(Arc<Want>, PortKey)>,
-    stage: ReconcileStage,
-    snapshot: Arc<Snapshot>,
-    tasks: Tasks,
-    errors: Vec<ListenError>,
-}
-
-impl ReconcileTx {
-    async fn drive(&mut self) {
-        if let ReconcileStage::StopRemoved { dropped, stopping } = &mut self.stage {
-            drain_stops(dropped, stopping).await;
-            let mut rebinds = Vec::new();
-            let mut remaining = Vec::with_capacity(self.kept.len());
-            for (want, port, live) in std::mem::take(&mut self.kept) {
-                let keep = match (&port.endpoint, want.service.endpoint()) {
-                    (Some(ep), Some(svc)) => {
-                        ep.reload(svc, live.cx.clone()) == ReloadOutcome::Applied
-                    }
-                    _ => true,
-                };
-                if keep {
-                    remaining.push((want, port, live));
-                } else {
-                    self.pending.push((want, port.key));
-                    rebinds.push(port);
-                }
-            }
-            self.kept = remaining;
-            self.stage = ReconcileStage::StopRebinds {
-                dropped: rebinds,
-                stopping: Vec::new(),
-            };
-        }
-        if let ReconcileStage::StopRebinds { dropped, stopping } = &mut self.stage {
-            drain_stops(dropped, stopping).await;
-        }
-
-        let mut started: HashMap<ListenerId, Vec<Port>> = HashMap::new();
-        for (want, key) in std::mem::take(&mut self.pending) {
-            match self.runtime.start(&want, key, &self.tasks, &self.snapshot) {
-                Ok(port) => {
-                    tracing::info!("{} proxy listening at: {}", want.label, port.local);
-                    started.entry(want.id.clone()).or_default().push(port);
-                }
-                Err(err) => {
-                    let error =
-                        ListenError::new(want.id.clone(), &want.label, describe(&key.bind), err);
-                    tracing::error!("{error}");
-                    self.errors.push(error);
-                }
-            }
-        }
-
-        self.runtime.shared.publish(self.snapshot.clone());
-        for (want, port, live) in std::mem::take(&mut self.kept) {
-            port.slot.store(live);
-            self.running.entry(want.id.clone()).or_default().push(port);
-        }
-        for (id, ports) in started {
-            self.running.entry(id).or_default().extend(ports);
-        }
-        self.running.retain(|_, ports| !ports.is_empty());
-    }
-}
-
-/// On drop after teardown begins, finishes committing on the owner's runtime handle.
-struct CommitGuard(Option<ReconcileTx>);
-
-impl Drop for CommitGuard {
-    fn drop(&mut self) {
-        if let Some(mut tx) = self.0.take() {
-            let runner = tx.tasks.clone();
-            let _ = runner.spawn_to_end(async move { tx.drive().await });
-        }
-    }
 }
 
 /// Owns the accept tasks. Connections already accepted outlive their listener,
@@ -239,11 +130,6 @@ impl Listeners {
 
     pub fn with_transparent(transparent: Arc<dyn Transparent>) -> Self {
         Self::from_parts(Some(transparent), default_handshake_quota())
-    }
-
-    #[cfg(test)]
-    fn with_handshake_limit(limit: u64) -> Self {
-        Self::from_parts(None, Arc::new(Quota::new(limit)))
     }
 
     fn from_parts(transparent: Option<Arc<dyn Transparent>>, handshake_quota: Arc<Quota>) -> Self {
@@ -276,8 +162,8 @@ impl Listeners {
     /// that fails to bind is omitted from the published listening set, reported in the returned
     /// errors, and retried on the next reload (matching mihomo `listener/listener.go`).
     /// Auth, LAN ACL, handler and client TLS dialer apply as one snapshot; cancellation before
-    /// acquiring the lock leaves the previous set untouched, and cancellation after entering
-    /// teardown finishes committing the active ports on the pinned runtime handle.
+    /// acquiring the lock leaves the previous set untouched. The owner-runtime task
+    /// holds the lock until the update completes, even if its join handle is dropped.
     pub async fn reconcile_with(
         &self,
         spec: &ListenSpec,
@@ -294,60 +180,50 @@ impl Listeners {
         });
         let mut errors = Vec::new();
         let wants = collect_wants(spec, named, &mut errors);
-
-        let mut old = std::mem::take(&mut *running);
-        let mut kept = Vec::new();
-        let mut pending = Vec::new();
-        let mut dropped = Vec::new();
-        for want in wants.into_iter().map(Arc::new) {
-            let mut previous = old.remove(&want.id).unwrap_or_default();
-            let sockets = want.service.sockets();
-            for bind in &want.binds {
-                let key = PortKey {
-                    bind: *bind,
-                    sockets,
-                };
-                match previous.iter().position(|port| port.key == key) {
-                    Some(at) => {
-                        let port = previous.swap_remove(at);
-                        let live = self
-                            .runtime
-                            .live(&want, key.bind.mark, &port.tasks, &snapshot);
-                        kept.push((want.clone(), port, live));
-                    }
-                    None => pending.push((want.clone(), key)),
+        let runtime = self.runtime.clone();
+        let owner = tasks.clone();
+        owner
+            .spawn_to_end_join(async move {
+                runtime
+                    .reconcile(&mut running, wants, snapshot, &tasks, errors)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|err| {
+                if err.is_panic() {
+                    std::panic::resume_unwind(err.into_panic());
                 }
-            }
-            dropped.extend(previous);
-        }
-        dropped.extend(old.into_values().flatten());
-
-        let mut guard = CommitGuard(Some(ReconcileTx {
-            runtime: self.runtime.clone(),
-            running,
-            kept,
-            pending,
-            stage: ReconcileStage::StopRemoved {
-                dropped,
-                stopping: Vec::new(),
-            },
-            snapshot,
-            tasks,
-            errors,
-        }));
-        if let Some(tx) = guard.0.as_mut() {
-            tx.drive().await;
-        }
-        guard.0.take().map_or_else(Vec::new, |tx| tx.errors)
+                let mut errors: Vec<_> = ListenerKind::ALL
+                    .into_iter()
+                    .filter_map(|kind| {
+                        let port = spec.port(kind)?;
+                        Some(ListenError::new(
+                            ListenerId::Global(kind),
+                            kind.label(),
+                            port.to_string(),
+                            io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "listener owner runtime stopped",
+                            ),
+                        ))
+                    })
+                    .collect();
+                if errors.is_empty() {
+                    errors.push(ListenError::new(
+                        ListenerId::Default("reload"),
+                        "profile listener",
+                        "owner runtime".to_string(),
+                        io::Error::new(io::ErrorKind::Interrupted, err),
+                    ));
+                }
+                errors
+            })
     }
 
     pub async fn stop_all(&self) {
-        let mut stopped: Vec<Port> = {
-            let mut running = self.running.lock().await;
-            running.drain().flat_map(|(_, ports)| ports).collect()
-        };
-        let mut handles = Vec::new();
-        drain_stops(&mut stopped, &mut handles).await;
+        let mut running = self.running.lock().await;
+        let stopped = running.drain().flat_map(|(_, ports)| ports).collect();
+        drain_stops(stopped).await;
     }
 
     pub async fn bound(&self) -> Vec<Bound> {
@@ -375,6 +251,85 @@ impl Listeners {
 }
 
 impl ListenerRuntime {
+    async fn reconcile(
+        &self,
+        running: &mut HashMap<ListenerId, Vec<Port>>,
+        wants: Vec<Want>,
+        snapshot: Arc<Snapshot>,
+        tasks: &Tasks,
+        mut errors: Vec<ListenError>,
+    ) -> Vec<ListenError> {
+        let mut old = std::mem::take(running);
+        let mut kept = Vec::new();
+        let mut pending = Vec::new();
+        let mut dropped = Vec::new();
+        for want in wants.into_iter().map(Arc::new) {
+            let mut previous = old.remove(&want.id).unwrap_or_default();
+            let sockets = want.service.sockets();
+            for bind in &want.binds {
+                let key = PortKey {
+                    bind: *bind,
+                    sockets,
+                };
+                match previous.iter().position(|port| port.key == key) {
+                    Some(at) => {
+                        let port = previous.swap_remove(at);
+                        let live = self.live(&want, key.bind.mark, &port.tasks, &snapshot);
+                        kept.push((want.clone(), port, live));
+                    }
+                    None => pending.push((want.clone(), key)),
+                }
+            }
+            dropped.extend(previous);
+        }
+        dropped.extend(old.into_values().flatten());
+
+        drain_stops(dropped).await;
+
+        let mut rebinds = Vec::new();
+        let mut remaining = Vec::with_capacity(kept.len());
+        for (want, port, live) in kept {
+            let restart = match (&port.endpoint, want.service.endpoint()) {
+                (Some(endpoint), Some(service)) => {
+                    endpoint.reload(service, live.cx.clone()) != ReloadOutcome::Applied
+                }
+                _ => false,
+            };
+            if restart {
+                pending.push((want, port.key));
+                rebinds.push(port);
+            } else {
+                remaining.push((want, port, live));
+            }
+        }
+        drain_stops(rebinds).await;
+
+        let mut started = Vec::new();
+        for (want, key) in pending {
+            match self.start(&want, key, tasks, &snapshot) {
+                Ok(port) => {
+                    tracing::info!("{} proxy listening at: {}", want.label, port.local);
+                    started.push((want, port));
+                }
+                Err(err) => {
+                    let error =
+                        ListenError::new(want.id.clone(), &want.label, describe(&key.bind), err);
+                    tracing::error!("{error}");
+                    errors.push(error);
+                }
+            }
+        }
+        self.shared.publish(snapshot);
+        for (want, port, live) in remaining {
+            port.slot.store(live);
+            running.entry(want.id.clone()).or_default().push(port);
+        }
+        for (want, port) in started {
+            running.entry(want.id.clone()).or_default().push(port);
+        }
+        errors
+    }
+
     fn live(&self, want: &Want, mark: u32, tasks: &Tasks, snapshot: &Arc<Snapshot>) -> Arc<Live> {
         let ctx = |name: &Arc<str>| {
             Arc::new(ListenCtx {
@@ -520,9 +475,9 @@ impl ListenerRuntime {
             local,
             slot,
             tasks: tasks.clone(),
-            cancel,
-            handles,
             endpoint,
+            cancel: cancel.drop_guard(),
+            handles,
         })
     }
 }
@@ -1026,6 +981,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_reports_cancelled_owner_runtime_as_listen_error() {
+        let tasks = tokio::task::spawn_blocking(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            Tasks::new(
+                Default::default(),
+                Default::default(),
+                runtime.handle().clone(),
+            )
+        })
+        .await
+        .unwrap();
+        let listeners = Listeners::new();
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let spec = ListenSpec {
+            http_port: Some(0),
+            ..Default::default()
+        };
+
+        let errors = listeners.reconcile(&spec, handler, tasks).await;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind(), Some(ListenerKind::Http));
+        assert_eq!(errors[0].source.kind(), io::ErrorKind::Interrupted);
+        assert!(listeners.bound().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn transparent_udp_bind_failure_reports_error_omits_port_and_retries_on_reload() {
         struct ToggleTransparent {
             fail_udp: AtomicBool,
@@ -1118,7 +1105,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_admission_quota_caps_concurrent_handshakes_and_readmits_after_release() {
-        let listeners = Listeners::with_handshake_limit(2);
+        let listeners = Listeners::from_parts(None, Arc::new(Quota::new(2)));
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), stop.clone());

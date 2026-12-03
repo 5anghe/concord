@@ -12,7 +12,7 @@ use concord_common::{CoreError, EventSink, Initiator, LookupIps, Tasks};
 use concord_config::dns::CacheAlgorithm;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::RecordType;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -51,44 +51,42 @@ pub(crate) async fn batch_exchange(
                 cache: false,
             });
         }
-        pending.push(async move { (client, client.exchange(req, cx).await) });
+        pending.push(async move {
+            let answer = tokio::time::timeout_at(cx.deadline, client.exchange(req, cx))
+                .await
+                .unwrap_or_else(|_| Err(timed_out()));
+            (client, answer)
+        });
     }
     let mut first_error: Option<io::Error> = None;
-    let waited = tokio::time::timeout(DNS_TIMEOUT, async {
-        while let Some((client, result)) = pending.next().await {
-            match result {
-                Ok(msg)
-                    if matches!(
-                        msg.metadata.response_code,
-                        ResponseCode::ServFail | ResponseCode::Refused
-                    ) =>
-                {
-                    first_error.get_or_insert_with(|| {
-                        io::Error::other(format!(
-                            "server failure: {}",
-                            msg::rcode_name(msg.metadata.response_code)
-                        ))
-                    });
-                }
-                Ok(msg) => {
-                    return Some(Batch {
-                        msg,
-                        upstream: client.address(),
-                        cache: true,
-                    });
-                }
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                }
+    while let Some((client, result)) = pending.next().await {
+        match result {
+            Ok(msg)
+                if matches!(
+                    msg.metadata.response_code,
+                    ResponseCode::ServFail | ResponseCode::Refused
+                ) =>
+            {
+                first_error.get_or_insert_with(|| {
+                    io::Error::other(format!(
+                        "server failure: {}",
+                        msg::rcode_name(msg.metadata.response_code)
+                    ))
+                });
+            }
+            Ok(msg) => {
+                return Ok(Batch {
+                    msg,
+                    upstream: client.address(),
+                    cache: true,
+                });
+            }
+            Err(err) => {
+                first_error.get_or_insert(err);
             }
         }
-        None
-    })
-    .await;
-    if let Ok(Some(batch)) = waited {
-        return Ok(batch);
     }
-    let kind = if waited.is_err() {
+    let kind = if tokio::time::Instant::now() >= cx.deadline {
         io::ErrorKind::TimedOut
     } else {
         first_error
@@ -178,6 +176,28 @@ struct Entry {
     upstream: Arc<str>,
 }
 
+impl Entry {
+    fn from_batch(query: &Query, batch: &Batch) -> Option<(String, Self)> {
+        if !batch.cache || msg::is_acme_challenge(query) {
+            return None;
+        }
+        let ttl = msg::cache_ttl(&batch.msg);
+        if ttl == 0 {
+            return None;
+        }
+        let mut copy = batch.msg.clone();
+        copy.edns = None;
+        Some((
+            msg::cache_key(query),
+            Self {
+                msg: Arc::new(copy),
+                expire: Instant::now() + Duration::from_secs(u64::from(ttl)),
+                upstream: Arc::from(batch.upstream.as_str()),
+            },
+        ))
+    }
+}
+
 enum Age {
     Stale,
     Remaining(u32),
@@ -228,6 +248,11 @@ impl Cache {
 type Outcome = (Result<Arc<Message>, Arc<io::Error>>, Option<u64>);
 type Flight = watch::Receiver<Option<Outcome>>;
 
+enum Retry {
+    Once,
+    Never,
+}
+
 pub(crate) struct GroupParts {
     pub main: Vec<ClientRef>,
     pub fallback: Vec<ClientRef>,
@@ -242,7 +267,6 @@ pub(crate) struct GroupParts {
 }
 
 struct GroupState {
-    epoch: u64,
     cache: Cache,
     flights: HashMap<String, Flight>,
 }
@@ -258,7 +282,6 @@ impl Group {
     pub(crate) fn new(parts: GroupParts, events: Arc<dyn EventSink>) -> Arc<Self> {
         Arc::new(Group {
             state: Mutex::new(GroupState {
-                epoch: 0,
                 cache: Cache::new(parts.cache_algorithm, parts.cache_size),
                 flights: HashMap::new(),
             }),
@@ -271,14 +294,8 @@ impl Group {
         Arc::clone(&self.parts.policy)
     }
 
-    #[cfg(test)]
-    pub(crate) fn epoch(&self) -> u64 {
-        lock(&self.state).epoch
-    }
-
     pub(crate) fn clear_cache(&self) {
         let mut state = lock(&self.state);
-        state.epoch = state.epoch.wrapping_add(1);
         state.flights.clear();
         state.cache.clear();
     }
@@ -290,63 +307,6 @@ impl Group {
         msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
     }
 
-    pub(crate) fn store_at(
-        &self,
-        query: &hickory_proto::op::Query,
-        message: &Message,
-        upstream: &str,
-        expected_epoch: u64,
-    ) {
-        if msg::is_acme_challenge(query) {
-            return;
-        }
-        let mut copy = message.clone();
-        copy.edns = None;
-        let ttl = msg::cache_ttl(&copy);
-        if ttl == 0 {
-            return;
-        }
-        let expire = Instant::now() + Duration::from_secs(u64::from(ttl));
-        let mut state = lock(&self.state);
-        if state.epoch != expected_epoch {
-            return;
-        }
-        let upstream = Arc::from(upstream);
-        state.cache.put(
-            msg::cache_key(query),
-            Entry {
-                msg: Arc::new(copy),
-                expire,
-                upstream,
-            },
-        );
-    }
-
-    fn matched_clients(&self, req: &Message) -> Option<Vec<ClientRef>> {
-        let domain = msg::msg_domain(req);
-        if domain.is_empty() {
-            return None;
-        }
-        self.parts
-            .policy
-            .iter()
-            .find_map(|item| item.clients_for(&domain))
-            .map(<[ClientRef]>::to_vec)
-    }
-
-    fn only_fallback(&self, req: &Message) -> bool {
-        if self.parts.fallback.is_empty() || self.parts.fallback_domain.is_empty() {
-            return false;
-        }
-        let domain = msg::msg_domain(req);
-        !domain.is_empty()
-            && self
-                .parts
-                .fallback_domain
-                .iter()
-                .any(|filter| filter.matches(&domain))
-    }
-
     fn should_ip_fallback(&self, ip: IpAddr) -> bool {
         self.parts
             .fallback_ip
@@ -355,17 +315,8 @@ impl Group {
     }
 
     async fn ip_exchange(&self, req: &Message, cx: Cx) -> io::Result<Batch> {
-        if let Some(matched) = self.matched_clients(req) {
-            return batch_exchange(&matched, req, cx).await;
-        }
-        if self.only_fallback(req) {
-            return batch_exchange(&self.parts.fallback, req, cx).await;
-        }
-        if self.parts.fallback.is_empty() {
-            return batch_exchange(&self.parts.main, req, cx).await;
-        }
         let main = spawn_batch(&self.parts.tasks, self.parts.main.clone(), req.clone(), cx);
-        let mut fallback = (!self.parts.fallback_lazy).then(|| {
+        let fallback = (!self.parts.fallback_lazy).then(|| {
             spawn_batch(
                 &self.parts.tasks,
                 self.parts.fallback.clone(),
@@ -382,58 +333,34 @@ impl Group {
                 return Ok(batch);
             }
         }
-        let handle = fallback.take().unwrap_or_else(|| {
-            spawn_batch(
-                &self.parts.tasks,
-                self.parts.fallback.clone(),
-                req.clone(),
-                cx,
-            )
-        });
-        joined(handle).await
+        if let Some(handle) = fallback {
+            joined(handle).await
+        } else if tokio::time::Instant::now() >= cx.deadline {
+            Err(timed_out())
+        } else {
+            batch_exchange(&self.parts.fallback, req, cx).await
+        }
     }
 
-    async fn run_query(
-        &self,
-        req: &Message,
-        initiator: Initiator,
-        epoch: u64,
-    ) -> (io::Result<Message>, Option<u64>) {
-        let Some(query) = msg::first_query(req).cloned() else {
-            return (
-                Err(io::Error::other("should have one question at least")),
-                None,
-            );
-        };
-        let trace = Trace::new(&query, initiator);
-        let cx = Cx { initiator };
-        let result = tokio::time::timeout(DNS_TIMEOUT, async {
-            if msg::is_ip_request(&query) {
-                self.ip_exchange(req, cx).await.map(|batch| Batch {
-                    cache: true,
-                    ..batch
-                })
-            } else if let Some(matched) = self.matched_clients(req) {
-                batch_exchange(&matched, req, cx).await
-            } else {
-                batch_exchange(&self.parts.main, req, cx).await
-            }
-        })
-        .await
-        .unwrap_or_else(|_| Err(timed_out()));
-        match result {
-            Ok(batch) => {
-                if batch.cache {
-                    self.store_at(&query, &batch.msg, &batch.upstream, epoch);
-                }
-                let id = trace.emit(self.events.as_ref(), Ok(&batch.msg), &batch.upstream, false);
-                (Ok(batch.msg), id)
-            }
-            Err(err) => {
-                let id = trace.emit(self.events.as_ref(), Err(&err), "", false);
-                (Err(err), id)
-            }
-        }
+    async fn run_query(&self, req: &Message, query: &Query, cx: Cx) -> io::Result<Batch> {
+        let ip = msg::is_ip_request(query);
+        let domain = msg::query_domain(query);
+        let domain = (!domain.is_empty()).then_some(domain.as_str());
+        let policy =
+            domain.and_then(|name| self.parts.policy.iter().find_map(|p| p.clients_for(name)));
+        let mut batch = if let Some(clients) = policy {
+            batch_exchange(clients, req, cx).await
+        } else if !ip || self.parts.fallback.is_empty() {
+            batch_exchange(&self.parts.main, req, cx).await
+        } else if domain
+            .is_some_and(|name| self.parts.fallback_domain.iter().any(|f| f.matches(name)))
+        {
+            batch_exchange(&self.parts.fallback, req, cx).await
+        } else {
+            self.ip_exchange(req, cx).await
+        }?;
+        batch.cache |= ip;
+        Ok(batch)
     }
 
     fn spawn_flight(
@@ -441,41 +368,69 @@ impl Group {
         key: String,
         request: Message,
         initiator: Initiator,
-        epoch: u64,
         tx: watch::Sender<Option<Outcome>>,
-        retry: bool,
+        retry: Retry,
     ) {
         let group = Arc::clone(self);
         dialer::spawn(&self.parts.tasks, async move {
-            let (result, id) = group.run_query(&request, initiator, epoch).await;
-            let failed = result.is_err();
+            let [query, ..] = request.queries.as_slice() else {
+                unreachable!("a flight is only started for a request with a question");
+            };
+            let trace = Trace::new(query, initiator);
+            let result = group.run_query(&request, query, Cx::new(initiator)).await;
+            let cached = result
+                .as_ref()
+                .ok()
+                .and_then(|batch| Entry::from_batch(query, batch));
             let successor = {
                 let mut state = lock(&group.state);
-                if state.epoch == epoch {
+                if state
+                    .flights
+                    .get(&key)
+                    .is_some_and(|rx| rx.same_channel(&tx.subscribe()))
+                {
                     state.flights.remove(&key);
-                    if failed && retry {
+                    if let Some((key, entry)) = cached {
+                        state.cache.put(key, entry);
+                    }
+                    (result.is_err() && matches!(retry, Retry::Once)).then(|| {
                         let (next_tx, next_rx) = watch::channel(None);
                         state.flights.insert(key.clone(), next_rx);
-                        Some(next_tx)
-                    } else {
-                        None
-                    }
+                        next_tx
+                    })
                 } else {
                     None
                 }
             };
-            tx.send_replace(Some((result.map(Arc::new).map_err(Arc::new), id)));
+            let (answer, id) = match result {
+                Ok(batch) => {
+                    let id = trace.emit(
+                        group.events.as_ref(),
+                        Ok(&batch.msg),
+                        &batch.upstream,
+                        false,
+                    );
+                    (Ok(Arc::new(batch.msg)), id)
+                }
+                Err(err) => {
+                    let id = trace.emit(group.events.as_ref(), Err(&err), "", false);
+                    (Err(Arc::new(err)), id)
+                }
+            };
+            tx.send_replace(Some((answer, id)));
             if let Some(next_tx) = successor {
-                group.spawn_flight(key, request, initiator, epoch, next_tx, false);
+                group.spawn_flight(key, request, initiator, next_tx, Retry::Never);
             }
         });
     }
 
-    fn join_flight(self: &Arc<Self>, req: &Message, initiator: Initiator, retry: bool) -> Flight {
-        let Some(query) = msg::first_query(req) else {
-            let (_, rx) = watch::channel(None);
-            return rx;
-        };
+    fn join_flight(
+        self: &Arc<Self>,
+        req: &Message,
+        query: &Query,
+        initiator: Initiator,
+        retry: Retry,
+    ) -> Flight {
         let mut key = msg::cache_key(query);
         if initiator == Initiator::Proxy {
             key.insert(0, 'p');
@@ -485,25 +440,26 @@ impl Group {
             key.push('\t');
             key.push_str(via);
         }
-        let (epoch, tx, rx) = {
+        let (tx, rx) = {
             let mut state = lock(&self.state);
             if let Some(rx) = state.flights.get(&key) {
                 return rx.clone();
             }
             let (tx, rx) = watch::channel(None);
             state.flights.insert(key.clone(), rx.clone());
-            (state.epoch, tx, rx)
+            (tx, rx)
         };
-        self.spawn_flight(key, req.clone(), initiator, epoch, tx, retry);
+        self.spawn_flight(key, req.clone(), initiator, tx, retry);
         rx
     }
 
     async fn exchange_uncached(
         self: &Arc<Self>,
         req: &Message,
+        query: &Query,
         initiator: Initiator,
     ) -> io::Result<Message> {
-        let mut flight = self.join_flight(req, initiator, true);
+        let mut flight = self.join_flight(req, query, initiator, Retry::Once);
         let outcome = flight
             .wait_for(Option::is_some)
             .await
@@ -521,12 +477,16 @@ impl Group {
 
     /// A fresh cache entry, or a stale one that a refresh was started for. The message is
     /// the cached one: its TTLs are those of the moment it was stored.
-    fn hit(self: &Arc<Self>, req: &Message, initiator: Initiator) -> Option<(Arc<Message>, Age)> {
-        let query = msg::first_query(req)?;
+    fn hit(
+        self: &Arc<Self>,
+        req: &Message,
+        query: &Query,
+        initiator: Initiator,
+    ) -> Option<(Arc<Message>, Age)> {
         let (cached, expire, upstream) = self.cached(query)?;
         let now = Instant::now();
         let age = if expire < now {
-            self.join_flight(req, initiator, false);
+            self.join_flight(req, query, initiator, Retry::Never);
             Age::Stale
         } else {
             Age::Remaining(u32::try_from(expire.duration_since(now).as_secs()).unwrap_or(u32::MAX))
@@ -550,11 +510,9 @@ impl Group {
         req: &Message,
         initiator: Initiator,
     ) -> io::Result<Message> {
-        if msg::first_query(req).is_none() {
-            return Err(io::Error::other("should have one question at least"));
-        }
-        let Some((cached, age)) = self.hit(req, initiator) else {
-            let mut resp = self.exchange_uncached(req, initiator).await?;
+        let query = first_question(req)?;
+        let Some((cached, age)) = self.hit(req, query, initiator) else {
+            let mut resp = self.exchange_uncached(req, query, initiator).await?;
             resp.metadata.id = req.metadata.id;
             return Ok(resp);
         };
@@ -575,13 +533,11 @@ impl Group {
         initiator: Initiator,
         read: impl FnOnce(&Message) -> R + Send,
     ) -> io::Result<R> {
-        if msg::first_query(req).is_none() {
-            return Err(io::Error::other("should have one question at least"));
-        }
-        if let Some((cached, _)) = self.hit(req, initiator) {
+        let query = first_question(req)?;
+        if let Some((cached, _)) = self.hit(req, query, initiator) {
             return Ok(read(&cached));
         }
-        let resp = self.exchange_uncached(req, initiator).await?;
+        let resp = self.exchange_uncached(req, query, initiator).await?;
         Ok(read(&resp))
     }
 
@@ -678,6 +634,10 @@ impl Group {
         };
         Ok(found.v4.into_iter().chain(found.v6).collect())
     }
+}
+
+fn first_question(request: &Message) -> io::Result<&Query> {
+    msg::first_query(request).ok_or_else(|| io::Error::other("should have one question at least"))
 }
 
 /// A node's lookup of its own server is the node's, not the connection's.

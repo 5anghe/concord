@@ -109,14 +109,12 @@ async fn immediate_http1_reuse_waits_for_the_same_connection() {
         },
         connector,
         tls: None,
-        h2: Mutex::new(H2Slot::default()),
+        h2: Mutex::new(None),
         h1: Mutex::new(vec![spare, sender]),
         resets: crate::resets::Resets::new(),
     };
 
-    let cx = Cx {
-        initiator: Initiator::App,
-    };
+    let cx = Cx::new(Initiator::App);
     let mut peer = BufReader::new(peer);
     let (first, ()) = tokio::try_join!(
         client.exchange(&first, cx),
@@ -229,6 +227,8 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         Via::Named("unavailable".to_string()),
         None,
     ));
+    let h2_a = Arc::new(h2_a);
+    let h2_b = Arc::new(h2_b);
     let client = Arc::new(DohClient {
         target: DohTarget {
             secure: false,
@@ -238,10 +238,7 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         },
         connector,
         tls: None,
-        h2: Mutex::new(H2Slot {
-            next_id: 1,
-            current: Some((1, h2_a)),
-        }),
+        h2: Mutex::new(Some(h2_a.clone())),
         h1: Mutex::new(vec![spare_h1, bad_h1]),
         resets: crate::resets::Resets::new(),
     });
@@ -261,9 +258,7 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
     h1_wire_req.metadata.id = 0;
     let wire = response(&h1_wire_req, ok_ip);
     let mut spare_peer = BufReader::new(spare_h1_peer);
-    let cx = Cx {
-        initiator: Initiator::App,
-    };
+    let cx = Cx::new(Initiator::App);
     let (reply, ()) = tokio::try_join!(
         client.exchange(&req, cx),
         answer_request(&mut spare_peer, &wire)
@@ -276,15 +271,14 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         1,
         "healthy spare H1 sender must return to the pool"
     );
-    assert_eq!(
-        lock(&client.h2).current.as_ref().map(|(id, _)| *id),
-        Some(1),
+    assert!(
+        Arc::ptr_eq(lock(&client.h2).as_ref().unwrap(), &h2_a),
         "cached H2 sender must not be evicted by an H1 failure"
     );
 
     // 2. Drain idle H1 so the next exchange runs over H2 #1, wait until H2 #1's server receives
     // the request, replace the cached slot with H2 #2, then fail H2 #1 via HTTP 500.
-    // The real exchange failure path calls evict_h2(1), must leave H2 #2 intact, and retries on H2 #2.
+    // The exchange must leave H2 #2 intact and retry on it.
     lock(&client.h1).clear();
     let late_h2_task = tokio::spawn({
         let client = Arc::clone(&client);
@@ -295,11 +289,7 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         .await
         .expect("H2 #1 server must receive request before replacement")
         .unwrap();
-    {
-        let mut slot = lock(&client.h2);
-        slot.next_id = 2;
-        slot.current = Some((2, h2_b));
-    }
+    *lock(&client.h2) = Some(h2_b.clone());
     let _ = h2_a_fail_tx.send(());
     let h2_reply = tokio::time::timeout(std::time::Duration::from_secs(2), late_h2_task)
         .await
@@ -307,9 +297,8 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         .unwrap()
         .expect("retry on replacement H2 #2 must succeed");
     assert_eq!(answer_ips(&h2_reply), [IpAddr::V4(h2_ok_ip)]);
-    assert_eq!(
-        lock(&client.h2).current.as_ref().map(|(id, _)| *id),
-        Some(2),
+    assert!(
+        Arc::ptr_eq(lock(&client.h2).as_ref().unwrap(), &h2_b),
         "late H2 #1 exchange failure must not evict replacement H2 #2"
     );
 }

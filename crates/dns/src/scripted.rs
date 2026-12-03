@@ -328,6 +328,6 @@ impl Resolver {
                 )) as ClientRef
             })
             .collect();
-        Ok(batch_exchange(&clients, req, Cx { initiator }).await?.msg)
+        Ok(batch_exchange(&clients, req, Cx::new(initiator)).await?.msg)
     }
 }

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,8 +44,6 @@ impl Drop for Foreign {
     }
 }
 
-/// Per-listener state for TProxy UDP reply sockets. Real NAT sessions mint an exclusive
-/// `Reply` via `UdpReply::open_session`; direct handlers without NAT reuse `direct` per pair.
 struct Table {
     slot: Arc<Slot>,
     transparent: Arc<dyn Transparent>,
@@ -54,9 +51,7 @@ struct Table {
     cancel: CancellationToken,
     tasks: Tasks,
     epoch: Instant,
-    idle_timeout: Duration,
     quota: Arc<Quota>,
-    direct: Mutex<HashMap<Pair, Weak<Reply>>>,
 }
 
 impl Table {
@@ -67,16 +62,6 @@ impl Table {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX)
-    }
-
-    fn direct_reply(self: &Arc<Self>, key: Pair) -> Arc<Reply> {
-        let mut direct = lock(&self.direct);
-        if let Some(existing) = direct.get(&key).and_then(Weak::upgrade) {
-            return existing;
-        }
-        let reply = Reply::new(self, key.0, key.1, ReplyOwner::Direct);
-        direct.insert(key, Arc::downgrade(&reply));
-        reply
     }
 
     fn bind_primary(self: &Arc<Self>, key: Pair, owner: Weak<Reply>) -> io::Result<Arc<Foreign>> {
@@ -114,7 +99,7 @@ impl Table {
             dst: Address::from(key.0),
             dscp,
         };
-        let reply: Arc<dyn UdpReply> = self.direct_reply(key);
+        let reply: Arc<dyn UdpReply> = Reply::new(self, key.0, key.1);
         live.udp
             .snapshot
             .handler
@@ -140,36 +125,21 @@ impl ReplyState {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReplyOwner {
-    Direct,
-    Session,
-}
-
-/// Exclusive owner of one TProxy UDP session's primary reply socket. Lock order is strictly
-/// `Table::direct` -> `Reply::state`; holding `state` across non-blocking `poll_send`
-/// linearizes write-back with `session_ended()` and per-socket idle expiry.
+/// Owns one TProxy UDP session's primary reply socket.
 struct Reply {
     table: Arc<Table>,
     client: SocketAddr,
     dst: SocketAddr,
-    owner: ReplyOwner,
     self_weak: Weak<Reply>,
     state: Mutex<ReplyState>,
 }
 
 impl Reply {
-    fn new(
-        table: &Arc<Table>,
-        dst: SocketAddr,
-        client: SocketAddr,
-        owner: ReplyOwner,
-    ) -> Arc<Self> {
+    fn new(table: &Arc<Table>, dst: SocketAddr, client: SocketAddr) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             table: table.clone(),
             client,
             dst,
-            owner,
             self_weak: weak.clone(),
             state: Mutex::new(ReplyState::Open(None)),
         })
@@ -207,7 +177,7 @@ impl Reply {
             if !primary.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, held)) {
                 return true;
             }
-            let idle_ms = u64::try_from(self.table.idle_timeout.as_millis()).unwrap_or(u64::MAX);
+            let idle_ms = u64::try_from(FOREIGN_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
             if now_ms.saturating_sub(held.last_active_ms.load(Ordering::Acquire)) < idle_ms {
                 return false;
             }
@@ -219,21 +189,8 @@ impl Reply {
         true
     }
 
-    fn end_session(&self) {
-        let retired = match self.owner {
-            ReplyOwner::Direct => {
-                let mut direct = lock(&self.table.direct);
-                let removed = lock(&self.state).close();
-                if direct
-                    .get(&self.key())
-                    .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
-                {
-                    direct.remove(&self.key());
-                }
-                removed
-            }
-            ReplyOwner::Session => lock(&self.state).close(),
-        };
+    fn close(&self) {
+        let retired = lock(&self.state).close();
         if let Some(foreign) = retired {
             foreign.closed.cancel();
         }
@@ -242,18 +199,13 @@ impl Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        self.end_session();
+        self.close();
     }
 }
 
 impl UdpReply for Reply {
     fn open_session(&self) -> Option<Arc<dyn UdpReply>> {
-        Some(Reply::new(
-            &self.table,
-            self.dst,
-            self.client,
-            ReplyOwner::Session,
-        ))
+        Some(Reply::new(&self.table, self.dst, self.client))
     }
 
     fn poll_write_back(
@@ -307,7 +259,7 @@ impl UdpReply for Reply {
     }
 
     fn session_ended(&self) {
-        self.end_session();
+        self.close();
     }
 }
 
@@ -316,20 +268,15 @@ async fn read_back(table: Arc<Table>, key: Pair, owner: Weak<Reply>, held: Arc<F
     let mut delay = Duration::ZERO;
     loop {
         let last_ms = held.last_active_ms.load(Ordering::Acquire);
-        let deadline = table.epoch + Duration::from_millis(last_ms) + table.idle_timeout;
+        let deadline = table.epoch + Duration::from_millis(last_ms) + FOREIGN_IDLE_TIMEOUT;
         let mut packet = PacketBuf::take();
         let received = tokio::select! {
             biased;
-            () = held.closed.cancelled() => {
-                if let Some(reply) = owner.upgrade() {
-                    reply.retire_socket(&held);
-                }
-                break;
-            }
+            () = held.closed.cancelled() => break,
             () = tokio::time::sleep_until(deadline) => {
                 match owner.upgrade() {
                     Some(reply) if !reply.retire_idle_socket(&held, table.now_ms()) => continue,
-                    _ => break,
+                    _ => return,
                 }
             }
             received = held.socket.recv(packet.spare_mut()) => received,
@@ -350,6 +297,9 @@ async fn read_back(table: Arc<Table>, key: Pair, owner: Weak<Reply>, held: Arc<F
             }
         }
     }
+    if let Some(reply) = owner.upgrade() {
+        reply.retire_socket(&held);
+    }
 }
 
 pub(crate) async fn run(
@@ -368,9 +318,7 @@ pub(crate) async fn run(
         cancel: cancel.clone(),
         tasks,
         epoch: Instant::now(),
-        idle_timeout: FOREIGN_IDLE_TIMEOUT,
         quota: Arc::new(Quota::new(MAX_FOREIGN as u64)),
-        direct: Mutex::new(HashMap::new()),
     });
     let mut delay = Duration::ZERO;
     loop {
@@ -510,7 +458,6 @@ mod tests {
 
     fn test_table(
         max_foreign: usize,
-        idle_timeout: Duration,
     ) -> (Arc<Table>, Arc<CountingTransparent>, Arc<RecordingHandler>) {
         let tasks = Tasks::current(Default::default(), Default::default());
         let handler = Arc::new(RecordingHandler {
@@ -554,9 +501,7 @@ mod tests {
             cancel: CancellationToken::new(),
             tasks,
             epoch: Instant::now(),
-            idle_timeout,
             quota: Arc::new(Quota::new(max_foreign as u64)),
-            direct: Mutex::new(HashMap::new()),
         });
         (table, transparent, handler)
     }
@@ -577,14 +522,14 @@ mod tests {
 
     #[tokio::test]
     async fn overlapping_sessions_for_same_pair_own_independent_writers_and_readback_delivers() {
-        let (table, transparent, handler) = test_table(16, Duration::from_secs(300));
+        let (table, transparent, handler) = test_table(16);
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = client_sock.local_addr().unwrap();
         let d1: SocketAddr = "198.51.100.1:53".parse().unwrap();
 
-        let direct = table.direct_reply((d1, client));
-        let w1 = direct.open_session().unwrap();
-        let w2 = direct.open_session().unwrap();
+        let entry = Reply::new(&table, d1, client);
+        let w1 = entry.open_session().unwrap();
+        let w2 = entry.open_session().unwrap();
         assert!(!Arc::ptr_eq(&w1, &w2));
 
         send_reply(w1.as_ref(), b"s1", d1).await.unwrap();
@@ -626,24 +571,14 @@ mod tests {
         send_reply(w2.as_ref(), b"cone", d3).await.unwrap();
         assert_eq!(quota_used(&table.quota), 1);
 
-        // Direct fallback reply atomically detaches on close; a stale direct close cannot detach
-        // the replacement installed under the same pair.
-        direct.session_ended();
-        let next_direct = table.direct_reply((d1, client));
-        assert!(!Arc::ptr_eq(&direct, &next_direct));
-        direct.session_ended();
-        assert!(Arc::ptr_eq(&next_direct, &table.direct_reply((d1, client))));
-
-        // Monotonic touch: an older timestamp sample must never overwrite a newer one.
         let held = table
-            .bind_primary((d1, client), Arc::downgrade(&next_direct))
+            .bind_primary((d1, client), Arc::downgrade(&entry))
             .unwrap();
         held.touch(100);
         held.touch(50);
         assert_eq!(held.last_active_ms.load(Ordering::Acquire), 100);
+        held.closed.cancel();
         drop(held);
-
-        next_direct.session_ended();
         w2.session_ended();
         table.cancel.cancel();
     }
@@ -681,11 +616,11 @@ mod tests {
             }
         }
 
-        let (table, transparent, _) = test_table(16, Duration::from_secs(300));
+        let (table, transparent, _) = test_table(16);
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = client_sock.local_addr().unwrap();
         let dst: SocketAddr = "198.51.100.30:53".parse().unwrap();
-        let reply = Reply::new(&table, dst, client, ReplyOwner::Session);
+        let reply = Reply::new(&table, dst, client);
 
         send_reply(reply.as_ref(), b"prime", dst).await.unwrap();
         assert_eq!(recv_packet(&client_sock).await, b"prime");
@@ -751,7 +686,7 @@ mod tests {
         );
 
         // Ready-before-close linearization: a completed send delivers before session_ended closes.
-        let reply2 = Reply::new(&table, dst, client, ReplyOwner::Session);
+        let reply2 = Reply::new(&table, dst, client);
         send_reply(reply2.as_ref(), b"delivered", dst)
             .await
             .unwrap();
@@ -769,38 +704,46 @@ mod tests {
 
     #[tokio::test]
     async fn multi_destination_session_survives_primary_expiry_and_rebinds_until_session_ended() {
-        let (table, transparent, _) = test_table(16, Duration::from_secs(5));
-        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (table, transparent, _) = test_table(16);
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let client = client_sock.local_addr().unwrap();
+        let expect_packet = |expected: &[u8]| {
+            let mut buf = [0; 64];
+            let (len, _) = client_sock.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len], expected);
+        };
         let dst_a: SocketAddr = "198.51.100.10:53".parse().unwrap();
         let dst_b: SocketAddr = "198.51.100.20:53".parse().unwrap();
 
-        let reply = table.direct_reply((dst_a, client)).open_session().unwrap();
+        let reply = Reply::new(&table, dst_a, client).open_session().unwrap();
         send_reply(reply.as_ref(), b"a1", dst_a).await.unwrap();
-        assert_eq!(recv_packet(&client_sock).await, b"a1");
+        expect_packet(b"a1");
         assert_eq!(quota_used(&table.quota), 1);
 
+        // Awaiting socket I/O on a paused runtime can advance the clock to the idle timer.
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(3)).await;
+        let interval = FOREIGN_IDLE_TIMEOUT * 2 / 3;
+        tokio::time::sleep(interval).await;
         send_reply(reply.as_ref(), b"a2", dst_a).await.unwrap();
-        let mut buf = [0u8; 64];
-        let (n, _) = client_sock.recv_from(&mut buf).await.unwrap();
-        assert_eq!(buf.get(..n).unwrap(), b"a2");
-        tokio::time::advance(Duration::from_secs(3)).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        expect_packet(b"a2");
+        tokio::time::sleep(interval).await;
         assert_eq!(
             quota_used(&table.quota),
             1,
-            "activity at t=3s must extend 5s idle deadline to t=8s"
+            "activity must extend the primary socket deadline past its original deadline"
         );
 
-        // Keep destination B active while destination A's primary socket expires.
-        tokio::time::advance(Duration::from_secs(3)).await;
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
+        send_reply(reply.as_ref(), b"b-active", dst_b)
+            .await
+            .unwrap();
+        expect_packet(b"b-active");
+        assert_eq!(quota_used(&table.quota), 1);
+
+        // Destination B's write-back does not renew the primary socket for destination A.
+        tokio::time::sleep(interval).await;
         assert_eq!(
             quota_used(&table.quota),
             0,
@@ -808,17 +751,11 @@ mod tests {
         );
         tokio::time::resume();
 
-        send_reply(reply.as_ref(), b"b-active", dst_b)
-            .await
-            .unwrap();
-        assert_eq!(recv_packet(&client_sock).await, b"b-active");
-        assert_eq!(quota_used(&table.quota), 0);
-
         // Destination A cleanly rebinds a fresh primary socket on subsequent traffic.
         send_reply(reply.as_ref(), b"a-rebind", dst_a)
             .await
             .unwrap();
-        assert_eq!(recv_packet(&client_sock).await, b"a-rebind");
+        expect_packet(b"a-rebind");
         assert_eq!(transparent.bound.load(Ordering::SeqCst), 3);
         assert_eq!(quota_used(&table.quota), 1);
 
@@ -847,16 +784,16 @@ mod tests {
 
     #[tokio::test]
     async fn full_table_preserves_live_sessions_and_bind_failure_does_not_detach_existing() {
-        let (table, transparent, _) = test_table(2, Duration::from_secs(300));
+        let (table, transparent, _) = test_table(2);
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = client_sock.local_addr().unwrap();
         let d1: SocketAddr = "198.51.100.11:53".parse().unwrap();
         let d2: SocketAddr = "198.51.100.12:53".parse().unwrap();
         let d3: SocketAddr = "198.51.100.13:53".parse().unwrap();
 
-        let r1 = table.direct_reply((d1, client)).open_session().unwrap();
-        let r2 = table.direct_reply((d2, client)).open_session().unwrap();
-        let r3 = table.direct_reply((d3, client)).open_session().unwrap();
+        let r1 = Reply::new(&table, d1, client).open_session().unwrap();
+        let r2 = Reply::new(&table, d2, client).open_session().unwrap();
+        let r3 = Reply::new(&table, d3, client).open_session().unwrap();
 
         send_reply(r1.as_ref(), b"1", d1).await.unwrap();
         send_reply(r2.as_ref(), b"2", d2).await.unwrap();

@@ -105,34 +105,15 @@ impl Client for DoqClient {
         let mut query = with_random_id(req);
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        with_timeout(async {
-            let mut reused = true;
-            loop {
-                let session = self
-                    .session
-                    .get(|(_, conn)| conn.close_reason().is_none(), self.dial(cx))
-                    .await?;
-                reused &= session.reused;
-                let (_, conn) = session.value;
-                let answer = Self::round_trip(&conn, &bytes)
-                    .await
-                    .and_then(|resp| checked(&query, resp));
-                match answer {
-                    Ok(mut resp) => {
-                        resp.metadata.id = original;
-                        return Ok(resp);
-                    }
-                    Err(err) => {
-                        close(self.session.take_if_id(session.id));
-                        if !reused {
-                            return Err(err);
-                        }
-                        reused = false;
-                    }
-                }
-            }
-        })
-        .await
+        let mut resp = with_timeout(self.session.exchange(
+            |(_, conn)| conn.close_reason().is_none(),
+            || self.dial(cx),
+            async |session| checked(&query, Self::round_trip(&session.1, &bytes).await?),
+            close,
+        ))
+        .await?;
+        resp.metadata.id = original;
+        Ok(resp)
     }
 
     fn address(&self) -> String {
@@ -144,8 +125,8 @@ impl Client for DoqClient {
     }
 }
 
-fn close(session: Option<Session>) {
-    if let Some((_, conn)) = session {
-        conn.close(0u32.into(), b"");
+fn close(session: Option<Arc<Session>>) {
+    if let Some(session) = session {
+        session.1.close(0u32.into(), b"");
     }
 }
