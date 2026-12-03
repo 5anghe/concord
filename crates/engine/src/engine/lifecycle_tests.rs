@@ -2198,7 +2198,7 @@ rules:
 
 #[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn home_switch_drains_publish_gate_closes_a_before_b_and_setup_on_closed_fails() {
+async fn home_switch_drains_publish_gate_closes_a_before_b_and_waits_for_a_setup_in_flight() {
     use concord_config::mitm::modules::{MANAGED_DIR, stored_name};
 
     async fn serve_once(body: &'static [u8]) -> (u16, tokio::task::JoinHandle<()>) {
@@ -2413,8 +2413,8 @@ async fn home_switch_drains_publish_gate_closes_a_before_b_and_setup_on_closed_f
     srv_b.abort();
     drop(store_b);
 
-    // Part C: setup_as prepared on home C hits Closed after home switch C -> D -> MUST return Err
-    //         rather than folding Closed into Ok(()).
+    // Part C: a setup prepared on home C holds the config guard, so a switch C -> D waits for
+    //         it: a sync init refuses at once, an async one commits C's setup first.
     let home_d = tempfile::tempdir().unwrap();
     let store_c = engine.mitm().resource_store().unwrap();
     let (prep_in_tx, prep_in_rx) = tokio::sync::oneshot::channel();
@@ -2431,27 +2431,33 @@ async fn home_switch_drains_publish_gate_closes_a_before_b_and_setup_on_closed_f
         async move { e.setup_as(Origin::Host, empty_setup()).await }
     });
     timeout(PATIENCE, prep_in_rx).await.unwrap().unwrap();
-    engine
-        .init(home_d.path().to_str().unwrap(), 3)
-        .expect("switch C -> D must succeed");
-    assert!(!store_c.has_active_gen());
+    let busy = engine.init(home_d.path().to_str().unwrap(), 3);
+    assert!(
+        matches!(busy, Err(Failure::EngineBusy("config_apply"))),
+        "a sync init must refuse while a commit holds the config: {busy:?}"
+    );
+    assert!(!store_c.is_closed_for_test());
+    let switch_cd = super::commit_tests::init_behind_commit(&engine, home_d.path(), 3).await;
     let _ = prep_rel_tx.send(());
-    let setup_err = timeout(PATIENCE, stale_setup)
+    timeout(PATIENCE, stale_setup)
         .await
         .unwrap()
         .unwrap()
-        .expect_err("setup_as hitting Closed store after home switch must return Err, not Ok(())");
-    assert!(
-        setup_err.to_string().contains("closed"),
-        "unexpected Closed setup error: {setup_err}"
-    );
+        .expect("the setup that held the config commits on C before the switch");
+    timeout(PATIENCE, switch_cd)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("switch C -> D after the commit");
+    assert!(store_c.is_closed_for_test());
+    assert_eq!(engine.home().unwrap().root(), home_d.path());
     drop(store_c);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
 #[cfg(feature = "mitm")]
 #[test]
-fn init_async_home_switch_waits_for_publish_gate_without_blocking_single_worker() {
+fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -2508,8 +2514,16 @@ fn init_async_home_switch_waits_for_publish_gate_without_blocking_single_worker(
         });
 
         let _ = start_switch_rx.await;
-        store_a.publish_gate.set_on_wait_enter(gate_wait_tx);
-        let switch_res = engine.init_async(&path_b, 1).await;
+        let queued = engine.test_hooks.init_queued.notified();
+        tokio::pin!(queued);
+        queued.as_mut().enable();
+        let switch = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.init_async(&path_b, 1).await }
+        });
+        queued.await;
+        let _ = gate_wait_tx.send(());
+        let switch_res = switch.await.unwrap();
         let setup_res = setup_task.await.map_err(|e| e.to_string());
         let outcome = match (switch_res, setup_res) {
             (Ok(()), Ok(Ok(()))) => {
@@ -2543,7 +2557,7 @@ fn init_async_home_switch_waits_for_publish_gate_without_blocking_single_worker(
     let _ = persist_rel_tx.send(());
     assert!(
         entered_gate_wait,
-        "init_async must enter publish_gate async wait while setup_as holds publish_gate"
+        "init_async must queue for the config guard while setup_as holds it, without taking the only worker"
     );
 
     match done_rx.recv_timeout(PATIENCE) {
@@ -2829,7 +2843,7 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
 
 #[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setup_reading_home_a_then_switching_to_home_b_does_not_pollute_home_b() {
+async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
     let engine = bare_engine();
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
@@ -2865,31 +2879,34 @@ async fn setup_reading_home_a_then_switching_to_home_b_does_not_pollute_home_b()
     });
     timeout(PATIENCE, read_in_rx).await.unwrap().unwrap();
 
-    // Switch home A -> B after setup_as already read home A's config.
-    engine
-        .init_async(home_b.path().to_str().unwrap(), 1)
-        .await
-        .expect("switch A -> B must succeed");
-    let index_b_before = std::fs::read(home_b.path().join("mitm/module-resources.json")).unwrap();
-
+    // A switch to B asked for after setup_as read home A's config waits for that setup.
+    let switch = super::commit_tests::init_behind_commit(&engine, home_b.path(), 1).await;
+    assert_eq!(engine.home().unwrap().root(), home_a.path());
     let _ = read_rel_tx.send(());
-    let err = timeout(PATIENCE, setup_task)
+    timeout(PATIENCE, setup_task)
         .await
         .unwrap()
         .unwrap()
-        .expect_err("setup_as snapshotted on home A must fail after switch to home B");
+        .expect("the setup that read home A commits on home A");
+    let modules_a = engine.mitm().module_status().unwrap();
+    timeout(PATIENCE, switch)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("switch A -> B after the setup");
     assert!(
-        err.to_string().contains("closed"),
-        "expected closed store error for stale home-A setup, got: {err}"
+        modules_a.iter().any(|module| module.name == "m-from-a"),
+        "home A's setup must have committed its module before the switch: {modules_a:?}"
     );
     assert!(
         engine.mitm().module_status().unwrap().is_empty(),
-        "home B must not inherit modules from home A's stale setup"
+        "home B must not inherit modules from home A's setup"
     );
-    assert_eq!(
-        std::fs::read(home_b.path().join("mitm/module-resources.json")).unwrap(),
-        index_b_before,
-        "home B's resource index must remain untouched"
+    let index_b = std::fs::read_to_string(home_b.path().join("mitm/module-resources.json"))
+        .unwrap_or_default();
+    assert!(
+        !index_b.contains("only-a.test"),
+        "home B's resource index must not name home A's resources: {index_b}"
     );
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
     // After shutdown clears the active MITM term, snapshot_active must fail with closed (never
@@ -2926,7 +2943,7 @@ async fn setup_reading_home_a_then_switching_to_home_b_does_not_pollute_home_b()
 
 #[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setup_adopt_after_home_switch_does_not_copy_or_rename_into_closed_store() {
+async fn a_home_switch_waits_for_an_adopting_setup_and_its_files_stay_in_the_old_home() {
     use concord_config::mitm::modules::MANAGED_DIR;
 
     let engine = bare_engine();
@@ -2974,43 +2991,54 @@ async fn setup_adopt_after_home_switch_does_not_copy_or_rename_into_closed_store
     });
     timeout(PATIENCE, collect_in_rx).await.unwrap().unwrap();
 
-    // Switch home A -> B while adopt_candidates were collected but before publish_gate is acquired.
-    engine
-        .init_async(home_b.path().to_str().unwrap(), 1)
-        .await
-        .expect("switch A -> B must succeed");
-    assert!(!store_a.has_active_gen(), "store A must be Closed");
+    // A switch to B asked for while adopt_candidates were collected, before publish_gate is
+    // acquired, waits for the setup: the adoption lands in home A, then A closes.
+    let switch = super::commit_tests::init_behind_commit(&engine, home_b.path(), 1).await;
+    assert!(
+        !store_a.is_closed_for_test(),
+        "store A must stay open until the setup commits"
+    );
 
     let _ = collect_rel_tx.send(());
-    let err = timeout(PATIENCE, setup_task)
+    timeout(PATIENCE, setup_task)
         .await
         .unwrap()
         .unwrap()
-        .expect_err("adopt into Closed store must fail inside publish_gate before any file copy");
-    assert!(
-        err.to_string().contains("closed"),
-        "expected closed store error on late adopt, got: {err}"
-    );
+        .expect("the adopting setup commits on home A");
+    timeout(PATIENCE, switch)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("switch A -> B after the setup");
+    assert!(store_a.is_closed_for_test(), "store A must be Closed");
 
     let managed_entries: Vec<String> = std::fs::read_dir(home_a.path().join(MANAGED_DIR))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(
-        managed_entries,
-        vec![".concord-managed".to_string()],
-        "closed store A must not copy or rename adopted files into managed/: {managed_entries:?}"
+    assert!(
+        managed_entries
+            .iter()
+            .any(|name| name != ".concord-managed"),
+        "the adoption must have landed in home A's managed/: {managed_entries:?}"
     );
     let staging_entries: Vec<_> = std::fs::read_dir(home_a.path().join("mitm/resources/.staging"))
         .map(|it| it.filter_map(|e| e.ok()).collect())
         .unwrap_or_default();
     assert!(
         staging_entries.is_empty(),
-        "closed store A must leave zero staging files: {staging_entries:?}"
+        "store A must leave zero staging files: {staging_entries:?}"
     );
     assert!(
         engine.mitm().module_status().unwrap().is_empty(),
         "home B must remain untouched"
+    );
+    assert!(
+        !home_b.path().join(MANAGED_DIR).exists()
+            || std::fs::read_dir(home_b.path().join(MANAGED_DIR))
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() == ".concord-managed"),
+        "home A's adoption must not land in home B"
     );
     drop(store_a);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
@@ -3101,11 +3129,10 @@ async fn dropping_tunnel_assoc_handle_without_close_tears_down_session_and_count
 
 #[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn home_switch_reads_capture_trusted_ca_and_running_at_publish_boundary() {
+async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
     let engine = bare_engine();
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
-    let home_c = tempfile::tempdir().unwrap();
     engine
         .init_async(home_a.path().to_str().unwrap(), 0)
         .await
@@ -3131,9 +3158,9 @@ async fn home_switch_reads_capture_trusted_ca_and_running_at_publish_boundary() 
     assert!(engine.mitm().capture_option());
     assert!(engine.mitm().current_mitm().unwrap().capture_enabled());
 
-    // 1. Pause a setup_as on home A that turns capture OFF and updates trusted_ca while holding
-    //    store_a.publish_gate; start init_async(home_b) and wait until it enters publish_gate wait;
-    //    release setup_as so B MUST read the updated settings at publish time (never stale values).
+    // A setup_as on home A that turns capture OFF and updates trusted_ca pauses while holding
+    // store_a.publish_gate; init_async(home_b) queues behind it for the config guard; once the
+    // setup is released, B MUST read the updated settings at publish time (never stale values).
     let store_a = engine.mitm().resource_store().unwrap();
     std::fs::create_dir_all(home_a.path().join("mitm/resources")).unwrap();
     std::fs::write(
@@ -3150,8 +3177,6 @@ async fn home_switch_reads_capture_trusted_ca_and_running_at_publish_boundary() 
     let (persist_rel_tx, persist_rel_rx) = std::sync::mpsc::channel();
     *concord_common::sync::lock(&store_a.hooks.pause_in_profile_persist) =
         Some((persist_in_tx, persist_rel_rx));
-    let (gate_wait_tx, gate_wait_rx) = tokio::sync::oneshot::channel();
-    store_a.publish_gate.set_on_wait_enter(gate_wait_tx);
 
     let setup_task = tokio::spawn({
         let e = Arc::clone(&engine);
@@ -3178,15 +3203,7 @@ async fn home_switch_reads_capture_trusted_ca_and_running_at_publish_boundary() 
         "setup_as must reach pause_in_profile_persist holding publish_gate"
     );
 
-    let switch_task = tokio::spawn({
-        let e = Arc::clone(&engine);
-        let p = home_b.path().to_str().unwrap().to_string();
-        async move { e.init_async(&p, 1).await }
-    });
-    timeout(PATIENCE, gate_wait_rx)
-        .await
-        .expect("init_async must enter publish_gate wait before setup_as updates options")
-        .unwrap();
+    let switch_task = super::commit_tests::init_behind_commit(&engine, home_b.path(), 1).await;
     let _ = persist_rel_tx.send(());
 
     timeout(PATIENCE, setup_task)
@@ -3220,33 +3237,6 @@ async fn home_switch_reads_capture_trusted_ca_and_running_at_publish_boundary() 
     );
     drop(store_a);
 
-    // 2. Same boundary for `running`: while B->C waits on B's publish_gate, start listeners
-    //    (flipping running=true) before releasing the gate -> published home C Mitm sees running=true.
-    let store_b = engine.mitm().resource_store().unwrap();
-    let held_b = store_b.publish_gate.lock_owned().await;
-    let (wait_b_tx, wait_b_rx) = tokio::sync::oneshot::channel();
-    store_b.publish_gate.set_on_wait_enter(wait_b_tx);
-    let switch_bc = tokio::spawn({
-        let e = Arc::clone(&engine);
-        let p = home_c.path().to_str().unwrap().to_string();
-        async move { e.init_async(&p, 2).await }
-    });
-    timeout(PATIENCE, wait_b_rx)
-        .await
-        .expect("init_async B->C entered publish_gate wait")
-        .unwrap();
-    engine.start_listeners().await;
-    drop(held_b);
-    timeout(PATIENCE, switch_bc)
-        .await
-        .unwrap()
-        .unwrap()
-        .expect("init_async to home C succeeded");
-    assert!(
-        engine.mitm().current_mitm().unwrap().is_running(),
-        "published home C Mitm must inherit running=true flipped while waiting on publish_gate"
-    );
-    drop(store_b);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 

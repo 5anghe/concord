@@ -318,6 +318,17 @@ impl SlotState {
         (None, false)
     }
 
+    /// Rule M2: a commit the slot refused while closing toward `Stopped` leaves it `Failed`
+    /// with that refusal once the close finishes; any other end of the close stands.
+    pub(crate) fn fail_after_close(&mut self, why: &'static str) {
+        if let SlotPhase::Closing { target, reason, .. } = &mut self.phase
+            && *target == ClosingTarget::Stopped
+        {
+            *target = ClosingTarget::Failed;
+            *reason = Some(ExitReason::Refused(why));
+        }
+    }
+
     /// Step 3 of teardown (under slot lock, idempotent): publishes final phase and `kept`
     /// authority from `Closing`.
     fn finish_close(&mut self, attempt_id: u64) -> StepOutcome {
@@ -775,7 +786,7 @@ struct SlotInner {
 
 #[path = "slot_access.rs"]
 mod access;
-pub(crate) use access::TunnelGenErr;
+pub(crate) use access::{SlotDeferred, TunnelGenErr};
 
 #[cfg(test)]
 #[path = "slot_tests.rs"]

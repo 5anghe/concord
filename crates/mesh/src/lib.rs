@@ -27,6 +27,9 @@ mod via;
 
 pub use claims::{Claims, LeftOut};
 pub use remembered::{SUFFIXES_FILE, StateFile};
-pub use service::{Mesh, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, TailscaleSpec};
+pub use service::{
+    Committed, Mesh, MeshPlan, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, Stale,
+    TailscaleSpec,
+};
 pub use slot::{StagedGuard, TailnetSlot};
 pub use tailnet::Snapshot;

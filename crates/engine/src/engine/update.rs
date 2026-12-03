@@ -13,6 +13,7 @@ use super::views::users_of;
 use crate::apply::Applied;
 use crate::error::Failure;
 use crate::lan::LanPatch;
+use crate::oom::LifeTicket;
 use crate::resources::GeoUrls;
 
 pub struct TunPatch {
@@ -52,8 +53,6 @@ impl Engine {
         sdk: i32,
     ) {
         self.sdk_version.store(sdk, Ordering::SeqCst);
-        #[cfg(test)]
-        self.test_hooks.pause_mid_init();
         self.shared.geo.set_home(home.clone());
         self.shared.geo.reopen();
         self.shared.geo.store.set_dir(home.root());
@@ -105,9 +104,11 @@ impl Engine {
         Ok(home)
     }
 
+    /// Holds the config guard so no commit runs across the switch of home.
     pub(super) async fn run_init_switch(
         self: Arc<Self>,
         guard: crate::oom::InitGuard,
+        state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
         mut home: concord_platform::HomeDir,
         sdk: i32,
     ) -> Result<(), Failure> {
@@ -127,6 +128,7 @@ impl Engine {
                 }
             },
         };
+        drop(state);
         #[cfg(test)]
         self.test_hooks.pause_before_resync();
         self.watchdog.resync();
@@ -238,34 +240,15 @@ impl Engine {
     pub(super) async fn reload_watchdog_and_install(
         &self,
         origin: Origin,
-        next: Option<crate::oom::WatchdogConfig>,
-        install: impl FnOnce(),
+        plan: crate::oom::ReloadPlan,
+        steps: crate::oom::CommitSteps<impl FnOnce(), impl FnOnce()>,
     ) {
-        let mut probe = None;
-        let mut install = Some(install);
-        loop {
-            let mut seq = self.intent.lock().await;
-            let f = install.take().expect("reload install");
-            #[cfg(test)]
-            if self.test_hooks.skip_reload_handover() {
-                f();
-                return self.publish_change(&mut seq, origin, Change::Applied);
-            }
-            match self.watchdog.try_reload_handover(next, probe.take(), f) {
-                Ok(notice) => {
-                    self.publish_change(&mut seq, origin, Change::Applied);
-                    drop(seq);
-                    if let Some(notice) = notice {
-                        notice.emit();
-                    }
-                    return;
-                }
-                Err((epoch, retry)) => {
-                    drop(seq);
-                    install = Some(retry);
-                    probe = Some(self.watchdog.run_off_lock_probe(epoch));
-                }
-            }
+        let mut seq = self.intent.lock().await;
+        let notice = self.watchdog.reload_handover(plan, steps);
+        self.publish_change(&mut seq, origin, Change::Applied);
+        drop(seq);
+        if let Some(notice) = notice {
+            notice.emit();
         }
     }
 
@@ -278,9 +261,19 @@ impl Engine {
         self.update_as(Origin::Host, request).await.map(|_| ())
     }
 
-    /// Returns the change it made, or the last change when it made none.
     pub async fn update_as(&self, origin: Origin, request: UpdateRequest) -> Result<u64, Failure> {
-        let mut state = self.state.lock().await;
+        let ticket = self.life_ticket()?;
+        self.update_with(ticket, origin, request).await
+    }
+
+    /// Returns the change it made, or the last change when it made none.
+    pub async fn update_with(
+        &self,
+        ticket: LifeTicket,
+        origin: Origin,
+        request: UpdateRequest,
+    ) -> Result<u64, Failure> {
+        let mut state = self.admitted(ticket).await?;
         let Some(applied) = state.as_mut() else {
             return Err(Failure::core("config is not applied"));
         };
@@ -355,6 +348,8 @@ impl Engine {
             self.apply_options(options);
         }
         self.sync_watchdog(applied);
+        #[cfg(test)]
+        self.test_hooks.pause_after_sync_watchdog().await;
         self.reconcile_listeners(applied).await;
         let general = &mut applied.general;
         let mut urls = (**self.shared.geo.urls.load()).clone();
@@ -514,37 +509,41 @@ impl Engine {
         publish_guard: super::mitm::PublishGuardOpt,
         applied: Applied,
     ) -> Result<(), Failure> {
-        let persisted = self
-            .mitm
-            .persist_prepared(prepared_mitm, publish_guard)
-            .await?;
+        #[cfg(test)]
+        self.test_hooks.pause_before_commit().await;
+        let mesh = self
+            .plan_mesh_for_setup(applied.mesh.clone())
+            .await
+            .map_err(|concord_mesh::Stale| Failure::core("mesh candidate is stale"))?;
         let merged_options = self.merge_options(&options);
         let next_watchdog = self
             .is_running()
             .then(|| self.watchdog_config_for_options(&merged_options, &applied));
+        let reload = self.watchdog.prepare_reload(next_watchdog);
+        #[cfg(test)]
+        self.test_hooks.pause_after_reload_plan().await;
+        let persisted = self
+            .mitm
+            .persist_prepared(prepared_mitm, publish_guard)
+            .await?;
         let resolver = runtime.dns.clone();
         let mut post_commit: Option<super::mitm::AppliedPostCommitOpt> = None;
-        let mut persisted_slot = Some(persisted);
-        let mut options_slot = Some(merged_options);
-        let mut globals_slot = Some(globals);
-        let mut warnings_slot = Some(warnings);
-        let mut selected_slot = Some(selected_file);
-        let mut applied_slot = Some(applied);
-        self.reload_watchdog_and_install(origin, next_watchdog, || {
-            let post = self.install_committed_state(
+        let mesh = || Self::apply_mesh(mesh);
+        let install = || {
+            post_commit = Some(self.install_committed_state(
                 &mut state,
-                options_slot.take().expect("install runs once"),
-                globals_slot.take().expect("install runs once"),
-                warnings_slot.take().expect("install runs once"),
-                selected_slot.take().expect("install runs once"),
+                merged_options,
+                globals,
+                warnings,
+                selected_file,
                 &outbounds,
                 &runtime,
-                persisted_slot.take().expect("install runs once"),
-                applied_slot.take().expect("install runs once"),
-            );
-            post_commit = Some(post);
-        })
-        .await;
+                persisted,
+                applied,
+            ));
+        };
+        self.reload_watchdog_and_install(origin, reload, crate::oom::CommitSteps { mesh, install })
+            .await;
         let post_commit = post_commit.expect("install ran");
         self.mitm.finish_post_commit(post_commit).await;
         drop(apply_guard);
@@ -602,7 +601,6 @@ impl Engine {
             runtime.dns.set_system_servers(servers);
         }
         self.selected_file.install(selected_file, outbounds);
-        self.reconcile_mesh_for_setup(applied.mesh.clone());
         #[cfg(test)]
         if let Some(hook) = lock(&self.before_install).take() {
             hook();
@@ -613,6 +611,7 @@ impl Engine {
             runtime.program.set_stats_enabled(*stats_enabled);
         }
         *state = Some(applied);
+        self.configured.store(true, Ordering::SeqCst);
         post_commit
     }
 

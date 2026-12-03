@@ -29,7 +29,7 @@ pub(crate) enum InitRollback {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ShutdownStatus {
+pub(crate) enum ShutdownStatus {
     InProgress,
     Completed,
     Cancelled,

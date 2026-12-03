@@ -454,9 +454,7 @@ async fn first_poll_waits_min_interval_and_set_pressure_wakes_and_drains_all_poo
     fx.engine.shutdown().await;
 }
 
-async fn run_reload_window(
-    skip_reload_handover: bool,
-) -> (EngineFixture, BlockHandle, SampleOutcome, bool, usize) {
+async fn run_reload_window() -> (EngineFixture, BlockHandle, SampleOutcome, bool, usize) {
     let fx = EngineFixture::new_async().await;
     let mut receipt_rx = fx.engine.watchdog.subscribe_receipts();
     let (blocking1, gate1) = BlockingSource::new(sample(99 * MIB, None));
@@ -482,10 +480,6 @@ async fn run_reload_window(
     ));
     let (hook_entered_tx, hook_entered_rx) = tokio::sync::oneshot::channel();
     let (hook_resume_tx, hook_resume_rx) = tokio::sync::oneshot::channel();
-    fx.engine
-        .test_hooks
-        .skip_reload_handover
-        .store(skip_reload_handover, Ordering::Relaxed);
     *lock(&fx.engine.test_hooks.after_install) = Some((hook_entered_tx, hook_resume_rx));
 
     let reload_engine = fx.engine.clone();
@@ -519,17 +513,13 @@ async fn run_reload_window(
         .expect("reload finished after releasing post-install sync point")
         .unwrap()
         .unwrap();
-    fx.engine
-        .test_hooks
-        .skip_reload_handover
-        .store(false, Ordering::Relaxed);
     (fx, gate2, receipt.outcome, closed, resets)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setup_as_reload_revokes_old_watchdog_before_install_and_drop_stops_task() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let (fx, gate2, outcome, closed, resets) = run_reload_window(false).await;
+    let (fx, gate2, outcome, closed, resets) = run_reload_window().await;
     assert_eq!(outcome, SampleOutcome::Revoked);
     assert!(!closed && resets == 0);
 
@@ -588,22 +578,6 @@ async fn setup_as_reload_revokes_old_watchdog_before_install_and_drop_stops_task
     let at_drop = warn_source.samples.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(warn_source.samples.load(Ordering::Relaxed), at_drop);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setup_as_reload_negative_control_fails_within_timeout_without_pre_install_stop() {
-    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let (fx, gate2, outcome, closed, resets) = run_reload_window(true).await;
-    assert_eq!(outcome, SampleOutcome::Applied { triggered: true });
-    let positive_invariant = !closed && resets == 0;
-    assert!(
-        !positive_invariant && closed && resets > 0,
-        "without pre-install stop, stale gen 1 must break (!closed && resets == 0); got closed={closed}, resets={resets}"
-    );
-    gate2.release();
-    gate2.assert_explicitly_released();
-    fx.engine.shutdown().await;
-    gate2.assert_explicitly_released();
 }
 
 #[cfg(feature = "mitm")]

@@ -123,7 +123,7 @@ impl Engine {
     /// shutdown or stop comes wholly before or wholly after the device and its listeners.
     #[cfg(unix)]
     pub async fn start_inherited_tun(
-        &self,
+        self: &Arc<Self>,
         fd: OwnedFd,
         tun: InheritedTun,
     ) -> Result<(), TunStartError> {
@@ -144,16 +144,16 @@ impl Engine {
             self.reset_resolver_connections();
             self.route.reset(self.is_running());
         } else {
-            self.start_listeners_under(&state).await;
+            self.start_admitted(&state).await;
         }
         Ok(())
     }
 
-    pub async fn stop_vpn_tun(&self) {
+    pub async fn stop_vpn_tun(self: &Arc<Self>) {
         let _state = self.state.lock().await;
         self.tun.lock().await.close().await;
         if self.running.load(Ordering::SeqCst) {
-            self.stop_listeners_under().await;
+            self.stop_admitted().await;
         }
     }
 }

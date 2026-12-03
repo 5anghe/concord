@@ -34,28 +34,62 @@ type RunningCallback = Arc<dyn Fn(bool) + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct EngineTestHooks {
     pub(crate) after_install: Mutex<Option<PauseHook>>,
+    pub(crate) after_ticket: Mutex<Option<PauseHook>>,
+    pub(crate) after_admit: Mutex<Option<PauseHook>>,
+    pub(crate) before_commit: Mutex<Option<PauseHook>>,
+    /// Where a reload has planned its watchdog step but not yet handed it over.
+    pub(crate) after_reload_plan: Mutex<Option<PauseHook>>,
+    /// The teardown task that holds the shutdown guard, for tests that drop it the way a
+    /// runtime going away would.
+    pub(crate) teardown_task: Mutex<Option<tokio::task::AbortHandle>>,
     pub(crate) after_pressure_clear: Mutex<Option<PauseHook>>,
-    pub(crate) mid_init: Mutex<Option<SyncPauseHook>>,
+    /// Where an init holds Initializing but not yet the config guard.
+    pub(crate) init_before_config: Mutex<Option<SyncPauseHook>>,
+    /// Notified as an init starts to wait for the config guard.
+    pub(crate) init_queued: tokio::sync::Notify,
     pub(crate) before_resync: Mutex<Option<SyncPauseHook>>,
+    /// Where a sync init is about to try the config guard.
+    pub(crate) sync_init_before_config: Mutex<Option<SyncPauseHook>>,
+    pub(crate) after_sync_watchdog: Mutex<Option<PauseHook>>,
+    /// Where a shutdown's task is about to wait for the lifetime its request ends.
+    pub(crate) before_shutdown_wait: Mutex<Option<PauseHook>>,
     pub(crate) on_host_allocator_release: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) on_running_change: Mutex<Option<RunningCallback>>,
     pub(crate) teardown_count: AtomicUsize,
     pub(crate) reached_tun_lock: AtomicBool,
-    pub(crate) skip_reload_handover: AtomicBool,
 }
 
 #[cfg(test)]
 impl EngineTestHooks {
-    pub(crate) fn skip_reload_handover(&self) -> bool {
-        self.skip_reload_handover.load(Ordering::Relaxed)
-    }
-
     async fn pause(slot: &Mutex<Option<PauseHook>>) {
         let hook = lock(slot).take();
         if let Some((entered, resume)) = hook {
             let _ = entered.send(());
             let _ = resume.await;
         }
+    }
+
+    pub(crate) fn abort_teardown(&self) {
+        lock(&self.teardown_task)
+            .take()
+            .expect("a teardown holds the shutdown guard")
+            .abort();
+    }
+
+    pub(crate) async fn pause_before_commit(&self) {
+        Self::pause(&self.before_commit).await;
+    }
+
+    pub(crate) async fn pause_after_admit(&self) {
+        Self::pause(&self.after_admit).await;
+    }
+
+    pub(crate) async fn pause_after_reload_plan(&self) {
+        Self::pause(&self.after_reload_plan).await;
+    }
+
+    pub(crate) async fn pause_after_ticket(&self) {
+        Self::pause(&self.after_ticket).await;
     }
 
     pub(crate) async fn pause_after_install(&self) {
@@ -74,12 +108,41 @@ impl EngineTestHooks {
         }
     }
 
-    pub(crate) fn pause_mid_init(&self) {
-        Self::pause_sync(&self.mid_init);
+    /// Notifies `init_queued` if `lock` does not take the guard at once.
+    pub(crate) fn queued<'a, T: 'a>(
+        &'a self,
+        lock: impl std::future::Future<Output = T> + 'a,
+    ) -> impl std::future::Future<Output = T> + 'a {
+        let mut lock = Box::pin(lock);
+        let mut told = false;
+        std::future::poll_fn(move |cx| {
+            let polled = lock.as_mut().poll(cx);
+            if polled.is_pending() && !told {
+                told = true;
+                self.init_queued.notify_waiters();
+            }
+            polled
+        })
+    }
+
+    pub(crate) fn pause_init_before_config(&self) {
+        Self::pause_sync(&self.init_before_config);
     }
 
     pub(crate) fn pause_before_resync(&self) {
         Self::pause_sync(&self.before_resync);
+    }
+
+    pub(crate) fn pause_sync_init_before_config(&self) {
+        Self::pause_sync(&self.sync_init_before_config);
+    }
+
+    pub(crate) async fn pause_after_sync_watchdog(&self) {
+        Self::pause(&self.after_sync_watchdog).await;
+    }
+
+    pub(crate) async fn pause_before_shutdown_wait(&self) {
+        Self::pause(&self.before_shutdown_wait).await;
     }
 }
 

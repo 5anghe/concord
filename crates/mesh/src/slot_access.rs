@@ -224,10 +224,24 @@ impl TailnetSlot {
 
     /// Direct publication safe under `Mesh.current`: caller already revoked any previous gate in
     /// Step 2 (so `drain()` is unnecessary) and executes the returned `SlotDeferred` off-lock.
-    pub(crate) fn apply_deferred(&self, event: SlotEvent<'_>) -> (ApplyResult, SlotDeferred) {
+    /// A commit that holds to its candidate passes `refused`, recorded under the same lock when
+    /// the slot refuses, so a close that finishes right after it cannot drop it (rule M2).
+    pub(crate) fn apply_deferred(
+        &self,
+        event: SlotEvent<'_>,
+        refused: Option<&'static str>,
+    ) -> (ApplyResult, SlotDeferred) {
         let (outcome, old_view) = {
             let mut state = self.lock_state();
             let outcome = state.apply(event);
+            if let Some(why) = refused
+                && !matches!(
+                    outcome.result,
+                    ApplyResult::Applied | ApplyResult::Started { .. }
+                )
+            {
+                state.fail_after_close(why);
+            }
             self.finish_deferred_locked(&mut state, outcome)
         };
         self.split_outcome(outcome, old_view)

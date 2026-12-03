@@ -125,7 +125,27 @@ pub enum ReconcileGoal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconcileOutcome {
     Applied,
+    /// The candidate is current but its slot refused the transition; `StartCurrent` retries it.
+    AppliedWithFault(&'static str),
     StaleCandidate,
+}
+
+/// What an admitted plan did. The plan holds the commit right, so its goal is never stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Committed {
+    Applied,
+    /// The goal is in force but its slot refused the transition; `Mesh::error` reports why
+    /// until a later start clears it.
+    AppliedWithFault(&'static str),
+}
+
+impl From<Committed> for ReconcileOutcome {
+    fn from(committed: Committed) -> Self {
+        match committed {
+            Committed::Applied => ReconcileOutcome::Applied,
+            Committed::AppliedWithFault(reason) => ReconcileOutcome::AppliedWithFault(reason),
+        }
+    }
 }
 
 pub(crate) struct StartTask {

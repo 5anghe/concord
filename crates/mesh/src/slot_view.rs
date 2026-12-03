@@ -327,6 +327,7 @@ pub(crate) enum ExitReason {
     StackDriverEnded,
     SendLoopFailed(String),
     HandoverLost(&'static str),
+    Refused(&'static str),
     RxRingUnavailable,
     SupervisorDropped,
 }
@@ -339,7 +340,7 @@ impl ExitReason {
             Self::StopTimedOut => "tailscale previous node stop timed out",
             Self::Halted => "tailscale mesh halted",
             Self::StackDriverEnded => "tailscale stack driver exited unexpectedly",
-            Self::HandoverLost(why) => why,
+            Self::HandoverLost(why) | Self::Refused(why) => why,
             Self::RxRingUnavailable => "RX ring unavailable",
             Self::SupervisorDropped => "tailscale supervisor stopped",
         }

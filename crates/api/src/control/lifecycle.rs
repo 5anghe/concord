@@ -39,22 +39,15 @@ impl Control {
         if params.home.is_empty() {
             return Err(ApiError::invalid_field("home", "home must not be empty"));
         }
+        let lifetime = self.engine.life_ticket().ok();
         let outcome = self
             .engine
             .init_async(&params.home, params.sdk_int.unwrap_or(0))
             .await
             .map_err(core_error);
-        match outcome {
-            Ok(()) => {
-                self.clear_failure();
-                self.refresh();
-                Ok(Empty {})
-            }
-            Err(error) => {
-                self.fail(&error);
-                Err(error)
-            }
-        }
+        self.publish(lifetime, outcome.as_ref().err(), || {});
+        self.refresh();
+        outcome.map(|()| Empty {})
     }
 
     pub(super) async fn core_release_memory(&self, _params: Empty) -> Result<Empty, ApiError> {
@@ -128,16 +121,22 @@ impl Control {
     }
 
     pub(super) async fn engine_start(&self, _params: Empty) -> Result<Empty, ApiError> {
+        let ticket = self.life_ticket()?;
         self.require_initialized()?;
-        self.engine.start_listeners().await;
-        self.refresh();
+        self.engine
+            .start_listeners_with(ticket)
+            .await
+            .map_err(core_error)?;
         Ok(Empty {})
     }
 
     pub(super) async fn engine_stop(&self, _params: Empty) -> Result<Empty, ApiError> {
+        let ticket = self.life_ticket()?;
         self.require_initialized()?;
-        self.engine.stop_listeners().await;
-        self.refresh();
+        self.engine
+            .stop_listeners_with(ticket)
+            .await
+            .map_err(core_error)?;
         Ok(Empty {})
     }
 }

@@ -1,10 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 use concord_common::sync::lock;
 use concord_common::{CoreOptions, Origin};
 use concord_engine::{
-    ControllerCors, SetupRequest, TunPatch as EngineTunPatch, UpdateRequest, ops,
+    ControllerCors, LifeTicket, SetupRequest, TunPatch as EngineTunPatch, UpdateRequest, ops,
 };
 use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
@@ -60,6 +59,7 @@ impl Control {
         origin: Origin,
         reload: Reload,
     ) -> Result<ConfigApplyResult, ApiError> {
+        let ticket = self.life_ticket()?;
         self.require_initialized()?;
         if self.host_owned() {
             return Err(ApiError::unsupported_capability(
@@ -110,11 +110,21 @@ impl Control {
         home.write_atomic(home.join(CONFIG_FILE), &bytes)
             .map_err(|err| ApiError::internal(err.to_string()))?;
         let params = ConfigApplyParams::default();
-        self.config_apply_as(origin, params).await
+        self.config_apply_with(ticket, origin, params).await
     }
 
     pub async fn config_apply_as(
         &self,
+        origin: Origin,
+        params: ConfigApplyParams,
+    ) -> Result<ConfigApplyResult, ApiError> {
+        let ticket = self.life_ticket()?;
+        self.config_apply_with(ticket, origin, params).await
+    }
+
+    async fn config_apply_with(
+        &self,
+        ticket: LifeTicket,
         origin: Origin,
         params: ConfigApplyParams,
     ) -> Result<ConfigApplyResult, ApiError> {
@@ -141,7 +151,8 @@ impl Control {
         };
         let applied = self
             .engine
-            .setup_as(
+            .setup_with(
+                ticket,
                 origin,
                 SetupRequest {
                     base,
@@ -150,41 +161,46 @@ impl Control {
                 },
             )
             .await;
-        if let Some(level) = self.engine.log_level().await {
-            self.bus.gate().set_level(level);
+        let applied = applied.map_err(core_error);
+        let level = self.engine.log_level().await;
+        let failure = applied
+            .as_ref()
+            .err()
+            .filter(|error| !matches!(error.data, ErrorData::Rejected { .. }));
+        let current = self.publish(Some(ticket), failure, || {
+            if let Some(level) = level {
+                self.bus.gate().set_level(level);
+            }
+            self.adopt_host_controller(host);
+        });
+        if !current {
+            return applied.map(|()| ConfigApplyResult {
+                warnings: Vec::new(),
+            });
         }
-        let applied = match applied {
-            Ok(()) => {
-                self.configured.store(true, Ordering::SeqCst);
-                self.clear_failure();
-                self.refresh();
-                Ok(ConfigApplyResult {
-                    warnings: self
-                        .engine
-                        .warnings()
-                        .into_iter()
-                        .map(convert::warning)
-                        .collect(),
-                })
-            }
-            Err(failure) => {
-                let error = core_error(failure);
-                if matches!(error.data, ErrorData::Rejected { .. }) {
-                    self.configured.store(true, Ordering::SeqCst);
-                    self.clear_failure();
-                    self.refresh();
-                } else {
-                    self.fail(&error);
-                }
-                Err(error)
-            }
-        };
-        self.adopt_host_controller(host);
-        applied
+        self.refresh();
+        applied.map(|()| ConfigApplyResult {
+            warnings: self
+                .engine
+                .warnings()
+                .into_iter()
+                .map(convert::warning)
+                .collect(),
+        })
     }
 
     pub async fn config_patch_as(
         &self,
+        origin: Origin,
+        params: ConfigPatchParams,
+    ) -> Result<ChangeSeq, ApiError> {
+        let ticket = self.life_ticket()?;
+        self.config_patch_with(ticket, origin, params).await
+    }
+
+    async fn config_patch_with(
+        &self,
+        ticket: LifeTicket,
         origin: Origin,
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
@@ -220,7 +236,7 @@ impl Control {
         };
         let updated = self
             .engine
-            .update_as(origin, request)
+            .update_with(ticket, origin, request)
             .await
             .map_err(core_error);
         self.refresh();
@@ -238,13 +254,14 @@ impl Control {
         &self,
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
+        let ticket = self.life_ticket()?;
         let host = HostSettings {
             external_controller: params.external_controller.clone(),
             secret: params.secret.clone(),
             external_controller_cors: params.external_controller_cors.clone(),
             ..HostSettings::default()
         };
-        let patched = self.config_patch_as(Origin::Host, params).await?;
+        let patched = self.config_patch_with(ticket, Origin::Host, params).await?;
         self.adopt_host_controller(host);
         Ok(patched)
     }
@@ -257,7 +274,7 @@ impl Control {
             ..
         } = host;
         if !self.host_owned()
-            || !self.configured.load(Ordering::SeqCst)
+            || !self.configured()
             || (external_controller.is_none()
                 && secret.is_none()
                 && external_controller_cors.is_none())

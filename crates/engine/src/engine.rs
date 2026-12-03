@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -27,7 +27,7 @@ use crate::apply::{self, Applied, Options, Shared};
 use crate::dns_server::DnsServer;
 use crate::error::Failure;
 use crate::faults::Faults;
-use crate::oom::{MemoryWatchdog, PressureArbiter};
+use crate::oom::{LifeTicket, MemoryWatchdog, PressureArbiter};
 use crate::ops;
 use crate::probe::Prober;
 use crate::probe_env::TunnelProbes;
@@ -37,12 +37,16 @@ use crate::route::RouteCounters;
 use crate::trust::TrustCache;
 use crate::views::*;
 
+mod commit;
+#[cfg(test)]
+pub(crate) mod commit_tests;
 mod connections;
 #[cfg(test)]
 mod dns_reload_tests;
 mod events;
 #[cfg(test)]
 mod fetch_tests;
+mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
@@ -83,12 +87,15 @@ pub struct SetupRequest {
     pub options: CoreOptions,
 }
 
+type LifecycleObserver = Arc<dyn Fn(Option<LifeTicket>) + Send + Sync>;
+
 pub struct Engine {
-    self_ref: Weak<Engine>,
     #[cfg(not(feature = "mitm"))]
     home: ArcSwapOption<HomeDir>,
     initialized: AtomicBool,
+    configured: AtomicBool,
     running: AtomicBool,
+    lifecycle_observer: StdMutex<Option<LifecycleObserver>>,
     sdk_version: AtomicI32,
     route: Arc<RouteCounters>,
     pub(crate) shared: Shared,
@@ -154,7 +161,7 @@ pub struct Engine {
     before_install: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-const NOT_INITIALIZED: &str = "not initialized";
+pub(crate) const NOT_INITIALIZED: &str = "not initialized";
 
 /// Past this, shutdown reports the tasks still running and returns rather than hang on one.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -189,7 +196,7 @@ impl Engine {
         Self::build_with(config, loopback_enabled, mesh, concord_mesh::Mesh::new)
     }
 
-    fn build_with(
+    pub(crate) fn build_with(
         config: EngineConfig,
         loopback_enabled: bool,
         mesh: Option<Arc<dyn MeshClaims>>,
@@ -261,12 +268,13 @@ impl Engine {
             carried: Arc::default(),
             test_mesh: mesh,
         };
-        Arc::new_cyclic(|self_ref| Engine {
-            self_ref: self_ref.clone(),
+        Arc::new(Engine {
             #[cfg(not(feature = "mitm"))]
             home: ArcSwapOption::empty(),
             initialized: AtomicBool::new(false),
+            configured: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            lifecycle_observer: StdMutex::new(None),
             sdk_version: AtomicI32::new(0),
             route,
             shared,
@@ -329,60 +337,20 @@ impl Engine {
         self.runtime().map(|runtime| runtime.outbounds.clone())
     }
 
-    fn home_for(&self, home_dir: &str) -> HomeDir {
-        #[cfg(windows)]
-        if self.profile_controller.load(Ordering::Relaxed) {
-            return HomeDir::unprivileged(home_dir);
-        }
-        HomeDir::new(home_dir)
-    }
-    pub fn init(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
-        self.init_with_home(self.home_for(home_dir), sdk_version)
-    }
-    pub fn init_with_home(&self, home: HomeDir, sdk_version: i32) -> Result<(), Failure> {
-        if Tasks::is_current_thread() {
-            return Err(Failure::core(
-                "synchronous init cannot run on a current_thread runtime; use init_async",
-            ));
-        }
-        let guard = self.pressure.try_begin_init()?;
-        let engine = self.self_ref.upgrade().expect("engine alive during init");
-        self.own
-            .block_on(engine.run_init_switch(guard, home, sdk_version))
-    }
-    /// Initializes (or switches) the engine's home directory asynchronously.
-    ///
-    /// Requires the engine's Tokio runtime to stay alive until initialization finishes; runtime
-    /// shutdown mid-switch is a process-exit path and surfaces as an `init switch task aborted`
-    /// error without guaranteeing restoration of the previous active home.
-    pub async fn init_async(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
-        let guard = self.pressure.begin_init_async().await?;
-        let engine = self.self_ref.upgrade().expect("engine alive during init");
-        let home = self.home_for(home_dir);
-        self.own
-            .spawn_independent(engine.run_init_switch(guard, home, sdk_version))
-            .await
-            .map_err(|_| Failure::core("init switch task aborted"))?
-    }
-
     pub fn mitm(&self) -> &MitmService {
         &self.mitm
     }
-    fn set_running(&self, running: bool) {
-        self.running.store(running, Ordering::SeqCst);
-        #[cfg(test)]
-        if let Some(cb) = lock(&self.test_hooks.on_running_change).as_ref() {
-            cb(running);
-        }
-        self.mitm.set_running(running);
-    }
-
     #[cfg(test)]
     pub(crate) fn task_count(&self) -> usize {
         self.tasks.len()
     }
     pub fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::SeqCst)
+    }
+
+    /// Whether a config, the one applied or the fallback for one rejected, is in force.
+    pub fn is_configured(&self) -> bool {
+        self.configured.load(Ordering::SeqCst)
     }
     pub fn sdk_version(&self) -> i32 {
         self.sdk_version.load(Ordering::SeqCst)
@@ -418,10 +386,19 @@ impl Engine {
         origin: Origin,
         request: SetupRequest,
     ) -> Result<(), Failure> {
-        if !self.is_initialized() {
-            return Err(Failure::core(NOT_INITIALIZED));
-        }
-        let state = self.state.clone().lock_owned().await;
+        let ticket = self.life_ticket()?;
+        self.setup_with(ticket, origin, request).await
+    }
+
+    pub async fn setup_with(
+        self: &Arc<Self>,
+        ticket: LifeTicket,
+        origin: Origin,
+        request: SetupRequest,
+    ) -> Result<(), Failure> {
+        #[cfg(test)]
+        self.test_hooks.pause_after_ticket().await;
+        let state = self.admitted(ticket).await?;
         let (home, mitm_term) = self.snapshot_setup_target()?;
         let loaded = apply::load_profile_checked(&self.shared, &home, request.base, |section| {
             self.mitm.resolve_limits(section)
@@ -494,11 +471,10 @@ impl Engine {
             .await?;
         let publish_guard = self.mitm.lock_publish_for(&prepared_mitm).await;
 
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let engine = Arc::clone(self);
         let options = request.options;
-        let commit_started = self.own.spawn_to_end(async move {
-            let res = engine
+        self.hand_over(async move {
+            let committed = Arc::clone(&engine)
                 .commit_prepared_setup(
                     state,
                     home,
@@ -518,14 +494,10 @@ impl Engine {
                     applied,
                 )
                 .await;
-            let _ = done_tx.send(res);
-        });
-        if !commit_started {
-            return Err(Failure::core("engine is shutting down"));
-        }
-        done_rx
-            .await
-            .map_err(|_| Failure::core("config apply commit task aborted"))??;
+            engine.lifecycle_changed(committed.is_ok().then_some(ticket));
+            committed
+        })
+        .await?;
         match rejected {
             Some(err) => Err(Failure::config_rejected(err)),
             None => Ok(()),
@@ -689,60 +661,6 @@ impl Engine {
 
     pub fn watch_route(&self, watched: bool) -> RouteView {
         self.route.watch(watched)
-    }
-
-    pub async fn shutdown(&self) {
-        let Some(shutdown_guard) = self.pressure.begin_shutdown().await else {
-            return;
-        };
-        self.watchdog.seal_discard();
-        let mut state = self.state.lock().await;
-        self.shared.mesh.halt();
-        self.set_running(false);
-        self.pressure.wait_drained().await;
-        #[cfg(test)]
-        self.test_hooks.begin_teardown().await;
-        self.mitm.shutdown().await;
-        self.route.watch(false);
-        self.listeners.stop_all().await;
-        #[cfg(test)]
-        self.test_hooks
-            .reached_tun_lock
-            .store(true, Ordering::SeqCst);
-        self.close_tun_for_shutdown().await;
-        if let Some(stopped) = self.dns_server.lock().await.take() {
-            stopped.stop().await;
-        }
-        self.shared.mesh.drained().await;
-        self.shared.geo.close();
-        self.shared.rule_providers.store(None);
-        if let Some(applied) = state.take() {
-            applied.stop.cancel();
-        }
-        self.shared.proxy_tasks.stop();
-        self.table.close_all();
-        self.shared.tunnel.set_status(TunnelStatus::Suspended);
-        {
-            let _seq = self.intent.lock().await;
-            self.shared.tunnel.clear();
-        }
-        self.selected_file.close().await;
-        self.tasks.close();
-        if tokio::time::timeout(SHUTDOWN_GRACE, self.tasks.wait())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                "[Engine] {} background tasks still running {SHUTDOWN_GRACE:?} into shutdown",
-                self.tasks.len()
-            );
-        }
-        self.tasks.reopen();
-        #[cfg(not(feature = "mitm"))]
-        self.home.store(None);
-        self.initialized.store(false, Ordering::SeqCst);
-        drop(state);
-        shutdown_guard.finish();
     }
 }
 

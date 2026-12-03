@@ -467,7 +467,7 @@ async fn dialing_a_silent_node() -> (
     (engine, port, dials, home)
 }
 
-async fn shuts_down_promptly(engine: &Engine) {
+async fn shuts_down_promptly(engine: &Arc<Engine>) {
     assert!(!engine.tasks.is_empty());
     let started = tokio::time::Instant::now();
     engine.shutdown().await;

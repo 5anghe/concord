@@ -141,8 +141,9 @@ async fn watchdog_seal_configure_and_initializing_interleavings() {
         quiet_samples_before_reinit
     );
 
-    // Interleaving 3: configure during Initializing defers without premature revoke;
-    // finish_init commits back to Open and applies the deferred config under permit.
+    // Interleaving 3: an update holding Engine.state configures while an init waits for that
+    // state in Initializing; configure defers without premature revoke, and the init, once it
+    // commits back to Open, applies the deferred config under permit.
     let live_src = CountingSource::new(false, sample(20 * MIB, None));
     fx.engine.set_watchdog_source(live_src.clone());
     fx.setup_yaml(
@@ -160,33 +161,53 @@ async fn watchdog_seal_configure_and_initializing_interleavings() {
     );
     let gen_before_reinit = fx.engine.watchdog.current_generation();
 
-    let (mid_tx, mid_rx) = std::sync::mpsc::channel();
-    let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
-    let reinit = tokio::spawn({
+    let (cfg_tx, cfg_rx) = std::sync::mpsc::channel();
+    let (cfg_res_tx, cfg_res_rx) = std::sync::mpsc::channel();
+    *lock(&fx.engine.watchdog.hooks.pause_before_configure_enter) = Some((cfg_tx, cfg_res_rx));
+    let (pre_tx, pre_rx) = std::sync::mpsc::channel();
+    let (pre_res_tx, pre_res_rx) = std::sync::mpsc::channel();
+    *lock(&fx.engine.test_hooks.before_resync) = Some((pre_tx, pre_res_rx));
+    let update = tokio::spawn({
         let e = fx.engine.clone();
-        let h = home_dir.clone();
-        async move { e.init_async(&h, 7).await }
+        async move {
+            e.update(UpdateRequest {
+                options: Some(CoreOptions {
+                    memory_limit: Some(120 * MIB),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+        }
     });
     assert!(
-        tokio::task::spawn_blocking(move || mid_rx.recv_timeout(GATE_TIMEOUT).is_ok())
+        tokio::task::spawn_blocking(move || cfg_rx.recv_timeout(GATE_TIMEOUT).is_ok())
             .await
-            .unwrap()
+            .unwrap(),
+        "the update holds Engine.state at the watchdog configure"
     );
+    let reinit = crate::engine::commit_tests::init_behind_commit(
+        &fx.engine,
+        std::path::Path::new(&home_dir),
+        7,
+    )
+    .await;
     assert_eq!(
         fx.engine.pressure.phase_kind(),
         PhaseKind::Initializing(0, InitRollback::Open)
     );
-    fx.engine
-        .update(UpdateRequest {
-            options: Some(CoreOptions {
-                memory_limit: Some(120 * MIB),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
+    let _ = cfg_res_tx.send(());
+    tokio::time::timeout(GATE_TIMEOUT, update)
         .await
+        .unwrap()
+        .unwrap()
         .unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || pre_rx.recv_timeout(GATE_TIMEOUT).is_ok())
+            .await
+            .unwrap(),
+        "the init commits once the update releases Engine.state and stops before resync"
+    );
     assert_eq!(
         fx.engine.watchdog_config().map(|c| c.memory_limit),
         Some(100 * MIB),
@@ -194,7 +215,7 @@ async fn watchdog_seal_configure_and_initializing_interleavings() {
     );
     assert_eq!(fx.engine.watchdog.current_generation(), gen_before_reinit);
     let samples_before_resync = live_src.samples.load(Ordering::SeqCst);
-    let _ = mid_res_tx.send(());
+    let _ = pre_res_tx.send(());
     tokio::time::timeout(GATE_TIMEOUT, reinit)
         .await
         .unwrap()
@@ -498,7 +519,7 @@ async fn deferred_disable_and_policy_none_during_reinit_clear_active_watchdog_pr
 
         let (mid_tx, mid_rx) = std::sync::mpsc::channel();
         let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-        *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+        *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
         let reinit = tokio::spawn({
             let e = fx.engine.clone();
             let h = home_dir.clone();
@@ -609,7 +630,7 @@ async fn reinit_a_b_a_keeps_running_a_and_never_starts_b() {
 
     let (mid_tx, mid_rx) = std::sync::mpsc::channel();
     let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
     let reinit = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -732,7 +753,7 @@ async fn permitted_deferred_disable_clears_warning_across_overlapping_second_rei
 
     let (mid1_tx, mid1_rx) = std::sync::mpsc::channel();
     let (mid1_res_tx, mid1_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid1_tx, mid1_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid1_tx, mid1_res_rx));
     let reinit1 = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -778,7 +799,7 @@ async fn permitted_deferred_disable_clears_warning_across_overlapping_second_rei
 
     let (mid2_tx, mid2_rx) = std::sync::mpsc::channel();
     let (mid2_res_tx, mid2_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid2_tx, mid2_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid2_tx, mid2_res_rx));
     let reinit2 = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -825,4 +846,210 @@ async fn permitted_deferred_disable_clears_warning_across_overlapping_second_rei
     );
     fx.engine.shutdown().await;
     assert_eq!(fx.engine.task_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_keeps_the_proof_it_planned_with_when_an_init_resync_replaces_the_slot() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new();
+    let home_dir = fx.dir.path().to_str().unwrap().to_string();
+    let source = CountingSource::new(true, sample(20 * MIB, Some(500 * MIB)));
+    fx.engine.set_watchdog_source(source.clone());
+    let available = CoreOptions {
+        memory_watchdog: Some(true),
+        memory_limit: Some(0),
+        ..Default::default()
+    };
+    fx.setup_yaml("mixed-port: 0\n", available.clone()).await;
+    fx.engine.start_listeners().await;
+    let running_a = fx
+        .engine
+        .watchdog_config()
+        .expect("A runs on the available policy");
+
+    // An update disables the watchdog while an init waits in Initializing, so the disable is
+    // deferred to the init's resync.
+    let (cfg_tx, cfg_rx) = std::sync::mpsc::channel();
+    let (cfg_res_tx, cfg_res_rx) = std::sync::mpsc::channel();
+    *lock(&fx.engine.watchdog.hooks.pause_before_configure_enter) = Some((cfg_tx, cfg_res_rx));
+    let (pre_tx, pre_rx) = std::sync::mpsc::channel();
+    let (pre_res_tx, pre_res_rx) = std::sync::mpsc::channel();
+    *lock(&fx.engine.test_hooks.before_resync) = Some((pre_tx, pre_res_rx));
+    let update = tokio::spawn({
+        let e = fx.engine.clone();
+        async move {
+            e.update(UpdateRequest {
+                options: Some(CoreOptions {
+                    memory_watchdog: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+        }
+    });
+    assert!(
+        tokio::task::spawn_blocking(move || cfg_rx.recv_timeout(GATE_TIMEOUT).is_ok())
+            .await
+            .unwrap()
+    );
+    let reinit = crate::engine::commit_tests::init_behind_commit(
+        &fx.engine,
+        std::path::Path::new(&home_dir),
+        7,
+    )
+    .await;
+    let _ = cfg_res_tx.send(());
+    tokio::time::timeout(GATE_TIMEOUT, update)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || pre_rx.recv_timeout(GATE_TIMEOUT).is_ok())
+            .await
+            .unwrap(),
+        "the init released the config and stopped before its resync"
+    );
+
+    // A reload that enables A again plans while A still runs, then the resync disables it.
+    let (planned, planned_rx, resume_reload) = {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        ((entered_tx, resume_rx), entered_rx, resume_tx)
+    };
+    *lock(&fx.engine.test_hooks.after_reload_plan) = Some(planned);
+    let reload = tokio::spawn({
+        let e = fx.engine.clone();
+        async move {
+            e.setup(SetupRequest {
+                base: None,
+                selected: Default::default(),
+                options: available,
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(GATE_TIMEOUT, planned_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let probes = source.probes.load(Ordering::SeqCst);
+    let _ = pre_res_tx.send(());
+    tokio::time::timeout(GATE_TIMEOUT, reinit)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        fx.engine.watchdog_config().is_none(),
+        "the resync ran the deferred disable"
+    );
+
+    let _ = resume_reload.send(());
+    tokio::time::timeout(GATE_TIMEOUT, reload)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fx.engine.watchdog_config(),
+        Some(running_a),
+        "the reload enabled A on the proof it planned with"
+    );
+    assert_eq!(
+        source.probes.load(Ordering::SeqCst),
+        probes,
+        "the handover read the platform"
+    );
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_init_refused_for_a_busy_config_never_holds_back_a_watchdog_change() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new();
+    let home_dir = fx.dir.path().to_str().unwrap().to_string();
+    fx.engine
+        .set_watchdog_source(CountingSource::new(false, sample(20 * MIB, None)));
+    fx.setup_yaml(
+        "mixed-port: 0\n",
+        CoreOptions {
+            memory_limit: Some(100 * MIB),
+            ..Default::default()
+        },
+    )
+    .await;
+    fx.engine.start_listeners().await;
+
+    let (cfg_tx, cfg_rx) = std::sync::mpsc::channel();
+    let (cfg_res_tx, cfg_res_rx) = std::sync::mpsc::channel();
+    *lock(&fx.engine.watchdog.hooks.pause_before_configure_enter) = Some((cfg_tx, cfg_res_rx));
+    let update = tokio::spawn({
+        let e = fx.engine.clone();
+        async move {
+            e.update(UpdateRequest {
+                options: Some(CoreOptions {
+                    memory_limit: Some(120 * MIB),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+        }
+    });
+    assert!(
+        tokio::task::spawn_blocking(move || cfg_rx.recv_timeout(GATE_TIMEOUT).is_ok())
+            .await
+            .unwrap(),
+        "the update holds the config at the watchdog configure"
+    );
+
+    // The sync init reaches the point where it tries the config while the update holds it.
+    let (try_tx, try_rx) = std::sync::mpsc::channel();
+    let (try_res_tx, try_res_rx) = std::sync::mpsc::channel();
+    *lock(&fx.engine.test_hooks.sync_init_before_config) = Some((try_tx, try_res_rx));
+    let init = std::thread::spawn({
+        let e = fx.engine.clone();
+        move || e.init(&home_dir, 7)
+    });
+    assert!(
+        tokio::task::spawn_blocking(move || try_rx.recv_timeout(GATE_TIMEOUT).is_ok())
+            .await
+            .unwrap()
+    );
+
+    let (configured_hook, configured, resume_update) = {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        ((entered_tx, resume_rx), entered_rx, resume_tx)
+    };
+    *lock(&fx.engine.test_hooks.after_sync_watchdog) = Some(configured_hook);
+    let _ = cfg_res_tx.send(());
+    tokio::time::timeout(GATE_TIMEOUT, configured)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let _ = try_res_tx.send(());
+    let refused = tokio::task::spawn_blocking(move || init.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused, Err(crate::Failure::EngineBusy("config_apply"))),
+        "{refused:?}"
+    );
+    let _ = resume_update.send(());
+    tokio::time::timeout(GATE_TIMEOUT, update)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fx.engine.pressure.phase_kind(), PhaseKind::Open(0));
+    assert_eq!(
+        fx.engine.watchdog_config().map(|c| c.memory_limit),
+        Some(120 * MIB),
+        "the update's watchdog change waits for no resync"
+    );
+    fx.engine.shutdown().await;
 }

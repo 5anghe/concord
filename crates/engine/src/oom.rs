@@ -21,12 +21,13 @@ mod host;
 mod phase;
 mod sampler;
 mod watchdog;
-pub(crate) use arbiter::{InitGuard, PressureArbiter};
+pub use arbiter::LifeTicket;
+pub(crate) use arbiter::{InitGuard, PressureArbiter, ShutdownGuard, ShutdownRequest};
 #[cfg(test)]
 pub(crate) use host::EngineTestHooks;
 #[cfg(test)]
 pub(crate) use phase::PhaseKind;
-pub(crate) use watchdog::MemoryWatchdog;
+pub(crate) use watchdog::{CommitSteps, MemoryWatchdog, ReloadPlan};
 
 // Adaptive timer and threshold constants from `sing-box v1.15.0-alpha.13`
 // `service/oomkiller/timer.go:22-30` (each registered in `.agents/reference-choices.md`).

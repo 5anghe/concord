@@ -11,8 +11,10 @@ use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 use super::Engine;
 use crate::apply::{Applied, listen_spec};
 use crate::dns_server::DnsServer;
+use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
 use crate::ntp::{self, NtpSettings};
+use crate::oom::LifeTicket;
 
 /// HTTP/1.1 client TLS dialer bound to one installed configuration's `TrustStore`.
 pub(super) struct InboundTls(Arc<TlsConnector>);
@@ -123,37 +125,60 @@ impl Engine {
         }
     }
 
-    pub(super) fn reconcile_mesh_for_setup(&self, mesh: Option<concord_mesh::TailscaleSpec>) {
+    pub(super) async fn plan_mesh_for_setup(
+        &self,
+        mesh: Option<concord_mesh::TailscaleSpec>,
+    ) -> Result<concord_mesh::MeshPlan, concord_mesh::Stale> {
         let goal = match mesh {
             None => concord_mesh::ReconcileGoal::Clear,
             Some(spec) if self.is_running() => concord_mesh::ReconcileGoal::EnsureRunning(spec),
             Some(spec) => concord_mesh::ReconcileGoal::ConfigureStopped(spec),
         };
-        if self.shared.mesh.reconcile(goal) == concord_mesh::ReconcileOutcome::StaleCandidate {
-            tracing::error!(
-                "[Tailscale] mesh candidate was stale at runtime install; skipping mesh apply"
-            );
+        self.shared.mesh.prepare(goal).await
+    }
+
+    pub(super) fn apply_mesh(plan: concord_mesh::MeshPlan) {
+        if let concord_mesh::Committed::AppliedWithFault(reason) = plan.apply() {
+            tracing::error!("[Tailscale] mesh config committed, its node did not: {reason}");
         }
     }
 
-    pub async fn start_listeners(&self) {
-        let state = self.state.lock().await;
-        self.start_listeners_under(&state).await;
+    /// Refused, with a warning, when the engine is not in a lifetime that admits it.
+    pub async fn start_listeners(self: &Arc<Self>) {
+        let started = match self.life_ticket() {
+            Ok(ticket) => self.start_listeners_with(ticket).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = started {
+            tracing::warn!("start listeners: {err}");
+        }
     }
 
-    pub(super) async fn start_listeners_under(&self, state: &Option<Applied>) {
+    pub async fn start_listeners_with(self: &Arc<Self>, ticket: LifeTicket) -> Result<(), Failure> {
+        let state = self.admitted(ticket).await?;
+        let engine = Arc::clone(self);
+        self.hand_over(async move {
+            engine.start_admitted(&state).await;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn start_admitted(&self, state: &Option<Applied>) {
         self.set_running(true);
         if let Some(applied) = state.as_ref() {
             if applied.mesh.is_some() {
                 let _ = self
                     .shared
                     .mesh
-                    .reconcile(concord_mesh::ReconcileGoal::StartCurrent);
+                    .reconcile(concord_mesh::ReconcileGoal::StartCurrent)
+                    .await;
             } else {
                 let _ = self
                     .shared
                     .mesh
-                    .reconcile(concord_mesh::ReconcileGoal::Clear);
+                    .reconcile(concord_mesh::ReconcileGoal::Clear)
+                    .await;
             }
             self.reconcile_listeners(applied).await;
             self.sync_dns_server(applied).await;
@@ -161,15 +186,35 @@ impl Engine {
         }
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
+        self.lifecycle_changed(None);
     }
 
-    pub async fn stop_listeners(&self) {
-        let _state = self.state.lock().await;
-        self.stop_listeners_under().await;
+    /// Refused, with a warning, when the engine is not in a lifetime that admits it.
+    pub async fn stop_listeners(self: &Arc<Self>) {
+        let stopped = match self.life_ticket() {
+            Ok(ticket) => self.stop_listeners_with(ticket).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = stopped {
+            tracing::warn!("stop listeners: {err}");
+        }
+    }
+
+    pub async fn stop_listeners_with(self: &Arc<Self>, ticket: LifeTicket) -> Result<(), Failure> {
+        let state = self.admitted(ticket).await?;
+        #[cfg(test)]
+        self.test_hooks.pause_after_admit().await;
+        let engine = Arc::clone(self);
+        self.hand_over(async move {
+            engine.stop_admitted().await;
+            drop(state);
+            Ok(())
+        })
+        .await
     }
 
     /// The caller holds `state`.
-    pub(super) async fn stop_listeners_under(&self) {
+    pub(super) async fn stop_admitted(&self) {
         self.watchdog.stop_for_listeners();
         self.shared.mesh.halt();
         self.set_running(false);
@@ -186,6 +231,7 @@ impl Engine {
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
         self.shared.mesh.drained().await;
+        self.lifecycle_changed(None);
     }
 
     pub(super) fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {

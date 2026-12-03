@@ -39,7 +39,7 @@ pub use engine::{
 };
 pub use error::Failure;
 pub use faults::{Service, ServiceFault};
-pub use oom::WatchdogConfig;
+pub use oom::{LifeTicket, WatchdogConfig};
 pub use probe::{OutboundIpResult, RouteHit, ServiceItem};
 pub use route::RouteCounters;
 pub use tun::TunStartError;

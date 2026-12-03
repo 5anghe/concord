@@ -4342,3 +4342,71 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
     up_srv.abort();
     fb_srv.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let engine = Engine::new(quiet_config());
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    let runtime = engine.runtime().unwrap();
+    let seq = *engine.intent.lock().await;
+    let index = dir.path().join("mitm/module-resources.json");
+    let index_bytes = std::fs::read(&index).ok();
+    let slot_epoch = engine.watchdog.slot_epoch();
+    let url = "https://stale-mesh.test/m.js";
+    std::fs::create_dir_all(dir.path().join("mitm/resources")).unwrap();
+    std::fs::write(dir.path().join("mitm/resources/m.js"), "$done({});").unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!("mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nmitm:\n  enable: true\n  modules:\n    - name: m\n      adopt-resources:\n        '{url}': m.js\n      text: \"[Script]\\nM = type=generic, script-path={url}\\n\"\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+    *lock(&engine.test_hooks.before_commit) = Some((entered_tx, go_rx));
+    let setup = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.setup(setup_request()).await }
+    });
+    entered_rx.await.unwrap();
+    assert_eq!(
+        engine
+            .shared
+            .mesh
+            .reconcile(concord_mesh::ReconcileGoal::Clear)
+            .await,
+        concord_mesh::ReconcileOutcome::Applied,
+        "a mesh commit behind the setup's back makes its staged candidate stale"
+    );
+    go_tx.send(()).unwrap();
+
+    let err = tokio::time::timeout(Duration::from_secs(5), setup)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("a stale mesh candidate refuses the whole commit");
+    assert!(err.to_string().contains("stale"), "unexpected error: {err}");
+    assert_eq!(*engine.intent.lock().await, seq, "nothing was published");
+    assert!(
+        Arc::ptr_eq(&engine.runtime().unwrap(), &runtime),
+        "the runtime in force is untouched"
+    );
+    assert_eq!(
+        std::fs::read(&index).ok(),
+        index_bytes,
+        "the module's resources were not persisted"
+    );
+    assert_eq!(
+        engine.watchdog.slot_epoch(),
+        slot_epoch,
+        "the watchdog slot is untouched"
+    );
+    engine.shutdown().await;
+}

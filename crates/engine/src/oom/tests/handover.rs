@@ -1,6 +1,8 @@
 use super::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Two workers stay blocked in sync pauses (mid_init and the paused sample) while
+// `stop_listeners` runs its commit task on a third.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn stop_listeners_revokes_before_false_blocks_open_window_and_clears_before_b_sample() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new();
@@ -44,7 +46,7 @@ async fn stop_listeners_revokes_before_false_blocks_open_window_and_clears_befor
     let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
     let (pre_resync_tx, pre_resync_rx) = std::sync::mpsc::channel();
     let (pre_resync_res_tx, pre_resync_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
     *lock(&fx.engine.test_hooks.before_resync) = Some((pre_resync_tx, pre_resync_res_rx));
     let reinit = tokio::spawn({
         let e = fx.engine.clone();
@@ -136,7 +138,7 @@ async fn stop_listeners_revokes_before_false_blocks_open_window_and_clears_befor
     let (mid2_res_tx, mid2_res_rx) = std::sync::mpsc::channel();
     let (pre2_tx, pre2_rx) = std::sync::mpsc::channel();
     let (pre2_res_tx, pre2_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid2_tx, mid2_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid2_tx, mid2_res_rx));
     *lock(&fx.engine.test_hooks.before_resync) = Some((pre2_tx, pre2_res_rx));
     let reinit2 = tokio::spawn({
         let e = fx.engine.clone();
@@ -273,15 +275,24 @@ async fn stop_listeners_revokes_before_false_blocks_open_window_and_clears_befor
     );
     assert_eq!(fx3.engine.pressure.phase_kind(), PhaseKind::Open(1));
 
-    let sd_guard = fx3.engine.pressure.begin_shutdown().await.expect(
-        "enter Draining(1) before seal_discard so stop_listeners hits Rejected with live A",
-    );
-    assert_eq!(fx3.engine.pressure.phase_kind(), PhaseKind::Draining(1));
-
+    // A stop admitted before the seal is the one that still runs once Draining refuses
+    // new tickets, so it holds Engine.state across the seal.
+    let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+    *lock(&fx3.engine.test_hooks.after_admit) = Some((admitted_tx, go_rx));
     let stop_task = tokio::spawn({
         let e = fx3.engine.clone();
         async move { e.stop_listeners().await }
     });
+    tokio::time::timeout(GATE_TIMEOUT, admitted_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let sd_guard = fx3.engine.pressure.begin_shutdown().await.expect(
+        "enter Draining(1) before seal_discard so stop_listeners hits Rejected with live A",
+    );
+    assert_eq!(fx3.engine.pressure.phase_kind(), PhaseKind::Draining(1));
+    go_tx.send(()).unwrap();
     assert!(
         tokio::task::spawn_blocking(move || contend_rx.recv_timeout(GATE_TIMEOUT).is_ok())
             .await
@@ -420,7 +431,7 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
     // Unknown update preserve `PendingClear.proven` and publish Applied outside slot lock.
     let (mid_tx, mid_rx) = std::sync::mpsc::channel();
     let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-    *lock(&engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+    *lock(&engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
     let reinit = tokio::spawn({
         let e = engine.clone();
         let h = home_dir.clone();
@@ -598,7 +609,7 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
     let (mid2_res_tx, mid2_res_rx) = std::sync::mpsc::channel();
     let (pre_resync_b_tx, pre_resync_b_rx) = std::sync::mpsc::channel();
     let (pre_resync_b_res_tx, pre_resync_b_res_rx) = std::sync::mpsc::channel();
-    *lock(&engine.test_hooks.mid_init) = Some((mid2_tx, mid2_res_rx));
+    *lock(&engine.test_hooks.init_before_config) = Some((mid2_tx, mid2_res_rx));
     *lock(&engine.test_hooks.before_resync) = Some((pre_resync_b_tx, pre_resync_b_res_rx));
     let reinit2 = tokio::spawn({
         let e = engine.clone();

@@ -36,7 +36,7 @@ async fn shutdown_receipt_binds_lifecycle_and_rejects_stale_or_premature_end() {
         .await
         .expect("C joined A's receipt");
 
-    owner_a.abort();
+    fx.engine.test_hooks.abort_teardown();
     let _ = owner_a.await;
     tokio::time::timeout(GATE_TIMEOUT, c_wait_rx)
         .await
@@ -64,7 +64,7 @@ async fn shutdown_receipt_binds_lifecycle_and_rejects_stale_or_premature_end() {
         .await
         .unwrap()
         .unwrap();
-    owner_next.abort();
+    fx.engine.test_hooks.abort_teardown();
     let _ = owner_next.await;
     assert_eq!(fx.engine.pressure.phase_kind(), PhaseKind::TeardownOwed(0));
     let epoch_next = fx.engine.pressure.current_epoch().unwrap();
@@ -379,7 +379,7 @@ async fn concurrent_shutdown_joins_same_receipt_and_tears_down_once() {
     tokio::time::timeout(GATE_TIMEOUT, joined2)
         .await
         .expect("takeover caller joined owner's receipt");
-    owner.abort();
+    fx.engine.test_hooks.abort_teardown();
     let _ = owner.await;
     tokio::time::timeout(GATE_TIMEOUT, takeover)
         .await
@@ -400,7 +400,7 @@ async fn concurrent_init_is_exclusive_and_never_mixes_home_and_sdk() {
 
     let (mid_tx, mid_rx) = std::sync::mpsc::channel();
     let (res_tx, res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, res_rx));
 
     let init_a = tokio::spawn({
         let e = fx.engine.clone();

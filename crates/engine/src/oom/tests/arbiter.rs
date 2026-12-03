@@ -469,7 +469,7 @@ async fn shutdown_cancel_at_all_three_points_marks_teardown_owed_and_retry_compl
     assert!(!sd1.is_finished());
     assert_eq!(fx.engine.pressure.clear_count(), clears_before1 + 1);
     assert_eq!(fx.engine.pressure.publish_count(), publishes_before1 + 1);
-    sd1.abort();
+    fx.engine.test_hooks.abort_teardown();
     let _ = sd1.await;
     drop(state_guard);
 
@@ -552,7 +552,7 @@ async fn shutdown_cancel_at_all_three_points_marks_teardown_owed_and_retry_compl
         .expect("shutdown entered wait_drained");
     let clears_before_drain_drop = fx.engine.pressure.clear_count();
     let publishes_before_drain_drop = fx.engine.pressure.publish_count();
-    sd2.abort();
+    fx.engine.test_hooks.abort_teardown();
     let _ = sd2.await;
 
     assert_eq!(fx.engine.pressure.phase_kind(), PhaseKind::TeardownOwed(1));
@@ -676,7 +676,8 @@ async fn shutdown_cancel_at_all_three_points_marks_teardown_owed_and_retry_compl
     assert!(!record3.is_closed());
     assert_eq!(fx.engine.pressure.clear_count(), clears_before3 + 1);
     assert_eq!(fx.engine.pressure.publish_count(), publishes_before3 + 1);
-    drop(sd3);
+    fx.engine.test_hooks.abort_teardown();
+    sd3.await;
     drop(tun_guard);
 
     assert_eq!(fx.engine.pressure.phase_kind(), PhaseKind::TeardownOwed(0));

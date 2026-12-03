@@ -39,7 +39,7 @@ async fn t5_draining_rejects_permitted_clear_and_clears_once_on_final_guard_drop
 
     let (mid_tx, mid_rx) = std::sync::mpsc::channel();
     let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
     let reinit = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -229,9 +229,9 @@ async fn t7_off_lock_probe_discards_stale_result_on_concurrent_slot_epoch_change
     );
     assert_eq!(src.probes.load(Ordering::SeqCst), 3);
 
-    // Sub-case B: real setup reload pauses off-lock in Open phase with stale Supported;
-    // peer acquires Engine.intent and mutates slot_epoch while remaining Open; reload must
-    // discard stale Supported, re-probe fresh Unsupported, and install Stopped(Unsupported).
+    // Sub-case B: real setup reload pauses in its off-lock probe in Open phase; a peer acquires
+    // Engine.intent and moves slot_epoch while remaining Open. The reload's probe is a platform
+    // reading, not slot state, so the reload installs the policy it read without probing again.
     let cfg_e = WatchdogConfig {
         enabled: true,
         memory_limit: 0,
@@ -283,14 +283,15 @@ async fn t7_off_lock_probe_discards_stale_result_on_concurrent_slot_epoch_change
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(
-        fx.engine.watchdog_config().is_none(),
-        "reload must discard stale Supported from superseded epoch in Open phase"
+    assert_eq!(
+        fx.engine.watchdog_config().map(|c| c.safety_margin),
+        Some(32 * MIB),
+        "reload installs its own config with the support it read before the commit"
     );
     assert_eq!(
         src.probes.load(Ordering::SeqCst),
-        probes_before_b + 3,
-        "reload stale probe + peer configure + reload fresh re-probe = +3 probes"
+        probes_before_b + 2,
+        "reload probe + peer configure = +2 probes; the handover never probes"
     );
 
     // Sub-case C: once shutdown seals arbiter to Rejected during reload's off-lock probe,
@@ -557,4 +558,244 @@ async fn watchdog_logs_emit_outside_authority_permit_slot_and_intent_locks() {
         );
     }
     fx.engine.shutdown().await;
+}
+
+#[cfg(feature = "mitm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reload_probes_the_platform_before_its_mitm_index_lands() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new();
+    let src = ControllableSource::new(AvailableSupport::Supported, sample(20 * MIB, None));
+    fx.engine.set_watchdog_source(src);
+    fx.setup_yaml(
+        "mixed-port: 0\n",
+        CoreOptions {
+            memory_limit: Some(100 * MIB),
+            ..Default::default()
+        },
+    )
+    .await;
+    fx.engine.start_listeners().await;
+    assert_eq!(
+        fx.engine.watchdog_config().map(|c| c.memory_limit),
+        Some(100 * MIB)
+    );
+
+    let url = "https://probe-order.test/b.js";
+    std::fs::create_dir_all(fx.dir.path().join("mitm/resources")).unwrap();
+    std::fs::write(fx.dir.path().join("mitm/resources/b.js"), "$done({});").unwrap();
+    fx.write_yaml(&format!(
+        "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-b\n      adopt-resources:\n        '{url}': b.js\n      text: \"[Script]\\nB = type=generic, script-path={url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    let index = fx.dir.path().join("mitm/module-resources.json");
+    let names_b = |index: &std::path::Path| {
+        std::fs::read_to_string(index).is_ok_and(|text| text.contains("probe-order.test"))
+    };
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let (probe_res_tx, probe_res_rx) = std::sync::mpsc::channel();
+    *lock(&fx.engine.watchdog.hooks.pause_in_probe) = Some((probe_tx, probe_res_rx));
+    let generation = fx.engine.watchdog.current_generation();
+    let reload = tokio::spawn({
+        let e = fx.engine.clone();
+        async move {
+            e.setup(SetupRequest {
+                base: None,
+                selected: Default::default(),
+                options: CoreOptions {
+                    memory_watchdog: Some(true),
+                    memory_limit: Some(0),
+                    ..Default::default()
+                },
+            })
+            .await
+        }
+    });
+    assert!(
+        tokio::task::spawn_blocking(move || probe_rx.recv_timeout(GATE_TIMEOUT).is_ok())
+            .await
+            .unwrap(),
+        "the reload's watchdog config needs a probe"
+    );
+    assert_eq!(
+        fx.engine.watchdog_config().map(|c| c.memory_limit),
+        Some(100 * MIB),
+        "A's watchdog stays in force while the probe hangs"
+    );
+    assert_eq!(
+        fx.engine.watchdog.current_generation(),
+        generation,
+        "A's watchdog is not revoked while the probe hangs"
+    );
+    assert!(
+        !names_b(&index),
+        "B's MITM index must not land before the probe returns"
+    );
+    let _ = probe_res_tx.send(());
+    tokio::time::timeout(GATE_TIMEOUT, reload)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(names_b(&index), "B's MITM index lands with the commit");
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_sealed_before_it_plans_reads_no_platform_support() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new();
+    let src = ControllableSource::new(AvailableSupport::Supported, sample(20 * MIB, None));
+    fx.engine.set_watchdog_source(src.clone());
+    fx.setup_yaml(
+        "mixed-port: 0\n",
+        CoreOptions {
+            memory_limit: Some(100 * MIB),
+            ..Default::default()
+        },
+    )
+    .await;
+    fx.engine.start_listeners().await;
+    let probes = src.probes.load(Ordering::SeqCst);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+    *lock(&fx.engine.test_hooks.before_commit) = Some((entered_tx, go_rx));
+    let reload = tokio::spawn({
+        let e = fx.engine.clone();
+        async move {
+            e.setup(SetupRequest {
+                base: None,
+                selected: Default::default(),
+                options: CoreOptions {
+                    memory_watchdog: Some(true),
+                    memory_limit: Some(0),
+                    ..Default::default()
+                },
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(GATE_TIMEOUT, entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let sealed = fx
+        .engine
+        .pressure
+        .begin_shutdown()
+        .await
+        .expect("the shutdown seals while the reload holds the config");
+    let _ = go_tx.send(());
+    tokio::time::timeout(GATE_TIMEOUT, reload)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        src.probes.load(Ordering::SeqCst),
+        probes,
+        "a reload of a sealed lifetime has nothing to install, so it reads nothing"
+    );
+    assert!(fx.engine.watchdog_config().is_none());
+    fx.engine.pressure.wait_drained().await;
+    sealed.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reload_probes_the_platform_before_it_revokes_the_mesh_node_in_force() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let (open_b, b_opened) = tokio::sync::watch::channel(false);
+    let starter: concord_mesh::test_support::TestNodeStarter =
+        Arc::new(move |start, tasks, _cancel| {
+            let mut b_opened = b_opened.clone();
+            Box::pin(async move {
+                if start.config().contains("ts-b") {
+                    let _ = b_opened.wait_for(|open| *open).await;
+                }
+                let (node, _bridge) =
+                    concord_mesh::test_support::spawn_stub(start, &tasks, None, None, Box::new(()));
+                Ok(node)
+            })
+        });
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::build_with(
+        EngineConfig {
+            android: false,
+            platform: Arc::new(concord_platform::NativePlatform::default()) as Arc<dyn Platform>,
+            sink: Arc::new(QuietSink) as Arc<dyn EventSink>,
+        },
+        true,
+        None,
+        move |platform, tasks| {
+            concord_mesh::test_support::mesh_with_starter(platform, tasks, starter)
+        },
+    );
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.set_watchdog_source(ControllableSource::new(
+        AvailableSupport::Supported,
+        sample(20 * MIB, None),
+    ));
+    let with_node = |state_dir: &str| {
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "mixed-port: 0\nmesh:\n  tailscale:\n    enable: true\n    state-dir: {state_dir}\nrules:\n  - MATCH,DIRECT\n"
+            ),
+        )
+        .unwrap();
+    };
+    let setup = |memory_limit| SetupRequest {
+        base: None,
+        selected: Default::default(),
+        options: CoreOptions {
+            memory_watchdog: Some(true),
+            memory_limit: Some(memory_limit),
+            ..Default::default()
+        },
+    };
+    with_node("ts-a");
+    engine.setup(setup(100 * MIB)).await.unwrap();
+    engine.start_listeners().await;
+    let mut changes = engine.shared.mesh.watch();
+    tokio::time::timeout(GATE_TIMEOUT, async {
+        while !engine.shared.mesh.running()
+            || engine.shared.mesh.active_starting_receipt().is_some()
+        {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("A's node runs");
+    changes.borrow_and_update();
+
+    with_node("ts-b");
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let (probe_res_tx, probe_res_rx) = std::sync::mpsc::channel();
+    *lock(&engine.watchdog.hooks.pause_in_probe) = Some((probe_tx, probe_res_rx));
+    let reload = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.setup(setup(0)).await }
+    });
+    assert!(
+        tokio::task::spawn_blocking(move || probe_rx.recv_timeout(GATE_TIMEOUT).is_ok())
+            .await
+            .unwrap(),
+        "the reload's watchdog config needs a probe"
+    );
+    assert!(
+        changes.has_changed().is_ok_and(|changed| !changed),
+        "A's node keeps its rights while the probe hangs"
+    );
+    let _ = probe_res_tx.send(());
+    tokio::time::timeout(GATE_TIMEOUT, reload)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        !changes.has_changed().is_ok_and(|changed| !changed),
+        "the commit after the probe revokes A's node"
+    );
+    let _ = open_b.send(true);
+    engine.shutdown().await;
 }

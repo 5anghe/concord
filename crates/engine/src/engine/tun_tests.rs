@@ -72,7 +72,7 @@ async fn a_cancelled_close_is_waited_by_the_next_close() {
 
 /// `/dev/null` is no TUN device, so an admitted start fails on the device; a refused one
 /// never gets there.
-async fn admitted(engine: &super::Engine) -> bool {
+async fn admitted(engine: &Arc<super::Engine>) -> bool {
     let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
     let tun = InheritedTun {
         mtu: None,

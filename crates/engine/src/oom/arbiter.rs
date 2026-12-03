@@ -6,19 +6,24 @@ use std::time::Duration;
 use concord_common::Tasks;
 use concord_common::pressure::{MemoryPressure, PressurePublisher};
 use concord_common::sync::lock;
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
+#[cfg(test)]
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::host::{ActionAdmission, ActionGuard};
 #[cfg(test)]
 use super::phase::PhaseKind;
-use super::phase::{
-    ArbiterState, InitEnd, InitRollback, Phase, ShutdownEnd, ShutdownOrigin, ShutdownReceipt,
-    ShutdownStatus, TimerAction,
-};
+use super::phase::{ArbiterState, InitEnd, InitRollback, Phase, TimerAction};
+#[cfg(test)]
+use super::phase::{ShutdownEnd, ShutdownStatus};
 use crate::Failure;
 use crate::engine::MitmService;
+
+mod shutdown;
+
+pub(crate) use shutdown::{ShutdownGuard, ShutdownRequest};
 
 const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
@@ -95,46 +100,24 @@ impl Drop for InitGuard {
     }
 }
 
-/// Exclusive ownership guard for an active `Engine::shutdown`.
-pub(crate) struct ShutdownGuard<'a> {
-    arbiter: Option<&'a PressureArbiter>,
-    epoch: u64,
-}
-
-impl ShutdownGuard<'_> {
-    pub(crate) fn finish(mut self) {
-        if let Some(arbiter) = self.arbiter.take() {
-            arbiter.end_shutdown(self.epoch, ShutdownEnd::Completed);
-        }
-    }
-}
-
-impl Drop for ShutdownGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(arbiter) = self.arbiter.take() {
-            arbiter.end_shutdown(self.epoch, ShutdownEnd::Cancelled);
-        }
-    }
-}
-
 enum InitAttempt {
     Acquired(InitGuard),
     Busy(&'static str),
     TeardownOwed,
 }
 
-enum ShutdownStep<'a> {
-    Acquired(ShutdownGuard<'a>),
-    AlreadyClosed,
-    WaitPhase,
-    JoinReceipt {
-        epoch: u64,
-        rx: watch::Receiver<ShutdownStatus>,
-    },
+/// The lifetime of the engine a request began in, from an init to the shutdown that ends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LifeTicket {
+    arbiter: u64,
+    epoch: u64,
 }
+
+static NEXT_ARBITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Single owner per `Engine` for host pressure, watchdog actions, and lifecycle phase.
 pub(crate) struct PressureArbiter {
+    id: u64,
     state: Mutex<ArbiterState>,
     phase_notify: Notify,
     publisher: PressurePublisher,
@@ -150,6 +133,7 @@ pub(crate) struct PressureArbiter {
 impl PressureArbiter {
     pub(crate) fn new(mitm: Arc<MitmService>, tasks: Tasks) -> Self {
         Self {
+            id: NEXT_ARBITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             state: Mutex::new(ArbiterState::default()),
             phase_notify: Notify::new(),
             publisher: PressurePublisher::new(),
@@ -422,6 +406,41 @@ impl PressureArbiter {
         }
     }
 
+    /// Reads phase and epoch in one hold, so once shutdown has sealed a lifetime no ticket names
+    /// the epoch the next one will start with.
+    pub(crate) fn life_ticket(&self) -> Result<LifeTicket, Failure> {
+        let state = lock(&self.state);
+        Self::lifetime_locked(&state)?;
+        Ok(LifeTicket {
+            arbiter: self.id,
+            epoch: state.next_shutdown_epoch,
+        })
+    }
+
+    pub(crate) fn still(&self, ticket: LifeTicket) -> Result<(), Failure> {
+        if ticket.arbiter != self.id {
+            return Err(Failure::core("the ticket belongs to another engine"));
+        }
+        let state = lock(&self.state);
+        Self::lifetime_locked(&state)?;
+        if state.next_shutdown_epoch == ticket.epoch {
+            Ok(())
+        } else {
+            Err(Failure::EngineBusy("shutting_down"))
+        }
+    }
+
+    fn lifetime_locked(state: &ArbiterState) -> Result<(), Failure> {
+        match state.phase {
+            Phase::Open { .. } | Phase::Initializing { .. } => Ok(()),
+            Phase::Draining { .. } | Phase::TearingDown { .. } => {
+                Err(Failure::EngineBusy("shutting_down"))
+            }
+            Phase::TeardownOwed { .. } => Err(Failure::EngineBusy("teardown_owed")),
+            Phase::Closed => Err(Failure::core(crate::engine::NOT_INITIALIZED)),
+        }
+    }
+
     fn attempt_init_locked(self: &Arc<Self>, state: &mut ArbiterState) -> InitAttempt {
         match state.phase {
             Phase::Open { in_flight } => {
@@ -491,143 +510,6 @@ impl PressureArbiter {
             | Phase::TeardownOwed { .. }
             | Phase::Closed => {}
         }
-    }
-
-    fn enter_shutdown_locked(
-        &self,
-        state: &mut ArbiterState,
-        origin: ShutdownOrigin,
-    ) -> ShutdownGuard<'_> {
-        let epoch = Self::next_epoch(state);
-        let receipt = ShutdownReceipt::new(epoch);
-        state.phase = match origin {
-            ShutdownOrigin::FromOpen { in_flight: 0 } => {
-                self.clear_pressure_locked(state);
-                Phase::TearingDown { receipt }
-            }
-            ShutdownOrigin::FromTeardownOwed { in_flight: 0 } => Phase::TearingDown { receipt },
-            ShutdownOrigin::FromOpen { in_flight }
-            | ShutdownOrigin::FromTeardownOwed { in_flight } => {
-                Phase::Draining { in_flight, receipt }
-            }
-        };
-        ShutdownGuard {
-            arbiter: Some(self),
-            epoch,
-        }
-    }
-
-    fn step_shutdown_locked(&self, state: &mut ArbiterState) -> ShutdownStep<'_> {
-        match &state.phase {
-            Phase::Open { in_flight } => ShutdownStep::Acquired(self.enter_shutdown_locked(
-                state,
-                ShutdownOrigin::FromOpen {
-                    in_flight: *in_flight,
-                },
-            )),
-            Phase::TeardownOwed { in_flight, .. } => {
-                ShutdownStep::Acquired(self.enter_shutdown_locked(
-                    state,
-                    ShutdownOrigin::FromTeardownOwed {
-                        in_flight: *in_flight,
-                    },
-                ))
-            }
-            Phase::Initializing { .. } => ShutdownStep::WaitPhase,
-            Phase::Draining { receipt, .. } | Phase::TearingDown { receipt } => {
-                ShutdownStep::JoinReceipt {
-                    epoch: receipt.epoch,
-                    rx: receipt.subscribe(),
-                }
-            }
-            Phase::Closed => ShutdownStep::AlreadyClosed,
-        }
-    }
-
-    fn try_takeover_cancelled_locked(
-        &self,
-        state: &mut ArbiterState,
-        cancelled_epoch: u64,
-    ) -> Option<ShutdownGuard<'_>> {
-        match &state.phase {
-            Phase::TeardownOwed { in_flight, epoch } if *epoch == cancelled_epoch => {
-                let in_flight = *in_flight;
-                Some(
-                    self.enter_shutdown_locked(
-                        state,
-                        ShutdownOrigin::FromTeardownOwed { in_flight },
-                    ),
-                )
-            }
-            Phase::Open { .. }
-            | Phase::Initializing { .. }
-            | Phase::Draining { .. }
-            | Phase::TearingDown { .. }
-            | Phase::TeardownOwed { .. }
-            | Phase::Closed => None,
-        }
-    }
-
-    pub(crate) async fn begin_shutdown(&self) -> Option<ShutdownGuard<'_>> {
-        loop {
-            let notified = self.phase_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let step = self.step_shutdown_locked(&mut lock(&self.state));
-            match step {
-                ShutdownStep::Acquired(guard) => return Some(guard),
-                ShutdownStep::AlreadyClosed => return None,
-                ShutdownStep::WaitPhase => notified.await,
-                ShutdownStep::JoinReceipt { epoch, mut rx } => {
-                    #[cfg(test)]
-                    {
-                        self.hooks.last_joined_epoch.store(epoch, Ordering::SeqCst);
-                        self.hooks.shutdown_joined.notify_waiters();
-                    }
-                    let status = rx
-                        .wait_for(|status| *status != ShutdownStatus::InProgress)
-                        .await
-                        .ok()
-                        .map(|s| *s);
-                    #[cfg(test)]
-                    {
-                        let hook = lock(&self.hooks.after_receipt_wait).take();
-                        if let Some((entered, resume)) = hook {
-                            let _ = entered.send(());
-                            let _ = resume.await;
-                        }
-                    }
-                    return match status {
-                        Some(ShutdownStatus::Cancelled) => {
-                            self.try_takeover_cancelled_locked(&mut lock(&self.state), epoch)
-                        }
-                        Some(ShutdownStatus::Completed)
-                        | Some(ShutdownStatus::InProgress)
-                        | None => None,
-                    };
-                }
-            }
-        }
-    }
-
-    fn end_shutdown(&self, epoch: u64, end: ShutdownEnd) {
-        let mut state = lock(&self.state);
-        let Some((in_flight, receipt)) = state.phase.active_receipt(epoch) else {
-            return;
-        };
-        let receipt = receipt.clone();
-        let (next_phase, status) = match (in_flight, end) {
-            (0, ShutdownEnd::Completed) => (Phase::Closed, ShutdownStatus::Completed),
-            // Reject premature `Draining + Completed` without touching phase, pressure, or receipt.
-            (_, ShutdownEnd::Completed) => return,
-            (in_flight, ShutdownEnd::Cancelled) => (
-                Phase::TeardownOwed { in_flight, epoch },
-                ShutdownStatus::Cancelled,
-            ),
-        };
-        state.phase = next_phase;
-        receipt.complete(status);
-        self.phase_notify.notify_waiters();
     }
 
     pub(crate) async fn wait_drained(&self) {

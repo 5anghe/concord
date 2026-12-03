@@ -56,6 +56,16 @@ enum ResolvedIntent {
     Apply(WatchdogIntent),
 }
 
+impl ResolvedIntent {
+    fn into_intent(self) -> WatchdogIntent {
+        match self {
+            ResolvedIntent::NoOp(cause) => WatchdogIntent::Disable(cause),
+            ResolvedIntent::KeepLive(run) => WatchdogIntent::Run(run),
+            ResolvedIntent::Apply(intent) => intent,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WatchdogNotice {
     ProbeUnknown,
@@ -193,6 +203,23 @@ impl<T: Clone> TestCell<T> {
     }
 }
 
+/// A reload's watchdog config, with what decides it: the intent the slot had proved for it, or
+/// the platform support read off-lock when the slot had proved nothing.
+pub(crate) struct ReloadPlan(Planned);
+
+enum Planned {
+    Off,
+    Proven(WatchdogConfig, WatchdogIntent),
+    Probed(WatchdogConfig, AvailableSupport),
+}
+
+/// The config commit's steps under the slot lock: the mesh goes in first, then the old
+/// watchdog's actions are revoked, then `install` puts the new config in force.
+pub(crate) struct CommitSteps<M, I> {
+    pub(crate) mesh: M,
+    pub(crate) install: I,
+}
+
 #[cfg(test)]
 pub(super) type WatchdogPauseHook = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
@@ -207,6 +234,7 @@ pub(crate) struct WatchdogTestHooks {
     pub(crate) pause_after_auth: Mutex<Option<WatchdogPauseHook>>,
     pub(crate) pause_after_action_permit: Mutex<Option<WatchdogPauseHook>>,
     pub(crate) pause_before_configure_enter: Mutex<Option<WatchdogPauseHook>>,
+    pub(crate) pause_in_probe: Mutex<Option<WatchdogPauseHook>>,
     pub(crate) pause_configure_with_permit: Mutex<Option<WatchdogPauseHook>>,
     pub(crate) on_commit_boundary: Mutex<Option<WatchdogCallback>>,
     pub(crate) on_after_apply_outcome: Mutex<Option<WatchdogCallback>>,
@@ -327,7 +355,7 @@ impl MemoryWatchdog {
     }
 
     #[cfg(test)]
-    pub(super) fn slot_epoch(&self) -> u64 {
+    pub(crate) fn slot_epoch(&self) -> u64 {
         lock(&self.slot).epoch
     }
 
@@ -341,8 +369,40 @@ impl MemoryWatchdog {
     pub(crate) fn run_off_lock_probe(&self, observed_epoch: u64) -> PreparedProbe {
         PreparedProbe {
             epoch: observed_epoch,
-            support: self.source.get().available_support(),
+            support: self.probe_support(),
         }
+    }
+
+    fn probe_support(&self) -> AvailableSupport {
+        #[cfg(test)]
+        wait_pause_hook(&self.hooks.pause_in_probe);
+        self.source.get().available_support()
+    }
+
+    /// Probes only when the slot holds no proof for the config, so a reload of a proven config
+    /// keeps the dedup that `configure` has.
+    pub(crate) fn prepare_reload(&self, config: Option<WatchdogConfig>) -> ReloadPlan {
+        let Some(config) = config else {
+            return ReloadPlan(Planned::Off);
+        };
+        if matches!(self.host.get().enter_action(), ActionAdmission::Rejected) {
+            // The handover of a sealed lifetime installs no watchdog, so nothing is worth a read.
+            return ReloadPlan(Planned::Off);
+        }
+        let decision = Self::resolve_intent_locked(&lock(&self.slot), config, None);
+        match decision {
+            ProbeDecision::NeedProbe(_) => {
+                ReloadPlan(Planned::Probed(config, self.probe_support()))
+            }
+            decided => ReloadPlan(Planned::Proven(config, Self::settle(decided).0)),
+        }
+    }
+
+    fn settle(decision: ProbeDecision) -> (WatchdogIntent, Option<WatchdogNotice>) {
+        let Ok((resolved, notice)) = decision.into_resolved() else {
+            unreachable!("a config resolves once its support is known");
+        };
+        (resolved.into_intent(), notice)
     }
 
     pub(crate) fn configure(&self, config: WatchdogConfig) {
@@ -358,18 +418,24 @@ impl MemoryWatchdog {
                     self.seal_discard_locked(&mut state);
                     return;
                 }
-                let (resolved, notice) =
-                    match Self::resolve_intent_locked(&state, config, prepared.take())
-                        .into_resolved()
-                    {
-                        Ok(pair) => pair,
-                        Err(observed_epoch) => {
-                            drop(admission);
-                            drop(state);
-                            prepared = Some(self.run_off_lock_probe(observed_epoch));
-                            continue;
-                        }
-                    };
+                let (resolved, notice) = match Self::resolve_intent_locked(
+                    &state,
+                    config,
+                    prepared
+                        .take()
+                        .filter(|p| p.epoch == state.epoch)
+                        .map(|p| p.support),
+                )
+                .into_resolved()
+                {
+                    Ok(pair) => pair,
+                    Err(observed_epoch) => {
+                        drop(admission);
+                        drop(state);
+                        prepared = Some(self.run_off_lock_probe(observed_epoch));
+                        continue;
+                    }
+                };
                 match resolved {
                     ResolvedIntent::NoOp(_) => {}
                     ResolvedIntent::KeepLive(_) => {
@@ -446,41 +512,32 @@ impl MemoryWatchdog {
         self.seal_discard_locked(&mut lock(&self.slot));
     }
 
-    pub(crate) fn try_reload_handover<F: FnOnce()>(
+    pub(crate) fn reload_handover(
         &self,
-        next_config: Option<WatchdogConfig>,
-        probe: Option<PreparedProbe>,
-        install: F,
-    ) -> Result<Option<WatchdogNotice>, (u64, F)> {
+        plan: ReloadPlan,
+        steps: CommitSteps<impl FnOnce(), impl FnOnce()>,
+    ) -> Option<WatchdogNotice> {
         let mut state = lock(&self.slot);
         let host = self.host.get();
         let admission = host.enter_action();
-        if matches!(admission, ActionAdmission::Rejected) {
-            self.seal_discard_locked(&mut state);
-            install();
-            return Ok(None);
-        }
-        let (next_intent, notice) = match next_config {
-            None => (WatchdogIntent::Disable(StoppedCause::Explicit), None),
-            Some(config) => {
-                match Self::resolve_intent_locked(&state, config, probe).into_resolved() {
-                    Ok((resolved, notice)) => {
-                        let intent = match resolved {
-                            ResolvedIntent::NoOp(cause) => WatchdogIntent::Disable(cause),
-                            ResolvedIntent::KeepLive(run) => WatchdogIntent::Run(run),
-                            ResolvedIntent::Apply(intent) => intent,
-                        };
-                        (intent, notice)
-                    }
-                    Err(epoch) => {
-                        drop(admission);
-                        return Err((epoch, install));
-                    }
+        let (next_intent, notice) = match plan.0 {
+            Planned::Off => (WatchdogIntent::Disable(StoppedCause::Explicit), None),
+            // Another writer, such as an init's resync, may have replaced the slot since prepare;
+            // the proof the plan carries still decides the config, without a read under the lock.
+            Planned::Proven(config, proof) => {
+                match Self::resolve_intent_locked(&state, config, None) {
+                    ProbeDecision::NeedProbe(_) => (proof, None),
+                    decided => Self::settle(decided),
                 }
             }
+            Planned::Probed(config, support) => {
+                Self::settle(Self::resolve_intent_locked(&state, config, Some(support)))
+            }
         };
-        self.apply_revoking_locked(&mut state, next_intent, host, admission, install);
-        Ok(notice)
+        (steps.mesh)();
+        let sealed = matches!(admission, ActionAdmission::Rejected);
+        self.apply_revoking_locked(&mut state, next_intent, host, admission, steps.install);
+        notice.filter(|_| !sealed)
     }
 
     fn apply_revoking_locked(
@@ -510,7 +567,7 @@ impl MemoryWatchdog {
     fn resolve_intent_locked(
         state: &SlotState,
         config: WatchdogConfig,
-        probe: Option<PreparedProbe>,
+        support: Option<AvailableSupport>,
     ) -> ProbeDecision {
         let slot = &state.slot;
         if !config.enabled {
@@ -540,7 +597,7 @@ impl MemoryWatchdog {
         if let Some(cached) = slot.cached_intent(config) {
             return ProbeDecision::Ready(ResolvedIntent::Apply(cached));
         }
-        let Some(support) = probe.filter(|p| p.epoch == state.epoch).map(|p| p.support) else {
+        let Some(support) = support else {
             return ProbeDecision::NeedProbe(state.epoch);
         };
         match ActivePolicy::select(config, || support) {
