@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use concord_common::serve::{InboundCx, Peer};
 use concord_common::{Address, BoxStream, InboundInfo};
 use concord_config::listener::MuxServer;
+use concord_transport::{MuxStreamKind, MuxStreamRequest, OnMuxStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::flows;
@@ -15,8 +16,6 @@ use crate::addr_codec::SOCKS;
 use crate::uot::AddrFrames;
 use crate::util::parse_bps;
 
-const FLAG_UDP: u16 = 1;
-const FLAG_ADDR: u16 = 2;
 const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
 
 /// A listener's `mux-option`, with its rates read.
@@ -44,46 +43,61 @@ impl MuxServe {
     }
 }
 
-/// What the sing-mux sessions of one connection may use: the listener's `mux-option`
-/// and, for Brutal, the connection's socket where the session runs on it bare.
+/// Routing capabilities for one connection or sub-stream matching `sing-box` router layering.
+/// A physical TCP socket for Brutal can exist only on `SingMux` / `SingMuxUot`.
 #[derive(Clone)]
-pub(super) struct Mux {
-    serve: Arc<MuxServe>,
-    socket: Option<Arc<std::net::TcpStream>>,
+pub(super) enum Mux {
+    None,
+    UotOnly,
+    Sing(Arc<MuxServe>, Option<Arc<std::net::TcpStream>>),
+    SingUot(Arc<MuxServe>, Option<Arc<std::net::TcpStream>>),
 }
 
+pub(super) struct SingMux(Arc<MuxServe>, Option<Arc<std::net::TcpStream>>, Mux);
+
 impl Mux {
-    /// A session here cannot run Brutal, as one nested in TLS, a carrier, QUIC or another
-    /// mux cannot in mihomo (`brutal_linux.go:24-30`).
-    pub(super) fn new(serve: &Arc<MuxServe>) -> Self {
-        Mux {
-            serve: serve.clone(),
-            socket: None,
+    pub(super) fn sing_mux(serve: Arc<MuxServe>) -> Self {
+        Mux::Sing(serve, None)
+    }
+
+    pub(super) fn sing_mux_uot(serve: Arc<MuxServe>) -> Self {
+        Mux::SingUot(serve, None)
+    }
+
+    /// Attaches a duplicated physical socket when `sing-mux` and Brutal are enabled on this
+    /// connection (`sing-mux` `brutal_linux.go:31-40`).
+    pub(super) fn with_socket(mut self, tcp: &tokio::net::TcpStream) -> Self {
+        if let Mux::Sing(serve, socket) | Mux::SingUot(serve, socket) = &mut self
+            && cfg!(unix)
+            && serve.brutal.is_some()
+        {
+            *socket = concord_net::duplicate_tcp_std(tcp).ok().map(Arc::new);
+        }
+        self
+    }
+
+    /// Capabilities for `Mux.Cool` TCP sub-streams: retains any `sing-mux` config and UoT
+    /// allowance while stripping the physical socket so nested Brutal is refused.
+    pub(super) fn mux_cool_child(&self) -> Self {
+        match self {
+            Mux::None => Mux::None,
+            Mux::UotOnly => Mux::UotOnly,
+            Mux::Sing(serve, _) => Mux::Sing(serve.clone(), None),
+            Mux::SingUot(serve, _) => Mux::SingUot(serve.clone(), None),
         }
     }
 
-    /// A session nested in one of this connection's.
-    pub(super) fn nested(&self) -> Self {
-        Mux::new(&self.serve)
-    }
-
-    /// The protocol runs on `stream` itself. The socket is duplicated only for a listener
-    /// that runs Brutal.
-    pub(super) fn over(serve: &Arc<MuxServe>, stream: &tokio::net::TcpStream) -> Self {
-        Mux {
-            serve: serve.clone(),
-            socket: serve
-                .brutal
-                .as_ref()
-                .filter(|_| cfg!(unix))
-                .and_then(|_| concord_net::duplicate_tcp_std(stream).ok())
-                .map(Arc::new),
+    /// Extracts `(serve, socket, child)` once when `sing-mux` is permitted on this stream.
+    pub(super) fn sing_mux_entry(&self) -> Option<SingMux> {
+        match self {
+            Mux::Sing(serve, sock) => Some(SingMux(serve.clone(), sock.clone(), Mux::None)),
+            Mux::SingUot(serve, sock) => Some(SingMux(serve.clone(), sock.clone(), Mux::UotOnly)),
+            Mux::None | Mux::UotOnly => None,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn may_run_brutal(&self) -> bool {
-        self.socket.is_some()
+    pub(super) fn allows_uot(&self) -> bool {
+        matches!(self, Mux::UotOnly | Mux::SingUot(..))
     }
 }
 
@@ -94,21 +108,26 @@ pub(super) async fn serve(
     inbound: InboundInfo,
     peer: Peer,
     cx: Arc<InboundCx>,
-    mux: Mux,
+    SingMux(serve, socket, child_mux): SingMux,
 ) {
-    let socket = mux.socket.as_ref().map(Arc::downgrade);
-    let on_stream = |stream| {
-        let served = Served {
-            inbound: inbound.clone(),
-            peer,
-            cx: cx.clone(),
-            serve: mux.serve.clone(),
-            socket: socket.clone(),
-        };
-        cx.tasks.spawn(served.stream(stream));
-    };
-    let padding = mux.serve.padding;
-    let served = concord_transport::serve_mux_session(stream, padding, &cx.tasks, &on_stream);
+    let socket = socket.as_ref().map(Arc::downgrade);
+    let padding = serve.padding;
+    let on_stream: OnMuxStream = Arc::new({
+        let inbound = inbound.clone();
+        let cx = cx.clone();
+        move |request, stream| {
+            let served = Served {
+                inbound: inbound.clone(),
+                peer,
+                cx: cx.clone(),
+                serve: serve.clone(),
+                child_mux: child_mux.clone(),
+                socket: socket.clone(),
+            };
+            Box::pin(served.stream(request, stream))
+        }
+    });
+    let served = concord_transport::serve_mux_session(stream, padding, &cx.tasks, on_stream);
     if let Err(err) = served.await {
         tracing::debug!("{}: sing-mux session: {err}", inbound.name);
     }
@@ -119,35 +138,30 @@ struct Served {
     peer: Peer,
     cx: Arc<InboundCx>,
     serve: Arc<MuxServe>,
+    child_mux: Mux,
     socket: Option<Weak<std::net::TcpStream>>,
 }
 
 impl Served {
-    /// `ReadStreamRequest` (`protocol.go:116-135`) and the stream's handling
-    /// (`server.go:87-151`).
-    async fn stream(self, mut stream: BoxStream) {
-        let Some((flags, dst)) = super::bounded(async {
-            let flags = stream.read_u16().await.ok()?;
-            let dst = SOCKS.read(&mut stream).await.ok()?;
-            Some((flags, dst))
-        })
-        .await
-        else {
-            return;
-        };
+    /// Stream handling (`sing-mux` `server.go:87-183`) after `serve_mux_session` parses the request.
+    async fn stream(self, request: MuxStreamRequest, stream: BoxStream) {
         let (inbound, src, cx) = (self.inbound.clone(), self.peer.src, self.cx.clone());
-        if flags & FLAG_UDP == 0 {
-            if matches!(&dst, Address::Domain(host, _) if host.as_str() == BRUTAL_EXCHANGE) {
-                self.brutal_exchange(stream).await;
-            } else {
-                let mux = Mux::new(&self.serve);
-                flows::tcp(stream, dst, inbound, self.peer, &cx, &mux);
+        let dst = request.destination;
+        match request.kind {
+            MuxStreamKind::Tcp => {
+                if matches!(&dst, Address::Domain(host, _) if host.as_str() == BRUTAL_EXCHANGE) {
+                    self.brutal_exchange(stream).await;
+                } else {
+                    flows::tcp(stream, dst, inbound, self.peer, &cx, &self.child_mux);
+                }
             }
-        } else if flags & FLAG_ADDR == 0 {
-            packets::serve(stream, LengthFrames, LengthFrames, dst, inbound, src, cx).await;
-        } else {
-            let frames = AddrFrames(SOCKS);
-            packets::serve(stream, frames, frames, dst, inbound, src, cx).await;
+            MuxStreamKind::Udp => {
+                packets::serve(stream, LengthFrames, LengthFrames, dst, inbound, src, cx).await;
+            }
+            MuxStreamKind::UdpAddr => {
+                let frames = AddrFrames(SOCKS);
+                packets::serve(stream, frames, frames, dst, inbound, src, cx).await;
+            }
         }
     }
 
@@ -229,7 +243,7 @@ mod tests {
                 inbound,
                 peer,
                 cx.clone(),
-                Mux::new(&mux),
+                SingMux(mux.clone(), None, Mux::UotOnly),
             ));
             Box::pin(async move { Ok(Box::new(near) as BoxStream) })
         });
@@ -361,19 +375,25 @@ mod tests {
             local: "10.0.0.1:443".parse().unwrap(),
         };
         let inbound = cx.inbound(InboundKind::Vmess, peer.local, Some("alice".into()));
-        let serve = MuxServe::new(&MuxServer::default());
+        let mux_serve = MuxServe::new(&MuxServer::default());
 
-        // 1. Half stream request header (only 1 byte of flags).
+        // 1. Half stream request header inside a real smux session (only 1 byte of flags).
         let (mut c1, s1) = tokio::io::duplex(1024);
-        let served1 = Served {
-            inbound: inbound.clone(),
+        cx.tasks.spawn(serve(
+            Box::new(s1),
+            inbound.clone(),
             peer,
-            cx: cx.clone(),
-            serve: serve.clone(),
-            socket: None,
-        };
-        cx.tasks.spawn(served1.stream(Box::new(s1)));
-        c1.write_all(&[0u8]).await.unwrap();
+            cx.clone(),
+            SingMux(mux_serve.clone(), None, Mux::UotOnly),
+        ));
+        // sing-mux v0 smux session header + CMD_SYN(3) + 1-byte CMD_PSH(3, [0]).
+        c1.write_all(&[
+            0, 0, // v0, smux
+            1, 0, 0, 0, 3, 0, 0, 0, // CMD_SYN sid=3
+            1, 2, 1, 0, 3, 0, 0, 0, 0, // CMD_PSH sid=3 len=1 [0]
+        ])
+        .await
+        .unwrap();
 
         // 2. Half Brutal exchange (only 4 bytes of u64 client_receive).
         let (mut c2, s2) = tokio::io::duplex(1024);
@@ -381,7 +401,8 @@ mod tests {
             inbound,
             peer,
             cx: cx.clone(),
-            serve,
+            serve: mux_serve,
+            child_mux: Mux::UotOnly,
             socket: None,
         };
         cx.tasks.spawn(served2.brutal_exchange(Box::new(s2)));
@@ -391,21 +412,24 @@ mod tests {
         let start = tokio::time::Instant::now();
         tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
-        assert_eq!(tracker.len(), 2, "sing-mux tasks closed too early");
+        assert!(tracker.len() >= 2, "sing-mux tasks closed too early");
 
         tokio::time::advance(Duration::from_millis(200)).await;
-        let mut buf = [0u8; 8];
-        let n1 = tokio::time::timeout(Duration::from_millis(50), c1.read(&mut buf))
+        let mut fin = [0u8; 8];
+        tokio::time::timeout(Duration::from_millis(50), c1.read_exact(&mut fin))
             .await
-            .expect("sing-mux half-head did not close promptly after HANDSHAKE_TIMEOUT")
+            .expect("sing-mux half-head did not send FIN after HANDSHAKE_TIMEOUT")
             .unwrap();
+        assert_eq!(fin, [1, 1, 0, 0, 3, 0, 0, 0]);
+        let mut buf = [0u8; 8];
         let n2 = tokio::time::timeout(Duration::from_millis(50), c2.read(&mut buf))
             .await
             .expect("sing-mux brutal exchange did not close promptly after HANDSHAKE_TIMEOUT")
             .unwrap();
-        assert_eq!((n1, n2), (0, 0));
+        assert_eq!(n2, 0);
         assert!(start.elapsed() < HANDSHAKE_TIMEOUT + Duration::from_secs(1));
-        for _ in 0..8 {
+        drop(c1);
+        for _ in 0..16 {
             tokio::task::yield_now().await;
         }
         assert!(tracker.is_empty());

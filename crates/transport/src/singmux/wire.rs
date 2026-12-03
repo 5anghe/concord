@@ -1,12 +1,12 @@
 use std::io;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
+use concord_common::addr_codec::SOCKS;
 use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use concord_common::{Address, BoxStream};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 use super::padding::Passthrough;
 use crate::http1::invalid;
@@ -18,47 +18,64 @@ const FLAG_ADDR: u16 = 2;
 const STATUS_SUCCESS: u8 = 0;
 const STATUS_ERROR: u8 = 1;
 
+pub const SING_MUX_HOST: &str = "sp.mux.sing-box.arpa";
+pub const SING_MUX_PORT: u16 = 444;
+
 pub(super) fn mux_destination() -> Address {
-    Address::Domain("sp.mux.sing-box.arpa".into(), 444)
+    Address::Domain(SING_MUX_HOST.into(), SING_MUX_PORT)
 }
 
 pub(super) fn put_address(out: &mut Vec<u8>, address: &Address) -> io::Result<()> {
-    match address {
-        Address::Socket(SocketAddr::V4(addr)) => {
-            out.push(0x01);
-            out.extend_from_slice(&addr.ip().octets());
-        }
-        Address::Socket(SocketAddr::V6(addr)) => {
-            out.push(0x04);
-            out.extend_from_slice(&addr.ip().octets());
-        }
-        Address::Domain(host, _) => {
-            let len = u8::try_from(host.len()).map_err(|_| invalid("domain name too long"))?;
-            out.push(0x03);
-            out.push(len);
-            out.extend_from_slice(host.as_bytes());
-        }
+    if let Address::Domain(host, _) = address
+        && u8::try_from(host.len()).is_err()
+    {
+        return Err(invalid("domain name too long"));
     }
-    out.extend_from_slice(&address.port().to_be_bytes());
-    Ok(())
+    SOCKS.write(address, out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuxStreamKind {
     Tcp,
     Udp,
     UdpAddr,
 }
 
-pub(super) fn encode_stream_request(kind: Kind, destination: &Address) -> io::Result<Vec<u8>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MuxStreamRequest {
+    pub kind: MuxStreamKind,
+    pub destination: Address,
+}
+
+pub(super) fn encode_stream_request(
+    kind: MuxStreamKind,
+    destination: &Address,
+) -> io::Result<Vec<u8>> {
     let flags = match kind {
-        Kind::Tcp => 0,
-        Kind::Udp => FLAG_UDP,
-        Kind::UdpAddr => FLAG_UDP | FLAG_ADDR,
+        MuxStreamKind::Tcp => 0,
+        MuxStreamKind::Udp => FLAG_UDP,
+        MuxStreamKind::UdpAddr => FLAG_UDP | FLAG_ADDR,
     };
     let mut out = flags.to_be_bytes().to_vec();
     put_address(&mut out, destination)?;
     Ok(out)
+}
+
+/// `ReadStreamRequest` (`sing-mux` `protocol.go:116-141`): 2-byte big-endian flags followed
+/// by a SOCKS5 destination address.
+pub(super) async fn read_stream_request<R: AsyncRead + Unpin>(
+    io: &mut R,
+) -> io::Result<MuxStreamRequest> {
+    let flags = io.read_u16().await?;
+    let destination = SOCKS.read(io).await?;
+    let kind = if flags & FLAG_UDP == 0 {
+        MuxStreamKind::Tcp
+    } else if flags & FLAG_ADDR == 0 {
+        MuxStreamKind::Udp
+    } else {
+        MuxStreamKind::UdpAddr
+    };
+    Ok(MuxStreamRequest { kind, destination })
 }
 
 enum Response {
@@ -203,7 +220,7 @@ pub(super) fn server_stream(inner: BoxStream) -> BoxStream {
 
 pub(super) fn client_stream(
     inner: BoxStream,
-    kind: Kind,
+    kind: MuxStreamKind,
     destination: &Address,
 ) -> io::Result<ClientStream> {
     client_stream_with_guard(inner, kind, destination, None)
@@ -211,7 +228,7 @@ pub(super) fn client_stream(
 
 pub(super) fn client_stream_with_guard(
     inner: BoxStream,
-    kind: Kind,
+    kind: MuxStreamKind,
     destination: &Address,
     keep: Option<Arc<dyn Send + Sync>>,
 ) -> io::Result<ClientStream> {
@@ -341,5 +358,29 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         assert_eq!(io.written, b"HDR:FIRST-LONGHI");
+    }
+
+    #[test]
+    fn put_address_rejects_oversized_domain_before_allocating() {
+        let mut out = Vec::new();
+        let err = put_address(&mut out, &Address::Domain("a".repeat(256).into(), 443)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "domain name too long");
+        assert_eq!(out.capacity(), 0);
+        assert!(out.is_empty());
+
+        let mut prefixed = Vec::with_capacity(4);
+        prefixed.extend_from_slice(b"HDR");
+        let cap_before = prefixed.capacity();
+        let err =
+            put_address(&mut prefixed, &Address::Domain("a".repeat(256).into(), 443)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "domain name too long");
+        assert_eq!(prefixed, b"HDR");
+        assert_eq!(prefixed.capacity(), cap_before);
+
+        let mut ok = Vec::new();
+        put_address(&mut ok, &Address::new("1.2.3.4", 80)).unwrap();
+        assert_eq!(ok, [1, 1, 2, 3, 4, 0, 80]);
     }
 }

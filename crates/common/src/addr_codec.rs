@@ -1,20 +1,23 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use concord_common::Address;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::util::invalid_data;
+use crate::Address;
+
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AddrFormat {
+pub struct AddrFormat {
     v4: u8,
     v6: u8,
     domain: Option<u8>,
     port_first: bool,
 }
 
-pub(crate) const SOCKS: AddrFormat = AddrFormat {
+pub const SOCKS: AddrFormat = AddrFormat {
     v4: 1,
     v6: 4,
     domain: Some(3),
@@ -22,14 +25,14 @@ pub(crate) const SOCKS: AddrFormat = AddrFormat {
 };
 
 /// VMess and VLESS write the port before the address type.
-pub(crate) const VMESS: AddrFormat = AddrFormat {
+pub const VMESS: AddrFormat = AddrFormat {
     v4: 1,
     v6: 3,
     domain: Some(2),
     port_first: true,
 };
 
-pub(crate) const PACKET_ADDR: AddrFormat = AddrFormat {
+pub const PACKET_ADDR: AddrFormat = AddrFormat {
     v4: 1,
     v6: 2,
     domain: None,
@@ -37,17 +40,17 @@ pub(crate) const PACKET_ADDR: AddrFormat = AddrFormat {
 };
 
 /// The frame address of sing's UDP-over-TCP.
-pub(crate) const UOT: AddrFormat = AddrFormat {
+pub const UOT: AddrFormat = AddrFormat {
     v4: 0,
     v6: 1,
     domain: Some(2),
     port_first: false,
 };
 
-pub(crate) const MAX_ADDR_LEN: usize = 1 + 1 + 255 + 2;
+pub const MAX_ADDR_LEN: usize = 1 + 1 + 255 + 2;
 
 impl AddrFormat {
-    pub(crate) fn len(self, addr: &Address) -> usize {
+    pub fn len(self, addr: &Address) -> usize {
         match addr {
             Address::Socket(SocketAddr::V4(_)) => 1 + 4 + 2,
             Address::Socket(SocketAddr::V6(_)) => 1 + 16 + 2,
@@ -55,7 +58,7 @@ impl AddrFormat {
         }
     }
 
-    pub(crate) fn write(self, addr: &Address, out: &mut Vec<u8>) -> io::Result<()> {
+    pub fn write(self, addr: &Address, out: &mut Vec<u8>) -> io::Result<()> {
         let start = out.len();
         out.resize(start + self.len(addr), 0);
         let target = out.get_mut(start..).ok_or_else(|| invalid_data("buffer"))?;
@@ -63,7 +66,7 @@ impl AddrFormat {
         Ok(())
     }
 
-    pub(crate) fn write_into(self, addr: &Address, out: &mut [u8]) -> io::Result<usize> {
+    pub fn write_into(self, addr: &Address, out: &mut [u8]) -> io::Result<usize> {
         let total = self.len(addr);
         let out = out
             .get_mut(..total)
@@ -106,7 +109,7 @@ impl AddrFormat {
     }
 
     /// `Ok(None)` means the buffer ends inside the address.
-    pub(crate) fn parse(self, buf: &[u8]) -> io::Result<Option<(Address, usize)>> {
+    pub fn parse(self, buf: &[u8]) -> io::Result<Option<(Address, usize)>> {
         let atyp_at = if self.port_first { 2 } else { 0 };
         let Some(&atyp) = buf.get(atyp_at) else {
             return Ok(None);
@@ -152,7 +155,7 @@ impl AddrFormat {
         Ok(Some((addr, total)))
     }
 
-    pub(crate) async fn read<R: AsyncRead + Unpin>(self, reader: &mut R) -> io::Result<Address> {
+    pub async fn read<R: AsyncRead + Unpin>(self, reader: &mut R) -> io::Result<Address> {
         let mut buf = [0u8; MAX_ADDR_LEN];
         let mut have = 0;
         loop {
@@ -204,6 +207,16 @@ mod tests {
                 .write(&Address::new("example.com", 1), &mut out)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn write_into_checks_buffer_size_before_domain_rules() {
+        let mut tiny = [0u8; 2];
+        let err = PACKET_ADDR
+            .write_into(&Address::Domain("a".repeat(256).into(), 80), &mut tiny)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "address buffer too small");
     }
 
     #[test]

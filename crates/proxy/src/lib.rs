@@ -1,6 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-mod addr_codec;
+pub(crate) use concord_common::addr_codec;
 mod anytls;
 mod build;
 pub mod builtin;

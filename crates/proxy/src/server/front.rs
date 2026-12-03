@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 
 use super::certs::{ServerCerts, TlsSetup};
 use super::jls::JlsFront;
-use super::mux::{Mux, MuxServe};
+use super::mux::Mux;
 use super::reality::RealityFront;
 use super::shadowtls::ShadowFront;
 use super::{ServerEnv, ServerError};
@@ -155,7 +155,7 @@ impl AuthFront {
 /// One protocol connection over a stream the front opened. It reads the request under its
 /// own bound and hands the flow on.
 pub(super) trait Conn: Send + Sync + 'static {
-    fn mux(&self) -> &Arc<MuxServe>;
+    fn mux(&self) -> Mux;
 
     fn handle(
         self: Arc<Self>,
@@ -213,12 +213,14 @@ impl<C: Conn> Fronted<C> {
 impl<C: Conn> StreamService for Fronted<C> {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         Box::pin(async move {
+            let attach_socket = self.front.carriers.is_empty()
+                && (self.front.wrap.is_some() || self.front.tls.is_none());
+            let mux = if attach_socket {
+                self.conn.mux().with_socket(&stream)
+            } else {
+                self.conn.mux()
+            };
             if let Some(wrap) = &self.front.wrap {
-                let mux = if self.front.carriers.is_empty() {
-                    Mux::over(self.conn.mux(), &stream)
-                } else {
-                    Mux::new(self.conn.mux())
-                };
                 match wrap {
                     Wrap::ShadowTls(shadow) => {
                         shadow
@@ -243,12 +245,6 @@ impl<C: Conn> StreamService for Fronted<C> {
                 }
                 return;
             }
-            let bare = self.front.tls.is_none() && self.front.carriers.is_empty();
-            let mux = if bare {
-                Mux::over(self.conn.mux(), &stream)
-            } else {
-                Mux::new(self.conn.mux())
-            };
             let stream: BoxStream = match &self.front.tls {
                 Some((tls, _)) if self.front.carriers.is_empty() && self.conn.takes_records() => {
                     if let Ok(tls) = tls.accept_records(Box::new(stream)).await {
@@ -311,6 +307,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    use super::super::mux::MuxServe;
     use super::super::quic_testing::{Flows, SHADOW_TLS_V1_RECORDS};
     use super::super::shadowtls::ShadowFront;
     use super::*;
@@ -330,14 +327,15 @@ mod tests {
 
     impl Seen {
         fn note(&self, handed: Handed, mux: &Mux) -> ServeFuture {
-            lock(&self.got).push((handed, mux.may_run_brutal()));
+            let has_socket = matches!(mux, Mux::Sing(_, Some(_)) | Mux::SingUot(_, Some(_)));
+            lock(&self.got).push((handed, has_socket));
             Box::pin(async {})
         }
     }
 
     impl Conn for Seen {
-        fn mux(&self) -> &Arc<MuxServe> {
-            &self.serve
+        fn mux(&self) -> Mux {
+            Mux::sing_mux_uot(self.serve.clone())
         }
 
         fn handle(

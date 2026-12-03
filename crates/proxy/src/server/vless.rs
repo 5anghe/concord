@@ -76,12 +76,18 @@ enum Flow {
     Vision,
 }
 
+enum Target {
+    Tcp(Address),
+    Udp(Address),
+    Mux,
+    Other(u8),
+}
+
 struct Request {
     id: [u8; 16],
     user: Option<Arc<str>>,
     flow: Flow,
-    command: u8,
-    dst: Address,
+    target: Target,
 }
 
 impl Vless {
@@ -99,10 +105,14 @@ impl Vless {
             _ => return None,
         };
         let command = io.read_u8().await.ok()?;
-        let dst = if command == CMD_MUX {
-            Address::new("v1.mux.cool", 0)
-        } else {
-            VMESS.read(io).await.ok()?
+        let target = match command {
+            CMD_MUX => Target::Mux,
+            CMD_TCP => Target::Tcp(VMESS.read(io).await.ok()?),
+            CMD_UDP => Target::Udp(VMESS.read(io).await.ok()?),
+            other => {
+                let _ = VMESS.read(io).await.ok()?;
+                Target::Other(other)
+            }
         };
         let account = self.users.get(&id)?;
         // `service.go:115-119`: a request without a flow is taken from any user.
@@ -113,21 +123,23 @@ impl Vless {
             id,
             user: account.name.clone(),
             flow,
-            command,
-            dst,
+            target,
         })
     }
 }
 
 fn relay(stream: BoxStream, request: Request, peer: Peer, cx: &Arc<InboundCx>, mux: &Mux) {
     let inbound = cx.inbound(InboundKind::Vless, peer.local, request.user);
-    match (request.command, request.flow) {
-        (CMD_TCP | CMD_MUX, _) => flows::tcp(stream, request.dst, inbound, peer, cx, mux),
-        (CMD_UDP, Flow::Plain) => flows::udp(stream, request.dst, inbound, peer, cx),
-        (CMD_UDP, Flow::Vision) => {
+    match (request.target, request.flow) {
+        (Target::Mux, _) => flows::mux_cool(stream, inbound, peer, cx, mux),
+        (Target::Tcp(dst), _) => flows::tcp(stream, dst, inbound, peer, cx, mux),
+        (Target::Udp(dst), Flow::Plain) => flows::udp(stream, dst, inbound, peer, cx),
+        (Target::Udp(_), Flow::Vision) => {
             tracing::debug!("{}: xtls-rprx-vision flow does not support UDP", cx.name);
         }
-        (command, _) => tracing::debug!("{}: VLESS command {command} is not served", cx.name),
+        (Target::Other(command), _) => {
+            tracing::debug!("{}: VLESS command {command} is not served", cx.name);
+        }
     }
 }
 
@@ -219,8 +231,8 @@ impl Vless {
 }
 
 impl Conn for Vless {
-    fn mux(&self) -> &Arc<MuxServe> {
-        &self.mux
+    fn mux(&self) -> Mux {
+        Mux::sing_mux_uot(self.mux.clone())
     }
 
     fn handle(
@@ -438,7 +450,7 @@ mod tests {
             src: "10.0.0.2:4000".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
         };
-        let mux = Mux::new(&Arc::default());
+        let mux = Mux::sing_mux_uot(Arc::default());
         let (mut client, server_io) = tokio::io::duplex(4096);
         let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
         tokio::task::yield_now().await;
@@ -497,7 +509,7 @@ mod tests {
             src: "10.0.0.2:4001".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
         };
-        let mux = Mux::new(&Arc::default());
+        let mux = Mux::sing_mux_uot(Arc::default());
         let (mut client_io, server_io) = tokio::io::duplex(8192);
         let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
 

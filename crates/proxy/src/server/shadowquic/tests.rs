@@ -2199,3 +2199,126 @@ async fn mixed_ipv4_and_scoped_mapped_v6_share_client_budget_debit_and_release()
         "releasing mixed plain IPv4 and scoped IPv4-mapped captures must leave zero leaked budget"
     );
 }
+
+#[tokio::test]
+async fn shadowquic_rejects_sing_mux_and_uot_over_real_bidi_handler() {
+    use concord_common::serve::Peer;
+    use concord_config::listener::{JlsUser, ShadowQuicJlsUpstream, ShadowQuicServer};
+
+    use super::super::quic_testing::{Flows, client_endpoint, tls_setup};
+    use super::{Conn, ShadowQuic};
+    use crate::addr_codec::SOCKS;
+    use crate::shadowquic::udp::Shared;
+    use crate::shadowquic::wire::CONNECT;
+
+    let tls = tls_setup();
+    let srv_crypto = super::super::quic::crypto(&tls, &[String::from("h3")], false).unwrap();
+    let server_ep = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(srv_crypto)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+    let client_ep = client_endpoint("127.0.0.1:0".parse().unwrap(), b"h3");
+
+    let (client_conn, server_conn) = tokio::join!(
+        async {
+            client_ep
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        },
+        async { server_ep.accept().await.unwrap().await.unwrap() }
+    );
+
+    let cfg = ShadowQuicServer {
+        users: vec![JlsUser {
+            username: "alice".into(),
+            password: "pw".into(),
+        }],
+        jls_upstream: ShadowQuicJlsUpstream {
+            addr: "198.51.100.10:443".into(),
+            sni: "sq.test".into(),
+            proxy: String::new(),
+            rate_limit: 0,
+        },
+        alpn: vec!["h3".into()],
+        zero_rtt: false,
+        congestion: String::new(),
+        up: String::new(),
+        down: String::new(),
+        ignore_client_bandwidth: false,
+        max_idle_ms: 0,
+        max_datagram_frame_size: 0,
+        recv_window_conn: 0,
+        recv_window: 0,
+        disable_mtu_discovery: false,
+        cwnd: 0,
+        bbr_profile: String::new(),
+        mux: Default::default(),
+    };
+    let sq = Arc::new(ShadowQuic::new(&cfg, Arc::default()).unwrap());
+    let flows = Arc::new(Flows::default());
+    let cx = Arc::new(InboundCx {
+        name: "sq".into(),
+        special: None,
+        handler: flows.clone(),
+        tasks: crate::testing::test_tasks(),
+    });
+    let peer = Peer {
+        src: client_conn.remote_address(),
+        local: server_addr,
+    };
+    let conn = Arc::new(Conn {
+        server: sq,
+        conn: server_conn,
+        peer,
+        cx,
+        user: Some(Arc::from("alice")),
+        controllers: concord_quic::SwitchFactory::new(Arc::new(
+            quinn::congestion::BbrConfig::default(),
+        )),
+        shared: Arc::new(Shared::default()),
+    });
+    let bidi_task = tokio::spawn({
+        let conn = conn.clone();
+        async move { conn.bidi().await }
+    });
+
+    for dst in [
+        Address::new(
+            concord_transport::SING_MUX_HOST,
+            concord_transport::SING_MUX_PORT,
+        ),
+        Address::new("v1.mux.cool", 0),
+        Address::new("sp.v2.udp-over-tcp.arpa", 0),
+        Address::new("sp.udp-over-tcp.arpa", 0),
+    ] {
+        let (mut send, mut recv) = client_conn.open_bi().await.unwrap();
+        let mut req = vec![CONNECT];
+        SOCKS.write(&dst, &mut req).unwrap();
+        send.write_all(&req).await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(128))
+            .await
+            .expect("rejected ShadowQUIC stream did not close");
+        if let Ok(bytes) = res {
+            assert!(bytes.is_empty(), "rejected {dst} sent {bytes:?}");
+        }
+    }
+
+    // Normal TCP CONNECT still dispatches cleanly; zero reserved destinations leaked.
+    let (mut send, _recv) = client_conn.open_bi().await.unwrap();
+    let mut req = vec![CONNECT];
+    SOCKS.write(&Address::new("1.2.3.4", 80), &mut req).unwrap();
+    send.write_all(&req).await.unwrap();
+    let opened = flows.wait_for(1).await;
+    assert_eq!(
+        opened,
+        [(Address::new("1.2.3.4", 80), Some(Arc::from("alice")))]
+    );
+
+    client_conn.close(0u32.into(), b"");
+    server_ep.close(0u32.into(), b"");
+    let _ = tokio::time::timeout(Duration::from_secs(2), bidi_task).await;
+}

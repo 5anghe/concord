@@ -33,7 +33,7 @@ use self::dispatch::{Dispatched, ForH3, Route, route};
 use self::masquerade::{H3Stream, Masquerade};
 use self::realm::RealmConfig;
 use super::certs::ServerCerts;
-use super::mux::{Mux, MuxServe};
+use super::mux::Mux;
 use super::packets::{IdleSession, IdleTimer, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets, user};
@@ -65,7 +65,6 @@ pub(super) struct Hysteria2 {
     obfs: ObfsSpec,
     realm: Option<Arc<RealmConfig>>,
     socket_key: u64,
-    mux: Arc<MuxServe>,
     masquerade: Masquerade,
     _certs: ServerCerts,
 }
@@ -133,7 +132,6 @@ impl Hysteria2 {
             obfs,
             realm,
             socket_key: key.finish(),
-            mux: MuxServe::new(&server.mux),
             masquerade: Masquerade::new(server.masquerade.as_ref(), env.home)?,
             _certs: tls.certs,
         })
@@ -426,7 +424,7 @@ impl Conn {
             inbound,
             self.peer,
             &self.cx,
-            &Mux::new(&self.server.mux),
+            &Mux::None,
         );
     }
 

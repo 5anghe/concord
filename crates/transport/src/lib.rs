@@ -40,7 +40,8 @@ pub use shadowtls::{
 pub use simple_obfs::{ObfsMode, ObfsOptions};
 pub use simple_obfs_server::wrap_simple_obfs_server;
 pub use singmux::{
-    Brutal, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions,
+    Brutal, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind, MuxStreamRequest,
+    OnMuxStream, SING_MUX_HOST, SING_MUX_PORT, SingMuxClient, SingMuxOptions,
     serve_session as serve_mux_session,
 };
 pub use v2ray_plugin::V2rayPluginOptions;

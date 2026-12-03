@@ -29,7 +29,7 @@ use self::crypto::{JlsQuicHandshakeData, JlsQuicShared};
 use self::forwarder::{JlsForwarder, UpstreamTarget};
 use self::socket::JlsUdpSocket;
 use super::certs::jls_p256;
-use super::mux::{Mux, MuxServe};
+use super::mux::Mux;
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerError, bounded, flows, packets};
 use crate::addr_codec::SOCKS;
@@ -63,7 +63,6 @@ pub(super) struct ShadowQuic {
     mtu_discovery: bool,
     cwnd: u32,
     bbr_profile: String,
-    mux: Arc<MuxServe>,
 }
 
 impl ShadowQuic {
@@ -122,7 +121,6 @@ impl ShadowQuic {
                 server.cwnd
             },
             bbr_profile: server.bbr_profile.clone(),
-            mux: MuxServe::new(&server.mux),
         })
     }
 
@@ -310,8 +308,14 @@ impl Conn {
                 let inbound =
                     self.cx
                         .inbound(InboundKind::ShadowQuic, self.peer.local, self.user.clone());
-                let mux = Mux::new(&self.server.mux);
-                flows::tcp(Box::new(stream), target, inbound, self.peer, &self.cx, &mux);
+                flows::tcp(
+                    Box::new(stream),
+                    target,
+                    inbound,
+                    self.peer,
+                    &self.cx,
+                    &Mux::None,
+                );
             }
             ASSOCIATE_DATAGRAM | ASSOCIATE_STREAM => {
                 let Some(_) = bounded(async { SOCKS.read(&mut recv).await.ok() }).await else {

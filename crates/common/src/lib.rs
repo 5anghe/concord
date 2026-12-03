@@ -17,6 +17,8 @@ mod timing;
 pub mod tls_wire;
 
 #[cfg(feature = "io")]
+pub mod addr_codec;
+#[cfg(feature = "io")]
 pub mod conn;
 #[cfg(feature = "io")]
 pub mod dns_relay;

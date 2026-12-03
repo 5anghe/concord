@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::certs::ServerCerts;
-use super::mux::{Mux, MuxServe};
+use super::mux::Mux;
 use super::packets::{IdleSession, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerError, TlsSetup, bounded, flows, packets};
@@ -42,7 +42,6 @@ pub(super) struct Tuic {
     auth_timeout: Duration,
     max_packet: usize,
     config: Arc<quinn::ServerConfig>,
-    mux: Arc<MuxServe>,
     _certs: ServerCerts,
 }
 
@@ -106,7 +105,6 @@ impl Tuic {
             },
             max_packet: frame - overhead,
             config: Arc::new(config),
-            mux: MuxServe::new(&server.mux),
             _certs: tls.certs,
         })
     }
@@ -347,7 +345,7 @@ impl Conn {
             inbound,
             self.peer,
             &self.cx,
-            &Mux::new(&self.server.mux),
+            &Mux::UotOnly,
         );
     }
 
@@ -1288,5 +1286,64 @@ mod tests {
         conn.close(VarInt::from_u32(0), b"");
         endpoint.close(VarInt::from_u32(0), b"");
         let _ = tokio::time::timeout(Duration::from_secs(3), serve).await;
+    }
+
+    #[tokio::test]
+    async fn tuic_rejects_sing_mux_and_allows_uot_over_real_endpoint() {
+        let running = running();
+        let conn = running.connect(b"h3").await;
+        send_uni(&conn, &auth_v5(&conn, "pw")).await;
+
+        // Reserved sing-mux:444 and v1.mux.cool are rejected with EOF (no TCP flow leaked).
+        for dst in [
+            Address::new(
+                concord_transport::SING_MUX_HOST,
+                concord_transport::SING_MUX_PORT,
+            ),
+            Address::new("v1.mux.cool", 0),
+        ] {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&wire::connect(Version::V5, &dst).unwrap())
+                .await
+                .unwrap();
+            send.write_all(&[0, 0]).await.unwrap();
+            let mut buf = Vec::new();
+            let res = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(128))
+                .await
+                .expect("rejected stream did not close");
+            if let Ok(bytes) = res {
+                buf = bytes;
+            }
+            assert!(buf.is_empty(), "rejected {dst} unexpectedly sent {buf:?}");
+        }
+
+        // UoT v2 and UoT legacy are allowed on TUIC and deliver datagrams to the handler.
+        let udp_dst = Address::Socket("1.1.1.1:53".parse().unwrap());
+        {
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            let mut buf =
+                wire::connect(Version::V5, &Address::new("sp.v2.udp-over-tcp.arpa", 0)).unwrap();
+            buf.push(1);
+            crate::addr_codec::SOCKS.write(&udp_dst, &mut buf).unwrap();
+            buf.extend_from_slice(&[0, 2, b'v', b'2']);
+            send.write_all(&buf).await.unwrap();
+        }
+        {
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            let mut buf =
+                wire::connect(Version::V5, &Address::new("sp.udp-over-tcp.arpa", 0)).unwrap();
+            crate::addr_codec::UOT.write(&udp_dst, &mut buf).unwrap();
+            buf.extend_from_slice(&[0, 2, b'v', b'1']);
+            send.write_all(&buf).await.unwrap();
+        }
+        assert_eq!(running.flows.datagrams(2).await.len(), 2);
+
+        // Normal TCP destination still dispatches cleanly; no reserved names leaked.
+        let _normal = open_connect(&conn, Version::V5).await;
+        let opened = running.flows.wait_for(1).await;
+        assert_eq!(
+            opened,
+            [(Address::new("1.2.3.4", 80), Some(Arc::from(UUID)))]
+        );
     }
 }

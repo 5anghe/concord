@@ -264,12 +264,16 @@ fn from_ss(addr: SsAddress) -> Address {
 
 impl StreamService for Ss {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
-        let mux = Mux::over(&self.mux, &stream);
+        let mux = self.mux(&stream);
         Box::pin(self.serve_stream(Box::new(stream), None, peer, cx, mux))
     }
 }
 
 impl Ss {
+    fn mux(&self, stream: &TcpStream) -> Mux {
+        Mux::sing_mux_uot(self.mux.clone()).with_socket(stream)
+    }
+
     /// A request's own user wins over `signed` (`listener/sing_shadowsocks/server.go:320-330`).
     async fn serve_stream(
         self: Arc<Self>,
@@ -296,7 +300,7 @@ pub(super) struct Shadowed(pub(super) AuthFront, pub(super) Arc<Ss>);
 impl StreamService for Shadowed {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         let ss = self.1.clone();
-        let mux = Mux::over(&ss.mux, &stream);
+        let mux = ss.mux(&stream);
         self.0
             .serve(stream, peer.src, cx, move |stream, signed, cx| {
                 ss.serve_stream(stream, signed, peer, cx, mux)

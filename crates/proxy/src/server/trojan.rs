@@ -120,8 +120,8 @@ impl Trojan {
 }
 
 impl Conn for Trojan {
-    fn mux(&self) -> &Arc<MuxServe> {
-        &self.mux
+    fn mux(&self) -> Mux {
+        Mux::sing_mux(self.mux.clone())
     }
 
     fn handle(

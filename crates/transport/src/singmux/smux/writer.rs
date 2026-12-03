@@ -30,14 +30,35 @@ pub(super) fn put_frame(out: &mut Vec<u8>, cmd: u8, sid: u32, payload: &[u8]) {
 /// the rest of that frame, until it polls again or is dropped.
 pub(super) struct FrameWriter(Mutex<WriterState>);
 
+enum WriterIo {
+    Open(BoxWrite),
+    Closed(Option<io::Error>),
+}
+
+fn clone_err(err: &io::Error) -> io::Error {
+    io::Error::new(err.kind(), err.to_string())
+}
+
+impl WriterIo {
+    fn as_mut(&mut self) -> io::Result<&mut BoxWrite> {
+        match self {
+            Self::Open(io) => Ok(io),
+            Self::Closed(Some(err)) => Err(clone_err(err)),
+            Self::Closed(None) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
 struct WriterState {
-    io: Option<BoxWrite>,
+    io: WriterIo,
     frame: Vec<u8>,
     off: usize,
     unflushed: bool,
     waiting: VecDeque<(u64, Waker)>,
     next_ticket: u64,
     driver: Option<Waker>,
+    fins: VecDeque<u32>,
+    fin_unflushed: bool,
 }
 
 pub(super) struct Turn {
@@ -90,10 +111,6 @@ impl Wake for WakeAll {
 }
 
 impl WriterState {
-    fn broken() -> io::Error {
-        io::ErrorKind::BrokenPipe.into()
-    }
-
     fn busy(&self) -> bool {
         self.off < self.frame.len()
     }
@@ -118,9 +135,7 @@ impl WriterState {
     }
 
     fn write_rest(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(io) = self.io.as_mut() else {
-            return Poll::Ready(Err(Self::broken()));
-        };
+        let io = self.io.as_mut()?;
         while let Some(rest) = self.frame.get(self.off..).filter(|rest| !rest.is_empty()) {
             match ready!(Pin::new(&mut *io).poll_write(cx, rest)) {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
@@ -139,14 +154,38 @@ impl WriterState {
         }
     }
 
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn drain_fins(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.as_mut()?;
         ready!(self.poll_progress(cx))?;
-        let Some(io) = self.io.as_mut() else {
-            return Poll::Ready(Err(Self::broken()));
-        };
+        while let Some(sid) = self.fins.pop_front() {
+            self.frame.clear();
+            put_frame(&mut self.frame, super::CMD_FIN, sid, &[]);
+            self.off = 0;
+            self.fin_unflushed = true;
+            ready!(self.poll_progress(cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.drain_fins(cx))?;
+        let io = self.io.as_mut()?;
         ready!(Pin::new(io).poll_flush(cx))?;
         self.unflushed = false;
+        self.fin_unflushed = false;
         Poll::Ready(Ok(()))
+    }
+
+    /// Returns a combined waker for `cx` and the driver whenever queued or unflushed FINs remain.
+    fn fin_waker(&self, cx: &Context<'_>) -> Option<Waker> {
+        let driver = (!self.fins.is_empty() || self.fin_unflushed)
+            .then(|| self.driver.as_ref().filter(|w| !w.will_wake(cx.waker())))
+            .flatten()?
+            .clone();
+        Some(Waker::from(Arc::new(WakeAll(vec![
+            cx.waker().clone(),
+            driver,
+        ]))))
     }
 
     fn head(&self) -> Option<u64> {
@@ -166,10 +205,21 @@ impl WriterState {
         }
     }
 
-    fn fail(&mut self) -> Vec<Waker> {
-        self.io = None;
+    fn fail_with(&mut self, err: &io::Error) -> Vec<Waker> {
+        self.retire(Some(clone_err(err)))
+    }
+
+    /// Retires the underlying writer once, storing the first write error so no later writer
+    /// polls the failed I/O or overwrites the cause, and returns all waiters + driver to wake.
+    fn retire(&mut self, err: Option<io::Error>) -> Vec<Waker> {
+        if matches!(self.io, WriterIo::Closed(_)) {
+            return Vec::new();
+        }
+        self.io = WriterIo::Closed(err);
         self.frame.clear();
         self.off = 0;
+        self.fins.clear();
+        self.fin_unflushed = false;
         self.waiting
             .drain(..)
             .map(|(_, waker)| waker)
@@ -181,14 +231,34 @@ impl WriterState {
 impl FrameWriter {
     pub(super) fn new(io: BoxWrite) -> Arc<Self> {
         Arc::new(FrameWriter(Mutex::new(WriterState {
-            io: Some(io),
+            io: WriterIo::Open(io),
             frame: Vec::new(),
             off: 0,
             unflushed: false,
             waiting: VecDeque::new(),
             next_ticket: 0,
             driver: None,
+            fins: VecDeque::new(),
+            fin_unflushed: false,
         })))
+    }
+
+    /// Non-blocking handoff for a rejection/unclaimed `CMD_FIN`. Returns `Ok(true)` once
+    /// queued, `Ok(false)` when the bounded queue is full, or `Err` when the writer is closed.
+    pub(super) fn try_queue_fin(&self, sid: u32) -> io::Result<bool> {
+        let driver = {
+            let mut state = lock(&self.0);
+            state.io.as_mut()?;
+            if state.fins.len() >= super::ACCEPT_BACKLOG {
+                return Ok(false);
+            }
+            state.fins.push_back(sid);
+            state.driver.clone()
+        };
+        if let Some(driver) = driver {
+            driver.wake();
+        }
+        Ok(true)
     }
 
     /// Waits for `ticket`'s turn behind the frame in progress and the writers that came
@@ -219,14 +289,14 @@ impl FrameWriter {
         make: impl FnOnce(&mut Vec<u8>),
         wake: &mut Vec<Waker>,
     ) -> Poll<io::Result<()>> {
-        match state.poll_progress(cx) {
+        match state.drain_fins(cx) {
             Poll::Pending => {
                 state.wait(cx, ticket);
                 return Poll::Pending;
             }
             Poll::Ready(Err(err)) => {
                 *ticket = None;
-                wake.extend(state.fail());
+                wake.extend(state.fail_with(&err));
                 return Poll::Ready(Err(err));
             }
             Poll::Ready(Ok(())) => {}
@@ -251,7 +321,7 @@ impl FrameWriter {
             None => state.write_taken(cx),
         };
         if let Poll::Ready(Err(err)) = written {
-            wake.extend(state.fail());
+            wake.extend(state.fail_with(&err));
             return Poll::Ready(Err(err));
         }
         wake.extend(state.waiting.front().map(|(_, waker)| waker.clone()));
@@ -265,7 +335,9 @@ impl FrameWriter {
             state.waiting.retain(|(t, _)| *t != ticket);
             match state.waiting.front() {
                 Some((_, head)) if was_head => Some(head.clone()),
-                None if state.busy() || state.unflushed => state.driver.clone(),
+                None if state.busy() || state.unflushed || !state.fins.is_empty() => {
+                    state.driver.clone()
+                }
                 _ => None,
             }
         };
@@ -276,54 +348,66 @@ impl FrameWriter {
 
     /// The session's driver: finishes a frame its writer left half written and flushes
     /// what the last writer could not, and otherwise sleeps.
-    pub(super) fn poll_drive(&self, cx: &mut Context<'_>) -> Poll<()> {
+    pub(super) fn poll_drive(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = lock(&self.0);
-        if state.io.is_none() {
-            return Poll::Ready(());
+        if let WriterIo::Closed(err) = &state.io {
+            return Poll::Ready(err.as_ref().map_or(Ok(()), |e| Err(clone_err(e))));
         }
-        match state.driver.as_mut() {
-            Some(driver) => driver.clone_from(cx.waker()),
-            None => state.driver = Some(cx.waker().clone()),
-        }
-        let done = if state.unflushed && state.waiting.is_empty() {
-            state.poll_flush(cx)
-        } else {
-            state.poll_progress(cx)
+        state
+            .driver
+            .get_or_insert_with(|| cx.waker().clone())
+            .clone_from(cx.waker());
+        let done = match ready!(state.drain_fins(cx)) {
+            Ok(()) if state.unflushed && state.waiting.is_empty() => ready!(state.poll_flush(cx)),
+            other => other,
         };
-        let wake = match done {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(_)) => state.fail(),
-            Poll::Ready(Ok(())) => state
-                .waiting
-                .front()
-                .map(|(_, waker)| waker.clone())
-                .into_iter()
-                .collect(),
+        let wake = match &done {
+            Err(err) => state.fail_with(err),
+            Ok(()) => Vec::from_iter(state.waiting.front().map(|(_, w)| w.clone())),
         };
         drop(state);
-        for waker in wake {
-            waker.wake();
-        }
-        Poll::Pending
+        wake.into_iter().for_each(Waker::wake);
+        done.map_or_else(|e| Poll::Ready(Err(e)), |()| Poll::Pending)
+    }
+
+    fn poll_with_fin_waker(
+        &self,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&mut WriterState, &mut Context<'_>) -> Poll<io::Result<()>>,
+    ) -> Poll<io::Result<()>> {
+        let mut state = lock(&self.0);
+        let fin = state.fin_waker(cx);
+        let mut cx = Context::from_waker(fin.as_ref().unwrap_or_else(|| cx.waker()));
+        let res = ready!(f(&mut state, &mut cx));
+        let wake = res.as_ref().err().map(|e| state.fail_with(e));
+        drop(state);
+        wake.into_iter().flatten().for_each(Waker::wake);
+        Poll::Ready(res)
     }
 
     pub(super) fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        lock(&self.0).poll_flush(cx)
+        self.poll_with_fin_waker(cx, WriterState::poll_flush)
     }
 
     pub(super) fn poll_shutdown(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = lock(&self.0);
-        ready!(state.poll_flush(cx))?;
-        match state.io.as_mut() {
-            Some(io) => Pin::new(io).poll_shutdown(cx),
-            None => Poll::Ready(Err(WriterState::broken())),
+        self.poll_with_fin_waker(cx, |state, cx| {
+            ready!(state.poll_flush(cx))?;
+            Pin::new(state.io.as_mut()?).poll_shutdown(cx)
+        })
+    }
+
+    pub(super) fn retire(&self, err: Option<io::Error>) -> Vec<Waker> {
+        lock(&self.0).retire(err)
+    }
+
+    pub(super) fn error(&self) -> Option<io::Error> {
+        match &lock(&self.0).io {
+            WriterIo::Closed(Some(err)) => Some(clone_err(err)),
+            _ => None,
         }
     }
 
     pub(super) fn close(&self) {
-        let wakers = lock(&self.0).fail();
-        for waker in wakers {
-            waker.wake();
-        }
+        self.retire(None).into_iter().for_each(Waker::wake);
     }
 }

@@ -901,3 +901,49 @@ fn gecko_rejects_invalid_packet_size_range() {
         assert!(err.to_string().contains("gecko"), "{err}");
     }
 }
+
+#[tokio::test]
+async fn hysteria2_rejects_sing_mux_and_uot_over_real_endpoint() {
+    let running = Running::start(server(&[("alice", "pw")]));
+    let conn = running.connect(b"h3").await;
+    let mut reqs = h3(&conn).await;
+    assert_eq!(authenticate(&mut reqs, "pw").await, AUTH_OK);
+
+    let udp_dst = Address::Socket("1.1.1.1:53".parse().unwrap());
+    let mut uot_v2 = vec![1u8];
+    crate::addr_codec::SOCKS
+        .write(&udp_dst, &mut uot_v2)
+        .unwrap();
+    uot_v2.extend_from_slice(&[0, 2, b'v', b'2']);
+    let mut uot_legacy = Vec::new();
+    crate::addr_codec::UOT
+        .write(&udp_dst, &mut uot_legacy)
+        .unwrap();
+    uot_legacy.extend_from_slice(&[0, 2, b'v', b'1']);
+
+    for (target, probe) in [
+        ("sp.mux.sing-box.arpa:444", &[0u8, 0][..]),
+        ("v1.mux.cool:0", b"no"),
+        ("sp.v2.udp-over-tcp.arpa:0", &uot_v2),
+        ("sp.udp-over-tcp.arpa:0", &uot_legacy),
+    ] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut wire = tcp_request(target);
+        wire.extend_from_slice(probe);
+        send.write_all(&wire).await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(128))
+            .await
+            .expect("rejected stream did not close");
+        if let Ok(bytes) = res {
+            assert!(bytes.is_empty(), "rejected {target} sent {bytes:?}");
+        }
+    }
+    // Normal TCP dispatches; zero reserved TCP or UoT datagrams leaked.
+    let _ = requests_tcp(&conn).await;
+    let opened = running.flows.wait_for(1).await;
+    assert_eq!(
+        opened,
+        [(Address::new("1.2.3.4", 80), Some(Arc::from("alice")))]
+    );
+    assert!(running.flows.udp_users().is_empty());
+}

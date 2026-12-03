@@ -4,8 +4,9 @@ mod padding;
 mod server;
 mod single;
 mod smux;
-pub use server::serve_session;
+pub use server::{OnMuxStream, serve_session};
 pub(crate) use single::smux_stream;
+pub use wire::{MuxStreamKind, MuxStreamRequest, SING_MUX_HOST, SING_MUX_PORT};
 pub use yamux::MAX_INCOMING_STREAMS;
 #[cfg(test)]
 mod tests;
@@ -24,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use self::h2mux::H2MuxSession;
 use self::padding::{encode_request, padding_conn, protocol_conn};
 use self::smux::SmuxSession;
-use self::wire::{ErrorMessage, Kind, client_stream, client_stream_with_guard, mux_destination};
+use self::wire::{ErrorMessage, client_stream, client_stream_with_guard, mux_destination};
 use self::yamux::YamuxSession;
 use crate::h2io::StreamGuard;
 use crate::http1::invalid;
@@ -188,7 +189,7 @@ impl SingMuxClient {
         let (stream, keep) = self.open_stream(scope).await?;
         Ok(Box::new(client_stream_with_guard(
             stream,
-            Kind::Tcp,
+            MuxStreamKind::Tcp,
             destination,
             keep,
         )?))
@@ -199,7 +200,7 @@ impl SingMuxClient {
         let (stream, keep) = self.open_stream(&crate::DialScope::default()).await?;
         Ok(Box::new(client_stream_with_guard(
             stream,
-            Kind::Udp,
+            MuxStreamKind::Udp,
             destination,
             keep,
         )?))
@@ -220,7 +221,7 @@ impl SingMuxClient {
         let destination = first.cloned().unwrap_or_else(mux_destination);
         Ok(Box::new(client_stream_with_guard(
             stream,
-            Kind::UdpAddr,
+            MuxStreamKind::UdpAddr,
             &destination,
             keep,
         )?))
@@ -410,7 +411,7 @@ const BRUTAL_EXCHANGE_DOMAIN: &str = "_BrutalBwExchange";
 async fn brutal_exchange(session: &dyn MuxSession, receive_bps: u64) -> io::Result<u64> {
     let stream = session.open().await?;
     let destination = Address::Domain(BRUTAL_EXCHANGE_DOMAIN.into(), 0);
-    let mut stream = client_stream(stream, Kind::Tcp, &destination)?;
+    let mut stream = client_stream(stream, MuxStreamKind::Tcp, &destination)?;
     stream.write_all(&receive_bps.to_be_bytes()).await?;
     stream.flush().await?;
     let granted = if stream.read_u8().await? == 0 {

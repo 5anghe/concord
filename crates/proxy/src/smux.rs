@@ -207,23 +207,18 @@ mod tests {
             let tasks = self.tasks.clone();
             let accepted = self.streams_accepted.clone();
             self.tasks.spawn(async move {
-                let on_stream = move |mut s: BoxStream| {
+                let on_stream: concord_transport::OnMuxStream = Arc::new(move |_, mut s| {
                     accepted.fetch_add(1, Ordering::SeqCst);
-                    let tasks2 = tasks.clone();
-                    tasks2.spawn(async move {
+                    Box::pin(async move {
                         let mut buf = [0u8; 64];
                         let _ = s.read(&mut buf).await;
                         let _ = s.write_all(b"ok").await;
                         let _ = s.shutdown().await;
-                    });
-                };
-                let _ = concord_transport::serve_mux_session(
-                    Box::new(far),
-                    false,
-                    &crate::testing::test_tasks(),
-                    &on_stream,
-                )
-                .await;
+                    })
+                });
+                let _ =
+                    concord_transport::serve_mux_session(Box::new(far), false, &tasks, on_stream)
+                        .await;
             });
             Ok(Box::new(near))
         }

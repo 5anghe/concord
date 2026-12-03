@@ -39,9 +39,14 @@ impl Inbox {
         kept
     }
 
-    pub fn fin(&self) {
-        lock(&self.state).fin = true;
+    /// Marks peer FIN and returns whether no unread chunks remain.
+    pub fn fin(&self) -> bool {
+        let mut state = lock(&self.state);
+        state.fin = true;
+        let empty = state.chunks.is_empty();
+        drop(state);
         self.waker.wake();
+        empty
     }
 
     pub fn fail(&self, kind: io::ErrorKind, message: &str) {

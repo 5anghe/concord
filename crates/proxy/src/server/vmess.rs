@@ -12,7 +12,6 @@ use tokio::io::{AsyncReadExt, BufReader};
 use super::flows;
 use super::front::Conn;
 use super::mux::{Mux, MuxServe};
-use super::muxcool;
 use super::{bounded, packets, unread, user};
 use crate::util::lock;
 use crate::v2ray::{PACKET_ADDR_MAGIC, user_id};
@@ -143,8 +142,8 @@ impl Vmess {
 }
 
 impl Conn for Vmess {
-    fn mux(&self) -> &Arc<MuxServe> {
-        &self.mux
+    fn mux(&self) -> Mux {
+        Mux::sing_mux_uot(self.mux.clone())
     }
 
     fn handle(
@@ -187,9 +186,7 @@ impl Conn for Vmess {
                     ));
                 }
                 RequestTarget::Mux => {
-                    let session =
-                        muxcool::serve(Box::new(stream), inbound, peer, cx.clone(), mux.nested());
-                    cx.tasks.spawn(session);
+                    flows::mux_cool(Box::new(stream), inbound, peer, &cx, &mux);
                 }
             }
         })
@@ -623,8 +620,8 @@ mod tests {
             let dispatches = dispatches.clone();
             async move {
                 let (mut c, s) = tokio::io::duplex(4096);
-                let task =
-                    tokio::spawn(server.handle(Box::new(s), peer, cx, Mux::new(&Arc::default())));
+                let mux = Mux::sing_mux_uot(Arc::default());
+                let task = tokio::spawn(server.handle(Box::new(s), peer, cx, mux));
                 c.write_all(&prefix).await.unwrap();
                 tokio::time::timeout(Duration::from_secs(1), task)
                     .await

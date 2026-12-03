@@ -145,6 +145,14 @@ impl YamuxSession {
         (Self::start(io, 2, Some(accept), tasks), accepted)
     }
 
+    pub(super) async fn shutdown(mut self) {
+        self.core.close();
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     fn start(
         io: BoxStream,
         first_id: u32,

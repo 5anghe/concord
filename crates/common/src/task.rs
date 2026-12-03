@@ -10,17 +10,18 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
-/// Guarantees the parent tracker token drops strictly BEFORE the child scope token on completion,
-/// cancellation, panic, or pre-poll drop (Rust drops struct fields in declaration order).
+/// Guarantees the parent tracker token drops strictly BEFORE outer and inner child scope
+/// tokens on completion, cancellation, panic, or pre-poll drop (Rust drops struct fields in
+/// declaration order and `Vec` elements front-to-back).
 struct ScopedTokens {
     _parent: TaskTrackerToken,
-    _scope: Option<TaskTrackerToken>,
+    _scopes: Vec<TaskTrackerToken>,
 }
 
 #[derive(Clone)]
 pub struct Tasks {
     tracker: TaskTracker,
-    scope: Option<TaskTracker>,
+    scopes: Vec<TaskTracker>,
     stop: CancellationToken,
     handle: Handle,
 }
@@ -38,7 +39,7 @@ impl Tasks {
     pub fn new(tracker: TaskTracker, stop: CancellationToken, handle: Handle) -> Self {
         Tasks {
             tracker,
-            scope: None,
+            scopes: Vec::new(),
             stop,
             handle,
         }
@@ -53,20 +54,21 @@ impl Tasks {
     pub fn with_stop(&self, stop: CancellationToken) -> Self {
         Tasks {
             tracker: self.tracker.clone(),
-            scope: self.scope.clone(),
+            scopes: self.scopes.clone(),
             stop,
             handle: self.handle.clone(),
         }
     }
 
-    /// Creates a child `Tasks` watching `stop` whose tasks are tracked by BOTH the parent
-    /// `TaskTracker` and the returned per-scope `TaskTracker`. Every spawned task releases its
-    /// parent tracker token strictly before releasing its child scope token.
+    /// Creates a child `Tasks` watching `stop` whose tasks are tracked by the parent
+    /// `TaskTracker`, any existing outer child scopes, and the returned per-scope `TaskTracker`.
     pub fn child_scope(&self, stop: CancellationToken) -> (Self, TaskTracker) {
         let scope = TaskTracker::new();
+        let mut scopes = self.scopes.clone();
+        scopes.push(scope.clone());
         let child = Tasks {
             tracker: self.tracker.clone(),
-            scope: Some(scope.clone()),
+            scopes,
             stop,
             handle: self.handle.clone(),
         };
@@ -76,7 +78,7 @@ impl Tasks {
     fn tokens(&self) -> ScopedTokens {
         ScopedTokens {
             _parent: self.tracker.token(),
-            _scope: self.scope.as_ref().map(TaskTracker::token),
+            _scopes: self.scopes.iter().map(TaskTracker::token).collect(),
         }
     }
 
@@ -334,5 +336,24 @@ mod tests {
         .await;
         assert_eq!(out, None);
         assert_eq!(polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn nested_child_scope_preserves_outer_scope_registration() {
+        let (root, parent_tracker, _stop) = tasks();
+        let (outer, outer_scope) = root.child_scope(root.child_token());
+        let (inner, inner_scope) = outer.child_scope(outer.child_token());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        inner.spawn(async move {
+            let _ = rx.await;
+        });
+        assert_eq!(parent_tracker.len(), 1);
+        assert_eq!(outer_scope.len(), 1);
+        assert_eq!(inner_scope.len(), 1);
+        tx.send(()).unwrap();
+        inner_scope.close();
+        inner_scope.wait().await;
+        assert!(outer_scope.is_empty());
+        assert!(parent_tracker.is_empty());
     }
 }

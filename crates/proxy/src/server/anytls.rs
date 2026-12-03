@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 use super::front::Conn;
-use super::mux::{Mux, MuxServe};
+use super::mux::Mux;
 use super::{ServerError, bounded, flows, unread, user};
 use crate::addr_codec::SOCKS;
 use crate::anytls::{AnyTlsStream, ServerPadding};
@@ -18,8 +18,6 @@ use crate::anytls::{AnyTlsStream, ServerPadding};
 pub(super) struct AnyTls {
     users: HashMap<[u8; 32], Option<Arc<str>>>,
     padding: ServerPadding,
-    /// anytls has no `mux-option`: its sing-mux sessions neither pad nor run Brutal.
-    mux: Arc<MuxServe>,
 }
 
 impl AnyTls {
@@ -31,11 +29,7 @@ impl AnyTls {
             .iter()
             .map(|(name, password)| (Sha256::digest(password).into(), user(name)))
             .collect();
-        Ok(AnyTls {
-            users,
-            padding,
-            mux: Arc::default(),
-        })
+        Ok(AnyTls { users, padding })
     }
 
     /// The user the password hash names, once the padding after it is read.
@@ -52,8 +46,8 @@ impl AnyTls {
 }
 
 impl Conn for AnyTls {
-    fn mux(&self) -> &Arc<MuxServe> {
-        &self.mux
+    fn mux(&self) -> Mux {
+        Mux::UotOnly
     }
 
     fn handle(
@@ -185,7 +179,7 @@ mod tests {
             local: "127.0.0.1:8443".parse().unwrap(),
         };
         let (mut client, srv) = tokio::io::duplex(4096);
-        let handle = Arc::new(server()).handle(Box::new(srv), peer, cx, Mux::new(&Arc::default()));
+        let handle = Arc::new(server()).handle(Box::new(srv), peer, cx, Mux::UotOnly);
         tokio::spawn(handle);
 
         let mut wire = Sha256::digest("pw").to_vec();
