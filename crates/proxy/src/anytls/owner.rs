@@ -34,6 +34,22 @@ impl Drop for SessionCloseGuard {
     }
 }
 
+#[derive(Default)]
+pub(super) struct OpenWatch(Mutex<Option<JoinHandle<()>>>);
+
+impl OpenWatch {
+    pub(super) fn replace(&self, watch: Option<JoinHandle<()>>) {
+        let old = std::mem::replace(&mut *lock(&self.0), watch);
+        if let Some(old) = old {
+            old.abort();
+        }
+    }
+
+    pub(super) fn disarm(&self) {
+        self.replace(None);
+    }
+}
+
 /// Session-owned reader slot carrying the borrower's `Arc<Flow>` identity so a stale reader or
 /// shutdown can never read from or return another stream's lent reader.
 #[derive(Default)]
@@ -340,7 +356,7 @@ impl Owner {
 pub(super) type FinRequest = (u32, tokio::time::Instant, Arc<WriteTicket>);
 
 /// Single authoritative table of open streams, client monotonic `sid` allocator,
-/// session ownership, and SYNACK timeout watch, guarded by `Session.streams`.
+/// and session ownership, guarded by `Session.streams`.
 pub(super) struct StreamTable {
     pub(super) map: HashMap<u32, Entry>,
     pub(super) next_sid: Option<u32>,
@@ -348,7 +364,6 @@ pub(super) struct StreamTable {
     pub(super) fin_in_flight: usize,
     pub(super) closing: HashMap<u32, (Vec<Arc<WriteTicket>>, Arc<WriteTicket>)>,
     pub(super) owner: Owner,
-    pub(super) synack_watch: Option<JoinHandle<()>>,
     #[cfg(test)]
     pub(super) before_local_close: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -362,7 +377,6 @@ impl StreamTable {
             fin_in_flight: 0,
             closing: HashMap::new(),
             owner,
-            synack_watch: None,
             #[cfg(test)]
             before_local_close: None,
         }
@@ -504,7 +518,7 @@ impl StreamTable {
         plan
     }
 
-    pub(super) fn close_all(&mut self) -> (Vec<Entry>, Option<JoinHandle<()>>, Option<Weak<Pool>>) {
+    pub(super) fn close_all(&mut self) -> (Vec<Entry>, Option<Weak<Pool>>) {
         let mut removed = Vec::with_capacity(self.map.len());
         for (_, mut entry) in self.map.drain() {
             entry.cancel_synack();
@@ -517,8 +531,6 @@ impl StreamTable {
             cancel_tickets(data);
             fin.cancel();
         }
-        let watch = self.synack_watch.take();
-        let pool = self.owner.pool().cloned();
-        (removed, watch, pool)
+        (removed, self.owner.pool().cloned())
     }
 }

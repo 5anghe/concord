@@ -29,7 +29,7 @@ pub(super) enum OwnedWriteTry {
     Stale,
 }
 
-/// Generation commit gate; lock order: `Session.streams` -> leaf locks (`Flow.gate`, `Session.reader`, `Session.writer`) / non-blocking `poll_write` (never across `.await` or `poll_flush`).
+/// Generation commit gate; lock order: `Session.streams` -> (`Flow.gate`, `Session.reader`, `Session.writer`) -> leaves (`Session.open_watch`, transport); non-blocking `poll_write` under `Session.streams` -> `Session.writer` (never across `.await` or `poll_flush`).
 pub(super) type StreamGate = Option<Arc<WriteTicket>>;
 
 async fn ticket_cancelled(ticket: Option<&WriteTicket>) {
@@ -252,10 +252,14 @@ impl FrameWriter {
     pub(super) async fn send_payload(
         &mut self,
         payload: Payload,
-        streams: &Mutex<StreamTable>,
+        session: &Arc<Session>,
     ) -> io::Result<WriteOutcome> {
+        let streams = &session.streams;
         let (bytes, ticket) = match payload {
             Payload::Open { sid, head } => {
+                if !session.arm_synack_watch(sid) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 self.send_open(sid, head).await?;
                 return Ok(WriteOutcome::Sent);
             }
@@ -465,7 +469,7 @@ pub(super) async fn run_write_loop(
                 let sent = tokio::select! {
                     biased;
                     () = session.die.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
-                    res = writer.send_payload(payload, &session.streams) => res,
+                    res = writer.send_payload(payload, &session) => res,
                 };
                 let Ok(outcome) = sent else {
                     return;
