@@ -137,3 +137,86 @@ fn run_refuses_a_profile_it_cannot_load_and_exits_with_one() {
     assert!(stderr.contains("broken.yaml"), "{stderr}");
     assert!(!home.path().join("config.yaml").exists());
 }
+
+#[test]
+fn a_reload_whose_profile_cannot_build_keeps_the_listener_and_the_working_copy() {
+    let mixed = port_to_bind_later();
+    let profiles = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = profiles.path().join("profile.yaml");
+    let running = format!("mixed-port: {mixed}\nrules:\n  - MATCH,DIRECT\n");
+    std::fs::write(&config, &running).unwrap();
+    let mut child = spawn_run(&config, home.path());
+    drop(connect_within(mixed, &mut child, Duration::from_secs(20)));
+    let (line_tx, lines) = std::sync::mpsc::channel();
+    let stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(stderr).map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+
+    std::fs::write(
+        &config,
+        format!(
+            "mixed-port: {mixed}\ngeox-url:\n  mmdb: http://127.0.0.1:1/country.mmdb\n\
+             rules:\n  - GEOIP,CN,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    // SAFETY: the pid is of a child this test spawned and has not reaped.
+    #[allow(unsafe_code, reason = "kill has no safe std wrapper")]
+    let signalled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+    assert_eq!(signalled, 0);
+    let reloaded = std::iter::from_fn(|| lines.recv_timeout(Duration::from_secs(20)).ok())
+        .find(|line| line.contains("reload"));
+
+    let working = std::fs::read_to_string(home.path().join("config.yaml"));
+    let listening = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed)).is_ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    let reloaded = reloaded.expect("the core never answered the reload");
+    assert!(reloaded.starts_with("[ERROR] reload"), "{reloaded}");
+    assert_eq!(
+        working.unwrap(),
+        running,
+        "the working copy took the profile"
+    );
+    assert!(listening, "the rejected profile replaced the running one");
+}
+
+#[test]
+fn run_without_a_profile_file_reads_the_working_copy_and_leaves_it_as_it_was() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mixed = port_to_bind_later();
+    let home = tempfile::tempdir().unwrap();
+    let working = home.path().join("config.yaml");
+    std::fs::write(
+        &working,
+        format!("mixed-port: {mixed}\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let before = std::fs::metadata(&working).unwrap();
+
+    let mut child = Command::new(BINARY)
+        .arg("run")
+        .arg("-d")
+        .arg(home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(connect_within(mixed, &mut child, Duration::from_secs(20)));
+    let after = std::fs::metadata(&working).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert_eq!(
+        after.ino(),
+        before.ino(),
+        "the working copy was written back"
+    );
+    assert_eq!(after.mode() & 0o777, 0o600);
+}

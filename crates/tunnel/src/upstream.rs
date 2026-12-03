@@ -118,7 +118,7 @@ impl RoutePlan for Plan {
             .upgrade()
             .ok_or_else(|| io_error("the tunnel is gone"))?;
         let (remote, decision) = dial_decided(&inner, &runtime, &mut flow, decision).await?;
-        tracing::info!("{}", decision.match_text(&flow, &inner.live()));
+        tracing::info!("{}", decision.match_text(&flow, &runtime.live()));
         let record = record_of(&flow, &decision, &remote);
         let all_closed = || DialFailure {
             chain: decision.chain.to_vec(),
@@ -173,7 +173,7 @@ impl UpstreamDialer for TunnelUpstream {
             .ok_or_else(|| io_error("the core is not running"))?;
         let mut flow = FlowState::of_intercept(&request.flow);
         flow.http = request.http.clone();
-        let decision = route_traced(&runtime, &mut flow, &inner.live()).await?;
+        let decision = route_traced(&runtime, &mut flow, &runtime.live()).await?;
         let chain = Arc::from(decision.chain.clone());
         let rule = label_of(&decision);
         let http_pending = decision.http_pending;

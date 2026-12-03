@@ -81,13 +81,52 @@ pub struct EngineConfig {
     pub platform: Arc<dyn Platform>,
 }
 
+/// Where an apply reads its profile.
+pub enum ProfileSource {
+    /// The working profile; one that cannot be read or loaded leaves the built-in default.
+    Working,
+    /// The working profile as a core running on its own reloads it: one that cannot be read,
+    /// is empty or does not load changes nothing, and it is not written back.
+    Started,
+    /// A host's profile with its overlay merged over it, saved as the working profile once
+    /// installed.
+    Merged { path: String, overlay: String },
+    /// A whole profile that replaces the working one once installed. One that is empty or does
+    /// not load changes nothing.
+    Text(Vec<u8>),
+    /// As `Text`, from [`Engine::read_profile_file`].
+    File(ProfileFile),
+}
+
+/// A profile file read before its apply waited for the config, and the home it was read in.
+pub struct ProfileFile {
+    pub(crate) bytes: Vec<u8>,
+    home: Arc<HomeDir>,
+}
+
 pub struct SetupRequest {
-    pub base: Option<(String, String)>,
+    pub source: ProfileSource,
     pub selected: BTreeMap<String, String>,
     pub options: CoreOptions,
 }
 
-type LifecycleObserver = Arc<dyn Fn(Option<LifeTicket>) + Send + Sync>;
+type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
+
+/// How a commit a request handed over ended.
+pub enum Outcome<'a> {
+    /// The request's own profile or patch is in force.
+    Installed { log_level: concord_common::LogLevel },
+    /// The built-in default is in force in place of the request's rejected profile.
+    InstalledDefault { log_level: concord_common::LogLevel },
+    /// The commit stopped before it installed anything.
+    Failed(&'a Failure),
+}
+
+/// Run by the task that commits a config once the commit has ended, while the config guard is
+/// still held, so callbacks run in commit order whether or not their request still waits. It
+/// may change its caller's own state and make synchronous engine calls; an engine method that
+/// waits for the config guard never returns.
+pub type OnCommitted = Box<dyn FnOnce(Outcome<'_>) + Send>;
 
 pub struct Engine {
     #[cfg(not(feature = "mitm"))]
@@ -314,6 +353,24 @@ impl Engine {
         })
     }
 
+    /// Reads a file inside the home directory for [`ProfileSource::File`]. The apply waits for
+    /// no file under the config guard, and refuses the file if the home has changed since.
+    pub async fn read_profile_file(&self, path: String) -> Result<ProfileFile, Failure> {
+        let home = self
+            .home()
+            .ok_or_else(|| Failure::core("the engine is not initialized"))?;
+        let reader = home.clone();
+        let bytes = self
+            .shared
+            .proxy_tasks
+            .tasks()
+            .spawn_blocking_independent(move || reader.read(&path).map_err(|source| (path, source)))
+            .await
+            .map_err(|err| Failure::core(err.to_string()))?
+            .map_err(|(path, source)| Failure::Open { path, source })?;
+        Ok(ProfileFile { bytes, home })
+    }
+
     pub fn home(&self) -> Option<Arc<HomeDir>> {
         #[cfg(feature = "mitm")]
         {
@@ -387,48 +444,39 @@ impl Engine {
         request: SetupRequest,
     ) -> Result<(), Failure> {
         let ticket = self.life_ticket()?;
-        self.setup_with(ticket, origin, request).await
+        self.setup_with(ticket, origin, request, None, None)
+            .await
+            .map(drop)
     }
 
+    /// Returns the warnings of the profile it installed. `host_credential` takes effect with
+    /// the request's own profile, before its listeners start.
     pub async fn setup_with(
         self: &Arc<Self>,
         ticket: LifeTicket,
         origin: Origin,
         request: SetupRequest,
-    ) -> Result<(), Failure> {
+        host_credential: Option<String>,
+        on_committed: Option<OnCommitted>,
+    ) -> Result<Vec<crate::views::WarningView>, Failure> {
         #[cfg(test)]
         self.test_hooks.pause_after_ticket().await;
         let state = self.admitted(ticket).await?;
         let (home, mitm_term) = self.snapshot_setup_target()?;
-        let loaded = apply::load_profile_checked(&self.shared, &home, request.base, |section| {
-            self.mitm.resolve_limits(section)
-        })
-        .await?;
-        self.ensure_bootstrap(&home).await?;
-
         let selections = Arc::new(SelectionStore::new());
         let standalone = self.profile_controller.load(Ordering::Relaxed);
         if !standalone {
             selections.replace_all(request.selected);
         }
         let skip_cert_verify = request.options.skip_cert_verify;
-        let (built, mitm_limits) = match loaded {
-            Ok((profile, limits)) => (
-                apply::build(
-                    &self.shared,
-                    &home,
-                    profile,
-                    selections.clone(),
-                    skip_cert_verify,
-                )
-                .await,
-                Some(limits),
-            ),
-            Err(err) => (Err(err), None),
-        };
-        let (built, rejected) = self
-            .built_or_default(&home, built, &selections, skip_cert_verify)
+        let (built, mitm_limits, save) = self
+            .load_and_build(&home, request.source, &selections, skip_cert_verify)
             .await?;
+        let keep_running = standalone && state.is_some();
+        let (built, rejected) = self
+            .built_or_default(&home, built, &selections, skip_cert_verify, keep_running)
+            .await?;
+        let save = save.filter(|_| rejected.is_none());
         let mitm_limits = match (mitm_limits, rejected.is_some()) {
             (Some(limits), false) => limits,
             _ => self.mitm.default_limits(),
@@ -473,6 +521,8 @@ impl Engine {
 
         let engine = Arc::clone(self);
         let options = request.options;
+        let host_credential = host_credential.filter(|_| rejected.is_none());
+        let returned = warnings.clone();
         self.hand_over(async move {
             let committed = Arc::clone(&engine)
                 .commit_prepared_setup(
@@ -492,27 +542,77 @@ impl Engine {
                     prepared_mitm,
                     publish_guard,
                     applied,
+                    save,
+                    host_credential,
+                    on_committed,
                 )
                 .await;
-            engine.lifecycle_changed(committed.is_ok().then_some(ticket));
+            engine.lifecycle_changed();
             committed
         })
         .await?;
         match rejected {
             Some(err) => Err(Failure::config_rejected(err)),
-            None => Ok(()),
+            None => Ok(returned),
         }
     }
 
+    /// Reads and builds the request's profile in `home`, which a file it names must have been
+    /// read in.
+    async fn load_and_build(
+        &self,
+        home: &Arc<HomeDir>,
+        source: ProfileSource,
+        selections: &Arc<SelectionStore>,
+        skip_cert_verify: bool,
+    ) -> Result<
+        (
+            Result<apply::Built, apply::ApplyError>,
+            Option<mitm::ResolvedLimits>,
+            Option<Vec<u8>>,
+        ),
+        Failure,
+    > {
+        if let ProfileSource::File(file) = &source
+            && !Arc::ptr_eq(&file.home, home)
+        {
+            return Err(Failure::core("the home changed after the profile was read"));
+        }
+        let loaded = apply::load_profile_checked(&self.shared, home, source, |section| {
+            self.mitm.resolve_limits(section)
+        })
+        .await?;
+        self.ensure_bootstrap(home).await?;
+        Ok(match loaded {
+            Ok((profile, limits, save)) => (
+                apply::build(
+                    &self.shared,
+                    home,
+                    profile,
+                    selections.clone(),
+                    skip_cert_verify,
+                )
+                .await,
+                Some(limits),
+                save,
+            ),
+            Err(err) => (Err(err), None, None),
+        })
+    }
+
+    /// A core that owns its profile keeps the config it runs, as mihomo does; a host, or a core
+    /// running nothing, gets the built-in default.
     async fn built_or_default(
         &self,
         home: &Arc<HomeDir>,
         built: Result<apply::Built, apply::ApplyError>,
         selections: &Arc<SelectionStore>,
         skip_cert_verify: bool,
+        keep_running: bool,
     ) -> Result<(apply::Built, Option<apply::ApplyError>), Failure> {
         match built {
             Ok(built) => Ok((built, None)),
+            Err(err) if keep_running => Err(Failure::config_kept(err)),
             Err(err) => {
                 tracing::error!(
                     "config apply failed, falling back to the built-in default - no proxies will be available: {err}"
@@ -542,15 +642,12 @@ impl Engine {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// `handleUpdateDns`: the newest value wins however the tasks interleave.
+    /// `handleUpdateDns`: the newest value wins however the tasks interleave, and a config
+    /// installed meanwhile starts with it.
     pub fn update_system_dns(self: &Arc<Self>, value: String) {
         let seq = self.dns_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let engine = self.clone();
         let update = async move {
-            if engine.dns_update_seq.load(Ordering::SeqCst) != seq {
-                return;
-            }
-            tracing::info!("[DNS] updateDns {value}");
             let servers: Vec<SocketAddr> = value
                 .split(',')
                 .filter(|server| !server.is_empty())
@@ -562,10 +659,12 @@ impl Engine {
                     parsed
                 })
                 .collect();
-            {
-                let mut held = lock(&engine.system_dns);
-                *held = Some(servers.clone());
+            let mut held = lock(&engine.system_dns);
+            if engine.dns_update_seq.load(Ordering::SeqCst) != seq {
+                return;
             }
+            tracing::info!("[DNS] updateDns {value}");
+            *held = Some(servers.clone());
             if let Some(runtime) = engine.runtime() {
                 runtime.dns.set_system_servers(servers);
             }

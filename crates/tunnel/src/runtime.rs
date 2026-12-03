@@ -245,14 +245,18 @@ pub(crate) struct Inner {
     pub tasks: Tasks,
     pub interceptor: ArcSwapOption<InterceptorSlot>,
     runtime: ArcSwapOption<Runtime>,
-    live: ArcSwap<LiveOptions>,
     status: AtomicU8,
     status_changed: Notify,
 }
 
 impl Inner {
+    /// The options of the config in force, for work that began in no config of its own; a
+    /// flow reads its runtime's.
     pub fn live(&self) -> LiveOptions {
-        **self.live.load()
+        self.runtime
+            .load()
+            .as_deref()
+            .map_or_else(LiveOptions::default, Runtime::live)
     }
 
     pub fn runtime_for(&self, kind: InboundKind) -> Option<Arc<Runtime>> {
@@ -293,7 +297,6 @@ impl Tunnel {
                 tasks,
                 interceptor: ArcSwapOption::empty(),
                 runtime: ArcSwapOption::empty(),
-                live: ArcSwap::from_pointee(LiveOptions::default()),
                 status: AtomicU8::new(TunnelStatus::Suspended as u8),
                 status_changed: Notify::new(),
             }),
@@ -320,7 +323,6 @@ impl Tunnel {
 
     /// Puts a config in force, and its options with it.
     pub fn install(&self, runtime: Arc<Runtime>) {
-        self.inner.live.store(runtime.live.load_full());
         self.inner.runtime.store(Some(runtime));
     }
 
@@ -360,11 +362,9 @@ impl Tunnel {
 
     /// Changes the options of the config in force.
     pub fn set_live(&self, live: LiveOptions) {
-        let live = Arc::new(live);
         if let Some(runtime) = &*self.inner.runtime.load() {
-            runtime.live.store(live.clone());
+            runtime.live.store(Arc::new(live));
         }
-        self.inner.live.store(live);
     }
 
     pub fn tasks(&self) -> &Tasks {
@@ -389,7 +389,7 @@ impl Tunnel {
         proxy: Option<&str>,
     ) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
         let runtime = self.inner.own_runtime()?;
-        tcp::dial_inner(&self.inner, &runtime, self.own(target, proxy)).await
+        tcp::dial_inner(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
     }
 
     pub async fn associate_inner(
@@ -398,15 +398,15 @@ impl Tunnel {
         proxy: Option<&str>,
     ) -> io::Result<Arc<dyn PacketSession>> {
         let runtime = self.inner.own_runtime()?;
-        tcp::associate_inner(&self.inner, &runtime, self.own(target, proxy)).await
+        tcp::associate_inner(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
     }
 
-    fn own<'a>(&self, target: &'a Address, proxy: Option<&'a str>) -> tcp::Own<'a> {
+    fn own<'a>(runtime: &Runtime, target: &'a Address, proxy: Option<&'a str>) -> tcp::Own<'a> {
         tcp::Own {
             target,
             proxy,
             mesh_use: MeshUse::Allowed,
-            live: self.inner.live(),
+            live: runtime.live(),
         }
     }
 
@@ -416,7 +416,7 @@ impl Tunnel {
         let runtime = self.inner.runtime.load_full()?;
         let mut flow = tcp::inner_flow(host, concord_common::Network::Tcp, proxy);
         crate::flow::pre_handle(&mut flow, &runtime.dns).ok()?;
-        let live = self.inner.live();
+        let live = runtime.live();
         let decision = route(&mut flow, &runtime, &live, Touch::No).await.ok()?;
         Some(RouteExplanation::from_decision(&flow, decision))
     }
@@ -438,7 +438,7 @@ impl Tunnel {
             flow.process = Some(Arc::new(process));
         }
         crate::flow::pre_handle(&mut flow, &runtime.dns)?;
-        let live = self.inner.live();
+        let live = runtime.live();
         let decision = route(&mut flow, &runtime, &live, Touch::No)
             .await
             .map_err(|err| err.to_string())?;
@@ -450,7 +450,7 @@ impl Tunnel {
         let runtime = self.inner.runtime.load_full()?;
         let mut flow = tcp::inner_flow(host, concord_common::Network::Tcp, proxy);
         crate::flow::pre_handle(&mut flow, &runtime.dns).ok()?;
-        let live = self.inner.live();
+        let live = runtime.live();
         let decision = route(&mut flow, &runtime, &live, Touch::No).await.ok()?;
         Some(decision.exit_name())
     }

@@ -450,7 +450,7 @@ mod tests {
             .unwrap();
         engine
             .setup(crate::SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: std::collections::BTreeMap::new(),
                 options: concord_common::CoreOptions::default(),
             })

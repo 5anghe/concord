@@ -6,7 +6,7 @@ use concord_common::sync::lock;
 use concord_platform::HomeDir;
 use concord_tunnel::TunnelStatus;
 
-use super::{Engine, LifeTicket, SHUTDOWN_GRACE};
+use super::{Engine, SHUTDOWN_GRACE};
 use crate::error::Failure;
 use crate::oom::{ShutdownGuard, ShutdownRequest};
 
@@ -86,16 +86,15 @@ impl Engine {
     }
 
     /// Called by the work that applies a config, starts, stops or tears the engine down, once it
-    /// has, so a host hears of it even when the request that asked for it has gone; a committed
-    /// config comes with the ticket of the request that applied it.
-    pub fn observe_lifecycle(&self, observer: impl Fn(Option<LifeTicket>) + Send + Sync + 'static) {
+    /// has, so a host hears of it even when the request that asked for it has gone.
+    pub fn observe_lifecycle(&self, observer: impl Fn() + Send + Sync + 'static) {
         *lock(&self.lifecycle_observer) = Some(Arc::new(observer));
     }
 
-    pub(super) fn lifecycle_changed(&self, applied: Option<LifeTicket>) {
+    pub(super) fn lifecycle_changed(&self) {
         let observer = lock(&self.lifecycle_observer).clone();
         if let Some(observer) = observer {
-            observer(applied);
+            observer();
         }
     }
 
@@ -184,7 +183,7 @@ impl Engine {
         self.home.store(None);
         self.initialized.store(false, Ordering::SeqCst);
         self.configured.store(false, Ordering::SeqCst);
-        self.lifecycle_changed(None);
+        self.lifecycle_changed();
         drop(state);
         shutdown_guard.finish();
     }

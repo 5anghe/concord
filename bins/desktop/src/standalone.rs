@@ -7,10 +7,7 @@ use std::sync::Arc;
 
 use concord_api::{Control, ControlService, Delivery, EventStream};
 use concord_proto::ApiError;
-use concord_proto::types::{
-    ConfigApplyParams, ConfigValidateParams, CoreInitParams, Empty, LogEntry, LogLevel,
-    LogWatchParams, ProfileRef,
-};
+use concord_proto::types::{CoreInitParams, Empty, LogEntry, LogLevel, LogWatchParams};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -156,54 +153,28 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
     Ok(home)
 }
 
-/// Checks the profile before it replaces the working copy, so a bad edit followed by SIGHUP
-/// leaves the running config alone.
+/// Applies the profile `-f` names, which the working copy takes once it is installed, or the
+/// working copy itself, which is read once and not written back. A bad edit followed by SIGHUP
+/// leaves the running config and the working copy alone.
 async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), String> {
-    let working = home.join(CONFIG_FILE);
     let source = match options.config.as_deref() {
         Some(config) => {
-            std::path::absolute(config).map_err(|err| format!("{}: {err}", config.display()))?
+            let source = std::path::absolute(config)
+                .map_err(|err| format!("{}: {err}", config.display()))?;
+            control.set_profile_source(source.clone());
+            source
         }
-        None => working.clone(),
+        None => home.join(CONFIG_FILE),
     };
-    let validated = control
-        .config_validate(ConfigValidateParams {
-            profile: ProfileRef {
-                path: source.to_string_lossy().into_owned(),
-            },
-        })
+    let applied = control
+        .reload_profile_as(concord_api::Origin::Host, concord_api::Reload::Started)
         .await
         .map_err(|err| format!("{}: {err}", source.display()))?;
-    if let Some(issue) = validated.issues.first() {
-        return Err(format!("{}: {}", source.display(), issue.message));
-    }
-    control.set_profile_source(source.clone());
-    if !same_file(&source, &working) {
-        std::fs::copy(&source, &working)
-            .map_err(|err| format!("copy to {}: {err}", working.display()))?;
-    }
-    let applied = control
-        .config_apply(ConfigApplyParams {
-            profile: None,
-            overlay: None,
-            selection: Default::default(),
-            options: Default::default(),
-            host: None,
-        })
-        .await
-        .map_err(|err| err.to_string())?;
     for warning in applied.warnings {
         eprintln!("[WARNING] {}: {}", warning.path, warning.message);
     }
     control.adopt_profile_controller().await;
     Ok(())
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }
 
 async fn serve(control: &Control, options: &Options, home: &Path) {

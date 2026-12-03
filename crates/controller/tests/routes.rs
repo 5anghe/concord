@@ -503,6 +503,17 @@ async fn a_patch_changes_what_concord_changes_live_and_refuses_the_rest_whole() 
         rig.call("GET", "/configs", None).await.json()["mode"],
         "global"
     );
+    let refused = rig
+        .call(
+            "PATCH",
+            "/configs",
+            Some(json!({ "mode": "everything", "allow-lan": true })),
+        )
+        .await;
+    assert_eq!(refused.status, 400);
+    let configs = rig.call("GET", "/configs", None).await.json();
+    assert_eq!(configs["mode"], "global");
+    assert_eq!(configs["allow-lan"], false, "{configs}");
 
     let tun = rig
         .call(

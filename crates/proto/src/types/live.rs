@@ -397,6 +397,7 @@ pub enum FaultService {
     Tproxy,
     Tun,
     Dns,
+    Mesh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

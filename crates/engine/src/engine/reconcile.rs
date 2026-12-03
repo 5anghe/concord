@@ -186,7 +186,7 @@ impl Engine {
         }
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
-        self.lifecycle_changed(None);
+        self.lifecycle_changed();
     }
 
     /// Refused, with a warning, when the engine is not in a lifetime that admits it.
@@ -231,7 +231,7 @@ impl Engine {
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
         self.shared.mesh.drained().await;
-        self.lifecycle_changed(None);
+        self.lifecycle_changed();
     }
 
     pub(super) fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {

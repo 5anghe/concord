@@ -13,6 +13,7 @@ pub enum Service {
     TProxy,
     Tun,
     Dns,
+    Mesh,
 }
 
 /// A service the engine was asked to run and could not start.
@@ -41,6 +42,17 @@ impl ServiceFault {
             kind: error.source.kind(),
             message: error.to_string(),
         })
+    }
+}
+
+impl ServiceFault {
+    pub(crate) fn mesh(reason: String) -> Self {
+        ServiceFault {
+            service: Service::Mesh,
+            address: String::new(),
+            kind: io::ErrorKind::Other,
+            message: reason,
+        }
     }
 }
 

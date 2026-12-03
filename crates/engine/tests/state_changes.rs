@@ -59,7 +59,7 @@ impl Rig {
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
         engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -87,7 +87,7 @@ impl Rig {
 
 fn mode(mode: &str) -> UpdateRequest {
     UpdateRequest {
-        mode: Some(mode.to_string()),
+        mode: TunnelMode::parse(mode),
         ..UpdateRequest::default()
     }
 }
@@ -402,7 +402,7 @@ async fn standalone_restore_respects_membership_and_the_profile_switch() {
     let rig = Rig::new(SELECT).await;
     let apply = || {
         rig.engine.setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::from([("G".to_string(), "REJECT".to_string())]),
             options: CoreOptions::default(),
         })
@@ -450,7 +450,7 @@ async fn an_unreadable_selection_file_does_not_prevent_apply_or_reload() {
     rig.engine.set_profile_controller(true);
     let apply = || {
         rig.engine.setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -474,7 +474,7 @@ async fn restoring_a_provider_pick_publishes_a_core_selection_after_apply() {
     rig.engine.set_profile_controller(true);
     let apply = || {
         rig.engine.setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })

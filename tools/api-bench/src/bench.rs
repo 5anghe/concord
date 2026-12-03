@@ -91,7 +91,7 @@ async fn boot(sink: Arc<dyn concord_common::EventSink>) -> Rig {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: Default::default(),
             options: CoreOptions::default(),
         })

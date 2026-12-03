@@ -923,7 +923,7 @@ async fn a_reload_keeps_the_proof_it_planned_with_when_an_init_resync_replaces_t
         let e = fx.engine.clone();
         async move {
             e.setup(SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: available,
             })

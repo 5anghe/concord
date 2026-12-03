@@ -69,7 +69,7 @@ impl Rig {
         std::fs::write(self.home.path().join("config.yaml"), config).unwrap();
         self.engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -245,7 +245,7 @@ async fn a_database_the_profile_needs_and_lacks_is_fetched_and_reported() {
     let _ = rig
         .engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -274,7 +274,7 @@ async fn an_asn_database_the_rules_lack_is_fetched_after_the_apply() {
     let applied = rig
         .engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -309,7 +309,7 @@ async fn a_database_dns_needs_and_lacks_is_fetched_and_reported() {
     let _ = rig
         .engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })

@@ -1187,6 +1187,53 @@ async fn full_plain_table_existing_caller_does_not_evict() {
 }
 
 #[tokio::test]
+async fn a_flow_routes_with_the_options_of_the_runtime_it_began_in() {
+    let (tunnel, inner) = inner();
+    let gate = GateOutbound::arc(false, []);
+    let began_in = test_runtime(&tunnel, &inner, gate.clone());
+    let _next = test_runtime(&tunnel, &inner, gate.clone());
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Global,
+        ..tunnel.live()
+    });
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let dst = target();
+    let id = FlowId {
+        src: source(),
+        conn: 0,
+        dst: dst.clone(),
+    };
+    let epoch = CloseEpoch::capture(&inner);
+    let flow = match inner
+        .nat
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+    {
+        FlowSlot::Created(flow) => flow,
+        FlowSlot::Existing(_) => panic!("expected fresh flow"),
+    };
+    establish(
+        inner.clone(),
+        FlowInit {
+            runtime: began_in,
+            target: FlowTarget::Plain(flow),
+            id,
+            state: udp_state(dst),
+            reply,
+            epoch,
+        },
+    )
+    .await;
+    let records = inner.table.snapshot();
+    assert_eq!(
+        records.len(),
+        1,
+        "the flow was not routed as its runtime says"
+    );
+    assert_eq!(&*records[0].chains, &[Arc::<str>::from("DIRECT")]);
+    inner.table.close_all();
+}
+
+#[tokio::test]
 async fn close_all_after_admission_before_first_poll_blocks_establish() {
     let (tunnel, inner) = inner();
     let gate = GateOutbound::arc(false, []);

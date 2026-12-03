@@ -1,19 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use concord_common::sync::lock;
-use concord_common::{CoreOptions, Origin};
+use concord_common::{CoreOptions, FindProcessMode, Origin, TunnelMode};
 use concord_engine::{
-    ControllerCors, LifeTicket, SetupRequest, TunPatch as EngineTunPatch, UpdateRequest, ops,
+    ControllerCors, Failure, LifeTicket, OnCommitted, Outcome, ProfileSource, SetupRequest,
+    TunPatch as EngineTunPatch, UpdateRequest, ops,
 };
+use concord_proto::ApiError;
 use concord_proto::types::*;
-use concord_proto::{ApiError, ErrorData};
 use serde_json::Value;
 
 use super::{Control, core_error, data_error};
 use crate::convert;
-
-/// The working profile an apply without a `profile` reads.
-const CONFIG_FILE: &str = "config.yaml";
 
 /// What `reload_profile_as` reads.
 pub enum Reload {
@@ -67,126 +65,129 @@ impl Control {
                 "the host owns the profile",
             ));
         }
-        let _reloading = self.reloading.lock().await;
-        let home = self
-            .engine
-            .home()
-            .ok_or_else(|| ApiError::internal("not initialized"))?;
         let started = lock(&self.profile_source).clone();
-        let working = home.join(CONFIG_FILE);
-        let read_home = home.clone();
-        let read_scope = self.read_scope();
-        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
-            match reload {
-                Reload::Text(text) => Ok(text.into_bytes()),
-                Reload::Path(path) => {
-                    if !Path::new(&path).is_absolute() {
-                        return Err(ApiError::invalid_field(
-                            "path",
-                            "path is not a absolute path",
-                        ));
-                    }
-                    read_home
-                        .read(&path)
-                        .map_err(|err| ApiError::invalid_field("path", format!("{path}: {err}")))
+        let source = match reload {
+            Reload::Text(text) => ProfileSource::Text(text.into_bytes()),
+            Reload::Path(path) => {
+                if !Path::new(&path).is_absolute() {
+                    return Err(ApiError::invalid_field(
+                        "path",
+                        "path is not a absolute path",
+                    ));
                 }
-                Reload::Started => match started.as_deref() {
-                    Some(path) => concord_engine::HomeDir::read_scoped(&read_scope, path)
-                        .map_err(|err| ApiError::internal(err.to_string())),
-                    None => read_home
-                        .read(&working)
-                        .map_err(|err| ApiError::internal(err.to_string())),
-                },
+                let file = self
+                    .engine
+                    .read_profile_file(path)
+                    .await
+                    .map_err(|failure| ApiError::invalid_field("path", failure.to_string()))?;
+                ProfileSource::File(file)
             }
-        })
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))??;
-        let issue = ops::validate_config_bytes(bytes.clone())
-            .await
-            .map_err(data_error)?;
-        if let Some(message) = issue {
-            return Err(ApiError::invalid_field("profile", message));
-        }
-        home.write_atomic(home.join(CONFIG_FILE), &bytes)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+            Reload::Started => match started {
+                Some(path) => {
+                    let scope = self.read_scope();
+                    let read = tokio::task::spawn_blocking(move || {
+                        concord_engine::HomeDir::read_scoped(&scope, &path)
+                    });
+                    let bytes = read
+                        .await
+                        .map_err(|err| ApiError::internal(err.to_string()))?
+                        .map_err(|err| ApiError::internal(err.to_string()))?;
+                    ProfileSource::Text(bytes)
+                }
+                None => ProfileSource::Started,
+            },
+        };
+        let profile_error = |failure: Failure| match failure {
+            Failure::Open { .. } => ApiError::internal(failure.to_string()),
+            Failure::Config(err) => ApiError::invalid_field("profile", err.to_string()),
+            failure => core_error(failure),
+        };
         let params = ConfigApplyParams::default();
-        self.config_apply_with(ticket, origin, params).await
+        self.config_apply_with(ticket, origin, source, params, profile_error)
+            .await
     }
 
     pub async fn config_apply_as(
         &self,
         origin: Origin,
-        params: ConfigApplyParams,
+        mut params: ConfigApplyParams,
     ) -> Result<ConfigApplyResult, ApiError> {
         let ticket = self.life_ticket()?;
-        self.config_apply_with(ticket, origin, params).await
-    }
-
-    async fn config_apply_with(
-        &self,
-        ticket: LifeTicket,
-        origin: Origin,
-        params: ConfigApplyParams,
-    ) -> Result<ConfigApplyResult, ApiError> {
-        self.require_initialized()?;
-        let _answering = self.engine.hold_first_loads();
-        let host = params.host.unwrap_or_default();
-        if let Some(line) = &host.host_credential {
-            self.engine.set_host_credential(line);
-        }
-        let base = match (params.profile, params.overlay) {
-            (Some(profile), overlay) => Some((
-                profile.path,
-                overlay
+        let source = match (params.profile.take(), params.overlay.take()) {
+            (Some(profile), overlay) => ProfileSource::Merged {
+                path: profile.path,
+                overlay: overlay
                     .map(|overlay| overlay.to_string())
                     .unwrap_or_default(),
-            )),
+            },
             (None, Some(_)) => {
                 return Err(ApiError::invalid_field(
                     "overlay",
                     "an overlay needs the profile it is applied to",
                 ));
             }
-            (None, None) => None,
+            (None, None) => ProfileSource::Working,
         };
-        let applied = self
+        self.config_apply_with(ticket, origin, source, params, core_error)
+            .await
+    }
+
+    async fn config_apply_with(
+        &self,
+        ticket: LifeTicket,
+        origin: Origin,
+        source: ProfileSource,
+        params: ConfigApplyParams,
+        error: impl FnOnce(Failure) -> ApiError,
+    ) -> Result<ConfigApplyResult, ApiError> {
+        self.require_initialized()?;
+        let _answering = self.engine.hold_first_loads();
+        let mut host = params.host.unwrap_or_default();
+        let host_credential = host.host_credential.take();
+        let control = self.this.clone();
+        let on_committed: OnCommitted = Box::new(move |outcome| {
+            if let Some(control) = control.upgrade() {
+                control.settle(ticket, outcome, host);
+            }
+        });
+        let warnings = self
             .engine
             .setup_with(
                 ticket,
                 origin,
                 SetupRequest {
-                    base,
+                    source,
                     selected: params.selection,
                     options: core_options(params.options),
                 },
+                host_credential,
+                Some(on_committed),
             )
-            .await;
-        let applied = applied.map_err(core_error);
-        let level = self.engine.log_level().await;
-        let failure = applied
-            .as_ref()
-            .err()
-            .filter(|error| !matches!(error.data, ErrorData::Rejected { .. }));
-        let current = self.publish(Some(ticket), failure, || {
-            if let Some(level) = level {
-                self.bus.gate().set_level(level);
+            .await
+            .map_err(error)?;
+        Ok(ConfigApplyResult {
+            warnings: warnings.into_iter().map(convert::warning).collect(),
+        })
+    }
+
+    /// Publishes how a commit of `ticket` ended; the host's controller settings take effect
+    /// only with the request's own profile or patch.
+    fn settle(&self, ticket: LifeTicket, outcome: Outcome<'_>, host: HostSettings) {
+        match outcome {
+            Outcome::Installed { log_level } => {
+                self.bus.gate().set_level(log_level);
+                self.adopt_host_controller(host);
+                self.publish(Some(ticket), None);
             }
-            self.adopt_host_controller(host);
-        });
-        if !current {
-            return applied.map(|()| ConfigApplyResult {
-                warnings: Vec::new(),
-            });
+            Outcome::InstalledDefault { log_level } => {
+                self.bus.gate().set_level(log_level);
+                self.publish(Some(ticket), None);
+            }
+            Outcome::Failed(failure) => {
+                self.publish(Some(ticket), Some(&ApiError::internal(failure.to_string())));
+            }
         }
         self.refresh();
-        applied.map(|()| ConfigApplyResult {
-            warnings: self
-                .engine
-                .warnings()
-                .into_iter()
-                .map(convert::warning)
-                .collect(),
-        })
     }
 
     pub async fn config_patch_as(
@@ -195,19 +196,25 @@ impl Control {
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
-        self.config_patch_with(ticket, origin, params).await
+        self.config_patch_with(ticket, origin, params, HostSettings::default())
+            .await
     }
 
+    /// The commit task hands the host's controller settings over with the rest of the patch.
     async fn config_patch_with(
         &self,
         ticket: LifeTicket,
         origin: Origin,
         params: ConfigPatchParams,
+        host: HostSettings,
     ) -> Result<ChangeSeq, ApiError> {
         self.require_configured()?;
-        if let Some(level) = params.log_level {
-            self.bus.gate().set_level(convert::engine_level(level));
-        }
+        let find_process_mode = named(
+            "find_process_mode",
+            params.find_process_mode,
+            FindProcessMode::parse,
+        )?;
+        let mode = named("mode", params.mode, TunnelMode::parse)?;
         let request = UpdateRequest {
             tun: params.tun.map(|tun| EngineTunPatch {
                 enable: tun.enable,
@@ -219,11 +226,9 @@ impl Control {
             lan_allowed_ips: params.lan_allowed_ips,
             lan_disallowed_ips: params.lan_disallowed_ips,
             mixed_port: params.mixed_port,
-            find_process_mode: params.find_process_mode,
-            mode: params.mode,
-            log_level: params
-                .log_level
-                .map(|level| convert::engine_level(level).as_str().to_string()),
+            find_process_mode,
+            mode,
+            log_level: params.log_level.map(convert::engine_level),
             ipv6: params.ipv6,
             tcp_concurrent: params.tcp_concurrent,
             unified_delay: params.unified_delay,
@@ -234,13 +239,18 @@ impl Control {
             geox_url: params.geox_url,
             options: params.options.map(core_options),
         };
-        let updated = self
+        let control = self.this.clone();
+        let on_committed: OnCommitted = Box::new(move |outcome| {
+            if let Some(control) = control.upgrade() {
+                control.settle(ticket, outcome, host);
+            }
+        });
+        let seq = self
             .engine
-            .update_with(ticket, origin, request)
+            .update_with(ticket, origin, request, Some(on_committed))
             .await
-            .map_err(core_error);
-        self.refresh();
-        updated.map(|seq| ChangeSeq { seq })
+            .map_err(core_error)?;
+        Ok(ChangeSeq { seq })
     }
 
     pub(super) async fn config_apply(
@@ -261,9 +271,8 @@ impl Control {
             external_controller_cors: params.external_controller_cors.clone(),
             ..HostSettings::default()
         };
-        let patched = self.config_patch_with(ticket, Origin::Host, params).await?;
-        self.adopt_host_controller(host);
-        Ok(patched)
+        self.config_patch_with(ticket, Origin::Host, params, host)
+            .await
     }
 
     fn adopt_host_controller(&self, host: HostSettings) {
@@ -355,4 +364,16 @@ impl Control {
             }
         }
     }
+}
+
+fn named<T>(
+    field: &str,
+    text: Option<String>,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Option<T>, ApiError> {
+    text.map(|text| {
+        parse(&text)
+            .ok_or_else(|| ApiError::invalid_field(field, format!("unknown value {text:?}")))
+    })
+    .transpose()
 }

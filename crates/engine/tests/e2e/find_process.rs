@@ -75,7 +75,7 @@ impl Platform for Owners {
 
 async fn switch_to(rig: &Rig, mode: &str) {
     let request = UpdateRequest {
-        find_process_mode: Some(mode.to_string()),
+        find_process_mode: concord_common::FindProcessMode::parse(mode),
         ..UpdateRequest::default()
     };
     rig.engine.update(request).await.unwrap();

@@ -183,7 +183,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `sniffing`, `skip-auth-prefixes` and the like) is refused with status 400 naming the settings, and nothing in it is
   applied; mihomo applies them.
 - `PUT /configs` reads a `path` only inside the home directory; `SAFE_PATHS` is not read. The profile, given by
-  `path` or `payload` or, with neither, the file `concord run` started with, replaces the working `config.yaml`.
+  `path` or `payload` or, with neither, the file `concord run` started with, replaces the working `config.yaml` once
+  it is installed, and is not installed when that file cannot be written; mihomo leaves the file alone.
 - Connection `id`s are decimal numbers, not UUIDs.
 - `GET /` answers `{"hello":"concord"}`. metacubexd and zashboard check the backend with `/version` and do not read
   it.

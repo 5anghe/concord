@@ -392,7 +392,7 @@ impl Rig {
         std::fs::write(self.home.path().join("config.yaml"), text).unwrap();
         self.engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected,
                 options,
             })
@@ -1180,7 +1180,7 @@ async fn a_live_update_changes_the_mode_and_the_route_stamp() {
 
     let before = rig.engine.watch_route(true).stamp;
     let request = UpdateRequest {
-        mode: Some("direct".to_string()),
+        mode: Some(concord_common::TunnelMode::Direct),
         ..UpdateRequest::default()
     };
     rig.engine.update(request).await.unwrap();

@@ -53,7 +53,10 @@ fn names_a_template(text: &str) -> bool {
 async fn applied(engine: &Arc<Engine>, base: Option<(String, String)>) -> Vec<String> {
     engine
         .setup(SetupRequest {
-            base,
+            source: match base {
+                Some((path, overlay)) => concord_engine::ProfileSource::Merged { path, overlay },
+                None => concord_engine::ProfileSource::Working,
+            },
             selected: Default::default(),
             options: Default::default(),
         })

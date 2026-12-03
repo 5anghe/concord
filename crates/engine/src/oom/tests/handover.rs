@@ -393,7 +393,7 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
     std::fs::write(dir.path().join("config.yaml"), "mixed-port: 0\n").unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: CoreOptions {
                 memory_watchdog: Some(true),
@@ -470,7 +470,7 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
     lock(&sink.observed).clear();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: CoreOptions {
                 memory_watchdog: Some(true),
@@ -517,7 +517,7 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
         .unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: CoreOptions {
                 memory_safety_margin: Some(24 * MIB),
@@ -544,7 +544,7 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
     src.set_support(AvailableSupport::Supported);
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: CoreOptions {
                 memory_limit: Some(100 * MIB),
@@ -625,7 +625,7 @@ async fn reload_handover_isolates_blocked_sample_preserves_proven_and_publishes_
     // Reload to explicit disabled -> PendingClear { proven: None, next: Disable(Explicit) }.
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: CoreOptions {
                 memory_watchdog: Some(false),

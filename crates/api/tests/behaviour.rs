@@ -1034,12 +1034,51 @@ async fn an_apply_hands_the_host_settings_to_a_core_nobody_patched() {
             .starts_with("HTTP/1.1 200")
     );
 
+    let refused = rig
+        .apply_with(ConfigApplyParams {
+            overlay: Some(serde_json::from_str("{}").unwrap()),
+            host: Some(HostSettings {
+                external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
+                host_credential: Some("host:guess".into()),
+                ..HostSettings::default()
+            }),
+            ..ConfigApplyParams::default()
+        })
+        .await;
+    assert!(refused.is_err(), "an overlay needs its profile");
+    let profile = rig.home.join("profile.yaml");
+    std::fs::write(
+        &profile,
+        format!("mixed-port: {mixed}\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .unwrap();
+    let fell_back = rig
+        .apply_with(ConfigApplyParams {
+            profile: Some(ProfileRef {
+                path: profile.to_str().unwrap().to_string(),
+            }),
+            overlay: Some(serde_json::from_str(r#"{"rules": "not a list"}"#).unwrap()),
+            host: Some(HostSettings {
+                external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
+                secret: Some("guessed".into()),
+                host_credential: Some("host:guess".into()),
+                ..HostSettings::default()
+            }),
+            ..ConfigApplyParams::default()
+        })
+        .await;
+    assert!(
+        fell_back.is_err(),
+        "the overlay cannot merge into the profile"
+    );
+
     rig.apply().await.unwrap();
     assert_eq!(
         rig.control.external_controller().borrow().address,
         controller,
         "an apply without host settings keeps them"
     );
+    assert_eq!(rig.control.external_controller().borrow().secret, "s3cret");
     assert!(
         connect_as(mixed, target, own)
             .await

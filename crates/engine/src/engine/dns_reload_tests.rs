@@ -142,7 +142,7 @@ async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_co
     let old = config("rule", before, "old-way", "old-way");
     let (engine, mixed, home) = running_as(engine, &old).await;
     let mode = |mode: &str| UpdateRequest {
-        mode: Some(mode.to_string()),
+        mode: concord_common::TunnelMode::parse(mode),
         ..UpdateRequest::default()
     };
     engine.update(mode("direct")).await.unwrap();

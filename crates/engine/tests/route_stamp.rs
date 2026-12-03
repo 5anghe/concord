@@ -58,7 +58,7 @@ impl Rig {
         std::fs::write(self.home.path().join("config.yaml"), config).unwrap();
         self.engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -173,7 +173,7 @@ async fn repeating_a_mode_moves_the_route_once_and_a_pick_never_moves_the_epoch(
 
     for _ in 0..2 {
         let request = UpdateRequest {
-            mode: Some("global".to_string()),
+            mode: Some(concord_common::TunnelMode::Global),
             ..UpdateRequest::default()
         };
         rig.engine.update(request).await.unwrap();

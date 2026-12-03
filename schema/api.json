@@ -1166,7 +1166,8 @@
         "redir",
         "tproxy",
         "tun",
-        "dns"
+        "dns",
+        "mesh"
       ]
     },
     "FaultReason": {

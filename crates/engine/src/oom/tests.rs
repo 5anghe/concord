@@ -403,7 +403,7 @@ impl EngineFixture {
         self.write_yaml(yaml);
         self.engine
             .setup(SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options,
             })
@@ -529,7 +529,7 @@ fn assert_all_pools_drained(tun_pool: &concord_tun::testing::ChunkPool) {
 
 fn empty_setup() -> SetupRequest {
     SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: Default::default(),
     }

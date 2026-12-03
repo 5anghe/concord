@@ -437,7 +437,7 @@ async fn same_runtime_patch_and_repeated_start_preserve_watchdog_state() {
     let (conn2, _reg2) = fx.register_conn();
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("debug".into()),
+            log_level: Some(concord_common::LogLevel::Debug),
             ..Default::default()
         })
         .await

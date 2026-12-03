@@ -465,7 +465,7 @@ pub(super) fn bind_flow_to_session(
 }
 
 pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Result<()> {
-    let live = inner.live();
+    let live = init.runtime.live();
     let decision = route(&mut init.state, &init.runtime, &live, Touch::Yes)
         .await
         .inspect_err(|err| {

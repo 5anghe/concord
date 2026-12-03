@@ -61,7 +61,7 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
     else {
         return;
     };
-    let live = inner.live();
+    let live = runtime.live();
     tracing::info!("{}", decision.match_text(&flow, &live));
 
     let Some(registration) = inner
@@ -209,7 +209,7 @@ async fn dial_reading_first_bytes(
     head: &mut Vec<u8>,
     until: Instant,
 ) -> Result<(BoxStream, Decision), FailedDial> {
-    let live = inner.live();
+    let live = runtime.live();
     let dialing = dial_traced(inner, runtime, flow, &live);
     if !head.is_empty() {
         return dialing.await;

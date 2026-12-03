@@ -137,7 +137,7 @@ async fn engine_with_every_service() -> (Arc<Engine>, Ports, Fetched, tempfile::
 
 async fn apply(engine: &Arc<Engine>) {
     let request = SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: BTreeMap::new(),
         options: CoreOptions::default(),
     };
@@ -337,7 +337,7 @@ rules:
     std::fs::write(home.path().join("config.yaml"), good_cfg).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: initial_options.clone(),
         })
@@ -420,7 +420,10 @@ rules:
     std::fs::write(&base_path, "rules:\n  - MATCH,DIRECT\n").unwrap();
     let err = engine
         .setup(SetupRequest {
-            base: Some((base_path.to_str().unwrap().to_string(), bad_cfg.to_string())),
+            source: crate::ProfileSource::Merged {
+                path: base_path.to_str().unwrap().to_string(),
+                overlay: bad_cfg.to_string(),
+            },
             selected: Default::default(),
             options: CoreOptions {
                 test_url: "https://drop.test".to_string(),
@@ -483,7 +486,7 @@ rules:
 #[tokio::test]
 async fn setup_as_succeeds_while_script_slot_busy_and_isolates_interleaved_module_download() {
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -787,7 +790,7 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
     });
 
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -973,7 +976,7 @@ async fn mitm_cross_gen_compose_window_recomputes_when_old_download_commits_befo
     let engine = bare_engine();
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -1083,7 +1086,7 @@ async fn mitm_same_gen_out_of_order_refresh_and_post_shutdown_refresh_do_not_reg
     let engine = bare_engine();
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -1210,7 +1213,7 @@ async fn mitm_large_map_local_file_stays_pinned_while_old_engine_serves_across_r
         }
     };
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -1440,7 +1443,7 @@ async fn ordered_events_preserves_fifo_across_mitm_callback_apply_and_select_and
         Some((pre_paused_tx, pre_resume_rx));
 
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -1634,7 +1637,7 @@ async fn new_profile_adopt_under_apply_gate_host_source_chain_and_reopen_lease()
     let engine = bare_engine();
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -2038,7 +2041,7 @@ rules:
         .setup_as(
             Origin::Host,
             SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: old_opts.clone(),
             },
@@ -2094,7 +2097,7 @@ rules:
         .setup_as(
             Origin::Host,
             SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: new_opts,
             },
@@ -2154,7 +2157,7 @@ rules:
             e.setup_as(
                 Origin::Host,
                 SetupRequest {
-                    base: None,
+                    source: crate::ProfileSource::Working,
                     selected: Default::default(),
                     options: cancel_opts,
                 },
@@ -2220,7 +2223,7 @@ async fn home_switch_drains_publish_gate_closes_a_before_b_and_waits_for_a_setup
     }
 
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -2504,7 +2507,7 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
                 e.setup_as(
                     Origin::Host,
                     SetupRequest {
-                        base: None,
+                        source: crate::ProfileSource::Working,
                         selected: Default::default(),
                         options: CoreOptions::default(),
                     },
@@ -2604,7 +2607,7 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
     }
 
     let empty_setup = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
@@ -2869,7 +2872,7 @@ async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
             e.setup_as(
                 Origin::Host,
                 SetupRequest {
-                    base: None,
+                    source: crate::ProfileSource::Working,
                     selected: Default::default(),
                     options: CoreOptions::default(),
                 },
@@ -2928,7 +2931,7 @@ async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
         .setup_as(
             Origin::Host,
             SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: CoreOptions::default(),
             },
@@ -2981,7 +2984,7 @@ async fn a_home_switch_waits_for_an_adopting_setup_and_its_files_stay_in_the_old
             e.setup_as(
                 Origin::Host,
                 SetupRequest {
-                    base: None,
+                    source: crate::ProfileSource::Working,
                     selected: Default::default(),
                     options: CoreOptions::default(),
                 },
@@ -3144,7 +3147,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
         .setup_as(
             Origin::Host,
             SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: CoreOptions {
                     mitm_capture: true,
@@ -3184,7 +3187,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
             e.setup_as(
                 Origin::Host,
                 SetupRequest {
-                    base: None,
+                    source: crate::ProfileSource::Working,
                     selected: Default::default(),
                     options: CoreOptions {
                         mitm_capture: false,
@@ -3363,4 +3366,45 @@ async fn same_path_reinit_rejects_mismatched_access_backend_and_reuses_single_ho
     assert!(Arc::ptr_eq(&unix_home, &engine.home().unwrap()));
     assert_eq!(engine.sdk_version(), 22);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}
+
+#[cfg(feature = "mitm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = bare_engine();
+    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    std::fs::create_dir_all(home.path().join("mitm/resources")).unwrap();
+    std::fs::write(home.path().join("mitm/resources/adopted.js"), "$done({});").unwrap();
+    let url = "https://adopt.test/a.js";
+    std::fs::write(
+        home.path().join("config.yaml"),
+        format!(
+            "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m\n      adopt-resources:\n        '{url}': adopted.js\n      text: \"[Script]\\nA = type=generic, script-path={url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    engine.setup(super::tests::setup_request()).await.unwrap();
+    let index = home.path().join("mitm/module-resources.json");
+    let before = std::fs::read_to_string(&index).unwrap();
+    assert!(before.contains(url), "{before}");
+
+    std::fs::remove_file(home.path().join("config.yaml")).unwrap();
+    std::fs::create_dir(home.path().join("config.yaml")).unwrap();
+    let refused = engine
+        .setup(SetupRequest {
+            source: crate::ProfileSource::Text(
+                b"mixed-port: 0\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n"
+                    .to_vec(),
+            ),
+            ..super::tests::setup_request()
+        })
+        .await;
+    assert!(refused.is_err(), "the working profile cannot be written");
+    assert_eq!(
+        std::fs::read_to_string(&index).unwrap(),
+        before,
+        "the index dropped a module the saved profile still lists"
+    );
+    engine.shutdown().await;
 }

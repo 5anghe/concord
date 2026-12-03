@@ -45,7 +45,7 @@ impl Control {
             .init_async(&params.home, params.sdk_int.unwrap_or(0))
             .await
             .map_err(core_error);
-        self.publish(lifetime, outcome.as_ref().err(), || {});
+        self.publish(lifetime, outcome.as_ref().err());
         self.refresh();
         outcome.map(|()| Empty {})
     }

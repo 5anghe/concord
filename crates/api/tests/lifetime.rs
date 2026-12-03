@@ -99,6 +99,10 @@ async fn a_reload_that_read_its_profile_before_a_restart_is_refused_in_the_next_
         "the profile read in the last lifetime was written into the next home"
     );
     assert!(
+        !a.path().join("config.yaml").exists(),
+        "the profile read in the last lifetime was written before its lifetime was checked"
+    );
+    assert!(
         engine.general().await.is_none(),
         "the profile read in the last lifetime was applied in the next"
     );
@@ -189,4 +193,49 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
     );
     assert_eq!(*control.external_controller().borrow(), controller);
     control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_still_reading_the_file_it_names_lets_a_shutdown_through() {
+    let home = tempfile::tempdir().unwrap();
+    let (control, _) = standalone();
+    init(&control, home.path()).await;
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "rules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    control
+        .config_apply(ConfigApplyParams::default())
+        .await
+        .unwrap();
+    let fifo = home.path().join("profile.yaml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let reload = tokio::spawn({
+        let control = control.clone();
+        let path = fifo.to_str().unwrap().to_string();
+        async move {
+            control
+                .reload_profile_as(Origin::Controller, Reload::Path(path))
+                .await
+        }
+    });
+    // Opening the write end returns once the reload has opened the read end.
+    let mut writer = tokio::task::spawn_blocking({
+        let fifo = fifo.clone();
+        move || std::fs::OpenOptions::new().write(true).open(fifo).unwrap()
+    })
+    .await
+    .unwrap();
+
+    let shut = timeout(PATIENCE, control.shutdown()).await;
+    writer.write_all(b"rules:\n  - MATCH,DIRECT\n").unwrap();
+    drop(writer);
+    let _ = timeout(PATIENCE, reload).await;
+    shut.expect("the shutdown waited for a profile file that was still being read");
 }

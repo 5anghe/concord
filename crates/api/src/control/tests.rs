@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use concord_common::Origin;
-use concord_engine::{Engine, EngineConfig, SetupRequest};
+use concord_engine::{Engine, EngineConfig};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
 
@@ -50,7 +50,7 @@ fn shown(control: &Control) -> (EngineState, Option<String>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_config_the_engine_commits_after_its_request_is_gone_clears_the_failure() {
+async fn a_config_the_engine_commits_clears_the_failure() {
     let home = tempfile::tempdir().unwrap();
     let control = embedded();
     init(&control, home.path()).await;
@@ -66,23 +66,65 @@ async fn a_config_the_engine_commits_after_its_request_is_gone_clears_the_failur
         "rules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
-    let engine = control.engine();
-    engine
-        .setup_with(
-            engine.life_ticket().unwrap(),
-            Origin::Host,
-            SetupRequest {
-                base: None,
-                selected: Default::default(),
-                options: Default::default(),
-            },
-        )
+    control
+        .config_apply_as(Origin::Host, ConfigApplyParams::default())
         .await
         .unwrap();
     assert_eq!(
         shown(&control),
         (EngineState::Configured, None),
-        "a config the engine committed with no request left to publish it left the failure shown"
+        "a config the engine committed left the failure shown"
     );
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_the_engine_refuses_leaves_the_log_level() {
+    let home = tempfile::tempdir().unwrap();
+    let control = embedded();
+    init(&control, home.path()).await;
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    control
+        .config_apply_as(Origin::Host, ConfigApplyParams::default())
+        .await
+        .unwrap();
+    let level = control.bus.gate().level();
+
+    control
+        .config_patch(ConfigPatchParams {
+            log_level: Some(LogLevel::Debug),
+            lan_allowed_ips: Some(vec!["not-a-prefix".into()]),
+            ..ConfigPatchParams::default()
+        })
+        .await
+        .expect_err("the LAN list does not parse");
+    assert_eq!(control.bus.gate().level(), level);
+    control
+        .config_patch(ConfigPatchParams {
+            log_level: Some(LogLevel::Debug),
+            allow_lan: Some(true),
+            mode: Some("sideways".into()),
+            ..ConfigPatchParams::default()
+        })
+        .await
+        .expect_err("no mode is called sideways");
+    assert_eq!(control.bus.gate().level(), level);
+    assert!(
+        !control.engine.general().await.unwrap().allow_lan,
+        "the valid half of a refused patch took effect"
+    );
+
+    control
+        .config_patch(ConfigPatchParams {
+            log_level: Some(LogLevel::Debug),
+            ..ConfigPatchParams::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(control.bus.gate().level(), concord_common::LogLevel::Debug);
     control.shutdown().await;
 }

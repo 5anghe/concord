@@ -122,7 +122,10 @@ fn stages_of_a_large_profile() {
         report("engine");
         engine
             .setup(SetupRequest {
-                base: Some((path.clone(), "mixed-port: 0\n".to_string())),
+                source: concord_engine::ProfileSource::Merged {
+                    path: path.clone(),
+                    overlay: "mixed-port: 0\n".to_string(),
+                },
                 selected: Default::default(),
                 options: Default::default(),
             })

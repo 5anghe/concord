@@ -1216,7 +1216,7 @@ async fn config_apply_rejection_preserves_budget_exceeded_source_for_config_and_
         .unwrap();
     let cfg_err = engine
         .setup(crate::SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: Default::default(),
         })
@@ -1251,7 +1251,7 @@ async fn config_apply_rejection_preserves_budget_exceeded_source_for_config_and_
         .unwrap();
     let geo_err = engine
         .setup(crate::SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: Default::default(),
         })

@@ -708,13 +708,18 @@ fn patch_params(body: &Map<String, Value>, host_owned: bool) -> Result<ConfigPat
                     .filter(|(key, value)| !value.is_null() && !TUN_KEYS.contains(&key.as_str()))
                     .map(|(key, _)| format!("tun.{key}")),
             );
+            let field = |key: &str| tun.get(key).filter(|value| !value.is_null());
             params.tun = Some(TunPatch {
-                enable: tun.get("enable").and_then(Value::as_bool).unwrap_or(false),
-                device: tun
-                    .get("device")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                auto_route: tun.get("auto-route").and_then(Value::as_bool),
+                enable: field("enable")
+                    .map(|value| value.as_bool().ok_or(Refusal::Invalid))
+                    .transpose()?
+                    .unwrap_or(false),
+                device: field("device")
+                    .map(|value| value.as_str().map(str::to_string).ok_or(Refusal::Invalid))
+                    .transpose()?,
+                auto_route: field("auto-route")
+                    .map(|value| value.as_bool().ok_or(Refusal::Invalid))
+                    .transpose()?,
             });
         }
     }
@@ -728,29 +733,18 @@ fn patch_params(body: &Map<String, Value>, host_owned: bool) -> Result<ConfigPat
             Some(_) => Err(Refusal::Invalid),
         }
     };
-    let word = |key: &str, allowed: &[&str]| -> Result<Option<String>, Refusal> {
+    let word = |key: &str| -> Result<Option<String>, Refusal> {
         match body.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::String(text)) => {
-                let lower = text.to_ascii_lowercase();
-                if allowed.contains(&lower.as_str()) {
-                    Ok(Some(lower))
-                } else {
-                    Err(Refusal::Invalid)
-                }
-            }
+            Some(Value::String(text)) => Ok(Some(text.clone())),
             Some(_) => Err(Refusal::Invalid),
         }
     };
-    params.mode = word("mode", &["rule", "global", "direct"])?;
-    params.find_process_mode = word("find-process-mode", &["always", "strict", "off"])?;
-    params.log_level = match word(
-        "log-level",
-        &["debug", "info", "warning", "error", "silent"],
-    )? {
-        Some(level) => shapes::parse_level(&level),
-        None => None,
-    };
+    params.mode = word("mode")?;
+    params.find_process_mode = word("find-process-mode")?;
+    params.log_level = word("log-level")?
+        .map(|level| shapes::parse_level(&level.to_ascii_lowercase()).ok_or(Refusal::Invalid))
+        .transpose()?;
     params.allow_lan = flag("allow-lan")?;
     params.bind_address = match body.get("bind-address") {
         None | Some(Value::Null) => None,
@@ -809,7 +803,7 @@ mod tests {
             "unknown-key": 1,
         }));
         let params = patch_params(&body, true).ok().unwrap();
-        assert_eq!(params.mode.as_deref(), Some("global"));
+        assert_eq!(params.mode.as_deref(), Some("Global"));
         assert_eq!(params.log_level, Some(LogLevel::Warning));
         assert_eq!(params.allow_lan, Some(true));
         assert_eq!(params.mixed_port, Some(7891));
@@ -871,9 +865,13 @@ mod tests {
     #[test]
     fn a_bad_value_is_a_bad_body() {
         for body in [
-            json!({ "mode": "everything" }),
+            json!({ "mode": 1 }),
+            json!({ "log-level": "everything" }),
             json!({ "ipv6": "yes" }),
             json!({ "mixed-port": 70000 }),
+            json!({ "tun": { "enable": "yes" } }),
+            json!({ "tun": { "enable": true, "device": 1 } }),
+            json!({ "tun": { "enable": true, "auto-route": "no" } }),
         ] {
             assert!(matches!(
                 patch_params(&object(body), false),

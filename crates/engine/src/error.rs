@@ -14,10 +14,12 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Why an engine call failed. A caller branches on the variant; the text is for people.
 #[derive(Debug)]
 pub enum Failure {
-    /// The profile did not apply and the built-in default runs in its place.
+    /// The profile did not apply; when `fell_back`, the built-in default runs in its place,
+    /// otherwise the config in force stays.
     ConfigRejected {
         message: String,
         source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+        fell_back: bool,
     },
     InvalidArguments(String),
     InvalidQuery(QueryError),
@@ -132,13 +134,16 @@ impl Failure {
         Failure::ConfigRejected {
             message,
             source: Some(Arc::new(source)),
+            fell_back: true,
         }
     }
 
-    pub fn config_rejected_message(message: impl Into<String>) -> Self {
+    pub fn config_kept(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        let message = source.to_string();
         Failure::ConfigRejected {
-            message: message.into(),
-            source: None,
+            message,
+            source: Some(Arc::new(source)),
+            fell_back: false,
         }
     }
 }

@@ -63,6 +63,7 @@ pub fn fault(fault: concord_engine::ServiceFault) -> ServiceFault {
             Service::TProxy => FaultService::Tproxy,
             Service::Tun => FaultService::Tun,
             Service::Dns => FaultService::Dns,
+            Service::Mesh => FaultService::Mesh,
         },
         address: fault.address,
         reason: match fault.kind {
@@ -481,7 +482,7 @@ pub enum Blame {
 pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     let message = failure.to_string();
     match failure {
-        Failure::ConfigRejected { .. } => ApiError::rejected(message, true),
+        Failure::ConfigRejected { fell_back, .. } => ApiError::rejected(message, fell_back),
         Failure::InvalidArguments(_) => ApiError::invalid_params(message),
         Failure::InvalidQuery(QueryError::Name) => ApiError::invalid_field("name", message),
         Failure::InvalidQuery(QueryError::Type) => ApiError::invalid_field("qtype", message),
@@ -640,7 +641,10 @@ mod tests {
             source: "x".into(),
         };
         assert_eq!(
-            kind(Failure::config_rejected_message(text("bad")), Blame::Core),
+            kind(
+                Failure::config_rejected(std::io::Error::other("bad")),
+                Blame::Core
+            ),
             "rejected"
         );
         assert_eq!(

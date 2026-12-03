@@ -701,7 +701,9 @@ impl MeshClaims for StubTailnetDns {
 }
 
 #[expect(clippy::disallowed_methods, reason = "a server outside the core")]
-async fn udp_dns_stub(ip: Ipv4Addr) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+pub(super) async fn udp_dns_stub(
+    ip: Ipv4Addr,
+) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = sock.local_addr().unwrap().port();
     let asked = Arc::new(AtomicUsize::new(0));
@@ -4443,5 +4445,55 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
         slot_epoch,
         "the watchdog slot is untouched"
     );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_faults_name_a_mesh_node_that_failed_until_a_config_without_it() {
+    let starter: concord_mesh::test_support::TestNodeStarter =
+        Arc::new(|_, _, _| Box::pin(async { Err(std::io::Error::other("no tailnet here")) }));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ts")).unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "mixed-port: 0\nmesh:\n  tailscale:\n    enable: true\n    state-dir: ts\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+    let mesh = |engine: &Engine| {
+        engine
+            .faults()
+            .into_iter()
+            .find(|fault| fault.service == crate::faults::Service::Mesh)
+    };
+    let fault = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut changes = engine.shared.mesh.watch();
+        loop {
+            if let Some(fault) = mesh(&engine) {
+                break fault;
+            }
+            if changes.changed().await.is_err() {
+                changes = engine.shared.mesh.watch();
+            }
+        }
+    })
+    .await
+    .expect("the faults never named the failed mesh node");
+    assert!(
+        fault.message.contains("no tailnet here"),
+        "{}",
+        fault.message
+    );
+
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    assert!(mesh(&engine).is_none(), "the failure outlived its node");
     engine.shutdown().await;
 }

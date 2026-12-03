@@ -28,7 +28,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
     src.set_support(AvailableSupport::Unknown);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("warning".into()),
+            log_level: Some(concord_common::LogLevel::Warning),
             ..Default::default()
         })
         .await
@@ -127,7 +127,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
     assert!(fx.engine.watchdog_config().is_none());
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("info".into()),
+            log_level: Some(concord_common::LogLevel::Info),
             ..Default::default()
         })
         .await
@@ -185,7 +185,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
     assert_eq!(src.probes.load(Ordering::Relaxed), probes_before_b + 1);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("debug".into()),
+            log_level: Some(concord_common::LogLevel::Debug),
             ..Default::default()
         })
         .await
@@ -420,7 +420,7 @@ async fn t2a_consecutive_reload_keeps_proven_over_uncommissioned_b_and_dedups_b(
     assert_eq!(src.probes.load(Ordering::Relaxed), probes_after_b);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("debug".into()),
+            log_level: Some(concord_common::LogLevel::Debug),
             ..Default::default()
         })
         .await
@@ -524,7 +524,7 @@ async fn t2b_staged_unsupported_b_dedups_and_preserves_proven_across_setup_and_u
     assert_eq!(src.probes.load(Ordering::Relaxed), probes_before_b + 1);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("warning".into()),
+            log_level: Some(concord_common::LogLevel::Warning),
             ..Default::default()
         })
         .await
@@ -697,7 +697,7 @@ async fn t2c_deferred_update_preserves_proven_and_pending_start_dedups_repeat_b(
     assert_eq!(src.probes.load(Ordering::Relaxed), probes_before_ps + 1);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("info".into()),
+            log_level: Some(concord_common::LogLevel::Info),
             ..Default::default()
         })
         .await

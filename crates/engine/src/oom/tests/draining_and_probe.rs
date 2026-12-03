@@ -251,7 +251,7 @@ async fn t7_off_lock_probe_discards_stale_result_on_concurrent_slot_epoch_change
         let e = fx.engine.clone();
         async move {
             e.setup(SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: CoreOptions {
                     memory_watchdog: Some(true),
@@ -307,7 +307,7 @@ async fn t7_off_lock_probe_discards_stale_result_on_concurrent_slot_epoch_change
         let e = fx.engine.clone();
         async move {
             e.setup(SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: CoreOptions {
                     memory_watchdog: Some(true),
@@ -599,7 +599,7 @@ async fn a_reload_probes_the_platform_before_its_mitm_index_lands() {
         let e = fx.engine.clone();
         async move {
             e.setup(SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: CoreOptions {
                     memory_watchdog: Some(true),
@@ -664,7 +664,7 @@ async fn a_reload_sealed_before_it_plans_reads_no_platform_support() {
         let e = fx.engine.clone();
         async move {
             e.setup(SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options: CoreOptions {
                     memory_watchdog: Some(true),
@@ -745,7 +745,7 @@ async fn a_reload_probes_the_platform_before_it_revokes_the_mesh_node_in_force()
         .unwrap();
     };
     let setup = |memory_limit| SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions {
             memory_watchdog: Some(true),

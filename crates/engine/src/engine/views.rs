@@ -1,5 +1,5 @@
 use concord_common::sync::lock;
-use concord_common::{LogLevel, RouteStamp, RouteView};
+use concord_common::{RouteStamp, RouteView};
 use concord_config::general::ControllerCors;
 use concord_tun::Congestion;
 
@@ -40,14 +40,6 @@ impl Engine {
 
     pub fn clock_offset_nanos(&self) -> i64 {
         self.shared.clock.nanos()
-    }
-
-    pub async fn log_level(&self) -> Option<LogLevel> {
-        self.state
-            .lock()
-            .await
-            .as_ref()
-            .map(|applied| applied.general.log_level)
     }
 
     /// The profile's `external-controller` and `secret`; empty while a host owns them.
@@ -174,9 +166,12 @@ impl Engine {
         self.route.view()
     }
 
-    /// Services asked to run that did not start, as of the last apply, update, start or stop.
+    /// Services asked to run that did not start, as of the last apply, update, start or stop,
+    /// and the mesh node in service while it has failed.
     pub fn faults(&self) -> Vec<ServiceFault> {
-        self.faults.list()
+        let mut faults = self.faults.list();
+        faults.extend(self.shared.mesh.error().map(ServiceFault::mesh));
+        faults
     }
 
     pub fn tun_fault(&self) -> Option<ServiceFault> {

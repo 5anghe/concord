@@ -8,8 +8,8 @@ use concord_common::{
 };
 use concord_config::general::General;
 
-use super::Engine;
 use super::views::users_of;
+use super::{Engine, Outcome};
 use crate::apply::Applied;
 use crate::error::Failure;
 use crate::lan::LanPatch;
@@ -30,9 +30,9 @@ pub struct UpdateRequest {
     pub lan_allowed_ips: Option<Vec<String>>,
     pub lan_disallowed_ips: Option<Vec<String>>,
     pub mixed_port: Option<u16>,
-    pub find_process_mode: Option<String>,
-    pub mode: Option<String>,
-    pub log_level: Option<String>,
+    pub find_process_mode: Option<FindProcessMode>,
+    pub mode: Option<TunnelMode>,
+    pub log_level: Option<LogLevel>,
     pub ipv6: Option<bool>,
     pub tcp_concurrent: Option<bool>,
     pub unified_delay: Option<bool>,
@@ -257,27 +257,51 @@ impl Engine {
         self.intent.try_lock().is_ok()
     }
 
-    pub async fn update(&self, request: UpdateRequest) -> Result<(), Failure> {
+    pub async fn update(self: &Arc<Self>, request: UpdateRequest) -> Result<(), Failure> {
         self.update_as(Origin::Host, request).await.map(|_| ())
     }
 
-    pub async fn update_as(&self, origin: Origin, request: UpdateRequest) -> Result<u64, Failure> {
-        let ticket = self.life_ticket()?;
-        self.update_with(ticket, origin, request).await
-    }
-
-    /// Returns the change it made, or the last change when it made none.
-    pub async fn update_with(
-        &self,
-        ticket: LifeTicket,
+    pub async fn update_as(
+        self: &Arc<Self>,
         origin: Origin,
         request: UpdateRequest,
     ) -> Result<u64, Failure> {
-        let mut state = self.admitted(ticket).await?;
-        let Some(applied) = state.as_mut() else {
+        let ticket = self.life_ticket()?;
+        self.update_with(ticket, origin, request, None).await
+    }
+
+    /// Returns the change it made, or the last change when it made none. Once the request is
+    /// read, the update is the commit task's: a caller that goes away leaves it to finish.
+    pub async fn update_with(
+        self: &Arc<Self>,
+        ticket: LifeTicket,
+        origin: Origin,
+        request: UpdateRequest,
+        on_committed: Option<super::OnCommitted>,
+    ) -> Result<u64, Failure> {
+        let state = self.admitted(ticket).await?;
+        if state.is_none() {
             return Err(Failure::core("config is not applied"));
-        };
+        }
         let lan = LanPatch::of(&request)?;
+        let engine = Arc::clone(self);
+        self.hand_over(async move {
+            Ok(engine
+                .commit_update(state, origin, request, lan, on_committed)
+                .await)
+        })
+        .await
+    }
+
+    async fn commit_update(
+        &self,
+        mut state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
+        origin: Origin,
+        request: UpdateRequest,
+        lan: LanPatch,
+        on_committed: Option<super::OnCommitted>,
+    ) -> u64 {
+        let applied = state.as_mut().expect("checked before the hand-over");
         let before = Settled::of(applied, &self.shared.geo.urls.load());
         let general = &mut applied.general;
         if let Some(port) = request.mixed_port {
@@ -288,11 +312,7 @@ impl Engine {
         }
         lan.apply(general);
         let mut live = self.shared.tunnel.live();
-        if let Some(mode) = request
-            .find_process_mode
-            .as_deref()
-            .and_then(FindProcessMode::parse)
-        {
+        if let Some(mode) = request.find_process_mode {
             general.find_process_mode = mode;
             live.find_process_mode = mode;
         }
@@ -307,16 +327,12 @@ impl Engine {
                 .store(enabled, Ordering::Relaxed);
         }
         let (mut moved, mut reset) = (false, false);
-        if let Some(mode) = request.mode.as_deref().and_then(TunnelMode::parse) {
+        if let Some(mode) = request.mode {
             moved = general.mode != mode;
             general.mode = mode;
             live.mode = mode;
         }
-        if let Some(level) = request
-            .log_level
-            .as_deref()
-            .and_then(concord_common::LogLevel::parse)
-        {
+        if let Some(level) = request.log_level {
             general.log_level = level;
         }
         if let Some(enabled) = request.ipv6 {
@@ -330,6 +346,7 @@ impl Engine {
                 .outbounds
                 .set_dial_flags(general.tcp_concurrent, general.ipv6);
         }
+        let tun_on = request.tun.as_ref().is_some_and(|tun| tun.enable);
         if let Some(patch) = request.tun {
             applied.tun.enable = patch.enable;
             if let Some(auto_route) = patch.auto_route {
@@ -351,6 +368,9 @@ impl Engine {
         #[cfg(test)]
         self.test_hooks.pause_after_sync_watchdog().await;
         self.reconcile_listeners(applied).await;
+        if tun_on && self.tun_fault().is_some() {
+            applied.tun.enable = false;
+        }
         let general = &mut applied.general;
         let mut urls = (**self.shared.geo.urls.load()).clone();
         for (kind, link) in request.geox_url {
@@ -384,7 +404,12 @@ impl Engine {
         if !change.is_empty() {
             self.publish_change(&mut seq, origin, Change::General(change));
         }
-        Ok(*seq)
+        if let Some(on_committed) = on_committed {
+            on_committed(Outcome::Installed {
+                log_level: applied.general.log_level,
+            });
+        }
+        *seq
     }
 
     fn patch_credentials(
@@ -414,6 +439,8 @@ impl Engine {
     }
 }
 
+/// A patch's named values, read before anything changes: a value that names nothing refuses
+/// the whole patch, as mihomo refuses a PATCH body it cannot decode.
 /// What `update` can change that a host keeps, so a patch reports only what moved.
 struct Settled {
     mode: TunnelMode,
@@ -508,70 +535,101 @@ impl Engine {
         prepared_mitm: super::mitm::PreparedApplyOpt,
         publish_guard: super::mitm::PublishGuardOpt,
         applied: Applied,
+        save: Option<Vec<u8>>,
+        host_credential: Option<String>,
+        on_committed: Option<super::OnCommitted>,
     ) -> Result<(), Failure> {
-        #[cfg(test)]
-        self.test_hooks.pause_before_commit().await;
-        let mesh = self
-            .plan_mesh_for_setup(applied.mesh.clone())
-            .await
-            .map_err(|concord_mesh::Stale| Failure::core("mesh candidate is stale"))?;
-        let merged_options = self.merge_options(&options);
-        let next_watchdog = self
-            .is_running()
-            .then(|| self.watchdog_config_for_options(&merged_options, &applied));
-        let reload = self.watchdog.prepare_reload(next_watchdog);
-        #[cfg(test)]
-        self.test_hooks.pause_after_reload_plan().await;
-        let persisted = self
-            .mitm
-            .persist_prepared(prepared_mitm, publish_guard)
-            .await?;
-        let resolver = runtime.dns.clone();
-        let mut post_commit: Option<super::mitm::AppliedPostCommitOpt> = None;
-        let mesh = || Self::apply_mesh(mesh);
-        let install = || {
-            post_commit = Some(self.install_committed_state(
-                &mut state,
-                merged_options,
-                globals,
-                warnings,
-                selected_file,
-                &outbounds,
-                &runtime,
-                persisted,
-                applied,
-            ));
-        };
-        self.reload_watchdog_and_install(origin, reload, crate::oom::CommitSteps { mesh, install })
-            .await;
-        let post_commit = post_commit.expect("install ran");
-        self.mitm.finish_post_commit(post_commit).await;
-        drop(apply_guard);
-        #[cfg(test)]
-        self.test_hooks.pause_after_install().await;
-        #[cfg(test)]
-        {
-            let hook = lock(&self.pause_after_apply_before_dns).take();
-            if let Some((entered_tx, resume_rx)) = hook {
-                let _ = entered_tx.send(());
-                let _ = resume_rx.await;
+        let fell_back = applied.fell_back;
+        let committed = async {
+            #[cfg(test)]
+            self.test_hooks.pause_before_commit().await;
+            let mesh = self
+                .plan_mesh_for_setup(applied.mesh.clone())
+                .await
+                .map_err(|concord_mesh::Stale| Failure::core("mesh candidate is stale"))?;
+            let merged_options = self.merge_options(&options);
+            let next_watchdog = self
+                .is_running()
+                .then(|| self.watchdog_config_for_options(&merged_options, &applied));
+            let reload = self.watchdog.prepare_reload(next_watchdog);
+            #[cfg(test)]
+            self.test_hooks.pause_after_reload_plan().await;
+            if let Some(bytes) = save {
+                crate::apply::save_profile(&home, bytes).await?;
             }
+            let persisted = self
+                .mitm
+                .persist_prepared(prepared_mitm, publish_guard)
+                .await?;
+            let resolver = runtime.dns.clone();
+            let mut post_commit: Option<super::mitm::AppliedPostCommitOpt> = None;
+            let mesh = || Self::apply_mesh(mesh);
+            let install = || {
+                post_commit = Some(self.install_committed_state(
+                    &mut state,
+                    merged_options,
+                    globals,
+                    warnings,
+                    selected_file,
+                    &outbounds,
+                    &runtime,
+                    persisted,
+                    applied,
+                ));
+            };
+            self.reload_watchdog_and_install(
+                origin,
+                reload,
+                crate::oom::CommitSteps { mesh, install },
+            )
+            .await;
+            if let Some(line) = &host_credential {
+                self.set_host_credential(line);
+            }
+            let post_commit = post_commit.expect("install ran");
+            self.mitm.finish_post_commit(post_commit).await;
+            drop(apply_guard);
+            #[cfg(test)]
+            self.test_hooks.pause_after_install().await;
+            #[cfg(test)]
+            {
+                let hook = lock(&self.pause_after_apply_before_dns).take();
+                if let Some((entered_tx, resume_rx)) = hook {
+                    let _ = entered_tx.send(());
+                    let _ = resume_rx.await;
+                }
+            }
+            let applied_ref = state.as_ref().expect("applied installed in commit");
+            self.start_applied_services(
+                &home,
+                applied_ref,
+                resolver,
+                outbounds,
+                selections,
+                deferred_geo,
+                rule_providers,
+            )
+            .await;
+            Ok(())
         }
-        let applied_ref = state.as_ref().expect("applied installed in commit");
-        self.start_applied_services(
-            &home,
-            applied_ref,
-            resolver,
-            outbounds,
-            selections,
-            deferred_geo,
-            rule_providers,
-        )
         .await;
+        if let Some(on_committed) = on_committed {
+            on_committed(match &committed {
+                Err(failure) => Outcome::Failed(failure),
+                Ok(()) => {
+                    let log_level = state.as_ref().expect("installed").general.log_level;
+                    if fell_back {
+                        Outcome::InstalledDefault { log_level }
+                    } else {
+                        Outcome::Installed { log_level }
+                    }
+                }
+            });
+        }
         drop(state);
         self.own
             .spawn_blocking(concord_platform::release_free_memory);
-        Ok(())
+        committed
     }
 
     #[expect(
@@ -597,15 +655,18 @@ impl Engine {
         }
         globals.put_in_force(&self.shared);
         self.warnings.store(Arc::new(warnings));
-        if let Some(servers) = lock(&self.system_dns).clone() {
-            runtime.dns.set_system_servers(servers);
-        }
         self.selected_file.install(selected_file, outbounds);
         #[cfg(test)]
         if let Some(hook) = lock(&self.before_install).take() {
             hook();
         }
         {
+            // `update_system_dns` holds this lock while it writes the servers and the runtime
+            // in force, so the runtime installed here misses no update.
+            let system_dns = lock(&self.system_dns);
+            if let Some(servers) = system_dns.clone() {
+                runtime.dns.set_system_servers(servers);
+            }
             let stats_enabled = lock(&self.rule_stats_enabled);
             self.shared.tunnel.install(runtime.clone());
             runtime.program.set_stats_enabled(*stats_enabled);

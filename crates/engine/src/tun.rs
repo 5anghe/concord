@@ -5,8 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::cidr::IpCidrSet;
 use concord_common::{
-    BoxStream, FlowHandler, FlowMeta, IcmpAnswer, Initiator, SockOpts, Tasks, UdpFlow, UdpPayload,
-    UdpReply,
+    BoxStream, FlowHandler, FlowMeta, IcmpAnswer, Initiator, Origin, SockOpts, Tasks, UdpFlow,
+    UdpPayload, UdpReply,
 };
 use concord_config::net::IpCidr;
 use concord_config::tun::TunConfig;
@@ -317,26 +317,36 @@ impl Engine {
         !self.is_android()
     }
 
-    /// Turns TUN on with this device, and off again if it did not come up.
-    pub async fn start_named_tun(&self, device: Option<String>) -> Result<(), TunStartError> {
-        self.update(UpdateRequest {
+    /// Turns TUN on with this device. The commit turns it off again if the device did not come
+    /// up, whether or not the caller still waits.
+    pub async fn start_named_tun(
+        self: &Arc<Self>,
+        device: Option<String>,
+    ) -> Result<(), TunStartError> {
+        let ticket = self.life_ticket()?;
+        let (fault_tx, fault_rx) = tokio::sync::oneshot::channel();
+        let engine = self.clone();
+        let on_committed: crate::OnCommitted = Box::new(move |_| {
+            let _ = fault_tx.send(engine.tun_fault());
+        });
+        let request = UpdateRequest {
             tun: Some(TunPatch {
                 enable: true,
                 device,
                 auto_route: None,
             }),
             ..UpdateRequest::default()
-        })
-        .await?;
-        if let Some(fault) = self.tun_fault() {
-            self.disable_tun().await?;
-            return Err(TunStartError::Unavailable(fault.message));
+        };
+        self.update_with(ticket, Origin::Host, request, Some(on_committed))
+            .await?;
+        match fault_rx.await {
+            Ok(Some(fault)) => Err(TunStartError::Unavailable(fault.message)),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Turns off the TUN device the core opened by name.
-    pub async fn disable_tun(&self) -> Result<(), Failure> {
+    pub async fn disable_tun(self: &Arc<Self>) -> Result<(), Failure> {
         self.update(UpdateRequest {
             tun: Some(TunPatch {
                 enable: false,

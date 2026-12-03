@@ -716,9 +716,7 @@ fn user_agent(general: &General) -> String {
 mod env;
 mod profile;
 use env::{dial_env, stage_mesh, tailscale_spec};
-#[cfg(test)]
-pub(crate) use profile::load_profile;
-pub(crate) use profile::load_profile_checked;
+pub(crate) use profile::{load_profile_checked, save_profile};
 
 #[cfg(test)]
 mod tests {

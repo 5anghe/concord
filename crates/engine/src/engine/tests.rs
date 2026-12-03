@@ -48,7 +48,7 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
         engine
             .setup(SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -124,7 +124,7 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
     drop(reserved);
     let home_dir = home.path().to_str().unwrap();
     let request = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: BTreeMap::new(),
         options: CoreOptions::default(),
     };
@@ -212,7 +212,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
     std::fs::write(home.path().join("config.yaml"), config).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -370,12 +370,87 @@ pub(super) async fn running_as(
     (engine, port, home)
 }
 
+/// The profile an apply would install from `source`, read as the apply reads it.
+async fn staged(
+    engine: &Engine,
+    home: &Arc<HomeDir>,
+    source: ProfileSource,
+) -> Option<concord_config::Profile> {
+    match apply::load_profile_checked(&engine.shared, home, source, |_| Ok(())).await {
+        Ok(Ok((profile, (), _))) => Some(profile),
+        _ => None,
+    }
+}
+
 pub(super) fn setup_request() -> SetupRequest {
     SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: BTreeMap::new(),
         options: CoreOptions::default(),
     }
+}
+
+const UNBUILDABLE: &str = "mixed-port: 0\ngeox-url:\n  mmdb: http://127.0.0.1:1/country.mmdb\n\
+                           tls:\n  custom-certificates: [not a certificate]\n\
+                           rules:\n  - GEOIP,CN,DIRECT\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_that_owns_its_profile_keeps_running_the_one_a_rejected_profile_would_replace() {
+    let engine = bare_engine();
+    engine.set_profile_controller(true);
+    let (engine, port, home) = running_as(engine, "rules:\n  - MATCH,DIRECT\n").await;
+    let working = std::fs::read(home.path().join("config.yaml")).unwrap();
+
+    let rejected = engine
+        .setup(SetupRequest {
+            source: ProfileSource::Text(UNBUILDABLE.into()),
+            ..setup_request()
+        })
+        .await;
+    assert!(
+        matches!(
+            rejected,
+            Err(Failure::ConfigRejected {
+                fell_back: false,
+                ..
+            })
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        engine.general().await.unwrap().mixed_port,
+        port,
+        "the rejected profile replaced the running one"
+    );
+    assert_eq!(
+        std::fs::read(home.path().join("config.yaml")).unwrap(),
+        working
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_that_fails_to_build_is_not_saved_as_the_working_one() {
+    let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let working = std::fs::read(home.path().join("config.yaml")).unwrap();
+
+    let rejected = engine
+        .setup(SetupRequest {
+            source: ProfileSource::Text(UNBUILDABLE.into()),
+            ..setup_request()
+        })
+        .await;
+    assert!(
+        matches!(rejected, Err(Failure::ConfigRejected { .. })),
+        "{rejected:?}"
+    );
+    assert!(engine.is_configured(), "a host gets the built-in default");
+    assert_eq!(
+        std::fs::read(home.path().join("config.yaml")).unwrap(),
+        working,
+        "the profile that was rejected was saved as the working one"
+    );
+    engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -396,7 +471,7 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
     )
     .unwrap();
     let home_dir = engine.home().unwrap();
-    let profile = apply::load_profile(&engine.shared, &home_dir, None)
+    let profile = staged(&engine, &home_dir, ProfileSource::Working)
         .await
         .unwrap();
     let built = apply::build(
@@ -537,7 +612,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
     write_cfg(0);
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -560,7 +635,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
             write_cfg(round);
             engine
                 .setup(SetupRequest {
-                    base: None,
+                    source: crate::ProfileSource::Working,
                     selected: BTreeMap::new(),
                     options: CoreOptions::default(),
                 })
@@ -762,7 +837,6 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
     use concord_rules::RuleSetStore;
 
-    use crate::apply;
     use crate::resources::RuleProviders;
 
     let dir = tempfile::tempdir().unwrap();
@@ -788,38 +862,42 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     )
     .unwrap();
 
-    // 1. config.apply (load_profile) rejects external source, hard-link source, and hard-link config.yaml.
+    // 1. An apply refuses an external source, a hard-linked source and a hard-linked config.yaml.
     assert!(
-        apply::load_profile(
-            &engine.shared,
+        staged(
+            &engine,
             &home,
-            Some((ext_cfg.to_string_lossy().into_owned(), "{}".into()))
+            ProfileSource::Merged {
+                path: ext_cfg.to_string_lossy().into_owned(),
+                overlay: "{}".into()
+            }
         )
         .await
-        .is_err(),
-        "load_profile must reject external source when elevated"
+        .is_none(),
+        "an apply must refuse an external source when elevated"
     );
     assert!(
-        apply::load_profile(
-            &engine.shared,
+        staged(
+            &engine,
             &home,
-            Some((
-                dir.path()
+            ProfileSource::Merged {
+                path: dir
+                    .path()
                     .join("config.yaml")
                     .to_string_lossy()
                     .into_owned(),
-                "{}".into()
-            ))
+                overlay: "{}".into()
+            }
         )
         .await
-        .is_err(),
-        "load_profile must reject hard-linked source when elevated"
+        .is_none(),
+        "an apply must refuse a hard-linked source when elevated"
     );
     assert!(
-        apply::load_profile(&engine.shared, &home, None)
+        staged(&engine, &home, ProfileSource::Working)
             .await
-            .is_err(),
-        "load_profile(None) must reject hard-linked config.yaml when elevated"
+            .is_none(),
+        "an apply must refuse a hard-linked config.yaml when elevated"
     );
 
     // 2. proxy.definition rejects hard-linked config.yaml and reads single-link config.yaml.
@@ -849,7 +927,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     let cfg_with_mod =
         "mitm:\n  modules:\n    - name: m\n      path: hard.sgmodule\nrules:\n  - MATCH,DIRECT\n";
     std::fs::write(dir.path().join("config.yaml"), cfg_with_mod).unwrap();
-    let profile = apply::load_profile(&engine.shared, &home, None)
+    let profile = staged(&engine, &home, ProfileSource::Working)
         .await
         .unwrap();
     assert!(
@@ -1106,7 +1184,7 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
     );
     std::fs::write(home.path().join("config.yaml"), failing_yaml).unwrap();
     let home_dir = engine.home().unwrap();
-    let profile = apply::load_profile(&engine.shared, &home_dir, None)
+    let profile = staged(&engine, &home_dir, ProfileSource::Working)
         .await
         .unwrap();
     let built = apply::build(
@@ -1152,5 +1230,26 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
 
     srv1.abort();
     srv2.abort();
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_profile_file_changes_nothing() {
+    let (engine, port, home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let empty = home.path().join("empty.yaml");
+    std::fs::write(&empty, "").unwrap();
+
+    let file = engine
+        .read_profile_file(empty.to_str().unwrap().to_string())
+        .await
+        .unwrap();
+    let refused = engine
+        .setup(SetupRequest {
+            source: ProfileSource::File(file),
+            ..setup_request()
+        })
+        .await;
+    assert!(matches!(refused, Err(Failure::Config(_))), "{refused:?}");
+    assert_eq!(engine.general().await.unwrap().mixed_port, port);
     engine.shutdown().await;
 }

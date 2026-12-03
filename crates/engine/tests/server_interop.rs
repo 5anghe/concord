@@ -1132,7 +1132,7 @@ async fn start_concord(
     engine.init(home.to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1644,7 +1644,7 @@ async fn snell_random_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1816,7 +1816,7 @@ async fn mihomo_hysteria2_uses_concord_realm_server() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1957,7 +1957,7 @@ async fn mihomo_client_reaches_concord_hysteria2_via_realm() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2185,7 +2185,7 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
         .unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2408,7 +2408,7 @@ async fn mieru_tcp_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2523,7 +2523,7 @@ async fn vless_decryption_negative_and_restart_recovery() {
         engine.init(home.path().to_str().unwrap(), 0).unwrap();
         engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -2793,7 +2793,7 @@ async fn vless_decryption_failure_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -3158,7 +3158,7 @@ async fn xhttp_http_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })

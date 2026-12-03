@@ -79,10 +79,6 @@ pub(crate) fn read_file(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Fail
     })
 }
 
-pub async fn validate_config_bytes(bytes: Vec<u8>) -> Result<Option<String>, Failure> {
-    on_parse_stack(move || parse_raw(&bytes).err().map(|err| err.to_string())).await
-}
-
 pub async fn validate_config(scope: CallerScope, path: String) -> Result<Option<String>, Failure> {
     on_parse_stack(move || {
         let bytes = match read_file(&scope, &path) {

@@ -35,7 +35,8 @@ pub use concord_group::{
 };
 pub use concord_platform::{CallerScope, HomeDir};
 pub use engine::{
-    Engine, EngineConfig, MitmService, Providers, SetupRequest, TunPatch, UpdateRequest,
+    Engine, EngineConfig, MitmService, OnCommitted, Outcome, ProfileFile, ProfileSource, Providers,
+    SetupRequest, TunPatch, UpdateRequest,
 };
 pub use error::Failure;
 pub use faults::{Service, ServiceFault};
