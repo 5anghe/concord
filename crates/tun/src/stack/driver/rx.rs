@@ -96,7 +96,8 @@ impl<D: Device> Driver<D> {
             }
             round.packets += received.max(1);
             round.bytes += lens.iter().take(received).sum::<usize>();
-            self.stats
+            self.pool
+                .stats
                 .rx_packets
                 .fetch_add(received as u64, Ordering::Relaxed);
             let used = match received.checked_sub(1) {
@@ -115,7 +116,7 @@ impl<D: Device> Driver<D> {
                     .filter(|packet| !packet.is_empty())
                 {
                     Some(packet) => self.handle_packet(packet, gather),
-                    None => self.stats.count_drop(DropReason::Malformed),
+                    None => self.pool.stats.count_drop(DropReason::Malformed),
                 }
             }
             if gather.is_empty() && round.has_room() {

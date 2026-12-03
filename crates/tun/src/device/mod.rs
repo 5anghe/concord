@@ -37,6 +37,14 @@ pub trait Device: Send + Sync + 'static {
 
     fn poll_send(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>>;
 
+    /// Whether the driver can bound waiting after a real refusal of queued plain TCP data.
+    const TCP_WRITE_RETRY: bool = false;
+
+    /// Attempts one queued TCP data write immediately when `TCP_WRITE_RETRY` is enabled.
+    fn poll_try_send_tcp(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_send(cx, packet)
+    }
+
     /// Where a received packet starts in its slot; the lengths reported exclude it.
     fn rx_offset(&self) -> usize {
         0
@@ -124,6 +132,7 @@ pub trait Device: Send + Sync + 'static {
     }
 
     /// How many leading `packets` the call consumed, sent or counted in `failed`.
+    /// Zero retains the batch for a later attempt.
     fn poll_send_batch(
         &self,
         cx: &mut Context<'_>,

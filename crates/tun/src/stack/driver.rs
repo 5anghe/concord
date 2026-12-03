@@ -25,11 +25,11 @@ use super::own_wake::OwnWake;
 use super::pool::{Slot, TxPool};
 use super::queues::Queues;
 use super::replies::ReplySources;
-use super::stats::{StackStats, report};
+use super::stats::report;
 use super::udp::{TABLE_LIMIT, UdpTable};
 use super::{DnsConfig, FlowSink, StackOptions};
 use crate::device::{Device, MAX_BATCH};
-use tx::PoolEgress;
+use tx::{BlockedFrame, PoolEgress};
 
 const RX_BATCH: usize = 64;
 const RX_BATCH_START: usize = 8;
@@ -211,7 +211,6 @@ struct Driver<D: Device> {
     dev: D,
     tcp: TcpStack,
     pool: Arc<TxPool>,
-    stats: Arc<StackStats>,
     sink: Arc<dyn FlowSink>,
     handlers: Tasks,
     dns: Option<Arc<DnsConfig>>,
@@ -220,6 +219,7 @@ struct Driver<D: Device> {
     fragments: Reassembler,
     reassembled: Vec<u8>,
     inflight: VecDeque<Slot>,
+    blocked_frame: Option<BlockedFrame>,
     /// Room for one batch of reads: a batch's TCP payload goes to attached sockets straight
     /// from here when the batch ends.
     rx_buf: SparseBuf,
@@ -254,9 +254,9 @@ impl<D: Device> Driver<D> {
             (L4Checksum::Full, 0)
         };
         let slots = tx_pool_slots(mtu);
-        let pool = TxPool::new(slots, mtu);
-        let pool = Arc::new(pool.with_offload(checksum, segment_limit));
         let stats = Arc::clone(&options.stats);
+        let pool = TxPool::new(slots, mtu, Arc::clone(&stats));
+        let pool = Arc::new(pool.with_offload(checksum, segment_limit));
         let udp_timeout = i64::try_from(options.udp_timeout.as_micros()).unwrap_or(i64::MAX);
         let pool_limit = match &queue {
             QueueRole::Single => POOL_LIMIT,
@@ -281,23 +281,17 @@ impl<D: Device> Driver<D> {
         Driver {
             dev,
             tcp,
-            udp: UdpTable::new(
-                udp_timeout,
-                Arc::clone(&pool),
-                replies.queue(),
-                mtu,
-                Arc::clone(&stats),
-            )
-            .with_limit(udp_limit),
+            udp: UdpTable::new(udp_timeout, Arc::clone(&pool), replies.queue(), mtu)
+                .with_limit(udp_limit),
             replies,
             pool,
-            stats,
             sink,
             handlers: options.tasks.clone(),
             dns: options.dns.clone(),
             fragments: Reassembler::default(),
             reassembled: Vec::new(),
             inflight: VecDeque::with_capacity(device_batch),
+            blocked_frame: None,
             rx_buf: SparseBuf::zeroed(rx_stride * RX_BATCH),
             rx_stride,
             rx_extended: false,
@@ -342,12 +336,13 @@ impl<D: Device> Driver<D> {
             if std::mem::take(&mut first) {
                 replies_left = self.replies.drain();
             }
-            deadline = self
-                .tcp
-                .poll(&mut PoolEgress::new(&self.pool, &self.dev, &self.inflight));
+            let mut egress = PoolEgress::new(&self.pool, &self.dev, self.tx_empty());
+            deadline = self.tcp.poll(&mut egress);
             self.announce();
             busy |= self.flush(cx);
-            busy |= self.tcp.has_blocked() && self.pool.free_count() > 0;
+            busy |= self.blocked_frame.is_none()
+                && self.tcp.has_blocked()
+                && self.pool.free_count() > 0;
         }
         let now = self.tcp.now();
         self.fragments.expire(now);
@@ -355,7 +350,7 @@ impl<D: Device> Driver<D> {
             let now_i = i64::try_from(now).unwrap_or(i64::MAX);
             self.udp.sweep(now_i);
             report(
-                &self.stats.udp_sessions,
+                &self.pool.stats.udp_sessions,
                 &mut self.udp_reported,
                 self.udp.len(),
             );
@@ -365,7 +360,7 @@ impl<D: Device> Driver<D> {
             self.next_sweep = now + SWEEP_INTERVAL;
         }
         report(
-            &self.stats.tcp_active,
+            &self.pool.stats.tcp_active,
             &mut self.tcp_reported,
             self.tcp.len(),
         );
@@ -381,10 +376,14 @@ impl<D: Device> Driver<D> {
     }
 
     fn arm_timer(&mut self, cx: &mut Context<'_>, deadline: Option<u64>) {
-        let next = [deadline, self.fragments.next_deadline()]
-            .into_iter()
-            .flatten()
-            .fold(self.next_sweep, u64::min);
+        let next = [
+            deadline,
+            self.fragments.next_deadline(),
+            self.blocked_frame.as_ref().map(|frame| frame.deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(self.next_sweep, u64::min);
         self.sleep.as_mut().reset(self.tcp.instant_at(next));
         if self.sleep.as_mut().poll(cx).is_ready() {
             cx.waker().wake_by_ref();
@@ -422,6 +421,241 @@ mod owner_tests {
     }
 
     #[tokio::test]
+    async fn zero_progress_preserves_the_full_unattempted_suffix() {
+        struct Partial(std::sync::Mutex<Vec<u8>>, std::sync::atomic::AtomicBool);
+
+        impl Device for Partial {
+            const BATCH: usize = 3;
+
+            fn poll_recv(&self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_send(&self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+                unreachable!()
+            }
+
+            fn poll_send_batch(
+                &self,
+                _: &mut Context<'_>,
+                packets: &[&[u8]],
+                _: &mut usize,
+            ) -> Poll<usize> {
+                let id = packets[0][0];
+                concord_common::sync::lock(&self.0).push(id);
+                Poll::Ready(usize::from(id != 2 || self.1.load(Ordering::Relaxed)))
+            }
+        }
+
+        let mut driver = Driver::new(
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
+            Partial(Default::default(), Default::default()),
+            Arc::new(Idle),
+            QueueRole::Single,
+        );
+        let free = driver.pool.free_count();
+        for id in 1..=3 {
+            let mut slot = driver.pool.take_free().unwrap();
+            slot.buf[0] = id;
+            slot.len = 1;
+            driver.pool.push_filled(slot);
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        driver.flush(&mut cx);
+        assert_eq!(*concord_common::sync::lock(&driver.dev.0), [1, 2]);
+        assert_eq!(driver.pool.free_count(), free - 2);
+        assert_eq!(driver.pool.stats.snapshot().tx_errors, 0);
+        driver.dev.1.store(true, Ordering::Relaxed);
+        driver.flush(&mut cx);
+        assert_eq!(*concord_common::sync::lock(&driver.dev.0), [1, 2, 2, 3]);
+        assert_eq!(driver.pool.free_count(), free);
+        assert_eq!(driver.pool.stats.snapshot().tx_errors, 0);
+    }
+
+    fn queue_tcp<D: Device>(driver: &Driver<D>, payload: &[u8], segment: u16) {
+        use concord_netstack::wire::{FLAG_ACK, TcpHeader, emit_tcp};
+        let mut slot = driver.pool.take_free().unwrap();
+        let header = TcpHeader {
+            src: "10.0.0.1:80".parse().unwrap(),
+            dst: "10.0.0.2:5000".parse().unwrap(),
+            seq: 1000,
+            ack: 1000,
+            flags: FLAG_ACK,
+            window: 4096,
+        };
+        slot.len = emit_tcp(
+            &mut slot.buf,
+            &header,
+            &Default::default(),
+            payload.len(),
+            L4Checksum::Full,
+            |out| {
+                out.copy_from_slice(payload);
+                Some(())
+            },
+        )
+        .unwrap();
+        slot.segment = segment;
+        driver.pool.push_filled(slot);
+    }
+
+    #[derive(Default)]
+    struct WriteGate {
+        writable: std::sync::atomic::AtomicBool,
+        sent: std::sync::Mutex<Vec<u8>>,
+        attempts: AtomicU8,
+    }
+
+    impl Device for WriteGate {
+        const TCP_WRITE_RETRY: bool = true;
+
+        fn poll_recv(&self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_try_send_tcp(
+            &self,
+            cx: &mut Context<'_>,
+            packet: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            match self.poll_send(cx, packet) {
+                Poll::Pending => Poll::Ready(Err(io::ErrorKind::WouldBlock.into())),
+                result => result,
+            }
+        }
+
+        fn poll_send(&self, _: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
+            if !self.writable.load(Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            self.record(packet)
+        }
+
+        fn poll_send_segmented(
+            &self,
+            _: &mut Context<'_>,
+            packet: &[u8],
+            _: u16,
+        ) -> Poll<io::Result<usize>> {
+            self.record(packet)
+        }
+    }
+
+    impl WriteGate {
+        fn record(&self, packet: &[u8]) -> Poll<io::Result<usize>> {
+            use concord_netstack::wire::{Parsed, parse_packet, parse_tcp};
+
+            let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+                panic!("invalid TCP frame")
+            };
+            let payload = parse_tcp(view.l4).unwrap().payload;
+            if let Some(id) = payload.first() {
+                concord_common::sync::lock(&self.sent).push(*id);
+            }
+            Poll::Ready(Ok(packet.len()))
+        }
+    }
+
+    fn write_gate() -> Driver<WriteGate> {
+        Driver::new(
+            StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
+            WriteGate::default(),
+            Arc::new(Idle),
+            QueueRole::Single,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_plain_tcp_frame_releases_its_slot_and_expires() {
+        let mut driver = write_gate();
+        let free = driver.pool.free_count();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        queue_tcp(&driver, &[1], 0);
+        driver.flush(&mut cx);
+        assert_eq!(driver.dev.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(driver.pool.free_count(), free);
+        assert!(driver.blocked_frame.is_some());
+
+        tokio::time::advance(Duration::from_micros(3749)).await;
+        driver.flush(&mut cx);
+        assert_eq!(driver.pool.stats.snapshot().tx_errors, 0);
+        tokio::time::advance(Duration::from_micros(1)).await;
+        driver.flush(&mut cx);
+        assert!(driver.blocked_frame.is_none());
+        assert_eq!(driver.pool.stats.snapshot().tx_errors, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_gso_stays_behind_the_refused_plain_tcp_frame() {
+        let mut driver = write_gate();
+        let free = driver.pool.free_count();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        queue_tcp(&driver, &[1], 0);
+        queue_tcp(&driver, &[2, 2], 1);
+        driver.flush(&mut cx);
+        assert_eq!(driver.pool.free_count(), free - 1);
+        assert!(concord_common::sync::lock(&driver.dev.sent).is_empty());
+        assert!(!driver.tx_empty());
+
+        driver.dev.writable.store(true, Ordering::Relaxed);
+        driver.flush(&mut cx);
+        assert_eq!(driver.pool.free_count(), free);
+        assert_eq!(*concord_common::sync::lock(&driver.dev.sent), [1, 2]);
+        assert_eq!(driver.pool.stats.snapshot().tx_errors, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dns_answer_finishes_when_the_transmit_pool_is_full() {
+        struct Answer;
+
+        #[async_trait::async_trait]
+        impl crate::DnsHijack for Answer {
+            async fn answer(&self, _: &[u8]) -> Option<Vec<u8>> {
+                Some(vec![42; 12])
+            }
+        }
+
+        let tracker = tokio_util::task::TaskTracker::new();
+        let options = StackOptions {
+            dns: Some(Arc::new(DnsConfig {
+                matcher: crate::DnsMatcher::parse(["any:53"]).unwrap(),
+                handler: Arc::new(Answer),
+            })),
+            ..StackOptions::new(Tasks::current(tracker.clone(), CancellationToken::new()))
+        };
+        let mut driver = Driver::new(options, Silent, Arc::new(Idle), QueueRole::Single);
+        let mut occupied = Vec::new();
+        driver.pool.take_up_to(&mut occupied, usize::MAX);
+        let mut packet = [0; 128];
+        let len = concord_netstack::wire::build_udp(
+            &mut packet,
+            "10.0.0.2:5000".parse().unwrap(),
+            "10.0.0.1:53".parse().unwrap(),
+            &[0; 12],
+            L4Checksum::Full,
+        )
+        .unwrap();
+
+        tracker.close();
+        driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
+        tokio::time::timeout(Duration::from_millis(100), tracker.wait())
+            .await
+            .expect("DNS reply waited for a transmit slot");
+        driver.pool.give_back(&mut occupied, 0);
+        assert!(driver.pool.pop_filled().is_none());
+        driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
+        tracker.wait().await;
+        assert!(driver.pool.pop_filled().is_some());
+    }
+
+    #[tokio::test]
     async fn a_directed_broadcast_fragment_does_not_enter_reassembly() {
         use concord_netstack::wire::{emit_ip, finish, sum_bytes};
 
@@ -440,7 +674,7 @@ mod owner_tests {
         frame[10..12].copy_from_slice(&checksum.to_be_bytes());
         driver.handle_packet(&frame, &mut concord_netstack::Gather::default());
         assert!(driver.fragments.is_empty());
-        assert_eq!(driver.stats.snapshot().rx_dropped, 1);
+        assert_eq!(driver.pool.stats.snapshot().rx_dropped, 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,10 +1,9 @@
-use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
 use concord_netstack::Egress;
-use concord_netstack::wire::L4Checksum;
+use concord_netstack::wire::{L4Checksum, L4Kind, Parsed, parse_packet, parse_tcp};
 
 use super::{Driver, MAX_FRAME};
 use crate::device::{Device, MAX_BATCH};
@@ -19,8 +18,8 @@ pub(super) struct PoolEgress<'a, D> {
 }
 
 impl<'a, D: Device> PoolEgress<'a, D> {
-    pub(super) fn new(pool: &'a TxPool, dev: &'a D, inflight: &VecDeque<Slot>) -> Self {
-        let direct = inflight.is_empty() && !pool.has_filled();
+    pub(super) fn new(pool: &'a TxPool, dev: &'a D, queue_empty: bool) -> Self {
+        let direct = queue_empty && !pool.has_filled();
         PoolEgress { pool, dev, direct }
     }
 }
@@ -83,8 +82,28 @@ impl<D: Device> Egress for PoolEgress<'_, D> {
     }
 }
 
+const RETRY_BUDGET: u64 = 3750;
+
+pub(super) struct BlockedFrame {
+    packet: Vec<u8>,
+    pub(super) deadline: u64,
+}
+
+fn plain_tcp_data<D: Device>(slot: &Slot) -> bool {
+    D::TCP_WRITE_RETRY
+        && matches!(parse_packet(slot.packet()), Ok(Parsed::Packet(view))
+        if view.kind == L4Kind::Tcp && parse_tcp(view.l4).is_ok_and(|seg| !seg.payload.is_empty()))
+}
+
 impl<D: Device> Driver<D> {
+    pub(super) fn tx_empty(&self) -> bool {
+        self.inflight.is_empty() && self.blocked_frame.is_none()
+    }
+
     pub(super) fn flush(&mut self, cx: &mut Context<'_>) -> bool {
+        if !self.retry_blocked_frame(cx) {
+            return false;
+        }
         let batch = self.dev.send_batch().clamp(1, MAX_BATCH);
         let mut released = false;
         loop {
@@ -106,7 +125,7 @@ impl<D: Device> Driver<D> {
                     return released;
                 };
                 if let Err(err) = result {
-                    self.stats.tx_errors.fetch_add(1, Ordering::Relaxed);
+                    self.pool.stats.tx_errors.fetch_add(1, Ordering::Relaxed);
                     if err.kind() == io::ErrorKind::InvalidInput {
                         tracing::warn!("tun refused a segmented frame, sending segments: {err}");
                         self.pool.segment_limit.store(0, Ordering::Relaxed);
@@ -121,8 +140,33 @@ impl<D: Device> Driver<D> {
             let plain = self
                 .inflight
                 .iter()
-                .take_while(|slot| slot.segment == 0)
+                .take_while(|slot| slot.segment == 0 && !plain_tcp_data::<D>(slot))
                 .count();
+            if plain == 0
+                && let Some(slot) = self.inflight.front()
+            {
+                let Poll::Ready(result) = self.dev.poll_try_send_tcp(cx, slot.packet()) else {
+                    return released;
+                };
+                if let Err(err) = result {
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        self.blocked_frame = Some(BlockedFrame {
+                            packet: slot.packet().to_vec(),
+                            deadline: self.tcp.now() + RETRY_BUDGET,
+                        });
+                    } else {
+                        self.pool.stats.tx_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if let Some(slot) = self.inflight.pop_front() {
+                    self.pool.release(slot);
+                }
+                if self.blocked_frame.is_some() {
+                    return true;
+                }
+                released = true;
+                continue;
+            }
             let mut packets: [&[u8]; MAX_BATCH] = [&[]; MAX_BATCH];
             for (packet, slot) in packets.iter_mut().zip(&self.inflight) {
                 *packet = slot.packet();
@@ -135,7 +179,8 @@ impl<D: Device> Driver<D> {
             if sent == 0 {
                 return released;
             }
-            self.stats
+            self.pool
+                .stats
                 .tx_errors
                 .fetch_add(failed as u64, Ordering::Relaxed);
             for slot in self.inflight.drain(..sent.min(self.inflight.len())) {
@@ -143,5 +188,24 @@ impl<D: Device> Driver<D> {
             }
             released = true;
         }
+    }
+
+    fn retry_blocked_frame(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(frame) = &self.blocked_frame else {
+            return true;
+        };
+        let sent = if self.tcp.now() >= frame.deadline {
+            false
+        } else {
+            let Poll::Ready(result) = self.dev.poll_send(cx, &frame.packet) else {
+                return false;
+            };
+            result.is_ok()
+        };
+        if !sent {
+            self.pool.stats.tx_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        self.blocked_frame = None;
+        true
     }
 }

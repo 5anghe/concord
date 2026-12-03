@@ -347,7 +347,7 @@ mod tests {
     }
 
     fn sources(slots: usize) -> (ReplySources, Arc<TxPool>) {
-        let pool = Arc::new(TxPool::new(slots, 256));
+        let pool = Arc::new(TxPool::new(slots, 256, Default::default()));
         (
             ReplySources::new(Arc::clone(&pool), 256, Arc::default()),
             pool,
@@ -542,13 +542,7 @@ mod tests {
     fn a_source_stays_with_the_queue_that_adopted_it() {
         let (mut first, _) = sources(16);
         let (mut second, second_pool) = sources(16);
-        let mut table = UdpTable::new(
-            1_000_000,
-            Arc::clone(&second_pool),
-            first.queue(),
-            256,
-            Arc::default(),
-        );
+        let mut table = UdpTable::new(1_000_000, Arc::clone(&second_pool), first.queue(), 256);
         let fake = Arc::new(Fake::default());
         fake.waits.store(true, Ordering::SeqCst);
         assert!(table.reply_for(local()).adopt(fake.clone()).is_ok());

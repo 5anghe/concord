@@ -14,6 +14,7 @@ use crate::device::Device;
 use crate::dns;
 use crate::stack::pool::TxPool;
 use crate::stack::stats::StackStats;
+use crate::stack::udp::try_write_local_reply;
 use crate::stack::{DnsConfig, Verdict, flow_key};
 
 const TAG_FLOW: u32 = 0;
@@ -71,14 +72,14 @@ impl<D: Device> Driver<D> {
     pub(super) fn handle_packet<'a>(&mut self, packet: &'a [u8], gather: &mut Gather<'a>) {
         let parsed = match parse_packet(packet) {
             Ok(parsed) => parsed,
-            Err(reason) => return self.stats.count_drop(reason),
+            Err(reason) => return self.pool.stats.count_drop(reason),
         };
         let dst = match &parsed {
             Parsed::Packet(view) => view.dst,
             Parsed::Fragment(view) => view.dst,
         };
         if self.options.broadcast == Some(dst) {
-            return self.stats.count_drop(DropReason::Martian);
+            return self.pool.stats.count_drop(DropReason::Martian);
         }
         match parsed {
             Parsed::Packet(view) => self.dispatch(&view, gather),
@@ -92,8 +93,8 @@ impl<D: Device> Driver<D> {
                             self.dispatch(&view, &mut own);
                             self.tcp.flush(&mut own);
                         }
-                        Ok(Parsed::Fragment(_)) => self.stats.count_drop(DropReason::Fragment),
-                        Err(reason) => self.stats.count_drop(reason),
+                        Ok(Parsed::Fragment(_)) => self.pool.stats.count_drop(DropReason::Fragment),
+                        Err(reason) => self.pool.stats.count_drop(reason),
                     }
                 }
                 self.reassembled = whole;
@@ -113,7 +114,7 @@ impl<D: Device> Driver<D> {
             L4Kind::Icmp => self.on_icmp(view),
             L4Kind::Udp => match self.parse_udp(view) {
                 Ok(udp) => self.on_udp(view, udp.src_port, udp.dst_port, udp.payload),
-                Err(reason) => self.stats.count_drop(reason),
+                Err(reason) => self.pool.stats.count_drop(reason),
             },
             L4Kind::Tcp => self.on_tcp(view, gather),
         }
@@ -123,7 +124,7 @@ impl<D: Device> Driver<D> {
         if !self.options.disable_icmp_forwarding {
             let request = view.packet.to_vec();
             let pool = Arc::clone(&self.pool);
-            let stats = Arc::clone(&self.stats);
+            let stats = Arc::clone(&self.pool.stats);
             let answer = Box::new(move || {
                 if let Ok(Parsed::Packet(view)) = parse_packet(&request) {
                     echo_reply(&pool, &stats, &view);
@@ -133,7 +134,7 @@ impl<D: Device> Driver<D> {
                 return;
             }
         }
-        echo_reply(&self.pool, &self.stats, view);
+        echo_reply(&self.pool, &self.pool.stats, view);
     }
 
     fn hijacks(dns: Option<&DnsConfig>, dst: SocketAddr) -> bool {
@@ -143,16 +144,19 @@ impl<D: Device> Driver<D> {
     fn on_udp(&mut self, view: &IpView<'_>, src_port: u16, dst_port: u16, payload: &[u8]) {
         let src = SocketAddr::new(view.src, src_port);
         let dst = SocketAddr::new(view.dst, dst_port);
-        self.stats.udp_packets.fetch_add(1, Ordering::Relaxed);
+        self.pool.stats.udp_packets.fetch_add(1, Ordering::Relaxed);
         let reply = self.udp.reply_for(src);
         if Self::hijacks(self.dns.as_deref(), dst) {
-            self.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
+            self.pool.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
             if let Some(dns) = self.dns.as_ref() {
                 let handler = Arc::clone(&dns.handler);
                 let query = payload.to_vec();
-                let reply = Arc::clone(reply);
+                let pool = Arc::clone(&self.pool);
+                let mtu = self.options.mtu;
                 self.handlers.spawn(async move {
-                    dns::answer_udp(handler, reply, dst, query).await;
+                    if let Some(answer) = dns::answer_udp(handler.as_ref(), &query).await {
+                        try_write_local_reply(&pool, mtu, src, dst, &answer);
+                    }
                 });
             }
             return;
@@ -176,14 +180,15 @@ impl<D: Device> Driver<D> {
     }
 
     fn on_tcp<'a>(&mut self, view: &IpView<'a>, gather: &mut Gather<'a>) {
+        let tx_empty = self.tx_empty();
         let arrival = match self.tcp.arrival(view.src, view.dst, view.l4) {
             Ok(arrival) => arrival,
-            Err(reason) => return self.stats.count_drop(reason),
+            Err(reason) => return self.pool.stats.count_drop(reason),
         };
         let reserved = if let Some((local, remote, syn)) = arrival.unbound() {
             match self
                 .queue
-                .route_unbound(local, remote, syn, view.packet, &self.stats)
+                .route_unbound(local, remote, syn, view.packet, &self.pool.stats)
             {
                 Route::Forwarded => return,
                 Route::Reserved => Some((local, remote)),
@@ -195,8 +200,9 @@ impl<D: Device> Driver<D> {
         let dns = self.dns.as_deref();
         let sink = &self.sink;
         let packet = view.packet;
+        let mut egress = PoolEgress::new(&self.pool, &self.dev, tx_empty);
         let result = arrival.deliver(
-            &mut PoolEgress::new(&self.pool, &self.dev, &self.inflight),
+            &mut egress,
             |remote, local| {
                 if Self::hijacks(dns, local) {
                     return Admit::Accept(TAG_DNS);
@@ -217,18 +223,18 @@ impl<D: Device> Driver<D> {
         }
         match result {
             TcpInput::Refused => {
-                self.stats.tcp_refused.fetch_add(1, Ordering::Relaxed);
+                self.pool.stats.tcp_refused.fetch_add(1, Ordering::Relaxed);
             }
-            TcpInput::Dropped(reason) => self.stats.count_drop(reason),
+            TcpInput::Dropped(reason) => self.pool.stats.count_drop(reason),
             TcpInput::Handled | TcpInput::Opened | TcpInput::Reset => {}
         }
     }
 
     pub(super) fn announce(&mut self) {
         while let Some(accepted) = self.tcp.take_accepted() {
-            self.stats.tcp_accepted.fetch_add(1, Ordering::Relaxed);
+            self.pool.stats.tcp_accepted.fetch_add(1, Ordering::Relaxed);
             if accepted.tag == TAG_DNS {
-                self.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
+                self.pool.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
                 if let Some(dns) = &self.dns {
                     self.handlers
                         .spawn(dns::serve_tcp(accepted.stream, Arc::clone(&dns.handler)));

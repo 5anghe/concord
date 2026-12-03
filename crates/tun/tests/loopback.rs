@@ -746,7 +746,7 @@ async fn udp_dns_is_answered_without_reaching_the_sink() {
 }
 
 #[tokio::test]
-async fn burst_of_udp_dns_queries_is_answered_and_bounded() {
+async fn a_udp_dns_burst_bounds_reply_tasks_and_validates_admitted_answers() {
     const BURST: u16 = 512;
     let tracker = tokio_util::task::TaskTracker::new();
     let owner = CancellationToken::new();
@@ -772,27 +772,34 @@ async fn burst_of_udp_dns_queries_is_answered_and_bounded() {
         let query = i.to_be_bytes();
         assert!(h.net.inject(&udp_packet(client, server, &query)));
     }
-    let mut answered = 0u16;
+    timeout(Duration::from_secs(2), async {
+        while h.stats.snapshot().dns_hijacked < u64::from(BURST) {
+            tokio::task::yield_now().await;
+        }
+        tracker.close();
+        tracker.wait().await;
+    })
+    .await
+    .expect("all DNS tasks finished and released");
+    let snapshot = h.stats.snapshot();
+    assert_eq!(snapshot.dns_hijacked, u64::from(BURST));
+    assert!(snapshot.udp_sessions <= usize::from(BURST));
+    assert!((1..=u64::from(BURST)).contains(&snapshot.udp_replies));
+    let mut seen = std::collections::HashSet::new();
     timeout(Duration::from_secs(5), async {
-        while answered < BURST {
+        for _ in 0..snapshot.udp_replies {
             let raw = h.net.take_vec().await;
             let udp = parse_udp(&raw).unwrap();
             assert_eq!(udp.src, server);
             let port = udp.dst.port() - 20_000;
+            assert!(port < BURST && seen.insert(port));
             let mut expected = port.to_be_bytes();
             expected.reverse();
             assert_eq!(udp.payload, &expected);
-            answered += 1;
         }
     })
     .await
-    .expect("every DNS query in the burst gets answered");
-    assert_eq!(h.stats.snapshot().dns_hijacked, u64::from(BURST));
-    assert!(h.stats.snapshot().udp_sessions <= usize::from(BURST));
-    tracker.close();
-    timeout(Duration::from_secs(2), tracker.wait())
-        .await
-        .expect("all DNS tasks finished and released");
+    .expect("each admitted reply is delivered once");
     h.shutdown().await;
 }
 

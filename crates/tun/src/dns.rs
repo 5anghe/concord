@@ -1,10 +1,9 @@
-use std::future::poll_fn;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_common::dns_relay;
 pub use concord_common::dns_relay::DnsHijack;
-use concord_common::{Address, UdpReply, dns_relay};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::options::Prefix;
@@ -65,17 +64,8 @@ impl DnsMatcher {
     }
 }
 
-pub(crate) async fn answer_udp(
-    hijack: Arc<dyn DnsHijack>,
-    reply: Arc<dyn UdpReply>,
-    to: SocketAddr,
-    query: Vec<u8>,
-) {
-    let Some(answer) = dns_relay::answer_datagram(hijack.as_ref(), &query, TIMEOUT).await else {
-        return;
-    };
-    let from = Address::Socket(to);
-    let _ = poll_fn(|cx| reply.poll_write_back(cx, &answer, &from)).await;
+pub(crate) async fn answer_udp(hijack: &dyn DnsHijack, query: &[u8]) -> Option<Vec<u8>> {
+    dns_relay::answer_datagram(hijack, query, TIMEOUT).await
 }
 
 pub(crate) async fn serve_tcp<S>(stream: S, hijack: Arc<dyn DnsHijack>)
@@ -87,11 +77,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
     use async_trait::async_trait;
     use concord_common::dns_relay::servfail;
-    use concord_common::sync::lock;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
@@ -111,20 +98,6 @@ mod tests {
     impl DnsHijack for Stalled {
         async fn answer(&self, _query: &[u8]) -> Option<Vec<u8>> {
             std::future::pending().await
-        }
-    }
-
-    struct Captured(std::sync::Mutex<Vec<Vec<u8>>>);
-
-    impl UdpReply for Captured {
-        fn poll_write_back(
-            &self,
-            _cx: &mut std::task::Context<'_>,
-            payload: &[u8],
-            _from: &Address,
-        ) -> std::task::Poll<io::Result<()>> {
-            lock(&self.0).push(payload.to_vec());
-            std::task::Poll::Ready(Ok(()))
         }
     }
 
@@ -202,19 +175,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_timed_out_udp_query_gets_servfail() {
-        let reply = Arc::new(Captured(Default::default()));
         let q = query(7, 0x01);
         let started = tokio::time::Instant::now();
-        answer_udp(
-            Arc::new(Stalled),
-            reply.clone(),
-            "10.0.0.1:53".parse().unwrap(),
-            q.clone(),
-        )
-        .await;
+        let answer = answer_udp(&Stalled, &q).await;
         assert_eq!(started.elapsed(), Duration::from_secs(10));
-        let sent = lock(&reply.0);
-        assert_eq!(sent.as_slice(), &[servfail(&q).unwrap()]);
+        assert_eq!(answer, servfail(&q));
     }
 
     #[tokio::test(start_paused = true)]

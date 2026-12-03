@@ -122,6 +122,15 @@ impl SocketReady {
     pub fn try_write<T>(&self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         self.try_io(WRITE, operation)
     }
+    /// A fresh write can succeed before the observer caches its first event.
+    pub fn write_now<T>(&self, mut write: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let mut attempted = false;
+        let result = self.try_write(|| {
+            attempted = true;
+            write()
+        });
+        if attempted { result } else { write() }
+    }
 }
 
 /// Registers once per connection; readiness and I/O remain concrete on the hot path.
@@ -137,6 +146,31 @@ pub trait SocketOwner: Send + Sync {
 #[allow(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_fresh_observer_cannot_refuse_an_unattempted_write() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use tokio::io::Interest;
+
+        let (near, mut far) = UnixStream::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        far.set_nonblocking(true).unwrap();
+        let near = Arc::new(near);
+        let observer = SocketObserver::register(near.clone(), Interest::WRITABLE).unwrap();
+        let ready = SocketReady::default();
+        ready.set_native(Some(observer));
+        assert_eq!(
+            ready.try_write(|| (&*near).write(b"X")).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        assert_eq!(ready.write_now(|| (&*near).write(b"Y")).unwrap(), 1);
+        let mut byte = [0];
+        far.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"Y");
+    }
 
     #[test]
     fn clearing_a_read_does_not_clear_a_concurrent_event() {

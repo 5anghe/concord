@@ -13,6 +13,32 @@ macro_rules! queued_device {
             self.queued()
         }
 
+        const TCP_WRITE_RETRY: bool = true;
+
+        fn poll_try_send_tcp(
+            &self,
+            cx: &mut Context<'_>,
+            packet: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let DeviceIo::Queued { device, ready, .. } = &self.inner else {
+                return self.poll_send(cx, packet);
+            };
+            let budget = ready!(tokio::task::coop::poll_proceed(cx));
+            let result = ready.write_now(|| {
+                #[cfg(target_os = "linux")]
+                if self.offload.vnet {
+                    let header = crate::vnet::header_for(packet, 0);
+                    let parts = [IoSlice::new(&header), IoSlice::new(packet)];
+                    return device
+                        .send_vectored(&parts)
+                        .map(|sent| sent.saturating_sub(crate::vnet::HEADER_LEN));
+                }
+                device.send(packet)
+            });
+            budget.made_progress();
+            Poll::Ready(result)
+        }
+
         fn socket_owner(&self) -> Option<std::sync::Arc<dyn concord_netstack::SocketOwner>> {
             self.queue_owner()
         }

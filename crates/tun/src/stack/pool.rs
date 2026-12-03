@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Poll, Waker};
 
 use concord_common::sync::lock;
 use concord_netstack::wire::L4Checksum;
 use futures_util::task::AtomicWaker;
+
+use super::stats::StackStats;
 
 pub(crate) struct Slot {
     pub buf: Vec<u8>,
@@ -39,6 +41,21 @@ struct PoolState {
 }
 
 impl PoolState {
+    fn acquire<T>(
+        &mut self,
+        value: Option<T>,
+        waker: Option<&Waker>,
+        need: usize,
+    ) -> Poll<Option<T>> {
+        if value.is_none()
+            && let Some(waker) = waker
+        {
+            self.wait(waker, need);
+            return Poll::Pending;
+        }
+        Poll::Ready(value)
+    }
+
     /// One place per task, however often it is polled before a slot comes back.
     fn wait(&mut self, waker: &Waker, need: usize) {
         match self
@@ -56,19 +73,20 @@ impl PoolState {
 }
 
 /// Fixed packet buffers shared by every writer to the device: the stack's own segments,
-/// UDP replies and echo replies are built in place and queued for the driver, so nothing
-/// is allocated per packet.
+/// UDP replies and echo replies are built in place here. The driver can retain one refused
+/// TCP data frame outside the pool.
 pub(crate) struct TxPool {
     state: Mutex<PoolState>,
     driver: AtomicWaker,
     pub checksum: L4Checksum,
+    pub stats: Arc<StackStats>,
     pub segment_limit: AtomicUsize,
     slots: usize,
     ident: AtomicU32,
 }
 
 impl TxPool {
-    pub fn new(slots: usize, slot_size: usize) -> Self {
+    pub fn new(slots: usize, slot_size: usize, stats: Arc<StackStats>) -> Self {
         let free = (0..slots)
             .map(|_| Slot {
                 buf: vec![0u8; slot_size],
@@ -85,6 +103,7 @@ impl TxPool {
             }),
             driver: AtomicWaker::new(),
             checksum: L4Checksum::Full,
+            stats,
             segment_limit: AtomicUsize::new(0),
             slots,
             ident: AtomicU32::new(0),
@@ -110,26 +129,25 @@ impl TxPool {
     }
 
     pub fn take_free(&self) -> Option<Slot> {
-        self.lock().free.pop()
+        let mut state = self.lock();
+        if state.closed { None } else { state.free.pop() }
     }
 
-    /// `Ready(None)` once the stack has stopped.
-    pub fn poll_take_free(&self, cx: &mut Context<'_>) -> Poll<Option<Slot>> {
+    /// With no waker, a full pool returns `Ready(None)` without waiting.
+    /// A closed pool always returns `Ready(None)`.
+    pub fn poll_take_free(&self, waker: Option<&Waker>) -> Poll<Option<Slot>> {
         let mut state = self.lock();
         if state.closed {
             return Poll::Ready(None);
         }
-        if let Some(slot) = state.free.pop() {
-            return Poll::Ready(Some(slot));
-        }
-        state.wait(cx.waker(), 1);
-        Poll::Pending
+        let slot = state.free.pop();
+        state.acquire(slot, waker, 1)
     }
 
     /// All `count` slots at once, so a datagram's fragments are never split between waiters.
     /// `Ready(None)` once the stack has stopped; `Ready(Some(empty))` when the pool can never
-    /// hold that many.
-    pub fn poll_take_many(&self, cx: &mut Context<'_>, count: usize) -> Poll<Option<Vec<Slot>>> {
+    /// hold that many. No waker means do not wait for available slots.
+    pub fn poll_take_many(&self, waker: Option<&Waker>, count: usize) -> Poll<Option<Vec<Slot>>> {
         let mut state = self.lock();
         if state.closed {
             return Poll::Ready(None);
@@ -137,11 +155,12 @@ impl TxPool {
         if count > self.slots {
             return Poll::Ready(Some(Vec::new()));
         }
-        if let Some(at) = state.free.len().checked_sub(count) {
-            return Poll::Ready(Some(state.free.split_off(at)));
-        }
-        state.wait(cx.waker(), count);
-        Poll::Pending
+        let slots = state
+            .free
+            .len()
+            .checked_sub(count)
+            .map(|at| state.free.split_off(at));
+        state.acquire(slots, waker, count)
     }
 
     pub fn next_ident(&self) -> u32 {
@@ -259,20 +278,22 @@ mod tests {
 
     #[test]
     fn a_writer_waits_for_a_free_slot_and_is_woken_by_release() {
-        let pool = TxPool::new(1, 64);
+        let pool = TxPool::new(1, 64, Default::default());
         let held = pool.take_free().unwrap();
         let flag = Arc::new(Flag(Default::default()));
         let waker = Waker::from(flag.clone());
-        let mut cx = Context::from_waker(&waker);
-        assert!(pool.poll_take_free(&mut cx).is_pending());
+        assert!(pool.poll_take_free(Some(&waker)).is_pending());
         pool.release(held);
         assert!(flag.0.load(Ordering::SeqCst));
-        assert!(matches!(pool.poll_take_free(&mut cx), Poll::Ready(Some(_))));
+        assert!(matches!(
+            pool.poll_take_free(Some(&waker)),
+            Poll::Ready(Some(_))
+        ));
     }
 
     #[test]
     fn filled_slots_come_back_in_order() {
-        let pool = TxPool::new(2, 8);
+        let pool = TxPool::new(2, 8, Default::default());
         for tag in [1u8, 2] {
             let mut slot = pool.take_free().unwrap();
             slot.len = 1;
@@ -306,14 +327,13 @@ mod tests {
     }
 
     fn empty_pool(slots: usize) -> (TxPool, Vec<Slot>) {
-        let pool = TxPool::new(slots, 8);
+        let pool = TxPool::new(slots, 8, Default::default());
         let held = (0..slots).map(|_| pool.take_free().unwrap()).collect();
         (pool, held)
     }
 
     fn waits(pool: &TxPool, waker: &Waker) -> bool {
-        pool.poll_take_free(&mut Context::from_waker(waker))
-            .is_pending()
+        pool.poll_take_free(Some(waker)).is_pending()
     }
 
     fn woken(tasks: &[(Arc<Count>, Waker)]) -> usize {
@@ -383,15 +403,14 @@ mod tests {
     fn a_waiter_for_several_slots_is_woken_when_they_are_free() {
         let (pool, mut held) = empty_pool(4);
         let (count, waker) = task();
-        let mut cx = Context::from_waker(&waker);
-        assert!(pool.poll_take_many(&mut cx, 3).is_pending());
+        assert!(pool.poll_take_many(Some(&waker), 3).is_pending());
         pool.release(held.pop().unwrap());
         pool.release(held.pop().unwrap());
         assert_eq!(count.get(), 0, "woken while two of three slots were free");
         pool.release(held.pop().unwrap());
         assert_eq!(count.get(), 1);
         assert!(matches!(
-            pool.poll_take_many(&mut cx, 3),
+            pool.poll_take_many(Some(&waker), 3),
             Poll::Ready(Some(slots)) if slots.len() == 3
         ));
     }
@@ -409,10 +428,12 @@ mod tests {
 
     #[test]
     fn closing_releases_writers_with_none() {
-        let pool = TxPool::new(1, 8);
+        let pool = TxPool::new(1, 8, Default::default());
         let waker = Waker::from(Arc::new(Flag(Default::default())));
-        let mut cx = Context::from_waker(&waker);
         pool.close();
-        assert!(matches!(pool.poll_take_free(&mut cx), Poll::Ready(None)));
+        assert!(matches!(
+            pool.poll_take_free(Some(&waker)),
+            Poll::Ready(None)
+        ));
     }
 }
