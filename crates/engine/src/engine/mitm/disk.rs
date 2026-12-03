@@ -4,8 +4,6 @@
 use std::collections::HashSet;
 use std::io::{self, Read as _, Write as _};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 
 use concord_config::mitm::modules::{
     MANAGED_DIR, RESOURCES_DIR, is_managed_file_name, stored_name_of,
@@ -21,37 +19,26 @@ use super::store::{ResourceStore, StoreAccess};
 
 const MANAGED_MARKER_BYTES: &[u8] = b"concord-mitm-managed-v1\n";
 
-/// Owns a private temporary file in `mitm/resources/.staging/`; unlinks it on drop unless
-/// explicitly disarmed after a successful rename into `managed/`.
+/// Owns a private temporary file in `mitm/resources/.staging/` and always attempts to unlink that
+/// staging path on drop (a harmless `NotFound` after a successful rename into `managed/`).
 pub(super) struct StagedFileGuard {
     home: Arc<HomeDir>,
     path: String,
-    disarmed: bool,
 }
 
 impl StagedFileGuard {
     pub(super) fn new(home: Arc<HomeDir>, path: String) -> Self {
-        StagedFileGuard {
-            home,
-            path,
-            disarmed: false,
-        }
+        StagedFileGuard { home, path }
     }
 
     pub(super) fn path(&self) -> &str {
         &self.path
     }
-
-    pub(super) fn disarm(&mut self) {
-        self.disarmed = true;
-    }
 }
 
 impl Drop for StagedFileGuard {
     fn drop(&mut self) {
-        if !self.disarmed {
-            let _ = self.home.remove_file(self.home.join(&self.path));
-        }
+        let _ = self.home.remove_file(self.home.join(&self.path));
     }
 }
 
@@ -64,111 +51,6 @@ pub(super) fn create_staged_file(
     let file = home.create_new_file(&full)?;
     let guard = StagedFileGuard::new(home, staging_rel);
     Ok((file, guard))
-}
-
-#[cfg(test)]
-pub(super) type SyncPauseHook = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
-#[cfg(test)]
-pub(super) type AsyncPauseHook = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-);
-
-#[cfg(test)]
-pub(super) async fn wait_async_hook(slot: &std::sync::Mutex<Option<AsyncPauseHook>>) {
-    let hook = concord_common::sync::lock(slot).take();
-    if let Some((entered_tx, resume_rx)) = hook {
-        let _ = entered_tx.send(());
-        let _ = resume_rx.await;
-    }
-}
-#[cfg(test)]
-pub(super) type StagingCreateHook = Arc<dyn Fn(std::thread::ThreadId) + Send + Sync>;
-#[cfg(test)]
-pub(super) type PinDropHook = Arc<dyn Fn(&[String]) + Send + Sync>;
-#[cfg(test)]
-pub(super) type TimelineEventHook = Arc<dyn Fn(&'static str) + Send + Sync>;
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum StagingSinkFault {
-    Write,
-    Flush,
-}
-
-#[cfg(test)]
-pub(super) struct FaultyStagingFile {
-    pub(super) file: tokio::fs::File,
-    pub(super) fault: Option<StagingSinkFault>,
-}
-
-#[cfg(test)]
-impl tokio::io::AsyncWrite for FaultyStagingFile {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        if matches!(self.fault, Some(StagingSinkFault::Write)) {
-            self.fault = None;
-            return std::task::Poll::Ready(Err(std::io::Error::other(
-                "simulated staging write_all failure",
-            )));
-        }
-        std::pin::Pin::new(&mut self.file).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        if matches!(self.fault, Some(StagingSinkFault::Flush)) {
-            self.fault = None;
-            return std::task::Poll::Ready(Err(std::io::Error::other(
-                "simulated staging flush failure",
-            )));
-        }
-        std::pin::Pin::new(&mut self.file).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.file).poll_shutdown(cx)
-    }
-}
-
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct StoreTestHooks {
-    pub(crate) fail_index_dir_sync_once: std::sync::atomic::AtomicBool,
-    pub(crate) fail_managed_dir_sync_once: std::sync::atomic::AtomicBool,
-    pub(crate) fail_adopt_copy_once: std::sync::atomic::AtomicBool,
-    pub(crate) fail_staging_sync_once: std::sync::atomic::AtomicBool,
-    pub(crate) staging_sink_fault_once: std::sync::Mutex<Option<StagingSinkFault>>,
-    pub(crate) size_limit_override: std::sync::Mutex<Option<u64>>,
-    pub(crate) pause_in_adopt: std::sync::Mutex<Option<SyncPauseHook>>,
-    pub(crate) pause_in_profile_persist: std::sync::Mutex<Option<SyncPauseHook>>,
-    pub(crate) pause_in_publish_before_rename: std::sync::Mutex<Option<SyncPauseHook>>,
-    pub(crate) pause_in_publish_before_index: std::sync::Mutex<Option<SyncPauseHook>>,
-    pub(crate) after_collect_adopt_before_gate: std::sync::Mutex<Option<AsyncPauseHook>>,
-    pub(crate) after_stage_prepare: std::sync::Mutex<Option<AsyncPauseHook>>,
-    pub(crate) after_refresh_prepare: std::sync::Mutex<std::collections::VecDeque<AsyncPauseHook>>,
-    pub(crate) after_download_before_publish: std::sync::Mutex<Option<AsyncPauseHook>>,
-    pub(crate) on_staging_create: std::sync::Mutex<Option<StagingCreateHook>>,
-    pub(crate) on_last_pin_drop: std::sync::Mutex<Option<PinDropHook>>,
-    pub(crate) on_refresh_exit: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    pub(crate) on_timeline_event: std::sync::Mutex<Option<TimelineEventHook>>,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct OpenFaults {
-    pub(crate) fail_parent_dir_sync: bool,
-    pub(crate) fail_managed_dir_sync: bool,
-    pub(crate) fail_migration_copy: bool,
-    pub(crate) fail_prune_persist: bool,
 }
 
 enum ManagedDirState {
@@ -185,71 +67,52 @@ enum IndexLoad {
     Unknown(&'static str),
 }
 
-pub(super) fn open_and_initialize(
-    home: &Arc<HomeDir>,
-    #[cfg(test)] faults: OpenFaults,
-) -> (StoreAccess, Index) {
+pub(super) fn open_and_initialize(home: &Arc<HomeDir>) -> (StoreAccess, Index) {
     let dir_state = inspect_managed_dir(home);
     let loaded = load_index_state(home, &dir_state);
 
     let index = match loaded {
         IndexLoad::Unknown(reason) => return (StoreAccess::ReadOnly(reason), Index::default()),
         IndexLoad::Fresh | IndexLoad::LoadedV2(_) | IndexLoad::MigrateV1(_) => {
-            if let Err(reason) = claim_managed_dir(
-                home,
-                dir_state,
-                #[cfg(test)]
-                faults,
-            ) {
+            if let Err(reason) = claim_managed_dir(home, dir_state) {
                 return (StoreAccess::ReadOnly(reason), Index::default());
             }
             let _ = home.remove_dir_confined(home.join(staging_dir()));
             match loaded {
                 IndexLoad::Fresh => {
                     let fresh = Index::default();
-                    if let Err(reason) = write_index_on_open(
-                        home,
-                        &fresh,
-                        "init_index_write_failed",
-                        #[cfg(test)]
-                        false,
-                    ) {
+                    if let Err(reason) =
+                        write_index_on_open(home, &fresh, "init_index_write_failed")
+                    {
                         return (StoreAccess::ReadOnly(reason), Index::default());
                     }
                     fresh
                 }
                 IndexLoad::MigrateV1(v1) => {
-                    let migrated = match migrate_v1_copy_only(
-                        home,
-                        v1,
-                        #[cfg(test)]
-                        faults,
-                    ) {
+                    let migrated = match migrate_v1_copy_only(home, v1) {
                         Ok(index) => index,
                         Err(reason) => return (StoreAccess::ReadOnly(reason), Index::default()),
                     };
-                    if let Err(reason) = write_index_on_open(
-                        home,
-                        &migrated,
-                        "migration_persist_failed",
-                        #[cfg(test)]
-                        false,
-                    ) {
+                    if let Err(reason) =
+                        write_index_on_open(home, &migrated, "migration_persist_failed")
+                    {
                         return (StoreAccess::ReadOnly(reason), Index::default());
                     }
                     migrated
                 }
                 IndexLoad::LoadedV2(mut v2) => {
-                    if v2.prune_invalid_managed()
-                        && let Err(reason) = write_index_on_open(
-                            home,
-                            &v2,
-                            "prune_persist_failed",
-                            #[cfg(test)]
-                            faults.fail_prune_persist,
-                        )
-                    {
-                        return (StoreAccess::ReadOnly(reason), v2);
+                    if v2.prune_invalid_managed() {
+                        #[cfg(test)]
+                        let write = if test_faults::take(home, test_faults::Fault::PrunePersist) {
+                            Err(io::Error::other("simulated prune persist failure"))
+                        } else {
+                            replace_index_file(home, &v2)
+                        };
+                        #[cfg(not(test))]
+                        let write = replace_index_file(home, &v2);
+                        if let Err(reason) = map_open_index_write(write, "prune_persist_failed") {
+                            return (StoreAccess::ReadOnly(reason), v2);
+                        }
                     }
                     v2
                 }
@@ -342,11 +205,7 @@ fn has_existing_legacy_entries(home: &HomeDir) -> bool {
     }
 }
 
-fn claim_managed_dir(
-    home: &HomeDir,
-    dir_state: ManagedDirState,
-    #[cfg(test)] faults: OpenFaults,
-) -> Result<(), &'static str> {
+fn claim_managed_dir(home: &HomeDir, dir_state: ManagedDirState) -> Result<(), &'static str> {
     match dir_state {
         ManagedDirState::Unclaimed(reason) => Err(reason),
         ManagedDirState::Missing => {
@@ -354,33 +213,21 @@ fn claim_managed_dir(
                 tracing::warn!(error = %err, "[MITM] failed to create managed/ dir; opening read-only");
                 return Err("managed_dir_create_failed");
             }
-            ensure_managed_dir_durable(
-                home,
-                #[cfg(test)]
-                faults,
-            )
+            ensure_managed_dir_durable(home)
         }
-        ManagedDirState::Empty | ManagedDirState::Claimed => ensure_managed_dir_durable(
-            home,
-            #[cfg(test)]
-            faults,
-        ),
+        ManagedDirState::Empty | ManagedDirState::Claimed => ensure_managed_dir_durable(home),
     }
 }
 
 /// Re-confirms all three durability prerequisites (parent dir sync, regular marker atomic write
 /// + fsync, managed dir sync) on initial claim and every reopen.
-fn ensure_managed_dir_durable(
-    home: &HomeDir,
-    #[cfg(test)] faults: OpenFaults,
-) -> Result<(), &'static str> {
+fn ensure_managed_dir_durable(home: &HomeDir) -> Result<(), &'static str> {
     if let Err(err) = home.sync_dir(home.join(RESOURCES_DIR)) {
         tracing::warn!(error = %err, "[MITM] failed to sync managed/ parent dir; opening read-only");
         return Err("dir_sync_failed");
     }
     #[cfg(test)]
-    if faults.fail_parent_dir_sync {
-        tracing::warn!("[MITM] simulated parent directory sync failure; opening read-only");
+    if test_faults::take(home, test_faults::Fault::ParentDirSync) {
         return Err("dir_sync_failed");
     }
     if let Err(err) = home.write_atomic(home.join(marker_path()), MANAGED_MARKER_BYTES) {
@@ -392,8 +239,7 @@ fn ensure_managed_dir_durable(
         return Err("dir_sync_failed");
     }
     #[cfg(test)]
-    if faults.fail_managed_dir_sync {
-        tracing::warn!("[MITM] simulated managed/ directory sync failure; opening read-only");
+    if test_faults::take(home, test_faults::Fault::ManagedDirSync) {
         return Err("dir_sync_failed");
     }
     Ok(())
@@ -405,22 +251,20 @@ fn replace_index_file(home: &HomeDir, index: &Index) -> io::Result<()> {
         .map_err(io::Error::from)
 }
 
+fn map_open_index_write(res: io::Result<()>, err_tag: &'static str) -> Result<(), &'static str> {
+    if let Err(err) = res {
+        tracing::warn!(error = %err, "[MITM] failed to persist index during open; opening read-only");
+        return Err(err_tag);
+    }
+    Ok(())
+}
+
 fn write_index_on_open(
     home: &HomeDir,
     index: &Index,
     err_tag: &'static str,
-    #[cfg(test)] fail_persist: bool,
 ) -> Result<(), &'static str> {
-    if let Err(err) = replace_index_file(home, index) {
-        tracing::warn!(error = %err, "[MITM] failed to persist index during open; opening read-only");
-        return Err(err_tag);
-    }
-    #[cfg(test)]
-    if fail_persist {
-        tracing::warn!("[MITM] simulated open index persist failure; opening read-only");
-        return Err(err_tag);
-    }
-    Ok(())
+    map_open_index_write(replace_index_file(home, index), err_tag)
 }
 
 /// Places a synced staging file into `managed/<managed_name>` and confirms `managed/` directory
@@ -428,19 +272,16 @@ fn write_index_on_open(
 /// an earlier uncertain rename cannot skip directory durability.
 pub(super) fn place_staged_into_managed(
     home: &HomeDir,
-    guard: &mut StagedFileGuard,
+    guard: &StagedFileGuard,
     managed_name: &str,
-    #[cfg(test)] fail_managed_sync: bool,
 ) -> io::Result<()> {
     let target = home.join(managed_path(managed_name));
     if !home.is_regular_file(&target)? {
         home.rename_file(home.join(guard.path()), &target)?;
-        // Once renamed into `managed/`, never unlink the formal file on a subsequent error.
-        guard.disarm();
     }
     home.sync_dir(home.join(MANAGED_DIR))?;
     #[cfg(test)]
-    if fail_managed_sync {
+    if test_faults::take(home, test_faults::Fault::ManagedDirSync) {
         return Err(io::Error::other("simulated managed/ dir sync failure"));
     }
     Ok(())
@@ -453,13 +294,11 @@ pub(super) fn stream_copy_to_managed(
     staging_rel: String,
     legacy_file: &str,
     url: &str,
-    #[cfg(test)] fail_copy: bool,
-    #[cfg(test)] fail_managed_sync: bool,
 ) -> io::Result<String> {
     let mut src = home.open_read(home.join(resource_path(legacy_file)))?;
-    let (mut dst, mut guard) = create_staged_file(Arc::clone(home), staging_rel)?;
+    let (mut dst, guard) = create_staged_file(Arc::clone(home), staging_rel)?;
     #[cfg(test)]
-    if fail_copy {
+    if test_faults::take(home, test_faults::Fault::Copy) {
         return Err(io::Error::other("simulated copy failure"));
     }
     let mut hasher = Sha256::new();
@@ -476,24 +315,14 @@ pub(super) fn stream_copy_to_managed(
     dst.sync_all()?;
     drop(dst);
     let managed = stored_name_of(url, &hasher.finalize());
-    place_staged_into_managed(
-        home,
-        &mut guard,
-        &managed,
-        #[cfg(test)]
-        fail_managed_sync,
-    )?;
+    place_staged_into_managed(home, &guard, &managed)?;
     Ok(managed)
 }
 
 /// Copy-only v1 -> v2 migration: streams readable `plain_name` files into `managed/` with a
 /// bounded buffer and never deletes legacy files. On any copy/sync error (including `NotFound`),
 /// leaves the v1 index intact on disk for retry rather than persisting a degraded v2 index.
-fn migrate_v1_copy_only(
-    home: &Arc<HomeDir>,
-    mut candidate: Index,
-    #[cfg(test)] faults: OpenFaults,
-) -> Result<Index, &'static str> {
+fn migrate_v1_copy_only(home: &Arc<HomeDir>, mut candidate: Index) -> Result<Index, &'static str> {
     let mut seq = 0u64;
     for (url, entry) in &mut candidate.urls {
         let Some(old_name) = entry.file.clone() else {
@@ -510,16 +339,7 @@ fn migrate_v1_copy_only(
         }
         seq += 1;
         let staging = format!("{}/m{}-{seq}.tmp", staging_dir(), std::process::id());
-        match stream_copy_to_managed(
-            home,
-            staging,
-            &old_name,
-            url,
-            #[cfg(test)]
-            faults.fail_migration_copy,
-            #[cfg(test)]
-            faults.fail_managed_dir_sync,
-        ) {
+        match stream_copy_to_managed(home, staging, &old_name, url) {
             Ok(managed) => entry.file = Some(managed),
             Err(err) => {
                 tracing::warn!(
@@ -541,44 +361,15 @@ pub(super) fn copy_into_managed(
     url: &str,
     legacy_file: &str,
 ) -> io::Result<String> {
-    let staging = store.next_staging_path();
-    #[cfg(test)]
-    let fail_copy = store
-        .hooks
-        .fail_adopt_copy_once
-        .swap(false, Ordering::SeqCst);
-    #[cfg(test)]
-    let fail_sync = store
-        .hooks
-        .fail_managed_dir_sync_once
-        .swap(false, Ordering::SeqCst);
-    stream_copy_to_managed(
-        home,
-        staging,
-        legacy_file,
-        url,
-        #[cfg(test)]
-        fail_copy,
-        #[cfg(test)]
-        fail_sync,
-    )
+    stream_copy_to_managed(home, store.next_staging_path(), legacy_file, url)
 }
 
-pub(super) fn persist_index_atomic(
-    home: &HomeDir,
-    index: &Index,
-    store: &ResourceStore,
-) -> io::Result<()> {
+pub(super) fn persist_index_atomic(home: &HomeDir, index: &Index) -> io::Result<()> {
     replace_index_file(home, index)?;
     #[cfg(test)]
-    if store
-        .hooks
-        .fail_index_dir_sync_once
-        .swap(false, Ordering::SeqCst)
-    {
+    if test_faults::take(home, test_faults::Fault::IndexDirSync) {
         return Err(io::Error::other("simulated parent dir sync failure"));
     }
-    let _ = store;
     Ok(())
 }
 
@@ -603,5 +394,54 @@ pub(super) fn sweep_managed_dir(home: &HomeDir, persisted_index: &Index, pinned:
         if home.is_regular_file(&path).unwrap_or(false) {
             let _ = home.remove_file(&path);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    use concord_common::sync::lock;
+    use concord_platform::HomeDir;
+
+    use super::super::lease::canonical_dir_key;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        ParentDirSync,
+        ManagedDirSync,
+        Copy,
+        PrunePersist,
+        IndexDirSync,
+        StagingSync,
+    }
+
+    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Vec<Fault>>>> = OnceLock::new();
+
+    fn table() -> &'static Mutex<HashMap<PathBuf, Vec<Fault>>> {
+        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn arm(root: &Path, fault: Fault) {
+        let key = canonical_dir_key(root);
+        lock(table()).entry(key).or_default().push(fault);
+    }
+
+    pub(crate) fn take(home: &HomeDir, fault: Fault) -> bool {
+        let key = canonical_dir_key(home.root());
+        let mut map = lock(table());
+        let Some(faults) = map.get_mut(&key) else {
+            return false;
+        };
+        let Some(pos) = faults.iter().position(|f| *f == fault) else {
+            return false;
+        };
+        faults.remove(pos);
+        if faults.is_empty() {
+            map.remove(&key);
+        }
+        true
     }
 }

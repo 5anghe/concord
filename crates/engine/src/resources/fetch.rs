@@ -697,4 +697,74 @@ mod tests {
         assert_eq!(sink.writes, vec![COPY_BUFFER_SIZE, COPY_BUFFER_SIZE]);
         assert_eq!(sink.total, COPY_BUFFER_SIZE * 2);
     }
+
+    #[cfg(feature = "mitm")]
+    #[tokio::test]
+    async fn download_into_sink_classifies_write_and_flush_errors_as_local_write() {
+        struct StubFetcher;
+        #[async_trait]
+        impl Fetcher for StubFetcher {
+            async fn get_into(
+                &self,
+                _request: FetchRequest,
+                sink: &mut (dyn AsyncWrite + Send + Unpin),
+            ) -> Result<FetchHead, FetchError> {
+                sink.write_all(b"payload")
+                    .await
+                    .map_err(FetchError::from_io)?;
+                sink.flush().await.map_err(FetchError::from_io)?;
+                Ok(FetchHead {
+                    status: 200,
+                    headers: Vec::new(),
+                })
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SinkFault {
+            Write,
+            Flush,
+        }
+        struct FaultSink(SinkFault);
+        impl AsyncWrite for FaultSink {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.0 == SinkFault::Write {
+                    Poll::Ready(Err(io::Error::other("sink write failed")))
+                } else {
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if self.0 == SinkFault::Flush {
+                    Poll::Ready(Err(io::Error::other("sink flush failed")))
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let req = || crate::resources::rule_set_request("https://example.test/mod.js");
+        let err = download_into_sink(&StubFetcher, req(), FaultSink(SinkFault::Write))
+            .await
+            .err()
+            .expect("write failure must return Err");
+        assert!(
+            matches!(err, StagedDownloadError::LocalWrite(e) if e.to_string().contains("write"))
+        );
+
+        let err = download_into_sink(&StubFetcher, req(), FaultSink(SinkFault::Flush))
+            .await
+            .err()
+            .expect("flush failure must return Err");
+        assert!(
+            matches!(err, StagedDownloadError::LocalWrite(e) if e.to_string().contains("flush"))
+        );
+    }
 }

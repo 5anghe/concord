@@ -68,18 +68,6 @@ impl Engine {
         &self,
         home: Arc<concord_platform::HomeDir>,
     ) -> Result<Arc<concord_platform::HomeDir>, Failure> {
-        #[cfg(feature = "mitm")]
-        if let Some(current) = self.mitm.current_home()
-            && current.root() == home.root()
-        {
-            if !current.same_access(&home) {
-                return Err(Failure::core(
-                    "cannot re-initialize same home directory with a different access policy",
-                ));
-            }
-            return Ok(current);
-        }
-        #[cfg(not(feature = "mitm"))]
         if let Some(current) = self.home()
             && current.root() == home.root()
         {

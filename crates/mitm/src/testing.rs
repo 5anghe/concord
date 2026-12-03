@@ -372,7 +372,7 @@ impl Rig {
             Ok(prepared) => prepared,
             Err(err) => return vec![err.to_string()],
         };
-        self.mitm.commit(prepared, tasks).unwrap().all_errors
+        self.mitm.commit(prepared, tasks).all_errors
     }
 
     /// As `config`, with the engine running on `tasks`, as the host's apply does.
@@ -404,7 +404,7 @@ impl Rig {
             Ok(prepared) => prepared,
             Err(err) => return vec![err.to_string()],
         };
-        self.mitm.commit(prepared, tasks).unwrap().errors
+        self.mitm.commit(prepared, tasks).errors
     }
 
     pub fn resources(&self) -> std::path::PathBuf {

@@ -26,18 +26,14 @@ mod fetch;
 #[path = "store_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use super::disk::OpenFaults;
-#[cfg(test)]
-use super::disk::{StoreTestHooks, SyncPauseHook, wait_async_hook};
 use super::disk::{
     copy_into_managed, open_and_initialize, persist_index_atomic, sweep_managed_dir,
 };
 pub use super::index::{FailureReason, FetchFailure, ResourceState};
 use super::index::{Index, collect_index_urls, managed_rel, plain_name, staging_dir};
-use super::lease::{DirLease, PublishGate, PublishGateGuard};
+use super::lease::{DirLease, PublishGateGuard};
 use crate::engine::SHUTDOWN_GRACE;
-use crate::engine::events::{GenerationGate, OrderedEvents};
+use crate::engine::events::OrderedEvents;
 use crate::error::Failure;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,12 +42,12 @@ pub(crate) enum StoreAccess {
     ReadOnly(&'static str),
 }
 
-pub(super) struct Applied {
-    pub(super) section: MitmDef,
-    pub(super) modules: Vec<AppliedModule>,
-    pub(super) limits: Limits,
-    pub(super) trust: Arc<TrustStore>,
-    pub(super) tasks: Tasks,
+pub(in crate::engine) struct Applied {
+    pub(in crate::engine) section: MitmDef,
+    pub(in crate::engine) modules: Vec<AppliedModule>,
+    pub(in crate::engine) limits: Limits,
+    pub(in crate::engine) trust: Arc<TrustStore>,
+    pub(in crate::engine) tasks: Tasks,
 }
 
 pub(super) struct ActiveModuleRefresh {
@@ -110,17 +106,11 @@ pub(super) struct StagedPrepare {
     pub(super) adopted: Vec<(String, String)>,
 }
 
-pub(super) struct RefreshSnapshot {
-    pub(super) composed: MitmDef,
-    pub(super) inline_files: HashMap<String, Vec<u8>>,
-    pub(super) pin: Arc<SnapshotPin>,
-    pub(super) rev: u64,
-}
-
-pub(super) enum RefreshCommitOutcome {
-    Installed,
-    Stale,
-    RetryStaleBase,
+pub(in crate::engine) struct RefreshSnapshot {
+    pub(in crate::engine) composed: MitmDef,
+    pub(in crate::engine) inline_files: HashMap<String, Vec<u8>>,
+    pub(in crate::engine) pin: Arc<SnapshotPin>,
+    pub(in crate::engine) rev: u64,
 }
 
 pub(super) struct PostCommitWork {
@@ -132,19 +122,12 @@ pub(super) struct PostCommitWork {
     publish: PublishGateGuard,
 }
 
-pub(super) struct ExternalPermit {
-    pub(super) fetch_seq: u64,
-    pub(super) _lease: DirLease,
-}
-
 struct StoreState {
     lifecycle: Lifecycle,
     next_gen: u64,
     next_refresh_id: u64,
-    next_fetch_seq: u64,
     index_rev: u64,
     index: Index,
-    url_committed_seq: HashMap<String, u64>,
     pins: HashMap<String, usize>,
 }
 
@@ -157,42 +140,23 @@ pub(crate) struct ResourceStore {
     table: Arc<ConnTable>,
     io_tasks: Tasks,
     apply_gate: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) publish_gate: Arc<PublishGate>,
+    pub(crate) publish_gate: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<StoreState>,
     staging_seq: AtomicU64,
-    #[cfg(test)]
-    pub(crate) hooks: StoreTestHooks,
 }
 
 impl FilePinOwner for ResourceStore {
     /// Decrements pin counts only; pin drop never triggers filesystem sweeps.
     fn release_files(&self, files: &[String]) {
-        {
-            let mut state = lock(&self.state);
-            for file in files {
-                if let Some(count) = state.pins.get_mut(file) {
-                    *count -= 1;
-                    if *count == 0 {
-                        state.pins.remove(file);
-                    }
+        let mut state = lock(&self.state);
+        for file in files {
+            if let Some(count) = state.pins.get_mut(file) {
+                *count -= 1;
+                if *count == 0 {
+                    state.pins.remove(file);
                 }
             }
         }
-        #[cfg(test)]
-        if let Some(cb) = lock(&self.hooks.on_last_pin_drop).clone() {
-            cb(files);
-        }
-    }
-}
-
-impl GenerationGate for ResourceStore {
-    fn is_active_gen(&self, generation: u64) -> bool {
-        let state = lock(&self.state);
-        matches!(
-            &state.lifecycle,
-            Lifecycle::Active(profile)
-                if profile.generation == generation && !profile.gen_cancel.is_cancelled()
-        )
     }
 }
 
@@ -213,16 +177,8 @@ impl ResourceStore {
         DirLease::acquire(&home.join(MANAGED_DIR), wait)
     }
 
-    pub(super) fn open_with_lease(
-        handles: StoreHandles,
-        lease: DirLease,
-        #[cfg(test)] faults: OpenFaults,
-    ) -> Arc<ResourceStore> {
-        let (access, index) = open_and_initialize(
-            &handles.home,
-            #[cfg(test)]
-            faults,
-        );
+    pub(super) fn open_with_lease(handles: StoreHandles, lease: DirLease) -> Arc<ResourceStore> {
+        let (access, index) = open_and_initialize(&handles.home);
         Arc::new(ResourceStore {
             home: handles.home,
             access,
@@ -232,20 +188,16 @@ impl ResourceStore {
             table: handles.table,
             io_tasks: handles.io_tasks,
             apply_gate: handles.apply_gate,
-            publish_gate: PublishGate::new(),
+            publish_gate: Arc::new(tokio::sync::Mutex::new(())),
             state: Mutex::new(StoreState {
                 lifecycle: Lifecycle::Ready,
                 next_gen: 0,
                 next_refresh_id: 0,
-                next_fetch_seq: 0,
                 index_rev: 0,
                 index,
-                url_committed_seq: HashMap::new(),
                 pins: HashMap::new(),
             }),
             staging_seq: AtomicU64::new(0),
-            #[cfg(test)]
-            hooks: StoreTestHooks::default(),
         })
     }
 
@@ -291,7 +243,7 @@ impl ResourceStore {
         (entry.file.as_deref().map(managed_rel), status, entry.error)
     }
 
-    pub(super) fn applied(&self) -> Option<(u64, Arc<Applied>)> {
+    pub(in crate::engine) fn applied(&self) -> Option<(u64, Arc<Applied>)> {
         let state = lock(&self.state);
         match &state.lifecycle {
             Lifecycle::Active(profile) => Some((profile.generation, profile.applied.clone())),
@@ -299,27 +251,26 @@ impl ResourceStore {
         }
     }
 
-    /// Allocates `fetch_seq` at actual download start for an already-admitted ReadWrite refresh.
-    pub(super) fn try_admit_external_url(
-        &self,
+    fn is_refresh_live_locked(
+        state: &StoreState,
         generation: u64,
-        attempt_cancel: &CancellationToken,
-    ) -> Option<ExternalPermit> {
-        let mut state = lock(&self.state);
-        match &state.lifecycle {
+        cancel: &CancellationToken,
+    ) -> bool {
+        matches!(
+            &state.lifecycle,
             Lifecycle::Active(profile)
                 if profile.generation == generation
                     && !profile.gen_cancel.is_cancelled()
-                    && !attempt_cancel.is_cancelled() =>
-            {
-                state.next_fetch_seq += 1;
-                Some(ExternalPermit {
-                    fetch_seq: state.next_fetch_seq,
-                    _lease: self.lease.clone(),
-                })
-            }
-            _ => None,
-        }
+                    && !cancel.is_cancelled()
+        )
+    }
+
+    pub(super) fn is_refresh_admitted(
+        &self,
+        generation: u64,
+        attempt_cancel: &CancellationToken,
+    ) -> bool {
+        Self::is_refresh_live_locked(&lock(&self.state), generation, attempt_cancel)
     }
 
     pub(super) fn next_staging_path(&self) -> String {
@@ -389,7 +340,7 @@ impl ResourceStore {
     }
 
     /// Snapshots index + inline files + pins in one store lock for same-generation refresh.
-    pub(super) fn snapshot_for_refresh(
+    pub(in crate::engine) fn snapshot_for_refresh(
         self: &Arc<Self>,
         generation: u64,
         applied: &Applied,
@@ -442,20 +393,14 @@ impl ResourceStore {
         let staged = if adopt_candidates.is_empty() {
             self.finish_staged_prepare(&section, &modules, Vec::new())?
         } else {
-            #[cfg(test)]
-            wait_async_hook(&self.hooks.after_collect_adopt_before_gate).await;
-            let publish = self.publish_gate.lock_owned().await;
+            let publish = self.publish_gate.clone().lock_owned().await;
             let store = Arc::clone(self);
-            let lease = self.lease.clone();
             tasks
                 .spawn_blocking(move || -> Result<StagedPrepare, Failure> {
                     let _publish = publish;
-                    let _lease = lease;
                     if matches!(lock(&store.state).lifecycle, Lifecycle::Closed) {
                         return Err(Failure::core("MITM resource store is closed"));
                     }
-                    #[cfg(test)]
-                    fetch::wait_sync_hook(&store.hooks.pause_in_adopt);
                     let mut adopted = Vec::new();
                     for (url, legacy_file) in adopt_candidates {
                         let managed_name =
@@ -479,8 +424,6 @@ impl ResourceStore {
                 .await
                 .map_err(|err| Failure::core(format!("MITM prepare staging aborted: {err}")))??
         };
-        #[cfg(test)]
-        wait_async_hook(&self.hooks.after_stage_prepare).await;
         Ok(staged)
     }
 
@@ -516,10 +459,8 @@ impl ResourceStore {
         publish: PublishGateGuard,
     ) -> Result<(PublishGateGuard, ProfilePersistOutcome), Failure> {
         let store = Arc::clone(self);
-        let lease = self.lease.clone();
         self.io_tasks
             .spawn_blocking(move || {
-                let _lease = lease;
                 let (recompose, candidate_index) = {
                     let state = lock(&store.state);
                     if matches!(state.lifecycle, Lifecycle::Closed) {
@@ -550,9 +491,7 @@ impl ResourceStore {
                     (recompose, candidate_index)
                 };
                 if let Some(candidate) = candidate_index {
-                    #[cfg(test)]
-                    fetch::wait_sync_hook(&store.hooks.pause_in_profile_persist);
-                    persist_index_atomic(&store.home, &candidate, &store).map_err(|err| {
+                    persist_index_atomic(&store.home, &candidate).map_err(|err| {
                         tracing::warn!(error = %err, "[MITM] failed to persist profile index");
                         Failure::core(format!("MITM profile index persistence failed: {err}"))
                     })?;
@@ -586,10 +525,6 @@ impl ResourceStore {
         } = input;
         let (generation, retired_commit, retired_profile) = {
             let mut state = lock(&self.state);
-            assert!(
-                !matches!(state.lifecycle, Lifecycle::Closed),
-                "publish_gate held continuously since persist_profile_candidate prevents close"
-            );
             if let ProfilePersistOutcome::Persisted { index, .. } = &persisted {
                 state.index = index.clone();
                 state.index_rev += 1;
@@ -598,11 +533,7 @@ impl ResourceStore {
             state.next_gen += 1;
             let generation = state.next_gen;
 
-            let outcome = mitm
-                .commit(prepared, applied.tasks.clone())
-                .unwrap_or_else(|stale| {
-                    unreachable!("apply_gate prevents refresh races during commit: {stale:?}")
-                });
+            let outcome = mitm.commit(prepared, applied.tasks.clone());
             for error in &outcome.errors {
                 tracing::warn!("[MITM] {error}");
             }
@@ -644,12 +575,10 @@ impl ResourceStore {
         let recompose = match persisted {
             ProfilePersistOutcome::Persisted { index, recompose } => {
                 let sweep_store = Arc::clone(&store);
-                let lease = store.lease.clone();
                 let _ = store
                     .io_tasks
                     .spawn_blocking(move || {
                         let _publish = publish;
-                        let _lease = lease;
                         let pinned: HashSet<String> =
                             lock(&sweep_store.state).pins.keys().cloned().collect();
                         sweep_managed_dir(&sweep_store.home, &index, &pinned);
@@ -676,7 +605,7 @@ impl ResourceStore {
     }
 
     /// Commits a same-generation refresh candidate under `apply_gate` (`store.state -> Mitm.state`).
-    pub(super) fn commit_refresh(
+    pub(in crate::engine) fn commit_refresh(
         self: &Arc<Self>,
         mitm: &Arc<Mitm>,
         generation: u64,
@@ -684,37 +613,28 @@ impl ResourceStore {
         prepared: concord_mitm::PreparedMitm,
         pin: Arc<SnapshotPin>,
         tasks: Tasks,
-    ) -> RefreshCommitOutcome {
+    ) {
         let retired_pin_or_outcome = {
             let mut state = lock(&self.state);
             let Lifecycle::Active(profile) = &mut state.lifecycle else {
                 drop(state);
                 drop((prepared, pin));
-                return RefreshCommitOutcome::Stale;
+                return;
             };
             if profile.generation != generation || candidate_rev <= profile.installed_rev {
                 drop(state);
                 drop((prepared, pin));
-                return RefreshCommitOutcome::Stale;
+                return;
             }
-            match mitm.commit(prepared, tasks) {
-                Ok(outcome) => {
-                    profile.installed_rev = candidate_rev;
-                    outcome
-                }
-                Err(stale) => {
-                    drop(state);
-                    drop((stale, pin));
-                    return RefreshCommitOutcome::RetryStaleBase;
-                }
-            }
+            let outcome = mitm.commit(prepared, tasks);
+            profile.installed_rev = candidate_rev;
+            outcome
         };
         for error in &retired_pin_or_outcome.errors {
             tracing::warn!("[MITM] {error}");
         }
         self.table.set_closed_capacity(mitm.capture_entries());
         drop((retired_pin_or_outcome, pin));
-        RefreshCommitOutcome::Installed
     }
 
     fn cancel_active_generation(&self) {
@@ -731,32 +651,21 @@ impl ResourceStore {
             let retired = mitm.close();
             (prev, retired)
         };
-        #[cfg(test)]
-        if let Some(cb) = lock(&self.hooks.on_timeline_event).clone() {
-            cb("store_closed");
-        }
         drop((prev_profile, retired));
     }
 
-    /// Cancels active work on this store, yields on `publish_gate` until any in-flight publisher
+    /// Cancels active work on this store, waits on `publish_gate` until any in-flight publisher
     /// exits, marks the store `Closed`, and closes `mitm` before returning.
     pub(crate) async fn close_async(&self, mitm: &Arc<Mitm>) {
         self.cancel_active_generation();
-        let publish = self.publish_gate.lock_owned().await;
-        self.close_locked_and_retire(mitm);
-        drop(publish);
-    }
-
-    pub(crate) async fn shutdown_async(&self, mitm: &Arc<Mitm>) {
-        self.cancel_active_generation();
-        let lock_fut = self.publish_gate.lock_owned();
+        let lock_fut = self.publish_gate.clone().lock_owned();
         tokio::pin!(lock_fut);
         let publish = loop {
             tokio::select! {
                 guard = &mut lock_fut => break guard,
                 () = tokio::time::sleep(SHUTDOWN_GRACE) => {
                     tracing::warn!(
-                        "[MITM] shutdown still waiting for active resource publish after {SHUTDOWN_GRACE:?}"
+                        "[MITM] close still waiting for active resource publish after {SHUTDOWN_GRACE:?}"
                     );
                 }
             }

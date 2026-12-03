@@ -19,6 +19,7 @@ use concord_tunnel::{ConnTable, Tunnel};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::super::disk::test_faults::{self, Fault};
 use super::super::index::{index_path, managed_path, managed_rel, marker_path, staging_dir};
 use super::super::lease::DIR_LEASE_WAIT;
 use super::*;
@@ -28,16 +29,15 @@ use crate::error::ResourceError;
 
 impl ResourceStore {
     pub(crate) fn open(handles: StoreHandles) -> Result<Arc<ResourceStore>, Failure> {
-        Self::open_for_test(handles, DIR_LEASE_WAIT, OpenFaults::default())
+        Self::open_for_test(handles, DIR_LEASE_WAIT)
     }
 
     pub(crate) fn open_for_test(
         handles: StoreHandles,
         lease_wait: Duration,
-        faults: OpenFaults,
     ) -> Result<Arc<ResourceStore>, Failure> {
         let lease = Self::acquire_lease(&handles.home, lease_wait)?;
-        Ok(Self::open_with_lease(handles, lease, faults))
+        Ok(Self::open_with_lease(handles, lease))
     }
 
     pub(crate) fn has_active_gen(&self) -> bool {
@@ -55,14 +55,6 @@ impl ResourceStore {
     pub(crate) fn hold_pin_for_test(self: &Arc<Self>, file: String) -> Arc<SnapshotPin> {
         let mut state = lock(&self.state);
         self.pin_files_locked(&mut state, vec![file])
-    }
-
-    pub(crate) fn url_committed_seq(&self, url: &str) -> u64 {
-        lock(&self.state)
-            .url_committed_seq
-            .get(url)
-            .copied()
-            .unwrap_or(0)
     }
 
     pub(crate) fn index_rev(&self) -> u64 {
@@ -172,13 +164,12 @@ impl Rig {
     }
 
     fn at(dir: tempfile::TempDir) -> Self {
-        Self::try_at_opts(dir, Duration::from_secs(5), OpenFaults::default()).unwrap()
+        Self::try_at_wait(dir, Duration::from_secs(5)).unwrap()
     }
 
-    fn try_at_opts(
+    fn try_at_wait(
         dir: tempfile::TempDir,
         lease_wait: Duration,
-        faults: OpenFaults,
     ) -> Result<Self, (tempfile::TempDir, Failure)> {
         let answers = Arc::new(Answers::default());
         let home = Arc::new(HomeDir::new(dir.path()));
@@ -198,7 +189,7 @@ impl Rig {
             io_tasks: tasks.clone(),
             apply_gate,
         };
-        let store = match ResourceStore::open_for_test(handles, lease_wait, faults) {
+        let store = match ResourceStore::open_for_test(handles, lease_wait) {
             Ok(store) => store,
             Err(err) => return Err((dir, err)),
         };
@@ -258,7 +249,7 @@ impl Rig {
             trust,
             tasks: self.tasks.clone(),
         });
-        let publish = self.store.publish_gate.lock_owned().await;
+        let publish = self.store.publish_gate.clone().lock_owned().await;
         let (publish, persisted) = self
             .store
             .persist_profile_candidate(
@@ -297,7 +288,7 @@ impl Rig {
     }
 
     async fn shutdown_into_dir(self) -> tempfile::TempDir {
-        self.store.shutdown_async(&self.mitm).await;
+        self.store.close_async(&self.mitm).await;
         self.wait_idle().await;
         let Self {
             dir,
@@ -375,15 +366,8 @@ async fn fresh_home_opens_twice_read_write_and_unknown_or_unclaimed_opens_read_o
     // 2. Parent dir sync failure on fresh init -> ReadOnly("dir_sync_failed"); reopening with
     //    missing JSON and existing empty managed/ -> ReadOnly("index_missing_with_data").
     let dir = tempfile::tempdir().unwrap();
-    let rig_fail = Rig::try_at_opts(
-        dir,
-        TIMEOUT,
-        OpenFaults {
-            fail_parent_dir_sync: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    test_faults::arm(dir.path(), Fault::ParentDirSync);
+    let rig_fail = Rig::try_at_wait(dir, TIMEOUT).unwrap();
     assert_eq!(
         rig_fail.store.access(),
         StoreAccess::ReadOnly("dir_sync_failed")
@@ -391,7 +375,7 @@ async fn fresh_home_opens_twice_read_write_and_unknown_or_unclaimed_opens_read_o
     assert!(rig_fail.dir.path().join(MANAGED_DIR).is_dir());
     assert!(!rig_fail.dir.path().join(marker_path()).exists());
     let dir = rig_fail.shutdown_into_dir().await;
-    let rig_retry = Rig::try_at_opts(dir, TIMEOUT, OpenFaults::default()).unwrap();
+    let rig_retry = Rig::try_at_wait(dir, TIMEOUT).unwrap();
     assert_eq!(
         rig_retry.store.access(),
         StoreAccess::ReadOnly("index_missing_with_data"),
@@ -430,11 +414,8 @@ async fn fresh_home_opens_twice_read_write_and_unknown_or_unclaimed_opens_read_o
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
     std::fs::write(dir.path().join(index_path()), br#"{"version":2,"urls":{}}"#).unwrap();
-    let managed_fault = OpenFaults {
-        fail_managed_dir_sync: true,
-        ..Default::default()
-    };
-    let rig_m1 = Rig::try_at_opts(dir, TIMEOUT, managed_fault).unwrap();
+    test_faults::arm(dir.path(), Fault::ManagedDirSync);
+    let rig_m1 = Rig::try_at_wait(dir, TIMEOUT).unwrap();
     assert_eq!(
         rig_m1.store.access(),
         StoreAccess::ReadOnly("dir_sync_failed")
@@ -444,14 +425,15 @@ async fn fresh_home_opens_twice_read_write_and_unknown_or_unclaimed_opens_read_o
         "marker was written before managed/ sync failed"
     );
     let dir = rig_m1.shutdown_into_dir().await;
-    let rig_m2 = Rig::try_at_opts(dir, TIMEOUT, managed_fault).unwrap();
+    test_faults::arm(dir.path(), Fault::ManagedDirSync);
+    let rig_m2 = Rig::try_at_wait(dir, TIMEOUT).unwrap();
     assert_eq!(
         rig_m2.store.access(),
         StoreAccess::ReadOnly("dir_sync_failed"),
         "reopen with visible marker must still re-verify managed/ durability"
     );
     let dir = rig_m2.shutdown_into_dir().await;
-    let rig_m3 = Rig::try_at_opts(dir, TIMEOUT, OpenFaults::default()).unwrap();
+    let rig_m3 = Rig::try_at_wait(dir, TIMEOUT).unwrap();
     assert_eq!(rig_m3.store.access(), StoreAccess::ReadWrite);
     drop(rig_m3.shutdown_into_dir().await);
 
@@ -587,14 +569,7 @@ async fn copy_only_v1_migration_preserves_legacy_files_and_inline_stays_in_memor
 
 #[tokio::test(flavor = "current_thread")]
 async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_drop_no_sweep() {
-    let caller_tid = std::thread::current().id();
-    let staging_tids = Arc::new(Mutex::new(Vec::<std::thread::ThreadId>::new()));
-
     let rig = Rig::new();
-    *lock(&rig.store.hooks.on_staging_create) = Some({
-        let staging_tids = Arc::clone(&staging_tids);
-        Arc::new(move |tid| lock(&staging_tids).push(tid))
-    });
     assert_eq!(
         rig.store.state_of_for_module("m", URL),
         (None, ResourceState::Missing, None)
@@ -612,17 +587,8 @@ async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_
         rig.store.state_of_for_module("m", URL),
         (Some(first_rel.clone()), ResourceState::Ok, None)
     );
-    // Staging file creation must run on a blocking thread != async caller thread.
-    let tids = lock(&staging_tids).clone();
-    assert!(!tids.is_empty());
-    assert!(tids.iter().all(|tid| *tid != caller_tid));
 
-    // Pause before index persist during replacement; old file must stay on disk until new index persists.
-    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-    *lock(&rig.store.hooks.pause_in_publish_before_index) = Some((paused_tx, resume_rx));
-
-    // Hold an external SnapshotPin on `first_bare` to verify pin drop does NOT trigger sweep!
+    // Hold an external SnapshotPin on `first_bare` to verify pin drop does NOT trigger sweep.
     let external_pin = {
         let mut state = lock(&rig.store.state);
         rig.store
@@ -634,70 +600,28 @@ async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_
     let (generation, applied) = rig.store.applied().unwrap();
     rig.store
         .fill(rig.mitm.clone(), generation, applied, Refetch::All);
+    rig.wait_idle().await;
 
-    assert!(
-        tokio::task::spawn_blocking(move || paused_rx.recv_timeout(TIMEOUT).is_ok())
-            .await
-            .unwrap(),
-        "publish paused before index replace_atomic"
-    );
     let second_bare = stored_name(URL, b"two");
     let second_rel = managed_rel(&second_bare);
     assert_ne!(second_bare, first_bare);
-    assert_eq!(rig.read_resource(&second_rel), b"two");
-    assert!(
-        rig.resource_exists(&first_rel),
-        "old file must stay on disk until new index persists"
-    );
-
-    let _ = resume_tx.send(());
-    rig.wait_idle().await;
     assert_eq!(rig.store.stored(URL).as_deref(), Some(second_rel.as_str()));
+    assert_eq!(rig.read_resource(&second_rel), b"two");
     assert!(
         rig.resource_exists(&first_rel),
         "external SnapshotPin must protect old file during post-persist sweep"
     );
 
-    // Dropping the last real SnapshotPin (via production MitmEngine commit replacement as well as
-    // an external pin holder) must run outside store.state and must NOT trigger filesystem sweep.
-    let (pin_done_tx, pin_done_rx) = tokio::sync::oneshot::channel();
-    let pin_done_tx = Mutex::new(Some(pin_done_tx));
-    let store_weak = Arc::downgrade(&rig.store);
-    let target_name = first_bare.clone();
-    *lock(&rig.store.hooks.on_last_pin_drop) = Some(Arc::new(move |files| {
-        if files.iter().any(|f| f == &target_name)
-            && let Some(store) = store_weak.upgrade()
-            && store.pin_count(&target_name) == 0
-            && let Some(tx) = lock(&pin_done_tx).take()
-        {
-            let _ = tx.send(());
-        }
-    }));
+    // Dropping the last SnapshotPin releases pin count to 0 without triggering filesystem sweep.
     drop(external_pin);
-    tokio::time::timeout(TIMEOUT, pin_done_rx)
-        .await
-        .expect("on_last_pin_drop re-entered store.pin_count() cleanly")
-        .unwrap();
     assert_eq!(rig.store.pin_count(&first_bare), 0);
     assert!(
         rig.resource_exists(&first_rel),
         "dropping last SnapshotPin must NOT trigger filesystem sweep"
     );
 
-    // Also prove production retired MitmEngine last-pin drop on commit runs outside store.state.
-    let (prod_pin_tx, prod_pin_rx) = tokio::sync::oneshot::channel();
-    let prod_pin_tx = Mutex::new(Some(prod_pin_tx));
-    let store_weak = Arc::downgrade(&rig.store);
-    let prod_target = second_bare.clone();
-    *lock(&rig.store.hooks.on_last_pin_drop) = Some(Arc::new(move |files| {
-        if files.iter().any(|f| f == &prod_target)
-            && let Some(store) = store_weak.upgrade()
-            && store.pin_count(&prod_target) == 0
-            && let Some(tx) = lock(&prod_pin_tx).take()
-        {
-            let _ = tx.send(());
-        }
-    }));
+    // Verify composed script module pins its managed file inside the active MitmEngine and
+    // releases it cleanly on profile replacement without deadlock.
     let mut script_mod = AppliedModule::default();
     script_mod.spec.name = "m".into();
     script_mod.spec.enabled = true;
@@ -719,23 +643,17 @@ async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_
         "composed script module must pin second_bare inside active MitmEngine"
     );
     rig.apply_modules(vec![reading(&[], &["$done({});"])]).await;
-    tokio::time::timeout(TIMEOUT, prod_pin_rx)
-        .await
-        .expect("production retired MitmEngine pin drop must run outside store.state")
-        .unwrap();
     rig.wait_idle().await;
-    // Restore URL module with `two` for the NC6 index-persist fault check below.
+    assert_eq!(rig.store.pin_count(&second_bare), 0);
+
+    // Restore URL module with `two` for the index-persist fault check below.
     rig.answers.set(URL, 200, b"two");
     rig.apply_modules(vec![reading(&[URL], &[])]).await;
     rig.wait_idle().await;
-    *lock(&rig.store.hooks.on_last_pin_drop) = None;
 
     // Simulate post-rename index dir sync failure (`ReplaceError::Unsynced`):
     // new file `three` must remain in `managed/`, memory index keeps `two`, module gets `Failed`.
-    rig.store
-        .hooks
-        .fail_index_dir_sync_once
-        .store(true, Ordering::SeqCst);
+    test_faults::arm(rig.dir.path(), Fault::IndexDirSync);
     rig.answers.set(URL, 200, b"three");
     let (generation, applied) = rig.store.applied().unwrap();
     rig.store
@@ -774,42 +692,27 @@ async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_
 }
 
 #[tokio::test]
-async fn shutdown_vs_active_publish_revokes_before_rename_and_waits_after_rename() {
-    // Case (a): shutdown while publish paused BEFORE rename -> revocation wins, staging cleaned,
-    // no new file in managed/.
+async fn shutdown_revokes_in_flight_fetch_and_waits_for_held_publish_gate() {
+    // Case (a): shutdown while a fetch is blocked in the fetcher -> revocation wins, staging
+    // cleaned, no new file in managed/ or index.
     {
         let rig = Rig::new();
-        rig.answers.set(URL, 200, b"before-rename");
-        let (p_tx, p_rx) = std::sync::mpsc::channel();
-        let (r_tx, r_rx) = std::sync::mpsc::channel();
-        *lock(&rig.store.hooks.pause_in_publish_before_rename) = Some((p_tx, r_rx));
+        rig.answers.set(URL, 200, b"before-close");
+        let (dl_in, dl_in_rx) = tokio::sync::oneshot::channel();
+        let (dl_rel, dl_rel_rx) = tokio::sync::oneshot::channel();
+        lock(&rig.answers.gate).push_back((dl_in, dl_rel_rx));
 
         rig.apply_modules(vec![reading(&[URL], &[])]).await;
-        assert!(
-            tokio::task::spawn_blocking(move || p_rx.recv_timeout(TIMEOUT).is_ok())
-                .await
-                .unwrap()
-        );
+        tokio::time::timeout(TIMEOUT, dl_in_rx)
+            .await
+            .unwrap()
+            .unwrap();
 
-        let store = Arc::clone(&rig.store);
-        let mitm = Arc::clone(&rig.mitm);
-        let sd = tokio::spawn(async move {
-            store.shutdown_async(&mitm).await;
-        });
-        // Wait until shutdown has cancelled gen_cancel before releasing the publish hook.
-        tokio::time::timeout(TIMEOUT, async {
-            while rig.store.is_active_gen(1) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("shutdown cancelled gen_cancel");
-
-        let _ = r_tx.send(());
-        tokio::time::timeout(TIMEOUT, sd).await.unwrap().unwrap();
+        rig.store.close_async(&rig.mitm).await;
+        let _ = dl_rel.send(());
         rig.wait_idle().await;
 
-        let target_rel = managed_rel(&stored_name(URL, b"before-rename"));
+        let target_rel = managed_rel(&stored_name(URL, b"before-close"));
         assert!(!rig.resource_exists(&target_rel));
         assert_eq!(rig.store.stored(URL), None);
         let staging = rig.dir.path().join(staging_dir());
@@ -820,55 +723,188 @@ async fn shutdown_vs_active_publish_revokes_before_rename_and_waits_after_rename
         drop(rig.shutdown_into_dir().await);
     }
 
-    // Case (b): shutdown while publish paused AFTER rename and BEFORE index write ->
-    // shutdown waits on publish_gate until commit succeeds & records, then closes.
+    // Case (b): shutdown while publish_gate is held waits until the holder releases, then closes.
+    // Also verify staged profile and prepared refresh candidates prepared before close cannot
+    // persist or reinstall after close_async finishes.
     {
         let rig = Rig::new();
-        rig.answers.set(URL, 200, b"after-rename");
-        let (p_tx, p_rx) = std::sync::mpsc::channel();
-        let (r_tx, r_rx) = std::sync::mpsc::channel();
-        *lock(&rig.store.hooks.pause_in_publish_before_index) = Some((p_tx, r_rx));
-
+        rig.answers.set(URL, 200, b"v1");
         rig.apply_modules(vec![reading(&[URL], &[])]).await;
-        assert!(
-            tokio::task::spawn_blocking(move || p_rx.recv_timeout(TIMEOUT).is_ok())
-                .await
-                .unwrap()
-        );
+        rig.wait_idle().await;
 
-        let store = Arc::clone(&rig.store);
-        let mitm = Arc::clone(&rig.mitm);
-        let sd = tokio::spawn(async move {
-            store.shutdown_async(&mitm).await;
-        });
+        let (generation, applied) = rig.store.applied().unwrap();
+        // Prepare a real refresh candidate while active (bump rev by holding apply_gate during refetch).
+        let apply_guard = rig.store.apply_gate.clone().lock_owned().await;
+        rig.answers.set(URL, 200, b"v2-before-close");
+        rig.store.fill(
+            Arc::clone(&rig.mitm),
+            generation,
+            Arc::clone(&applied),
+            Refetch::All,
+        );
+        let expected_v2 = managed_rel(&stored_name(URL, b"v2-before-close"));
         tokio::time::timeout(TIMEOUT, async {
-            while rig.store.is_active_gen(1) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            while rig.store.stored(URL).as_deref() != Some(expected_v2.as_str()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("shutdown cancelled gen_cancel");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        .expect("v2 published to index while apply_gate held");
+        let snap = rig
+            .store
+            .snapshot_for_refresh(generation, &applied)
+            .unwrap();
+        let prep_refresh = rig
+            .mitm
+            .prepare(
+                PrepareTarget::from_def(
+                    snap.composed,
+                    applied.limits,
+                    Arc::clone(&applied.trust),
+                    Arc::clone(&snap.pin),
+                    snap.inline_files,
+                ),
+                &applied.tasks,
+            )
+            .await
+            .unwrap();
+        drop(apply_guard);
+        // The index shows v2 before that refresh sweeps managed/ under publish_gate.
+        drop(rig.store.publish_gate.clone().lock_owned().await);
+        // Also stage a real profile candidate before close.
+        let staged_profile = rig
+            .store
+            .stage_profile_prepare(MitmDef::default(), vec![], &rig.tasks)
+            .await
+            .unwrap();
+        let canary_name = stored_name("https://canary.test/unreferenced.js", b"canary");
+        let canary_path = rig.dir.path().join(MANAGED_DIR).join(&canary_name);
+        std::fs::write(&canary_path, b"canary").unwrap();
+        let index_before_close = std::fs::read(rig.dir.path().join(index_path())).unwrap();
+
+        {
+            let held = rig.store.publish_gate.clone().lock_owned().await;
+            let close_fut = rig.store.close_async(&rig.mitm);
+            tokio::pin!(close_fut);
+            tokio::select! {
+                biased;
+                () = &mut close_fut => panic!("close_async must wait on held publish_gate"),
+                () = tokio::task::yield_now() => {}
+            }
+            drop(held);
+            tokio::time::timeout(TIMEOUT, close_fut).await.unwrap();
+        }
+        assert!(rig.store.is_closed_for_test());
+
+        // Delivering the pre-close prepared refresh after close must not reinstall a live engine.
+        rig.store.commit_refresh(
+            &rig.mitm,
+            generation,
+            snap.rev,
+            prep_refresh,
+            snap.pin,
+            applied.tasks.clone(),
+        );
         assert!(
-            !sd.is_finished(),
-            "shutdown must wait on publish_gate until admitted post-rename commit finishes"
+            rig.mitm.run_script("S").await.is_err(),
+            "post-close commit_refresh must not reinstall a live MITM engine"
         );
 
-        let _ = r_tx.send(());
-        tokio::time::timeout(TIMEOUT, sd).await.unwrap().unwrap();
-        rig.wait_idle().await;
-
-        let target_rel = managed_rel(&stored_name(URL, b"after-rename"));
-        assert!(rig.resource_exists(&target_rel));
-        assert_eq!(rig.store.stored(URL).as_deref(), Some(target_rel.as_str()));
-        let dir = rig.shutdown_into_dir().await;
-        let reopened = Rig::at(dir);
+        // Delivering the pre-close staged profile after close must fail without touching disk.
+        let pub_guard = rig.store.publish_gate.clone().lock_owned().await;
+        let err = rig
+            .store
+            .persist_profile_candidate(
+                MitmDef::default(),
+                vec![],
+                staged_profile.candidate_rev,
+                staged_profile.adopted,
+                pub_guard,
+            )
+            .await
+            .err()
+            .expect("post-close persist_profile_candidate must fail");
+        assert!(err.to_string().contains("closed"), "unexpected err: {err}");
         assert_eq!(
-            reopened.store.stored(URL).as_deref(),
-            Some(target_rel.as_str())
+            std::fs::read(rig.dir.path().join(index_path())).unwrap(),
+            index_before_close,
+            "closed store must not overwrite index"
         );
-        drop(reopened.shutdown_into_dir().await);
+        assert!(
+            canary_path.is_file(),
+            "closed store must not sweep managed/"
+        );
+
+        drop(rig.shutdown_into_dir().await);
     }
+}
+
+#[tokio::test]
+async fn repeated_refresh_while_publish_gate_held_bounds_staging_and_tasks() {
+    let rig = Rig::new();
+    rig.answers.set(URL, 200, b"initial");
+    rig.apply_modules(vec![reading(&[URL], &[])]).await;
+    rig.wait_idle().await;
+
+    let staging = rig.dir.path().join(staging_dir());
+    let list_staging = || -> Vec<String> {
+        std::fs::read_dir(&staging)
+            .map(|it| {
+                it.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let held_gate = rig.store.publish_gate.clone().lock_owned().await;
+    let (generation, applied) = rig.store.applied().unwrap();
+    let mut prev_staging_file: Option<String> = None;
+
+    for round in 1..=4usize {
+        let payload = format!("round-body-{round}");
+        rig.answers.set(URL, 200, payload.as_bytes());
+        let expected_calls = 1 + round;
+        rig.store.fill(
+            Arc::clone(&rig.mitm),
+            generation,
+            Arc::clone(&applied),
+            Refetch::All,
+        );
+        let current_file = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let files = list_staging();
+                if rig.answers.calls.load(Ordering::SeqCst) >= expected_calls
+                    && files.len() == 1
+                    && rig.tracker.len() == 1
+                    && prev_staging_file.as_deref() != Some(files[0].as_str())
+                {
+                    break files.into_iter().next().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(
+            "superseded refresh waiting on publish_gate must immediately drop its staging file and exit its tracked task",
+        );
+        prev_staging_file = Some(current_file);
+    }
+
+    drop(held_gate);
+    rig.wait_idle().await;
+    assert!(
+        list_staging().is_empty(),
+        "staging dir must be empty after publish_gate releases"
+    );
+    assert_eq!(rig.tracker.len(), 0);
+    let expected_final = managed_rel(&stored_name(URL, b"round-body-4"));
+    assert_eq!(
+        rig.store.stored(URL).as_deref(),
+        Some(expected_final.as_str()),
+        "latest refresh must publish after publish_gate releases"
+    );
+    drop(rig.shutdown_into_dir().await);
 }
 
 #[tokio::test]
@@ -885,7 +921,7 @@ async fn reopen_succeeds_after_shutdown_and_waits_for_external_pin_lease() {
 
     let dir = rig.shutdown_into_dir().await;
     // External SnapshotPin still holds DirLease -> reopen with short timeout fails.
-    let (dir, err) = match Rig::try_at_opts(dir, Duration::from_millis(80), OpenFaults::default()) {
+    let (dir, err) = match Rig::try_at_wait(dir, Duration::from_millis(80)) {
         Ok(_) => panic!("reopen must fail while external SnapshotPin holds DirLease"),
         Err(pair) => pair,
     };
@@ -896,7 +932,7 @@ async fn reopen_succeeds_after_shutdown_and_waits_for_external_pin_lease() {
 
     // Once external pin drops, DirLease releases and reopen succeeds immediately.
     drop(external_pin);
-    let reopened = Rig::try_at_opts(dir, Duration::from_secs(2), OpenFaults::default()).unwrap();
+    let reopened = Rig::try_at_wait(dir, Duration::from_secs(2)).unwrap();
     assert_eq!(reopened.store.access(), StoreAccess::ReadWrite);
     drop(reopened.shutdown_into_dir().await);
 }
@@ -1070,10 +1106,7 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
     assert_eq!(rig.store.stored(URL).as_deref(), Some(v1_rel.as_str()));
 
     let managed_fail_count = rig.sink.module_phases("m").len();
-    rig.store
-        .hooks
-        .fail_managed_dir_sync_once
-        .store(true, Ordering::SeqCst);
+    test_faults::arm(rig.dir.path(), Fault::ManagedDirSync);
     rig.answers.set(URL, 200, b"v2-managed-sync");
     let (generation, applied) = rig.store.applied().unwrap();
     rig.store
@@ -1105,12 +1138,8 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
     // 1b. Download staging sync_all failure aborts as transaction failure: keeps old memory index,
     //     does NOT record entry.error or advance watermark, does NOT sweep, emits [Updating, Failed].
     let sync_fail_count = rig.sink.module_phases("m").len();
-    let seq_before_sync = lock(&rig.store.state).url_committed_seq.clone();
     let rev_before_sync = lock(&rig.store.state).index_rev;
-    rig.store
-        .hooks
-        .fail_staging_sync_once
-        .store(true, Ordering::SeqCst);
+    test_faults::arm(rig.dir.path(), Fault::StagingSync);
     rig.answers.set(URL, 200, b"v3-staging-sync-fail");
     let (generation, applied) = rig.store.applied().unwrap();
     rig.store
@@ -1125,11 +1154,6 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
         rig.store.state_of_for_module("m", URL).1,
         ResourceState::Ok,
         "staging sync_all failure must NOT write URL error into memory index"
-    );
-    assert_eq!(
-        lock(&rig.store.state).url_committed_seq,
-        seq_before_sync,
-        "staging sync_all failure must not advance URL watermark"
     );
     assert_eq!(
         lock(&rig.store.state).index_rev,
@@ -1153,10 +1177,7 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
     std::fs::write(rig.dir.path().join(RESOURCES_DIR).join("adopt2.js"), b"ad2").unwrap();
     let adopt_url = "https://cdn.test/adopt2.js";
     let rev_before_adopt = lock(&rig.store.state).index_rev;
-    rig.store
-        .hooks
-        .fail_adopt_copy_once
-        .store(true, Ordering::SeqCst);
+    test_faults::arm(rig.dir.path(), Fault::Copy);
     let err = rig
         .try_apply_modules(vec![adopting(adopt_url, "adopt2.js")])
         .await
@@ -1178,10 +1199,7 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
     assert_eq!(rig.store.stored(URL).as_deref(), Some(v1_rel.as_str()));
 
     // 2b. Profile adopt index persist failure returns Err and keeps old memory index & rev.
-    rig.store
-        .hooks
-        .fail_index_dir_sync_once
-        .store(true, Ordering::SeqCst);
+    test_faults::arm(rig.dir.path(), Fault::IndexDirSync);
     let err = rig
         .try_apply_modules(vec![adopting(adopt_url, "adopt2.js")])
         .await
@@ -1212,15 +1230,8 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
     .unwrap();
     let v1_json = r#"{"urls":{"https://legacy.test/large.js":{"file":"large-v1.js"}}}"#;
     std::fs::write(dir.path().join(index_path()), v1_json).unwrap();
-    let rig_fail = Rig::try_at_opts(
-        dir,
-        TIMEOUT,
-        OpenFaults {
-            fail_migration_copy: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    test_faults::arm(dir.path(), Fault::Copy);
+    let rig_fail = Rig::try_at_wait(dir, TIMEOUT).unwrap();
     assert_eq!(
         rig_fail.store.access(),
         StoreAccess::ReadOnly("migration_copy_failed")
@@ -1279,6 +1290,9 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
     // 4. v2 prune persist failure opens ReadOnly, preserves valid entries in memory index,
     //    continues to reject invalid paths, and does not sweep managed/ files.
     let dir = rig_ok.shutdown_into_dir().await;
+    let canary_name = stored_name("https://canary.test/unreferenced-prune.js", b"canary");
+    let canary_path = dir.path().join(managed_path(&canary_name));
+    std::fs::write(&canary_path, b"canary").unwrap();
     let mut v2: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join(index_path())).unwrap()).unwrap();
     v2["urls"]["https://invalid.test/bad.js"] = serde_json::json!({ "file": "../bad.js" });
@@ -1287,15 +1301,8 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
         serde_json::to_vec(&v2).unwrap(),
     )
     .unwrap();
-    let rig_prune_fail = Rig::try_at_opts(
-        dir,
-        TIMEOUT,
-        OpenFaults {
-            fail_prune_persist: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    test_faults::arm(dir.path(), Fault::PrunePersist);
+    let rig_prune_fail = Rig::try_at_wait(dir, TIMEOUT).unwrap();
     assert_eq!(
         rig_prune_fail.store.access(),
         StoreAccess::ReadOnly("prune_persist_failed")
@@ -1314,6 +1321,10 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
         "ReadOnly store after prune persist failure must continue to reject invalid paths"
     );
     assert!(rig_prune_fail.resource_exists(&expected_large));
+    assert!(
+        canary_path.is_file(),
+        "prune persist failure must skip sweep_managed_dir via production error branch"
+    );
     drop(rig_prune_fail.shutdown_into_dir().await);
 }
 
@@ -1380,297 +1391,7 @@ async fn non_regular_marker_and_managed_symlinks_are_rejected_and_staging_is_pri
 }
 
 #[tokio::test]
-async fn url_seq_allocated_at_download_start_and_module_replace_serializes_with_publish_gate() {
-    let url1 = "https://cdn.test/u1.js";
-    let url2 = "https://cdn.test/u2.js";
-    let rig = Rig::new();
-    let m = reading_named("M", &[url1, url2], &[]);
-    let n = reading_named("N", &[url2], &[]);
-    rig.answers.set(url1, 200, b"init1");
-    rig.answers.set(url2, 200, b"init2");
-    rig.apply_modules(vec![m, n]).await;
-    rig.wait_idle().await;
-
-    // Start M (which starts url1 first and blocks in gate 1).
-    let (m_u1_in, m_u1_in_rx) = tokio::sync::oneshot::channel();
-    let (m_u1_rel, m_u1_rel_rx) = tokio::sync::oneshot::channel();
-    lock(&rig.answers.gate).push_back((m_u1_in, m_u1_rel_rx));
-    let (generation, applied) = rig.store.applied().unwrap();
-    rig.answers.set(url1, 200, b"m-u1");
-    rig.answers.set(url2, 200, b"from-N");
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied.clone(),
-        Refetch::Module("M".into()),
-    );
-    tokio::time::timeout(TIMEOUT, m_u1_in_rx)
-        .await
-        .unwrap()
-        .unwrap();
-
-    // While M is still on url1, N starts and finishes url2 ("from-N").
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied.clone(),
-        Refetch::Module("N".into()),
-    );
-    let n_rel = managed_rel(&stored_name(url2, b"from-N"));
-    tokio::time::timeout(TIMEOUT, async {
-        while rig.store.stored(url2).as_deref() != Some(n_rel.as_str()) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("N published url2 before M started url2");
-
-    // Now update answer for url2 to "from-M" and release M's url1 so M starts url2 AFTER N.
-    // Because fetch_seq is allocated at actual download start, M must win url2 over N.
-    rig.answers.set(url2, 200, b"from-M");
-    let _ = m_u1_rel.send(());
-    rig.wait_idle().await;
-    let m_rel = managed_rel(&stored_name(url2, b"from-M"));
-    assert_eq!(
-        rig.store.stored(url2).as_deref(),
-        Some(m_rel.as_str()),
-        "M started url2 after N and must receive a higher fetch_seq"
-    );
-
-    // Module replacement while old M is paused in publish_batch_blocking must wait on publish_gate
-    // and never emit a stale terminal event after the replacement's Updating.
-    let (p_tx, p_rx) = std::sync::mpsc::channel();
-    let (r_tx, r_rx) = std::sync::mpsc::channel();
-    *lock(&rig.store.hooks.pause_in_publish_before_rename) = Some((p_tx, r_rx));
-    let phase_count_before = rig.sink.module_phases("M").len();
-    rig.answers.set(url1, 200, b"old-m-u1");
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied.clone(),
-        Refetch::Module("M".into()),
-    );
-    assert!(
-        tokio::task::spawn_blocking(move || p_rx.recv_timeout(TIMEOUT).is_ok())
-            .await
-            .unwrap()
-    );
-    assert_eq!(
-        &rig.sink.module_phases("M")[phase_count_before..],
-        &[ResourcePhase::Updating],
-        "old M must have emitted Updating before entering publish_gate"
-    );
-
-    // Pause old M's recompose_and_install while starting a replacement M refresh: because
-    // old M's Updated terminal event is enqueued INSIDE publish_gate before releasing the gate,
-    // replacement M emits Updating while old M is still paused in recompose, giving exact 4-event
-    // order [Updating, Updated, Updating, Updated].
-    let (rec_in_tx, rec_in_rx) = tokio::sync::oneshot::channel();
-    let (rec_rel_tx, rec_rel_rx) = tokio::sync::oneshot::channel();
-    lock(&rig.store.hooks.after_refresh_prepare).push_back((rec_in_tx, rec_rel_rx));
-
-    let (wait_tx, wait_rx) = tokio::sync::oneshot::channel();
-    rig.store.publish_gate.set_on_wait_enter(wait_tx);
-    rig.answers.set(url1, 200, b"new-m-u1");
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied,
-        Refetch::Module("M".into()),
-    );
-    // Wait for a real receipt proving replacement M's fill task entered publish_gate wait.
-    tokio::time::timeout(TIMEOUT, wait_rx)
-        .await
-        .expect("replacement M fill task must enter publish_gate wait")
-        .unwrap();
-    assert_eq!(
-        &rig.sink.module_phases("M")[phase_count_before..],
-        &[ResourcePhase::Updating],
-        "replacement M must not emit Updating while old M holds publish_gate"
-    );
-
-    let _ = r_tx.send(());
-    tokio::time::timeout(TIMEOUT, rec_in_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    // While old M is still paused in recompose_and_install (before releasing rec_rel_tx),
-    // replacement M must acquire publish_gate and emit Updating strictly AFTER old M's Updated.
-    tokio::time::timeout(TIMEOUT, async {
-        while rig.sink.module_phases("M").len() < phase_count_before + 3 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("replacement M must emit Updating while old M is paused in recompose_and_install");
-    assert_eq!(
-        &rig.sink.module_phases("M")[phase_count_before..phase_count_before + 3],
-        &[
-            ResourcePhase::Updating,
-            ResourcePhase::Updated,
-            ResourcePhase::Updating,
-        ],
-        "old M's Updated must precede replacement M's Updating while old M is still in recompose"
-    );
-
-    let _ = rec_rel_tx.send(());
-    rig.wait_idle().await;
-    let tail = &rig.sink.module_phases("M")[phase_count_before..];
-    assert_eq!(
-        tail,
-        &[
-            ResourcePhase::Updating,
-            ResourcePhase::Updated,
-            ResourcePhase::Updating,
-            ResourcePhase::Updated,
-        ],
-        "complete 4-event sequence must preserve in-gate terminal event order: {tail:?}"
-    );
-    assert_eq!(
-        rig.store.stored(url1).as_deref(),
-        Some(managed_rel(&stored_name(url1, b"new-m-u1")).as_str())
-    );
-    drop(rig.shutdown_into_dir().await);
-}
-
-#[tokio::test]
-async fn stale_failed_download_after_newer_success_does_not_report_failed_or_overwrite_index() {
-    let rig = Rig::new();
-    let m = reading_named("M", &[URL], &[]);
-    let n = reading_named("N", &[URL], &[]);
-    rig.answers.set(URL, 200, b"initial");
-    rig.apply_modules(vec![m, n]).await;
-    rig.wait_idle().await;
-
-    let (generation, applied) = rig.store.applied().unwrap();
-    // Pause M's seq=1 failing download right after download, before publish_gate.
-    let (m_in, m_in_rx) = tokio::sync::oneshot::channel();
-    let (m_rel, m_rel_rx) = tokio::sync::oneshot::channel();
-    *lock(&rig.store.hooks.after_download_before_publish) = Some((m_in, m_rel_rx));
-    rig.answers.set(URL, 500, b"");
-    let m_phases_before = rig.sink.module_phases("M").len();
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied.clone(),
-        Refetch::Module("M".into()),
-    );
-    tokio::time::timeout(TIMEOUT, m_in_rx)
-        .await
-        .unwrap()
-        .unwrap();
-
-    // Now N starts (higher fetch_seq), succeeds with 200 ("fresh-ok"), and commits first.
-    let n_phases_before = rig.sink.module_phases("N").len();
-    rig.answers.set(URL, 200, b"fresh-ok");
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied,
-        Refetch::Module("N".into()),
-    );
-    let fresh_rel = managed_rel(&stored_name(URL, b"fresh-ok"));
-    tokio::time::timeout(TIMEOUT, async {
-        while rig.store.stored(URL).as_deref() != Some(fresh_rel.as_str()) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("N committed newer success");
-
-    // Release M's stale seq=1 failure: must be discarded before any side effect, keeping index
-    // clean and reporting Unchanged (NOT Failed).
-    let _ = m_rel.send(());
-    rig.wait_idle().await;
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(fresh_rel.as_str()));
-    assert_eq!(rig.store.state_of_for_module("M", URL).1, ResourceState::Ok);
-    assert_eq!(rig.store.state_of_for_module("M", URL).2, None);
-    assert_eq!(
-        &rig.sink.module_phases("N")[n_phases_before..],
-        &[ResourcePhase::Updating, ResourcePhase::Updated]
-    );
-    assert_eq!(
-        &rig.sink.module_phases("M")[m_phases_before..],
-        &[ResourcePhase::Updating, ResourcePhase::Unchanged],
-        "stale failure superseded by newer success must not emit Failed"
-    );
-    drop(rig.shutdown_into_dir().await);
-}
-
-#[tokio::test]
-async fn stale_success_after_newer_failure_does_not_emit_failed_or_overwrite_newer_error() {
-    let rig = Rig::new();
-    let m = reading_named("M", &[URL], &[]);
-    let n = reading_named("N", &[URL], &[]);
-    rig.answers.set(URL, 200, b"initial");
-    rig.apply_modules(vec![m, n]).await;
-    rig.wait_idle().await;
-    let initial_rel = managed_rel(&stored_name(URL, b"initial"));
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(initial_rel.as_str()));
-
-    let (generation, applied) = rig.store.applied().unwrap();
-    // Pause M's older (seq=1) 200 OK download right after download, before publish_gate.
-    let (m_in, m_in_rx) = tokio::sync::oneshot::channel();
-    let (m_rel, m_rel_rx) = tokio::sync::oneshot::channel();
-    *lock(&rig.store.hooks.after_download_before_publish) = Some((m_in, m_rel_rx));
-    rig.answers.set(URL, 200, b"stale-m-ok");
-    let m_phases_before = rig.sink.module_phases("M").len();
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied.clone(),
-        Refetch::Module("M".into()),
-    );
-    tokio::time::timeout(TIMEOUT, m_in_rx)
-        .await
-        .unwrap()
-        .unwrap();
-
-    // Now N starts (higher fetch_seq), gets HTTP 500, and commits its newer failure first.
-    let n_phases_before = rig.sink.module_phases("N").len();
-    rig.answers.set(URL, 500, b"");
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied,
-        Refetch::Module("N".into()),
-    );
-    tokio::time::timeout(TIMEOUT, async {
-        while rig.store.state_of_for_module("N", URL).1 != ResourceState::Failed {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("N committed newer HTTP 500 failure");
-
-    // Release M's stale seq=1 success: must be skipped by watermark check without overwriting N's
-    // newer failure and without reading back N's failure from candidate_index into M's event.
-    let _ = m_rel.send(());
-    rig.wait_idle().await;
-    assert_eq!(
-        rig.store.stored(URL).as_deref(),
-        Some(initial_rel.as_str()),
-        "stale success must not overwrite stored file"
-    );
-    let (_, n_state, n_err) = rig.store.state_of_for_module("N", URL);
-    assert_eq!(n_state, ResourceState::Failed);
-    assert_eq!(n_err.and_then(|err| err.status), Some(500));
-    let n_tail = &rig.sink.module_phases("N")[n_phases_before..];
-    assert_eq!(n_tail.len(), 2);
-    assert_eq!(n_tail[0], ResourcePhase::Updating);
-    assert!(matches!(n_tail[1], ResourcePhase::Failed(_)));
-    assert_eq!(
-        &rig.sink.module_phases("M")[m_phases_before..],
-        &[ResourcePhase::Updating, ResourcePhase::Unchanged],
-        "stale success skipped by watermark must emit Unchanged, not read back N's Failed"
-    );
-    drop(rig.shutdown_into_dir().await);
-}
-
-#[tokio::test]
-async fn staging_write_and_flush_failures_are_persist_failed_without_advancing_watermark() {
-    use super::super::disk::StagingSinkFault;
-
+async fn staging_sync_failure_preserves_old_file_index_and_cleans_staging() {
     let rig = Rig::new();
     let m = reading_named("M", &[URL], &[]);
     rig.answers.set(URL, 200, b"initial-good");
@@ -1680,83 +1401,46 @@ async fn staging_write_and_flush_failures_are_persist_failed_without_advancing_w
     let old_rel = managed_rel(&stored_name(URL, b"initial-good"));
     assert_eq!(rig.store.stored(URL).as_deref(), Some(old_rel.as_str()));
     let index_before = std::fs::read(rig.dir.path().join(index_path())).unwrap();
-    let seq_before = rig.store.url_committed_seq(URL);
     let rev_before = rig.store.index_rev();
-    assert!(seq_before > 0);
 
-    // Unreferenced managed canary detects any unintended sweep on local staging write/flush error.
     let canary_name = stored_name("https://canary.test/staging-fault.js", b"canary");
     let canary_path = rig.dir.path().join(managed_path(&canary_name));
     std::fs::write(&canary_path, b"canary").unwrap();
 
     let (generation, applied) = rig.store.applied().unwrap();
-    for (fault, expected_msg) in [
-        (
-            StagingSinkFault::Write,
-            "simulated staging write_all failure",
-        ),
-        (StagingSinkFault::Flush, "simulated staging flush failure"),
-    ] {
-        let phases_before = rig.sink.module_phases("M").len();
-        rig.answers.set(URL, 200, b"new-payload");
-        *lock(&rig.store.hooks.staging_sink_fault_once) = Some(fault);
-        rig.store.fill(
-            rig.mitm.clone(),
-            generation,
-            applied.clone(),
-            Refetch::Module("M".into()),
-        );
-        rig.wait_idle().await;
+    let phases_before = rig.sink.module_phases("M").len();
+    rig.answers.set(URL, 200, b"new-payload");
+    test_faults::arm(rig.dir.path(), Fault::StagingSync);
+    rig.store.fill(
+        rig.mitm.clone(),
+        generation,
+        applied,
+        Refetch::Module("M".into()),
+    );
+    rig.wait_idle().await;
 
-        let tail = &rig.sink.module_phases("M")[phases_before..];
-        assert_eq!(
-            tail.len(),
-            2,
-            "expected Updating + Failed for {fault:?}: {tail:?}"
-        );
-        assert_eq!(tail[0], ResourcePhase::Updating);
-        assert!(
-            matches!(&tail[1], ResourcePhase::Failed(msg) if msg.contains(expected_msg)),
-            "expected Failed({expected_msg}) for {fault:?}, got {tail:?}"
-        );
-        assert_eq!(rig.store.stored(URL).as_deref(), Some(old_rel.as_str()));
-        let (_, state, err) = rig.store.state_of_for_module("M", URL);
-        assert_eq!(
-            state,
-            ResourceState::Ok,
-            "local {fault:?} must not mark URL Failed"
-        );
-        assert_eq!(
-            err, None,
-            "local {fault:?} must not persist error into index"
-        );
-        assert_eq!(
-            rig.store.url_committed_seq(URL),
-            seq_before,
-            "local {fault:?} must not advance url_committed_seq watermark"
-        );
-        assert_eq!(
-            rig.store.index_rev(),
-            rev_before,
-            "local {fault:?} must not advance index_rev"
-        );
-        assert_eq!(
-            std::fs::read(rig.dir.path().join(index_path())).unwrap(),
-            index_before,
-            "local {fault:?} must not write module-resources.json"
-        );
-        assert!(
-            canary_path.is_file(),
-            "local {fault:?} must not trigger managed/ sweep"
-        );
-        let staging_entries: Vec<_> = std::fs::read_dir(rig.dir.path().join(staging_dir()))
-            .map(|it| it.filter_map(|e| e.ok()).collect())
-            .unwrap_or_default();
-        assert!(
-            staging_entries.is_empty(),
-            "local {fault:?} must unlink staging temp file: {staging_entries:?}"
-        );
-    }
+    let tail = &rig.sink.module_phases("M")[phases_before..];
+    assert_eq!(tail.len(), 2, "expected Updating + Failed: {tail:?}");
+    assert_eq!(tail[0], ResourcePhase::Updating);
+    assert!(matches!(&tail[1], ResourcePhase::Failed(_)));
+    assert_eq!(rig.store.stored(URL).as_deref(), Some(old_rel.as_str()));
+    assert_eq!(
+        rig.store.state_of_for_module("M", URL),
+        (Some(old_rel), ResourceState::Ok, None)
+    );
+    assert_eq!(rig.store.index_rev(), rev_before);
+    assert_eq!(
+        std::fs::read(rig.dir.path().join(index_path())).unwrap(),
+        index_before
+    );
+    assert!(canary_path.is_file());
+    let staging_entries: Vec<_> = std::fs::read_dir(rig.dir.path().join(staging_dir()))
+        .map(|it| it.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    assert!(
+        staging_entries.is_empty(),
+        "leftover staging: {staging_entries:?}"
+    );
 
     drop(rig.shutdown_into_dir().await);
 }
@@ -1768,7 +1452,7 @@ async fn shutdown_keeps_waiting_past_grace_warning_on_same_publish_gate_future()
     let store = Arc::clone(&rig.store);
     let mitm = Arc::clone(&rig.mitm);
     let sd = tokio::spawn(async move {
-        store.shutdown_async(&mitm).await;
+        store.close_async(&mitm).await;
     });
     tokio::task::yield_now().await;
     assert!(!sd.is_finished());

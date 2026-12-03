@@ -174,19 +174,6 @@ impl PreparedMitm {
     }
 }
 
-/// Returned by [`Mitm::commit`] when a `KeepUnchanged` candidate was prepared against an active
-/// engine that another commit replaced before this commit ran. Carries the unused [`SnapshotPin`]
-/// out so callers holding an outer resource lock drop it after unlocking.
-pub struct StaleBase {
-    _retired_pin: Arc<SnapshotPin>,
-}
-
-impl std::fmt::Debug for StaleBase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StaleBase").finish_non_exhaustive()
-    }
-}
-
 /// Result of [`Mitm::commit`] / [`Mitm::close`]. Carries any retired engine or unused
 /// [`SnapshotPin`] out to the caller so pins are never dropped while holding an outer store lock.
 #[must_use]
@@ -202,7 +189,6 @@ pub struct Mitm {
     quickjs: Option<Arc<crate::quickjs::QuickJs>>,
     profile: LimitsProfile,
     shared: Arc<Shared>,
-    tasks: Mutex<Tasks>,
     state: Mutex<State>,
     current: Arc<ArcSwapOption<MitmEngine>>,
     #[cfg(test)]
@@ -319,7 +305,6 @@ impl Mitm {
             quickjs,
             profile,
             shared,
-            tasks: Mutex::new(env.tasks),
             state: Mutex::default(),
             current: Arc::new(ArcSwapOption::empty()),
             #[cfg(test)]
@@ -445,28 +430,19 @@ impl Mitm {
     }
 
     /// Atomically installs a prepared section (or disables MITM when given
-    /// [`PreparedMitm::disable`]). Returns `Err(StaleBase)` if a `KeepUnchanged` candidate was
-    /// prepared against a different active engine. Retired engines and unused pins are returned so
-    /// callers holding an outer resource lock can drop them after unlocking.
-    pub fn commit(&self, prepared: PreparedMitm, tasks: Tasks) -> Result<CommitOutcome, StaleBase> {
+    /// [`PreparedMitm::disable`]). Callers serialize `prepare -> commit` externally; retired
+    /// engines and unused pins are returned so callers holding an outer resource lock can drop
+    /// them after unlocking.
+    pub fn commit(&self, prepared: PreparedMitm, tasks: Tasks) -> CommitOutcome {
         let mut state = lock(&self.state);
-        *concord_common::sync::lock(&self.tasks) = tasks.clone();
-        let previous = self.current.load_full();
         match prepared.0 {
-            PreparedKind::Disable => {
-                self.disable_locked(&mut state, previous.as_deref());
-                Ok(CommitOutcome {
-                    errors: Vec::new(),
-                    all_errors: Vec::new(),
-                    _retired_engine: previous,
-                    _retired_pin: None,
-                })
-            }
+            PreparedKind::Disable => self.disable_locked(&mut state),
             PreparedKind::KeepUnchanged {
                 applied,
                 trust,
                 pin,
             } => {
+                let previous = self.current.load_full();
                 let still_same_base = state
                     .applied
                     .as_ref()
@@ -474,20 +450,32 @@ impl Mitm {
                     && previous
                         .as_ref()
                         .is_some_and(|previous| previous.trusts(&trust));
+                debug_assert!(
+                    still_same_base,
+                    "Mitm::prepare and Mitm::commit must be serialized by caller"
+                );
                 if !still_same_base {
-                    return Err(StaleBase { _retired_pin: pin });
+                    tracing::warn!(
+                        "[MITM] skipping stale unchanged commit; prepare/commit raced with another transition"
+                    );
+                    return CommitOutcome {
+                        errors: Vec::new(),
+                        all_errors: Vec::new(),
+                        _retired_engine: None,
+                        _retired_pin: Some(pin),
+                    };
                 }
                 if let Some(previous) = previous.as_ref()
                     && state.running
                 {
                     previous.notify(EVENT_PROFILE_RELOADED);
                 }
-                Ok(CommitOutcome {
+                CommitOutcome {
                     errors: applied.errors(false),
                     all_errors: applied.errors(true),
                     _retired_engine: None,
                     _retired_pin: Some(pin),
-                })
+                }
             }
             PreparedKind::Enable {
                 compiled,
@@ -495,6 +483,7 @@ impl Mitm {
                 pin,
                 prepared_ca,
             } => {
+                let previous = self.current.load_full();
                 let CompiledSection {
                     config,
                     applied,
@@ -517,12 +506,12 @@ impl Mitm {
                     if state.running {
                         previous.notify(EVENT_PROFILE_RELOADED);
                     }
-                    return Ok(CommitOutcome {
+                    return CommitOutcome {
                         errors,
                         all_errors,
                         _retired_engine: None,
                         _retired_pin: Some(pin),
-                    });
+                    };
                 }
                 state.applied = Some(applied);
                 let engine = Arc::new(MitmEngine::new(
@@ -546,31 +535,36 @@ impl Mitm {
                         EVENT_ENGINE_STARTED
                     });
                 }
-                Ok(CommitOutcome {
+                CommitOutcome {
                     errors,
                     all_errors,
                     _retired_engine: previous,
                     _retired_pin: None,
-                })
+                }
             }
         }
     }
 
-    /// Disables MITM by committing `Disable`, returning any retired engine so callers can drop it
-    /// outside outer resource locks.
+    /// Disables MITM, returning any retired engine so callers can drop it outside outer resource
+    /// locks.
     pub fn close(&self) -> CommitOutcome {
-        let tasks = concord_common::sync::lock(&self.tasks).clone();
-        self.commit(PreparedMitm::disable(), tasks)
-            .expect("disable commit never hits StaleBase")
+        let mut state = lock(&self.state);
+        self.disable_locked(&mut state)
     }
 
-    fn disable_locked(&self, state: &mut State, previous: Option<&MitmEngine>) {
+    fn disable_locked(&self, state: &mut State) -> CommitOutcome {
         state.applied = None;
-        self.current.store(None);
+        let previous = self.current.swap(None);
         self.shared.captures.clear();
-        if let Some(previous) = previous {
+        if let Some(previous) = previous.as_deref() {
             previous.stop();
             previous.wind_down();
+        }
+        CommitOutcome {
+            errors: Vec::new(),
+            all_errors: Vec::new(),
+            _retired_engine: previous,
+            _retired_pin: None,
         }
     }
 

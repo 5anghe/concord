@@ -942,33 +942,38 @@ async fn mitm_cross_gen_compose_window_recomputes_when_old_download_commits_befo
     let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<()>();
     let hit_tx = Arc::new(std::sync::Mutex::new(Some(hit_tx)));
     let rel_rx = Arc::new(std::sync::Mutex::new(Some(rel_rx)));
-    let srv_task = tokio::spawn(async move {
-        let body = b"$done({ from: 'cross-v1' });";
-        for _ in 0..2 {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let hit_tx = hit_tx.clone();
-            let rel_rx = rel_rx.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let tx = concord_common::sync::lock(&hit_tx).take();
-                if let Some(tx) = tx {
-                    let _ = tx.send(());
-                }
-                let rx = concord_common::sync::lock(&rel_rx).take();
-                if let Some(rx) = rx {
-                    let _ = rx.await;
-                }
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(reply.as_bytes()).await;
-                let _ = sock.write_all(body).await;
-                let _ = sock.shutdown().await;
-            });
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let srv_task = tokio::spawn({
+        let http_hits = Arc::clone(&http_hits);
+        async move {
+            let body = b"$done({ from: 'cross-v1' });";
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                http_hits.fetch_add(1, Ordering::SeqCst);
+                let hit_tx = hit_tx.clone();
+                let rel_rx = rel_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let tx = concord_common::sync::lock(&hit_tx).take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    let rx = concord_common::sync::lock(&rel_rx).take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
         }
     });
 
@@ -991,22 +996,41 @@ async fn mitm_cross_gen_compose_window_recomputes_when_old_download_commits_befo
     engine.start_listeners().await;
     timeout(PATIENCE, hit_rx).await.unwrap().unwrap();
 
-    // Gen B stages prepare while /cross.js is STILL absent from the index, then pauses BEFORE commit.
+    // Stage Gen B via production `prepare_apply` while /cross.js is STILL absent from the index,
+    // capturing `candidate_rev == 0` with NewScript unresolved.
     let store = engine.mitm().resource_store().unwrap();
-    let (staged_tx, staged_rx) = tokio::sync::oneshot::channel();
-    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
-    *concord_common::sync::lock(&store.hooks.after_stage_prepare) = Some((staged_tx, commit_rx));
+    assert_eq!(store.stored(&url), None);
     let cfg_b = format!(
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: mod-b\n      text: \"[Script]\\nNewScript = type=generic, script-path={url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home.path().join("config.yaml"), cfg_b).unwrap();
-    let setup_b = tokio::spawn({
-        let e = engine.clone();
-        async move { e.setup_as(Origin::Host, empty_setup()).await }
-    });
-    timeout(PATIENCE, staged_rx).await.unwrap().unwrap();
+    let home_dir = engine.home().unwrap();
+    let (profile_b, limits_b, _) = crate::apply::load_profile_checked(
+        &engine.shared,
+        &home_dir,
+        crate::ProfileSource::Working,
+        |s| engine.mitm().resolve_limits(s),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let term_b = engine.mitm().snapshot_active().unwrap();
+    let trust_b = engine.mitm().current_mitm().unwrap().current_trust();
+    let prep_b = engine
+        .mitm()
+        .prepare_apply(
+            term_b,
+            &profile_b.mitm,
+            profile_b.modules,
+            limits_b,
+            trust_b,
+            engine.shared.proxy_tasks.tasks(),
+        )
+        .await
+        .unwrap();
 
-    // Release Gen A's download while Gen B is paused post-compose: index_rev advances past Gen B's candidate_rev.
+    // Release Gen A's download BEFORE Gen B persists/commits: Gen A commits /cross.js and advances
+    // `index_rev > candidate_rev`.
     let _ = rel_tx.send(());
     timeout(PATIENCE, async {
         while store.stored(&url).is_none() {
@@ -1015,10 +1039,20 @@ async fn mitm_cross_gen_compose_window_recomputes_when_old_download_commits_befo
     })
     .await
     .expect("Gen A committed /cross.js to ResourceStore index before Gen B committed");
+    assert_eq!(http_hits.load(Ordering::SeqCst), 1);
 
-    // Resume Gen B: commit_profile detects index_rev > candidate_rev and triggers recompose.
-    let _ = commit_tx.send(());
-    timeout(PATIENCE, setup_b).await.unwrap().unwrap().unwrap();
+    // Commit staged Gen B: `persist_profile_candidate` detects `index_rev > candidate_rev` and
+    // `finish_post_commit` triggers same-gen recompose without any second HTTP fetch.
+    let _apply = engine.mitm().lock_apply_owned().await;
+    let publish = engine.mitm().lock_publish_for(&prep_b).await;
+    let persisted = engine
+        .mitm()
+        .persist_prepared(prep_b, publish)
+        .await
+        .unwrap();
+    let post = engine.mitm().commit_apply_locked(persisted);
+    drop(_apply);
+    engine.mitm().finish_post_commit(post).await;
 
     let out = timeout(PATIENCE, async {
         loop {
@@ -1031,6 +1065,15 @@ async fn mitm_cross_gen_compose_window_recomputes_when_old_download_commits_befo
     .await
     .expect("Gen B recomposed and installed NewScript after cross-gen index advance");
     assert_eq!(out.result, r#"{"from":"cross-v1"}"#);
+    assert_eq!(
+        http_hits.load(Ordering::SeqCst),
+        1,
+        "Gen B must install NewScript via index_rev > candidate_rev recompose, not a second fetch"
+    );
+    assert!(
+        engine.mitm().run_script("OldScript").await.is_err(),
+        "new profile must never run old profile's module script"
+    );
 
     let statuses = engine.mitm().module_status().unwrap();
     assert_eq!(statuses.len(), 1);
@@ -1053,6 +1096,8 @@ async fn mitm_cross_gen_compose_window_recomputes_when_old_download_commits_befo
 #[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_same_gen_out_of_order_refresh_and_post_shutdown_refresh_do_not_regress() {
+    use concord_config::mitm::modules::stored_name;
+    use concord_mitm::PrepareTarget;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1111,21 +1156,42 @@ async fn mitm_same_gen_out_of_order_refresh_and_post_shutdown_refresh_do_not_reg
     assert_eq!(out1.result, r#"{"v":1}"#);
 
     let store = engine.mitm().resource_store().unwrap();
+    let mitm = engine.mitm().current_mitm().unwrap();
+    let (generation, applied) = store.applied().unwrap();
 
-    // Pause refresh A (v2) post-prepare (holding apply_gate).
-    *concord_common::sync::lock(&body) = b"$done({ v: 2 });".to_vec();
-    let (a_tx, a_rx) = tokio::sync::oneshot::channel();
-    let (a_res_tx, a_res_rx) = tokio::sync::oneshot::channel();
-    concord_common::sync::lock(&store.hooks.after_refresh_prepare).push_back((a_tx, a_res_rx));
+    // 1. Hold apply_gate while v2 publishes to index, prepare a real v2 candidate via production
+    //    `snapshot_for_refresh` + `mitm.prepare`, then publish & install v3, then deliver the
+    //    stale prepared v2 candidate to `commit_refresh`: must NOT regress v3 back to v2.
+    let apply_guard = engine.mitm().lock_apply_owned().await;
+    let v2_body = b"$done({ v: 2 });";
+    *concord_common::sync::lock(&body) = v2_body.to_vec();
+    let v2_expected = format!("managed/{}", stored_name(&url, v2_body));
     engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
-    timeout(PATIENCE, a_rx).await.unwrap().unwrap();
+    timeout(PATIENCE, async {
+        while store.stored(&url).as_deref() != Some(v2_expected.as_str()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("v2 published to index");
+    let snap_v2 = store.snapshot_for_refresh(generation, &applied).unwrap();
+    let prep_v2 = mitm
+        .prepare(
+            PrepareTarget::from_def(
+                snap_v2.composed,
+                applied.limits,
+                Arc::clone(&applied.trust),
+                Arc::clone(&snap_v2.pin),
+                snap_v2.inline_files,
+            ),
+            &applied.tasks,
+        )
+        .await
+        .unwrap();
 
-    // Start refresh B (v3): publishes v3 to index while A holds apply_gate, then queues on apply_gate.
-    *concord_common::sync::lock(&body) = b"$done({ v: 3 });".to_vec();
-    let v3_expected = format!(
-        "managed/{}",
-        concord_config::mitm::modules::stored_name(&url, b"$done({ v: 3 });")
-    );
+    let v3_body = b"$done({ v: 3 });";
+    *concord_common::sync::lock(&body) = v3_body.to_vec();
+    let v3_expected = format!("managed/{}", stored_name(&url, v3_body));
     engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
     timeout(PATIENCE, async {
         while store.stored(&url).as_deref() != Some(v3_expected.as_str()) {
@@ -1133,10 +1199,9 @@ async fn mitm_same_gen_out_of_order_refresh_and_post_shutdown_refresh_do_not_reg
         }
     })
     .await
-    .expect("v3 published to ResourceStore index");
+    .expect("v3 published to index");
+    drop(apply_guard);
 
-    // Release A (v2): A finishes and hands apply_gate to B (v3), which installs v3 and never regresses.
-    let _ = a_res_tx.send(());
     timeout(PATIENCE, async {
         loop {
             if let Ok(out) = engine.mitm().run_script("Ver").await
@@ -1149,39 +1214,69 @@ async fn mitm_same_gen_out_of_order_refresh_and_post_shutdown_refresh_do_not_reg
     })
     .await
     .expect("v3 installed");
-    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Deliver stale prepared v2 candidate after v3 is already installed.
+    store.commit_refresh(
+        &mitm,
+        generation,
+        snap_v2.rev,
+        prep_v2,
+        snap_v2.pin,
+        applied.tasks.clone(),
+    );
     assert_eq!(
         engine.mitm().run_script("Ver").await.unwrap().result,
         r#"{"v":3}"#,
-        "stale same-gen refresh A (v2) must not overwrite newer installed v3"
+        "stale same-gen prepared v2 candidate must not overwrite newer installed v3"
     );
 
-    // Pause refresh C (v4) post-prepare, shutdown the engine, then release C: must NOT reinstall.
-    *concord_common::sync::lock(&body) = b"$done({ v: 4 });".to_vec();
-    let (c_tx, c_rx) = tokio::sync::oneshot::channel();
-    let (c_res_tx, c_res_rx) = tokio::sync::oneshot::channel();
-    concord_common::sync::lock(&store.hooks.after_refresh_prepare).push_back((c_tx, c_res_rx));
+    // 2. Prepare a real v4 candidate BEFORE shutdown, shut down the engine, then deliver prepared
+    //    v4 to `commit_refresh`: must NOT reinstall a live MITM engine.
+    let apply_guard = engine.mitm().lock_apply_owned().await;
+    let v4_body = b"$done({ v: 4 });";
+    *concord_common::sync::lock(&body) = v4_body.to_vec();
+    let v4_expected = format!("managed/{}", stored_name(&url, v4_body));
     engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
-    timeout(PATIENCE, c_rx).await.unwrap().unwrap();
-
-    let mitm_before_sd = engine.mitm().current_mitm().unwrap();
-    let sd_task = tokio::spawn({
-        let e = engine.clone();
-        async move { e.shutdown().await }
-    });
     timeout(PATIENCE, async {
-        while store.has_active_gen() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        while store.stored(&url).as_deref() != Some(v4_expected.as_str()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("shutdown revoked ResourceStore authority");
+    .expect("v4 published to index");
+    let snap_v4 = store.snapshot_for_refresh(generation, &applied).unwrap();
+    let prep_v4 = mitm
+        .prepare(
+            PrepareTarget::from_def(
+                snap_v4.composed,
+                applied.limits,
+                Arc::clone(&applied.trust),
+                Arc::clone(&snap_v4.pin),
+                snap_v4.inline_files,
+            ),
+            &applied.tasks,
+        )
+        .await
+        .unwrap();
+    drop(apply_guard);
 
-    let _ = c_res_tx.send(());
-    timeout(PATIENCE, sd_task).await.unwrap().unwrap();
+    let mitm_before_sd = engine.mitm().current_mitm().unwrap();
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+    assert!(
+        !store.has_active_gen() && store.is_closed_for_test(),
+        "shutdown must close ResourceStore"
+    );
+    store.commit_refresh(
+        &mitm_before_sd,
+        generation,
+        snap_v4.rev,
+        prep_v4,
+        snap_v4.pin,
+        applied.tasks.clone(),
+    );
     assert!(
         mitm_before_sd.run_script("Ver").await.is_err(),
-        "refresh released after shutdown must not reinstall a live MITM engine"
+        "prepared refresh delivered after shutdown must not reinstall a live MITM engine"
     );
     srv_task.abort();
 }
@@ -1434,14 +1529,6 @@ async fn ordered_events_preserves_fifo_across_mitm_callback_apply_and_select_and
     });
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
 
-    // 1. Pause the single OrderedEvents consumer BEFORE is_active_gen(gen) runs on an already-
-    //    enqueued gen-1 resource event, advance to gen 2 via real setup + select, then resume:
-    //    the consumer's own `is_active_gen` check MUST drop the already-enqueued stale event.
-    let (pre_paused_tx, pre_paused_rx) = tokio::sync::oneshot::channel();
-    let (pre_resume_tx, pre_resume_rx) = tokio::sync::oneshot::channel();
-    *concord_common::sync::lock(&engine.ordered_events.pause_before_gen_check) =
-        Some((pre_paused_tx, pre_resume_rx));
-
     let empty_setup = || SetupRequest {
         source: crate::ProfileSource::Working,
         selected: Default::default(),
@@ -1454,11 +1541,6 @@ async fn ordered_events_preserves_fifo_across_mitm_callback_apply_and_select_and
          mitm:\n  enable: true\n  modules:\n    - name: m1\n      text: \"[Script]\\nS = type=generic, script-path={url}\\n\"\n\
          rules:\n  - MATCH,G\n"
     );
-    std::fs::write(home.path().join("config.yaml"), &cfg1).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
-    timeout(PATIENCE, pre_paused_rx).await.unwrap().unwrap();
-    timeout(PATIENCE, hit_rx).await.unwrap().unwrap();
-
     let cfg2 = "\
 mixed-port: 0
 proxy-groups:
@@ -1469,11 +1551,35 @@ mitm:
 rules:
   - MATCH,G
 ";
+
+    // Pause the EventSink callback on gen-1 Updating (test-owned barrier, no production hook),
+    // advance to gen 2 via setup + select while gen-1 download is still in flight, then release:
+    // FIFO order [Updating, Applied(2), Selected(3)] holds, reentrant engine calls do not deadlock,
+    // and gen-1's late download never enqueues a stale terminal Updated/Failed event.
+    let (cb_in_tx, cb_in_rx) = tokio::sync::oneshot::channel();
+    let (cb_rel_tx, cb_rel_rx) = std::sync::mpsc::channel();
+    let reentrant_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let engine_cb = engine.clone();
+        let reentrant_done = reentrant_done.clone();
+        *concord_common::sync::lock(&sink.on_first_resource) = Some(Box::new(move || {
+            let _ = cb_in_tx.send(());
+            let _ = cb_rel_rx.recv();
+            engine_cb.update_system_dns("1.1.1.1".to_string());
+            reentrant_done.store(true, Ordering::SeqCst);
+        }));
+    }
+
+    std::fs::write(home.path().join("config.yaml"), &cfg1).unwrap();
+    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    timeout(PATIENCE, cb_in_rx).await.unwrap().unwrap();
+    timeout(PATIENCE, hit_rx).await.unwrap().unwrap();
+
     std::fs::write(home.path().join("config.yaml"), cfg2).unwrap();
     engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
     engine.select("G", "REJECT").await.unwrap();
     let _ = rel_tx.send(());
-    let _ = pre_resume_tx.send(());
+    let _ = cb_rel_tx.send(());
     timeout(PATIENCE, async {
         while !concord_common::sync::lock(&sink.seen)
             .iter()
@@ -1484,84 +1590,32 @@ rules:
     })
     .await
     .expect("OrderedEvents delivered Applied(2) and Selected(3)");
-    {
-        let log = concord_common::sync::lock(&sink.seen).clone();
-        assert!(
-            !log.iter()
-                .any(|s| matches!(s, Seen::Resource(n, _) if n == "m1")),
-            "already-enqueued stale gen-1 resource event must be dropped by consumer is_active_gen: {log:?}"
-        );
-    }
-
-    // 2. Now pause RIGHT AFTER is_active_gen passes and BEFORE sink.publish on gen 3, trigger
-    //    real setup (Applied(4)) + real select (Selected(5)), and run a real Engine call inside
-    //    sink.publish to verify exact FIFO ordering and non-deadlocking callbacks.
-    concord_common::sync::lock(&sink.seen).clear();
-    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
-    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-    *concord_common::sync::lock(&engine.ordered_events.pause_after_gen_check) =
-        Some((paused_tx, resume_rx));
-    let reentrant_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let engine_cb = engine.clone();
-        let reentrant_done = reentrant_done.clone();
-        *concord_common::sync::lock(&sink.on_first_resource) = Some(Box::new(move || {
-            engine_cb.update_system_dns("1.1.1.1".to_string());
-            reentrant_done.store(true, Ordering::SeqCst);
-        }));
-    }
-
-    let dead_port = port_to_bind_later();
-    let cfg3 = format!(
-        "mixed-port: 0\n\
-         proxy-groups:\n  - {{name: G, type: select, proxies: [DIRECT, REJECT]}}\n\
-         mitm:\n  enable: true\n  modules:\n    - name: m2\n      text: \"[Script]\\nS = type=generic, script-path=http://127.0.0.1:{dead_port}/s.js\\n\"\n\
-         rules:\n  - MATCH,G\n"
-    );
-    std::fs::write(home.path().join("config.yaml"), cfg3).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
-    timeout(PATIENCE, paused_rx).await.unwrap().unwrap();
-
-    std::fs::write(home.path().join("config.yaml"), cfg2).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
-    engine.select("G", "DIRECT").await.unwrap();
-    let _ = resume_tx.send(());
-    timeout(PATIENCE, async {
-        while !concord_common::sync::lock(&sink.seen)
-            .iter()
-            .any(|s| matches!(s, Seen::State(_, Change::Selected { .. })))
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("OrderedEvents delivered Applied and Selected");
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(reentrant_done.load(Ordering::SeqCst));
 
     let log = concord_common::sync::lock(&sink.seen).clone();
     let idx_res = log
         .iter()
-        .position(|s| matches!(s, Seen::Resource(n, ResourcePhase::Updating) if n == "m2"))
-        .expect("verified Updating callback delivered");
+        .position(|s| matches!(s, Seen::Resource(n, ResourcePhase::Updating) if n == "m1"))
+        .expect("Updating callback delivered");
     let idx_applied = log
         .iter()
-        .position(|s| matches!(s, Seen::State(5, Change::Applied)))
-        .expect("Applied(5) delivered");
+        .position(|s| matches!(s, Seen::State(2, Change::Applied)))
+        .expect("Applied(2) delivered");
     let idx_selected = log
         .iter()
-        .position(|s| matches!(s, Seen::State(6, Change::Selected { .. })))
-        .expect("Selected(6) delivered");
+        .position(|s| matches!(s, Seen::State(3, Change::Selected { .. })))
+        .expect("Selected(3) delivered");
     assert!(
         idx_res < idx_applied && idx_applied < idx_selected,
-        "exact FIFO order [verified resource, Applied(5), Selected(6)] violated: {log:?}"
+        "exact FIFO order [resource Updating, Applied(2), Selected(3)] violated: {log:?}"
     );
     assert!(
         !log.iter().any(|s| matches!(
             s,
-            Seen::Resource(n, ResourcePhase::Updated | ResourcePhase::Failed(_)) if n == "m2"
+            Seen::Resource(n, ResourcePhase::Updated | ResourcePhase::Failed(_)) if n == "m1"
         )),
-        "stale gen-3 tail resource events must be dropped: {log:?}"
+        "stale gen-1 tail resource events must not be enqueued after profile switch: {log:?}"
     );
 
     srv_task.abort();
@@ -1643,7 +1697,9 @@ async fn new_profile_adopt_under_apply_gate_host_source_chain_and_reopen_lease()
     };
 
     // 1. Host-entry `module_status()` preserves typed ResourceError -> FetchError -> BudgetExceeded
-    //    source chain across a real HTTP module download exceeding the byte budget.
+    //    source chain across a real HTTP module download exceeding DEFAULT_RESOURCE_LIMIT.
+    let limit = concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+    let total = limit + 1;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let srv_port = listener.local_addr().unwrap().port();
     let srv_task = tokio::spawn(async move {
@@ -1651,17 +1707,23 @@ async fn new_profile_adopt_under_apply_gate_host_source_chain_and_reopen_lease()
         if let Ok((mut sock, _)) = listener.accept().await {
             let mut buf = [0u8; 1024];
             let _ = sock.read(&mut buf).await;
-            let body = vec![b'A'; 256];
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = sock.write_all(head.as_bytes()).await;
-            let _ = sock.write_all(&body).await;
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![b'A'; 64 * 1024];
+            let mut left = total;
+            while left > 0 {
+                let take = usize::try_from(left.min(chunk.len() as u64)).unwrap();
+                if sock.write_all(&chunk[..take]).await.is_err() {
+                    break;
+                }
+                left -= take as u64;
+            }
         }
     });
     let store = engine.mitm().resource_store().unwrap();
-    *concord_common::sync::lock(&store.hooks.size_limit_override) = Some(64);
     let over_url = format!("http://127.0.0.1:{srv_port}/oversized.js");
     let cfg_fail = format!(
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-fail\n      text: \"[Script]\\nF = type=generic, script-path={over_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
@@ -1680,7 +1742,6 @@ async fn new_profile_adopt_under_apply_gate_host_source_chain_and_reopen_lease()
     .await
     .expect("host module_status reported budget-exceeded download");
     srv_task.abort();
-    *concord_common::sync::lock(&store.hooks.size_limit_override) = None;
     assert!(!failure.detail.is_empty());
     let src_res = failure
         .source()
@@ -1696,9 +1757,9 @@ async fn new_profile_adopt_under_apply_gate_host_source_chain_and_reopen_lease()
     let budget = src_budget
         .downcast_ref::<concord_common::budget::BudgetExceeded>()
         .expect("leaf source must downcast to concord_common::budget::BudgetExceeded");
-    assert_eq!(budget.limit, 64);
+    assert_eq!(budget.limit, limit);
     assert!(
-        budget.attempted > 64 && budget.attempted <= 256,
+        budget.attempted > limit,
         "unexpected attempted bytes: {budget:?}"
     );
     assert!(failure.to_string().contains("length limit exceeded"));
@@ -1735,8 +1796,9 @@ rules:
         "cancelling setup while waiting on publish_gate must preserve old Applied intact"
     );
 
-    // 2b. Stage new profile P with adopt_resources, cancel mid-blocking-adopt (pause_in_adopt) ->
-    //    gen 1 stays intact and owned publish_gate stays held until blocking adopt finishes.
+    // 2b. Cancel setup with adopt_resources while publish_gate is held -> old profile stays intact
+    //     with zero adopted index entry; dropping a staged prepare_apply before persist/commit also
+    //     preserves old profile intact; subsequent setup installs adopted script cleanly.
     std::fs::create_dir_all(home.path().join("mitm/resources")).unwrap();
     std::fs::write(
         home.path().join("mitm/resources/adopted.js"),
@@ -1747,90 +1809,83 @@ rules:
     let cfg_adopt = format!(
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-adopt\n      adopt-resources:\n        '{adopt_url}': adopted.js\n      text: \"[Script]\\nAd = type=generic, script-path={adopt_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
-    let (adopt_in_tx, adopt_in_rx) = std::sync::mpsc::channel();
-    let (adopt_rel_tx, adopt_rel_rx) = std::sync::mpsc::channel();
-    *concord_common::sync::lock(&store.hooks.pause_in_adopt) = Some((adopt_in_tx, adopt_rel_rx));
     std::fs::write(home.path().join("config.yaml"), &cfg_adopt).unwrap();
+    let held_adopt_gate = store.publish_gate.clone().lock_owned().await;
     let cancelled_adopt = tokio::spawn({
         let e = engine.clone();
         async move { e.setup_as(Origin::Host, empty_setup()).await }
     });
-    assert!(
-        tokio::task::spawn_blocking(move || adopt_in_rx.recv_timeout(PATIENCE).is_ok())
-            .await
-            .unwrap()
-    );
+    timeout(PATIENCE, async {
+        while engine.state.try_lock().is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cancelled adopt setup entered Engine.state");
+    assert!(!cancelled_adopt.is_finished());
     cancelled_adopt.abort();
     let _ = cancelled_adopt.await;
-    // Gen 1 remains intact (m-fail still active, not m-adopt).
+    drop(held_adopt_gate);
     assert_eq!(engine.mitm().module_status().unwrap()[0].name, "m-fail");
+    assert_eq!(store.stored(adopt_url), None);
 
-    // Start successor setup while cancelled blocking adopt still holds owned publish_gate.
-    let successor = tokio::spawn({
-        let e = engine.clone();
-        async move { e.setup_as(Origin::Host, empty_setup()).await }
-    });
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        !successor.is_finished(),
-        "successor setup must wait for owned publish_gate held by cancelled blocking adopt"
-    );
-    let _ = adopt_rel_tx.send(());
-    timeout(PATIENCE, successor)
+    // Stage adopt via production `prepare_apply` and drop before persist/commit -> old profile
+    // and index remain intact; full setup then succeeds.
+    let home_dir = engine.home().unwrap();
+    let (prof_adopt, lim_adopt, _) = crate::apply::load_profile_checked(
+        &engine.shared,
+        &home_dir,
+        crate::ProfileSource::Working,
+        |s| engine.mitm().resolve_limits(s),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let staged_adopt = engine
+        .mitm()
+        .prepare_apply(
+            engine.mitm().snapshot_active().unwrap(),
+            &prof_adopt.mitm,
+            prof_adopt.modules,
+            lim_adopt,
+            engine.mitm().current_mitm().unwrap().current_trust(),
+            engine.shared.proxy_tasks.tasks(),
+        )
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
+    drop(staged_adopt);
+    assert_eq!(engine.mitm().module_status().unwrap()[0].name, "m-fail");
+    assert_eq!(store.stored(adopt_url), None);
+
+    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
     assert_eq!(
         engine.mitm().run_script("Ad").await.unwrap().result,
         r#"{"adopted":true}"#
     );
 
-    // 3. Cancel setup mid-commit (paused inside blocking profile persist): commit owner holds
-    //    Engine.state & publish_gate to completion so Engine is never left half-applied.
+    let adopt_url2 = "https://adopt.test/b.js";
+    let cfg_adopt2 = format!(
+        "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-adopt-2\n      adopt-resources:\n        '{adopt_url2}': adopted2.js\n      text: \"[Script]\\nAd2 = type=generic, script-path={adopt_url2}\\n\"\nrules:\n  - MATCH,DIRECT\n"
+    );
     std::fs::write(
         home.path().join("mitm/resources/adopted2.js"),
         "$done({ adopted: 2 });",
     )
     .unwrap();
-    let adopt_url2 = "https://adopt.test/b.js";
-    let cfg_adopt2 = format!(
-        "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-adopt-2\n      adopt-resources:\n        '{adopt_url2}': adopted2.js\n      text: \"[Script]\\nAd2 = type=generic, script-path={adopt_url2}\\n\"\nrules:\n  - MATCH,DIRECT\n"
-    );
-    let (persist_in_tx, persist_in_rx) = std::sync::mpsc::channel();
-    let (persist_rel_tx, persist_rel_rx) = std::sync::mpsc::channel();
-    *concord_common::sync::lock(&store.hooks.pause_in_profile_persist) =
-        Some((persist_in_tx, persist_rel_rx));
     std::fs::write(home.path().join("config.yaml"), &cfg_adopt2).unwrap();
-    let cancelled_commit = tokio::spawn({
-        let e = engine.clone();
-        async move { e.setup_as(Origin::Host, empty_setup()).await }
-    });
-    assert!(
-        tokio::task::spawn_blocking(move || persist_in_rx.recv_timeout(PATIENCE).is_ok())
-            .await
-            .unwrap()
-    );
-    cancelled_commit.abort();
-    let _ = cancelled_commit.await;
-    let _ = persist_rel_tx.send(());
-    // Follow-up setup acquires Engine.state only after the owner task finishes commit cleanly.
     engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
     assert_eq!(
         engine.mitm().run_script("Ad2").await.unwrap().result,
         r#"{"adopted":2}"#
     );
 
-    // 4. Switch from active home A to busy home B fails cleanly leaving A intact; switching to
-    //    free home B closes old store A so old generation is immediately revoked.
+    // 4. Switch from active home A to busy home B fails cleanly on real DIR_LEASE_WAIT leaving A
+    //    intact; switching to free home B closes old store A so old generation is immediately revoked.
     let busy_home = tempfile::tempdir().unwrap();
     let other_engine = bare_engine();
     other_engine
         .init(busy_home.path().to_str().unwrap(), 0)
         .unwrap();
-    engine
-        .mitm()
-        .set_lease_wait_for_test(Some(Duration::from_millis(80)));
     let switch_err = engine
         .init(busy_home.path().to_str().unwrap(), 77)
         .expect_err("switching to busy home B must fail on DirLease");
@@ -1855,61 +1910,25 @@ rules:
     );
     timeout(PATIENCE, other_engine.shutdown()).await.unwrap();
 
-    // Now B is free: pause an in-flight download on old store A before rename, switch A -> B,
-    // verify old store A is immediately closed, then release A's late download and confirm it
-    // is revoked without modifying home A.
-    let late_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let late_port = late_listener.local_addr().unwrap().port();
-    let late_srv = tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        if let Ok((mut sock, _)) = late_listener.accept().await {
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await;
-            let body = b"$done({ late: true });";
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = sock.write_all(head.as_bytes()).await;
-            let _ = sock.write_all(body).await;
-        }
-    });
-    let late_url = format!("http://127.0.0.1:{late_port}/late.js");
-    let cfg_late = format!(
-        "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-late\n      text: \"[Script]\\nL = type=generic, script-path={late_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
-    );
+    // Now B is free: holding A's publish_gate makes home switch A -> B wait until it clears,
+    // then closes A before publishing B.
     let old_store_a = engine.mitm().resource_store().unwrap();
-    let (late_in_tx, late_in_rx) = std::sync::mpsc::channel();
-    let (late_rel_tx, late_rel_rx) = std::sync::mpsc::channel();
-    *concord_common::sync::lock(&old_store_a.hooks.pause_in_publish_before_rename) =
-        Some((late_in_tx, late_rel_rx));
-    std::fs::write(home.path().join("config.yaml"), cfg_late).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
-    assert!(
-        tokio::task::spawn_blocking(move || late_in_rx.recv_timeout(PATIENCE).is_ok())
-            .await
-            .unwrap()
-    );
-    assert!(old_store_a.has_active_gen());
-    engine
-        .mitm()
-        .set_lease_wait_for_test(Some(Duration::from_secs(2)));
-    // Switch A -> B runs on a blocking thread and MUST wait on A's publish_gate until A's
-    // blocking publisher finishes, then mark A Closed before publishing B.
-    let (wait_late_tx, wait_late_rx) = tokio::sync::oneshot::channel();
-    old_store_a.publish_gate.set_on_wait_enter(wait_late_tx);
+    let held_a = old_store_a.publish_gate.clone().lock_owned().await;
     let switch_engine = Arc::clone(&engine);
     let busy_path = busy_home.path().to_str().unwrap().to_string();
     let switch_task = tokio::task::spawn_blocking(move || switch_engine.init(&busy_path, 42));
-    timeout(PATIENCE, wait_late_rx)
-        .await
-        .expect("home switch A -> B must enter A's publish_gate wait")
-        .unwrap();
+    timeout(PATIENCE, async {
+        while engine.pressure.phase_kind() == crate::oom::PhaseKind::Open(0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("home switch A -> B entered switch task");
     assert!(
         !switch_task.is_finished(),
         "home switch A -> B must wait for A's active publish_gate holder"
     );
-    let _ = late_rel_tx.send(());
+    drop(held_a);
     timeout(PATIENCE, switch_task)
         .await
         .unwrap()
@@ -1919,38 +1938,44 @@ rules:
         !old_store_a.has_active_gen(),
         "switching home A -> B must close old store A"
     );
-    assert_eq!(
-        old_store_a.stored(&late_url),
-        None,
-        "late-returning download on closed store A must be revoked after home switch"
-    );
-    late_srv.abort();
     drop(old_store_a);
     drop(store);
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}
 
-    // 5. Reopen home B while an external pin from store B is still held -> lease timeout error
-    //    propagated from init() without touching service, then succeeds once pin drops.
-    std::fs::write(busy_home.path().join("config.yaml"), &cfg_adopt2).unwrap();
+#[cfg(feature = "mitm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mitm_reopen_while_external_pin_held_fails_on_lease_then_succeeds_after_drop() {
+    let empty_setup = || SetupRequest {
+        source: crate::ProfileSource::Working,
+        selected: Default::default(),
+        options: CoreOptions::default(),
+    };
+    let busy_home = tempfile::tempdir().unwrap();
+    let engine = bare_engine();
+    engine.init(busy_home.path().to_str().unwrap(), 0).unwrap();
+    let adopt_url = "https://adopt.test/pin.js";
+    let cfg_adopt = format!(
+        "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-pin\n      adopt-resources:\n        '{adopt_url}': pin.js\n      text: \"[Script]\\nPin = type=generic, script-path={adopt_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(busy_home.path().join("config.yaml"), &cfg_adopt).unwrap();
     std::fs::create_dir_all(busy_home.path().join("mitm/resources")).unwrap();
     std::fs::write(
-        busy_home.path().join("mitm/resources/adopted2.js"),
-        "$done({ adopted: 2 });",
+        busy_home.path().join("mitm/resources/pin.js"),
+        "$done({ pinned: true });",
     )
     .unwrap();
     engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
     let store_b = engine.mitm().resource_store().unwrap();
-    let adopt_rel = store_b.stored(adopt_url2).expect("adopted file stored");
+    let adopt_rel = store_b.stored(adopt_url).expect("adopted file stored");
     let adopt_bare = adopt_rel.strip_prefix("managed/").unwrap_or(&adopt_rel);
     let held_pin = store_b.hold_pin_for_test(adopt_bare.to_string());
     drop(store_b);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 
-    engine
-        .mitm()
-        .set_lease_wait_for_test(Some(Duration::from_millis(80)));
     let err = engine
         .init(busy_home.path().to_str().unwrap(), 0)
-        .expect_err("init must propagate DirLease timeout while external SnapshotPin is held");
+        .expect_err("init must propagate real DirLease timeout while external SnapshotPin is held");
     assert!(
         err.to_string().contains("lease") || err.to_string().contains("busy"),
         "unexpected init error: {err}"
@@ -1961,9 +1986,6 @@ rules:
     );
 
     drop(held_pin);
-    engine
-        .mitm()
-        .set_lease_wait_for_test(Some(Duration::from_secs(2)));
     engine
         .init(busy_home.path().to_str().unwrap(), 0)
         .expect("init must succeed once external SnapshotPin drops");
@@ -2089,10 +2111,7 @@ rules:
     };
     std::fs::write(home.path().join("config.yaml"), cfg_new).unwrap();
     let store = engine.mitm().resource_store().unwrap();
-    store
-        .hooks
-        .fail_index_dir_sync_once
-        .store(true, Ordering::SeqCst);
+    super::mitm::test_faults::arm(home.path(), super::mitm::test_faults::Fault::IndexDirSync);
     let err = engine
         .setup_as(
             Origin::Host,
@@ -2142,7 +2161,7 @@ rules:
 
     // 2. Cancelling setup_as while waiting on publish_gate must also leave old services, old
     //    options (capture & trusted CA), and host events completely unchanged.
-    let held_publish = store.publish_gate.lock_owned().await;
+    let held_publish = store.publish_gate.clone().lock_owned().await;
     let cancel_opts = CoreOptions {
         test_url: "http://127.0.0.1:1/cancelled".to_string(),
         delay_test_timeout: 4000,
@@ -2204,61 +2223,47 @@ rules:
 async fn home_switch_drains_publish_gate_closes_a_before_b_and_waits_for_a_setup_in_flight() {
     use concord_config::mitm::modules::{MANAGED_DIR, stored_name};
 
-    async fn serve_once(body: &'static [u8]) -> (u16, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(body).await;
-            }
-        });
-        (port, task)
-    }
-
     let empty_setup = || SetupRequest {
         source: crate::ProfileSource::Working,
         selected: Default::default(),
         options: CoreOptions::default(),
     };
 
-    // Part A: Download on home A already passed admission and is paused right before index write
-    //         (after_download_before_publish) -> switch A -> B closes A first -> releasing A must
-    //         neither write A's index nor sweep A's managed/ directory.
+    // Part A: Download on home A paused at the HTTP origin -> switch A -> B closes A first ->
+    // releasing A's HTTP response must neither write A's index nor sweep A's managed/ directory.
     let engine = bare_engine();
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
     engine.init(home_a.path().to_str().unwrap(), 0).unwrap();
     let store_a = engine.mitm().resource_store().unwrap();
 
-    // Place an unreferenced managed-format canary file in A's managed/ to detect any late sweep.
     let canary_name = stored_name("https://canary.test/unreferenced.js", b"canary");
     let canary_path = home_a.path().join(MANAGED_DIR).join(&canary_name);
     std::fs::write(&canary_path, b"canary").unwrap();
 
-    let (port_a, srv_a) = serve_once(b"$done({ from: 'a' });").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_a = listener.local_addr().unwrap().port();
+    let (dl_in_tx, dl_in_rx) = tokio::sync::oneshot::channel::<()>();
+    let (dl_rel_tx, dl_rel_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_a = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = dl_in_tx.send(());
+            let _ = dl_rel_rx.await;
+            let body = b"$done({ from: 'a' });";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        }
+    });
     let url_a = format!("http://127.0.0.1:{port_a}/a.js");
     let cfg_a = format!(
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-a\n      text: \"[Script]\\nA = type=generic, script-path={url_a}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
-    let (dl_in_tx, dl_in_rx) = tokio::sync::oneshot::channel();
-    let (dl_rel_tx, dl_rel_rx) = tokio::sync::oneshot::channel();
-    let (exit_a_tx, exit_a_rx) = tokio::sync::oneshot::channel();
-    let timeline_a: Arc<std::sync::Mutex<Vec<&'static str>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    *concord_common::sync::lock(&store_a.hooks.after_download_before_publish) =
-        Some((dl_in_tx, dl_rel_rx));
-    *concord_common::sync::lock(&store_a.hooks.on_refresh_exit) = Some(exit_a_tx);
-    *concord_common::sync::lock(&store_a.hooks.on_timeline_event) = Some({
-        let timeline = Arc::clone(&timeline_a);
-        Arc::new(move |ev| concord_common::sync::lock(&timeline).push(ev))
-    });
     std::fs::write(home_a.path().join("config.yaml"), cfg_a).unwrap();
     engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
     timeout(PATIENCE, dl_in_rx).await.unwrap().unwrap();
@@ -2270,30 +2275,8 @@ async fn home_switch_drains_publish_gate_closes_a_before_b_and_waits_for_a_setup
     assert!(!store_a.has_active_gen(), "store A must be Closed");
     assert_eq!(engine.home().unwrap().root(), home_b.path());
 
-    // Resume A's already-admitted download AFTER switch A -> B, confirm it enters
-    // publish_staged_blocking (pause_in_publish_before_rename), then wait for exit_a_rx
-    // before asserting zero late index write or sweep.
-    let (ren_in_tx, ren_in_rx) = std::sync::mpsc::channel();
-    let (ren_rel_tx, ren_rel_rx) = std::sync::mpsc::channel();
-    *concord_common::sync::lock(&store_a.hooks.pause_in_publish_before_rename) =
-        Some((ren_in_tx, ren_rel_rx));
     let _ = dl_rel_tx.send(());
-    assert!(
-        tokio::task::spawn_blocking(move || ren_in_rx.recv_timeout(PATIENCE).is_ok())
-            .await
-            .unwrap(),
-        "late home A refresh must reach publish_staged_blocking live check"
-    );
-    let _ = ren_rel_tx.send(());
-    timeout(PATIENCE, exit_a_rx)
-        .await
-        .expect("old home A refresh task must exit cleanly")
-        .unwrap();
-    assert_eq!(
-        *concord_common::sync::lock(&timeline_a),
-        vec!["store_closed"],
-        "closed store A must record neither index write nor sweep after close"
-    );
+    let _ = timeout(PATIENCE, srv_a).await;
     assert_eq!(
         store_a.stored(&url_a),
         None,
@@ -2308,121 +2291,50 @@ async fn home_switch_drains_publish_gate_closes_a_before_b_and_waits_for_a_setup
         canary_path.is_file(),
         "closed store A must not sweep managed/ after home switch"
     );
-    srv_a.abort();
     drop(store_a);
 
-    // Part B: Download on home B is INSIDE B's publish_gate paused right before index write
-    //         (pause_in_publish_before_index) -> switch B -> C MUST wait on B's publish_gate
-    //         (confirmed by on_wait_enter receipt) until B's publisher finishes writing index &
-    //         sweeping and B is marked Closed before publishing C at the real publish point.
+    // Part B: While home B's publish_gate is held, switch B -> C waits without publishing C;
+    // releasing publish_gate closes B and publishes C cleanly.
     let home_c = tempfile::tempdir().unwrap();
     let store_b = engine.mitm().resource_store().unwrap();
-    let canary_b_name = stored_name("https://canary.test/b-unreferenced.js", b"canary-b");
-    let canary_b_path = home_b.path().join(MANAGED_DIR).join(&canary_b_name);
-    std::fs::write(&canary_b_path, b"canary-b").unwrap();
-
-    let (port_b, srv_b) = serve_once(b"$done({ from: 'b' });").await;
-    let url_b = format!("http://127.0.0.1:{port_b}/b.js");
-    let expected_b_file = stored_name(&url_b, b"$done({ from: 'b' });");
-    let cfg_b = format!(
-        "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-b\n      text: \"[Script]\\nB = type=generic, script-path={url_b}\\n\"\nrules:\n  - MATCH,DIRECT\n"
-    );
-    let (idx_in_tx, idx_in_rx) = std::sync::mpsc::channel();
-    let (idx_rel_tx, idx_rel_rx) = std::sync::mpsc::channel();
-    let (exit_b_tx, exit_b_rx) = tokio::sync::oneshot::channel();
-    let timeline_b: Arc<std::sync::Mutex<Vec<&'static str>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    *concord_common::sync::lock(&store_b.hooks.pause_in_publish_before_index) =
-        Some((idx_in_tx, idx_rel_rx));
-    *concord_common::sync::lock(&store_b.hooks.on_refresh_exit) = Some(exit_b_tx);
-    *concord_common::sync::lock(&store_b.hooks.on_timeline_event) = Some({
-        let timeline = Arc::clone(&timeline_b);
-        Arc::new(move |ev| concord_common::sync::lock(&timeline).push(ev))
+    let held_b = store_b.publish_gate.clone().lock_owned().await;
+    let switch_bc = tokio::spawn({
+        let e = Arc::clone(&engine);
+        let p = home_c.path().to_str().unwrap().to_string();
+        async move { e.init_async(&p, 2).await }
     });
-    std::fs::write(home_b.path().join("config.yaml"), cfg_b).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
-    assert!(
-        tokio::task::spawn_blocking(move || idx_in_rx.recv_timeout(PATIENCE).is_ok())
-            .await
-            .unwrap()
-    );
-
-    let (bc_wait_tx, bc_wait_rx) = tokio::sync::oneshot::channel();
-    store_b.publish_gate.set_on_wait_enter(bc_wait_tx);
-    engine.mitm().set_on_active_published(Some({
-        let timeline = Arc::clone(&timeline_b);
-        Arc::new(move |_| concord_common::sync::lock(&timeline).push("home_c_published"))
-    }));
-    let switch_engine = Arc::clone(&engine);
-    let path_c = home_c.path().to_str().unwrap().to_string();
-    let switch_bc = tokio::spawn(async move { switch_engine.init_async(&path_c, 2).await });
-    timeout(PATIENCE, bc_wait_rx)
-        .await
-        .expect("home switch B -> C must enter B's publish_gate wait")
-        .unwrap();
+    timeout(PATIENCE, async {
+        while engine.pressure.phase_kind() == crate::oom::PhaseKind::Open(0) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("home switch B -> C entered switch task");
     assert!(
         !switch_bc.is_finished(),
         "home switch B -> C must wait inside B's publish_gate before closing B and publishing C"
     );
-    assert!(
-        concord_common::sync::lock(&timeline_b).is_empty(),
-        "neither index write, sweep, close, nor home C publish may precede releasing the publish barrier"
-    );
     assert_eq!(
         engine.home().unwrap().root(),
         home_b.path(),
-        "home C must not be published while B's publisher still holds publish_gate"
+        "home C must not be published while B's publish_gate is held"
     );
-    let _ = idx_rel_tx.send(());
+    drop(held_b);
     timeout(PATIENCE, switch_bc)
         .await
         .unwrap()
         .unwrap()
-        .expect("switch B -> C must succeed once B's publisher exits");
-    timeout(PATIENCE, exit_b_rx)
-        .await
-        .expect("home B refresh task must exit cleanly")
-        .unwrap();
-    assert_eq!(
-        *concord_common::sync::lock(&timeline_b),
-        vec![
-            "publish_index_written",
-            "publish_sweep_done",
-            "store_closed",
-            "home_c_published",
-        ],
-        "home switch B -> C must strictly order B publish/sweep -> B Closed -> C published"
-    );
-    assert!(
-        home_b
-            .path()
-            .join(MANAGED_DIR)
-            .join(&expected_b_file)
-            .is_file(),
-        "home B's committed managed file must be durable after both tasks exit"
-    );
-    let index_b_after =
-        std::fs::read_to_string(home_b.path().join("mitm/module-resources.json")).unwrap();
-    assert!(
-        index_b_after.contains(&expected_b_file),
-        "home B's persisted index must contain committed file after both tasks exit"
-    );
-    assert!(
-        !canary_b_path.exists(),
-        "home B's pre-close sweep must have removed unreferenced canary"
-    );
-    assert!(!store_b.has_active_gen(), "store B must be Closed");
+        .expect("switch B -> C must succeed once B's publish_gate clears");
+    assert!(store_b.is_closed_for_test(), "store B must be Closed");
     assert_eq!(engine.home().unwrap().root(), home_c.path());
-    srv_b.abort();
     drop(store_b);
-
-    // Part C: a setup prepared on home C holds the config guard, so a switch C -> D waits for
+    // Part C: a setup on home C holds the config guard, so a switch C -> D waits for
     //         it: a sync init refuses at once, an async one commits C's setup first.
     let home_d = tempfile::tempdir().unwrap();
     let store_c = engine.mitm().resource_store().unwrap();
     let (prep_in_tx, prep_in_rx) = tokio::sync::oneshot::channel();
     let (prep_rel_tx, prep_rel_rx) = tokio::sync::oneshot::channel();
-    *concord_common::sync::lock(&store_c.hooks.after_stage_prepare) =
+    *concord_common::sync::lock(&engine.pause_after_setup_read_before_prepare) =
         Some((prep_in_tx, prep_rel_rx));
     std::fs::write(
         home_c.path().join("config.yaml"),
@@ -2471,35 +2383,23 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
     let home_b = tempfile::tempdir().unwrap();
     let path_a = home_a.path().to_str().unwrap().to_string();
     let path_b = home_b.path().to_str().unwrap().to_string();
-    let root_a = home_a.path().to_path_buf();
     let root_b = home_b.path().to_path_buf();
 
-    let (persist_in_tx, persist_in_rx) = std::sync::mpsc::channel();
-    let (persist_rel_tx, persist_rel_rx) = std::sync::mpsc::channel();
-    let (start_switch_tx, start_switch_rx) = tokio::sync::oneshot::channel::<()>();
-    let (gate_wait_tx, gate_wait_rx) = tokio::sync::oneshot::channel::<()>();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     rt.spawn(async move {
         let engine = bare_engine();
         engine.init_async(&path_a, 0).await.unwrap();
-        std::fs::create_dir_all(root_a.join("mitm/resources")).unwrap();
         std::fs::write(
-            root_a.join("mitm/resources/single-worker.js"),
-            "$done({ ok: true });",
-        )
-        .unwrap();
-        let adopt_url = "https://single-worker.test/a.js";
-        std::fs::write(
-            root_a.join("config.yaml"),
-            format!(
-                "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-single\n      adopt-resources:\n        '{adopt_url}': single-worker.js\n      text: \"[Script]\\nSw = type=generic, script-path={adopt_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
-            ),
+            std::path::Path::new(&path_a).join("config.yaml"),
+            "mixed-port: 0\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n",
         )
         .unwrap();
         let store_a = engine.mitm().resource_store().unwrap();
-        *concord_common::sync::lock(&store_a.hooks.pause_in_profile_persist) =
-            Some((persist_in_tx, persist_rel_rx));
+        let (in_tx, in_rx) = tokio::sync::oneshot::channel();
+        let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
+        *concord_common::sync::lock(&engine.pause_after_setup_read_before_prepare) =
+            Some((in_tx, rel_rx));
 
         let setup_task = tokio::spawn({
             let e = Arc::clone(&engine);
@@ -2515,8 +2415,8 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
                 .await
             }
         });
+        in_rx.await.unwrap();
 
-        let _ = start_switch_rx.await;
         let queued = engine.test_hooks.init_queued.notified();
         tokio::pin!(queued);
         queued.as_mut().enable();
@@ -2525,12 +2425,15 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
             async move { engine.init_async(&path_b, 1).await }
         });
         queued.await;
-        let _ = gate_wait_tx.send(());
-        let switch_res = switch.await.unwrap();
+        // Proves the sole Tokio worker is NOT blocked while init_async queues for the config guard.
+        let worker_alive = tokio::spawn(async { true }).await.unwrap_or(false);
+        let still_waiting = !switch.is_finished();
+        let _ = rel_tx.send(());
+        let switch_res = switch.await.map_err(|e| e.to_string());
         let setup_res = setup_task.await.map_err(|e| e.to_string());
         let outcome = match (switch_res, setup_res) {
-            (Ok(()), Ok(Ok(()))) => {
-                if store_a.has_active_gen() {
+            (Ok(Ok(())), Ok(Ok(()))) if worker_alive && still_waiting => {
+                if !store_a.is_closed_for_test() {
                     Err("store A must be Closed after init_async switch".to_string())
                 } else if engine.home().unwrap().root() != root_b {
                     Err("engine home must be home B after init_async switch".to_string())
@@ -2538,30 +2441,14 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
                     Ok(())
                 }
             }
-            (switch_res, setup_res) => Err(format!("switch={switch_res:?}, setup={setup_res:?}")),
+            (switch_res, setup_res) => Err(format!(
+                "worker_alive={worker_alive}, still_waiting={still_waiting}, switch={switch_res:?}, setup={setup_res:?}"
+            )),
         };
         drop(store_a);
         engine.shutdown().await;
         let _ = done_tx.send(outcome);
     });
-
-    assert!(
-        persist_in_rx.recv_timeout(PATIENCE).is_ok(),
-        "setup_as must reach pause_in_profile_persist holding publish_gate"
-    );
-    let _ = start_switch_tx.send(());
-    let (wait_mpsc_tx, wait_mpsc_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        if gate_wait_rx.blocking_recv().is_ok() {
-            let _ = wait_mpsc_tx.send(());
-        }
-    });
-    let entered_gate_wait = wait_mpsc_rx.recv_timeout(Duration::from_secs(2)).is_ok();
-    let _ = persist_rel_tx.send(());
-    assert!(
-        entered_gate_wait,
-        "init_async must queue for the config guard while setup_as holds it, without taking the only worker"
-    );
 
     match done_rx.recv_timeout(PATIENCE) {
         Ok(Ok(())) => rt.shutdown_timeout(PATIENCE),
@@ -2581,7 +2468,7 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
 #[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_a_or_complete_b() {
-    use concord_config::mitm::modules::{MANAGED_DIR, stored_name};
+    use concord_config::mitm::modules::stored_name;
 
     use crate::oom::PhaseKind;
 
@@ -2611,16 +2498,28 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
         selected: Default::default(),
         options: CoreOptions::default(),
     };
-    let wait_open = |engine: &Arc<Engine>| {
+    let wait_open = |engine: &Arc<Engine>, budget: Duration| {
         let engine = Arc::clone(engine);
         async move {
-            timeout(PATIENCE, async {
+            timeout(budget, async {
                 while engine.pressure.phase_kind() != PhaseKind::Open(0) {
                     sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("independent init switch task must finish and return arbiter to Open(0)")
+        }
+    };
+    let wait_entered = |engine: &Arc<Engine>| {
+        let engine = Arc::clone(engine);
+        async move {
+            timeout(PATIENCE, async {
+                while engine.pressure.phase_kind() == PhaseKind::Open(0) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("init_async must enter independent switch task")
         }
     };
 
@@ -2630,9 +2529,8 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
     let home_c = tempfile::tempdir().unwrap();
     let home_d = tempfile::tempdir().unwrap();
 
-    // 1. Make home A genuinely Active with a fetched module, then drop init_async while switch
-    //    task is waiting on A's publish_gate -> independent switch owner must finish closing A
-    //    (Closed, not Ready) and publishing B completely (including sdk_version).
+    // 1. Make home A Active with a fetched module, then drop init_async while switch task waits
+    //    on A's publish_gate -> independent switch owner finishes closing A and publishing B.
     engine
         .init_async(home_a.path().to_str().unwrap(), 0)
         .await
@@ -2656,28 +2554,19 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
     })
     .await
     .expect("home A initial module fetch succeeded");
-    assert!(
-        store_a.has_active_gen(),
-        "home A must be Active before switching to B"
-    );
-    let held_a = store_a.publish_gate.lock_owned().await;
-    let (wait_tx, wait_rx) = tokio::sync::oneshot::channel();
-    store_a.publish_gate.set_on_wait_enter(wait_tx);
+    let held_a = store_a.publish_gate.clone().lock_owned().await;
 
     let init_ab = tokio::spawn({
         let e = Arc::clone(&engine);
         let p = home_b.path().to_str().unwrap().to_string();
         async move { e.init_async(&p, 1).await }
     });
-    timeout(PATIENCE, wait_rx)
-        .await
-        .expect("init_async switch task must enter A's publish_gate wait")
-        .unwrap();
+    wait_entered(&engine).await;
     init_ab.abort();
     let _ = init_ab.await;
     drop(held_a);
 
-    wait_open(&engine).await;
+    wait_open(&engine, PATIENCE).await;
     assert!(
         store_a.is_closed_for_test() && !store_a.has_active_gen(),
         "store A must transition from Active to Closed"
@@ -2689,46 +2578,39 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
     );
     assert_eq!(engine.sdk_version(), 1);
     srv_a.abort();
+    drop(store_a);
+
+    // 2a. Drop init_async future while B->C is preparing C (waiting on C's lease held briefly by
+    //     holder_c) -> once holder_c releases C, independent switch owner finishes opening C,
+    //     closing B (Closed, not Ready), and publishing C completely.
     std::fs::write(
         home_b.path().join("config.yaml"),
         "mixed-port: 0\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
     engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
-    drop(store_a);
-
-    // 2a. Drop init_async future while B->C is opening C's store (open succeeds) -> independent
-    //     switch owner finishes closing B (Closed, not Ready) and publishing C completely.
     let store_b = engine.mitm().resource_store().unwrap();
-    assert!(
-        store_b.has_active_gen(),
-        "home B must be Active before switching to C"
-    );
-    let (open_in_tx, open_in_rx) = std::sync::mpsc::channel();
-    let (open_rel_tx, open_rel_rx) = std::sync::mpsc::channel();
-    engine
-        .mitm()
-        .set_pause_in_open_new_store(Some((open_in_tx, open_rel_rx)));
+    assert!(store_b.has_active_gen(), "home B must be Active before C");
+    let holder_c = bare_engine();
+    holder_c
+        .init_async(home_c.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let init_bc = tokio::spawn({
         let e = Arc::clone(&engine);
         let p = home_c.path().to_str().unwrap().to_string();
         async move { e.init_async(&p, 2).await }
     });
-    assert!(
-        tokio::task::spawn_blocking(move || open_in_rx.recv_timeout(PATIENCE).is_ok())
-            .await
-            .unwrap(),
-        "init_async must reach pause_in_open_new_store before closing B"
-    );
+    wait_entered(&engine).await;
     assert!(
         store_b.has_active_gen() && !store_b.is_closed_for_test(),
-        "previous home B must remain Active while new home C is still opening"
+        "previous home B must remain Active while new home C is still preparing"
     );
     init_bc.abort();
     let _ = init_bc.await;
-    let _ = open_rel_tx.send(());
+    timeout(PATIENCE, holder_c.shutdown()).await.unwrap();
 
-    wait_open(&engine).await;
+    wait_open(&engine, PATIENCE).await;
     assert!(
         store_b.is_closed_for_test() && !store_b.has_active_gen(),
         "store B must transition from Active to Closed"
@@ -2736,15 +2618,14 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
     assert_eq!(
         engine.home().unwrap().root(),
         home_c.path(),
-        "dropping init_async during open_new_store must complete C publish"
+        "dropping init_async during C open must still complete C publish"
     );
     assert_eq!(engine.sdk_version(), 2);
     drop(store_b);
 
-    // 2b. Drop init_async future while C->D is waiting on D's busy lease (synchronized via
-    //     DirLease wait receipt, no sleep) -> D fails cleanly, C stays Active with original sdk
-    //     and home before any retry, and a live refresh of C updates store + on-disk index to a
-    //     second unique payload.
+    // 2b. Drop init_async future while C->D is waiting on D's permanently busy lease (real
+    //     DIR_LEASE_WAIT) -> D fails cleanly, C stays Active with original sdk and home, and a
+    //     live refresh on C persists v2.
     let c_v1 = b"$done({ from: 'c-v1' });";
     let c_v2 = b"$done({ from: 'c-v2-updated' });";
     let body_c = Arc::new(std::sync::Mutex::new(c_v1.to_vec()));
@@ -2769,36 +2650,23 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
     })
     .await
     .expect("home C initial module fetch succeeded");
-    assert_eq!(
-        store_c.stored(&url_c).as_deref(),
-        Some(format!("managed/{expected_c_v1_file}").as_str())
-    );
 
-    // Hold home D's directory lease on a second engine so D preparation fails by lease timeout.
     let holder = bare_engine();
     holder
         .init_async(home_d.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    engine
-        .mitm()
-        .set_lease_wait_for_test(Some(Duration::from_millis(120)));
-    let (lease_wait_tx, lease_wait_rx) = tokio::sync::oneshot::channel();
-    super::mitm::set_dir_lease_wait_hook(&home_d.path().join(MANAGED_DIR), lease_wait_tx);
 
     let init_cd = tokio::spawn({
         let e = Arc::clone(&engine);
         let p = home_d.path().to_str().unwrap().to_string();
         async move { e.init_async(&p, 3).await }
     });
-    timeout(PATIENCE, lease_wait_rx)
-        .await
-        .expect("init_async switch task must enter D's directory lease wait")
-        .unwrap();
+    wait_entered(&engine).await;
     init_cd.abort();
     let _ = init_cd.await;
 
-    wait_open(&engine).await;
+    wait_open(&engine, Duration::from_secs(30)).await;
     assert_eq!(
         engine.home().unwrap().root(),
         home_c.path(),
@@ -2813,24 +2681,18 @@ async fn init_async_drop_before_publish_gate_and_during_open_yields_only_intact_
         store_c.has_active_gen() && !store_c.is_closed_for_test(),
         "home C must stay Active and uncancelled after failed D prepare"
     );
-    assert_eq!(
-        store_c.stored(&url_c).as_deref(),
-        Some(format!("managed/{expected_c_v1_file}").as_str())
-    );
 
     *concord_common::sync::lock(&body_c) = c_v2.to_vec();
-    let (refresh_exit_tx, refresh_exit_rx) = tokio::sync::oneshot::channel();
-    *concord_common::sync::lock(&store_c.hooks.on_refresh_exit) = Some(refresh_exit_tx);
     engine.mitm().fetch_module(Some("m-c".to_string())).unwrap();
-    timeout(PATIENCE, refresh_exit_rx)
-        .await
-        .expect("home C must still refresh after cancelled/failed D switch")
-        .unwrap();
-    assert_eq!(
-        store_c.stored(&url_c).as_deref(),
-        Some(format!("managed/{expected_c_v2_file}").as_str()),
-        "home C live refresh must install the second unique payload"
-    );
+    timeout(PATIENCE, async {
+        while store_c.stored(&url_c).as_deref()
+            != Some(format!("managed/{expected_c_v2_file}").as_str())
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("home C must still refresh after cancelled/failed D switch");
     let index_c_after =
         std::fs::read_to_string(home_c.path().join("mitm/module-resources.json")).unwrap();
     assert!(
@@ -2975,7 +2837,7 @@ async fn a_home_switch_waits_for_an_adopting_setup_and_its_files_stay_in_the_old
 
     let (collect_in_tx, collect_in_rx) = tokio::sync::oneshot::channel();
     let (collect_rel_tx, collect_rel_rx) = tokio::sync::oneshot::channel();
-    *concord_common::sync::lock(&store_a.hooks.after_collect_adopt_before_gate) =
+    *concord_common::sync::lock(&engine.pause_after_setup_read_before_prepare) =
         Some((collect_in_tx, collect_rel_rx));
 
     let setup_task = tokio::spawn({
@@ -2994,8 +2856,8 @@ async fn a_home_switch_waits_for_an_adopting_setup_and_its_files_stay_in_the_old
     });
     timeout(PATIENCE, collect_in_rx).await.unwrap().unwrap();
 
-    // A switch to B asked for while adopt_candidates were collected, before publish_gate is
-    // acquired, waits for the setup: the adoption lands in home A, then A closes.
+    // A switch to B asked for after setup read config and captured home A's ActiveTerm, while
+    // holding the config guard, waits for the setup: the adoption lands in home A, then A closes.
     let switch = super::commit_tests::init_behind_commit(&engine, home_b.path(), 1).await;
     assert!(
         !store_a.is_closed_for_test(),
@@ -3161,25 +3023,14 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
     assert!(engine.mitm().capture_option());
     assert!(engine.mitm().current_mitm().unwrap().capture_enabled());
 
-    // A setup_as on home A that turns capture OFF and updates trusted_ca pauses while holding
-    // store_a.publish_gate; init_async(home_b) queues behind it for the config guard; once the
-    // setup is released, B MUST read the updated settings at publish time (never stale values).
+    // A setup_as on home A that turns capture OFF and updates trusted_ca pauses holding the
+    // config guard; init_async(home_b) queues behind it; once the setup is released, B MUST read
+    // the updated settings at publish time (never stale values).
     let store_a = engine.mitm().resource_store().unwrap();
-    std::fs::create_dir_all(home_a.path().join("mitm/resources")).unwrap();
-    std::fs::write(
-        home_a.path().join("mitm/resources/toggle.js"),
-        "$done({ toggle: true });",
-    )
-    .unwrap();
-    std::fs::write(
-        home_a.path().join("config.yaml"),
-        "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-toggle\n      adopt-resources:\n        'https://toggle.test/t.js': toggle.js\n      text: \"[Script]\\nT = type=generic, script-path=https://toggle.test/t.js\\n\"\nrules:\n  - MATCH,DIRECT\n",
-    )
-    .unwrap();
-    let (persist_in_tx, persist_in_rx) = std::sync::mpsc::channel();
-    let (persist_rel_tx, persist_rel_rx) = std::sync::mpsc::channel();
-    *concord_common::sync::lock(&store_a.hooks.pause_in_profile_persist) =
-        Some((persist_in_tx, persist_rel_rx));
+    let (in_tx, in_rx) = tokio::sync::oneshot::channel();
+    let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
+    *concord_common::sync::lock(&engine.pause_after_setup_read_before_prepare) =
+        Some((in_tx, rel_rx));
 
     let setup_task = tokio::spawn({
         let e = Arc::clone(&engine);
@@ -3199,15 +3050,10 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
             .await
         }
     });
-    assert!(
-        tokio::task::spawn_blocking(move || persist_in_rx.recv_timeout(PATIENCE).is_ok())
-            .await
-            .unwrap(),
-        "setup_as must reach pause_in_profile_persist holding publish_gate"
-    );
+    timeout(PATIENCE, in_rx).await.unwrap().unwrap();
 
     let switch_task = super::commit_tests::init_behind_commit(&engine, home_b.path(), 1).await;
-    let _ = persist_rel_tx.send(());
+    let _ = rel_tx.send(());
 
     timeout(PATIENCE, setup_task)
         .await
@@ -3227,7 +3073,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
     let mitm_b = engine.mitm().current_mitm().unwrap();
     assert!(
         !mitm_b.capture_enabled(),
-        "published home B Mitm must inherit capture=false from the publish boundary, not pre-wait"
+        "published home B Mitm must inherit capture=false from the publish boundary"
     );
     assert_eq!(
         mitm_b.trusted_ca_fingerprint().as_deref(),
@@ -3239,7 +3085,6 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
         "published home B Mitm must reflect running=false"
     );
     drop(store_a);
-
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 

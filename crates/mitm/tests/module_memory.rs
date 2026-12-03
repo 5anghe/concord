@@ -125,7 +125,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
                 )
                 .await
                 .unwrap();
-            mitm.commit(prepared, tasks).unwrap().all_errors
+            mitm.commit(prepared, tasks).all_errors
         }
     };
     assert!(apply(module("first.example.com")).await.is_empty());

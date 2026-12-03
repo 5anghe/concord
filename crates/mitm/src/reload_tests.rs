@@ -185,7 +185,7 @@ async fn a_jq_file_rewritten_in_place_runs_its_new_filter() {
                 )
                 .await
                 .unwrap();
-            mitm.commit(p, t).unwrap().errors
+            mitm.commit(p, t).errors
         }
     };
     assert!(apply_def(def().unwrap()).await.is_empty());
@@ -281,7 +281,7 @@ async fn an_unchanged_apply_reports_its_own_lines_and_modules() {
                 )
                 .await
                 .unwrap();
-            mitm.commit(p, t).unwrap().errors
+            mitm.commit(p, t).errors
         }
     };
     let first = apply_section(def("One").unwrap()).await;
@@ -303,7 +303,7 @@ async fn an_unchanged_apply_reports_its_own_lines_and_modules() {
         )
         .await
         .unwrap();
-    assert_eq!(rig.mitm.commit(p_raw, t).unwrap().all_errors.len(), 2);
+    assert_eq!(rig.mitm.commit(p_raw, t).all_errors.len(), 2);
 }
 
 #[tokio::test]
@@ -456,7 +456,7 @@ async fn the_first_shortcut_hits_again_after_the_second_keeps_the_engine() {
                 )
                 .await
                 .unwrap();
-            mitm.commit(p, t).unwrap().errors
+            mitm.commit(p, t).errors
         }
     };
     let apply_raw = |r: RawConfig| {
@@ -470,7 +470,7 @@ async fn the_first_shortcut_hits_again_after_the_second_keeps_the_engine() {
                 )
                 .await
                 .unwrap();
-            mitm.commit(p, t).unwrap().all_errors
+            mitm.commit(p, t).all_errors
         }
     };
     let compact = r"add = type=http-request,pattern=^https://example\.test/,script-path=s.js";
@@ -621,13 +621,7 @@ async fn async_prepare_runs_off_runtime_for_same_spelling_script_and_noscript_fi
         .prepare(prep_enable(MitmDef::read(&raw)), &tasks)
         .await
         .unwrap();
-    assert!(
-        rig.mitm
-            .commit(p1, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(rig.mitm.commit(p1, tasks.clone()).errors.is_empty());
     assert_eq!(added(&rig).await, "a");
 
     lock(&reads).clear();
@@ -642,13 +636,7 @@ async fn async_prepare_runs_off_runtime_for_same_spelling_script_and_noscript_fi
         "a",
         "live engine must keep old script until commit"
     );
-    assert!(
-        rig.mitm
-            .commit(p2, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(rig.mitm.commit(p2, tasks.clone()).errors.is_empty());
     assert_eq!(added(&rig).await, "b");
     let script_reads = lock(&reads).clone();
     assert_eq!(
@@ -687,13 +675,7 @@ async fn async_prepare_runs_off_runtime_for_same_spelling_script_and_noscript_fi
         Arc::ptr_eq(&before, &rig.mitm.engine().unwrap()),
         "no-script prepare must not swap live engine before commit"
     );
-    assert!(
-        rig.mitm
-            .commit(p_ns1, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(rig.mitm.commit(p_ns1, tasks.clone()).errors.is_empty());
     assert_eq!(mapped_body(&rig).await, "mapped-v1");
 
     lock(&reads).clear();
@@ -704,7 +686,7 @@ async fn async_prepare_runs_off_runtime_for_same_spelling_script_and_noscript_fi
         .prepare(prep_enable(make_ns()), &tasks)
         .await
         .unwrap();
-    assert!(rig.mitm.commit(p_ns2, tasks).unwrap().errors.is_empty());
+    assert!(rig.mitm.commit(p_ns2, tasks).errors.is_empty());
     assert_eq!(mapped_body(&rig).await, "mapped-v2");
     let ns_reads = lock(&reads).clone();
     assert_eq!(
@@ -757,7 +739,7 @@ async fn ca_load_runs_on_blocking_thread_during_prepare_and_commit_does_zero_ca_
 
     // Reset counter before commit: Mitm::commit must perform ZERO CA disk I/O.
     lock(&ca_reads).clear();
-    let outcome = rig.mitm.commit(prepared, tasks).unwrap();
+    let outcome = rig.mitm.commit(prepared, tasks);
     assert!(outcome.errors.is_empty());
     assert!(
         lock(&ca_reads).is_empty(),
@@ -800,7 +782,7 @@ async fn prepared_ca_does_not_revert_concurrent_certificate_rotation() {
     let b_handle = rig.mitm.authority().current().unwrap();
 
     // Commit the stale prepared reload: Authority version changed, so PreparedCa(A) is discarded.
-    let outcome = rig.mitm.commit(prepared, tasks.clone()).unwrap();
+    let outcome = rig.mitm.commit(prepared, tasks.clone());
     assert!(outcome.errors.is_empty());
 
     let current_info = rig.mitm.certificate().unwrap().expect("CA B still active");
@@ -838,7 +820,7 @@ async fn prepared_ca_does_not_revert_concurrent_certificate_rotation() {
         )
         .await
         .unwrap();
-    let _ = rig.mitm.commit(prepared_unpinned, tasks).unwrap();
+    let _ = rig.mitm.commit(prepared_unpinned, tasks);
     let engine_ca = rig
         .mitm
         .engine()
@@ -883,13 +865,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
         )
         .await
         .unwrap();
-    assert!(
-        rig.mitm
-            .commit(p1, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(rig.mitm.commit(p1, tasks.clone()).errors.is_empty());
     let engine1 = rig.mitm.engine().unwrap();
     assert_eq!(engine1.core.shared.jq_slots.limit(), 2);
     assert_eq!(engine1.core.shared.jq_slots.in_flight(), 0);
@@ -944,7 +920,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
         )
         .await
         .unwrap();
-    assert!(rig.mitm.commit(p2, tasks).unwrap().errors.is_empty());
+    assert!(rig.mitm.commit(p2, tasks).errors.is_empty());
     let engine2 = rig.mitm.engine().unwrap();
     assert!(!Arc::ptr_eq(&engine1, &engine2));
     assert!(Arc::ptr_eq(
@@ -1039,13 +1015,7 @@ async fn body_pool_is_shared_across_reloads_and_tightens_limit_without_overlap()
         )
         .await
         .unwrap();
-    assert!(
-        rig.mitm
-            .commit(p1, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(rig.mitm.commit(p1, tasks.clone()).errors.is_empty());
     let engine1 = rig.mitm.engine().unwrap();
     assert_eq!(engine1.core.shared.bodies.limit(), 1024);
     let held_g1 = engine1.core.shared.bodies.try_acquire(1024).unwrap();
@@ -1077,7 +1047,7 @@ async fn body_pool_is_shared_across_reloads_and_tightens_limit_without_overlap()
         )
         .await
         .unwrap();
-    assert!(rig.mitm.commit(p2, tasks).unwrap().errors.is_empty());
+    assert!(rig.mitm.commit(p2, tasks).errors.is_empty());
     let engine2 = rig.mitm.engine().unwrap();
     assert!(!Arc::ptr_eq(&engine1, &engine2));
     assert!(

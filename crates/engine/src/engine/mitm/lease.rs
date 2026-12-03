@@ -14,60 +14,7 @@ use crate::error::Failure;
 
 pub(super) const DIR_LEASE_WAIT: Duration = Duration::from_secs(25);
 
-#[derive(Default)]
-pub(crate) struct PublishGate {
-    locked: Mutex<bool>,
-    freed_async: tokio::sync::Notify,
-    #[cfg(test)]
-    on_wait_enter: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-}
-
-pub(crate) struct PublishGateGuard {
-    gate: Arc<PublishGate>,
-}
-
-impl PublishGate {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_on_wait_enter(&self, tx: tokio::sync::oneshot::Sender<()>) {
-        *lock(&self.on_wait_enter) = Some(tx);
-    }
-
-    pub(crate) async fn lock_owned(self: &Arc<Self>) -> PublishGateGuard {
-        loop {
-            let notified = self.freed_async.notified();
-            tokio::pin!(notified);
-            {
-                let mut locked = lock(&self.locked);
-                if !*locked {
-                    *locked = true;
-                    return PublishGateGuard {
-                        gate: Arc::clone(self),
-                    };
-                }
-                notified.as_mut().enable();
-            }
-            #[cfg(test)]
-            if let Some(tx) = lock(&self.on_wait_enter).take() {
-                let _ = tx.send(());
-            }
-            notified.await;
-        }
-    }
-}
-
-impl Drop for PublishGateGuard {
-    fn drop(&mut self) {
-        {
-            let mut locked = lock(&self.gate.locked);
-            *locked = false;
-        }
-        self.gate.freed_async.notify_waiters();
-    }
-}
+pub(crate) type PublishGateGuard = tokio::sync::OwnedMutexGuard<()>;
 
 struct LeaseSlot {
     held: Mutex<bool>,
@@ -75,16 +22,6 @@ struct LeaseSlot {
 }
 
 static DIR_LEASES: OnceLock<Mutex<HashMap<PathBuf, Arc<LeaseSlot>>>> = OnceLock::new();
-
-#[cfg(test)]
-static DIR_LEASE_WAIT_HOOKS: OnceLock<Mutex<HashMap<PathBuf, tokio::sync::oneshot::Sender<()>>>> =
-    OnceLock::new();
-
-#[cfg(test)]
-pub(crate) fn set_dir_lease_wait_hook(managed_dir: &Path, tx: tokio::sync::oneshot::Sender<()>) {
-    let key = canonical_dir_key(managed_dir);
-    lock(DIR_LEASE_WAIT_HOOKS.get_or_init(|| Mutex::new(HashMap::new()))).insert(key, tx);
-}
 
 fn table() -> &'static Mutex<HashMap<PathBuf, Arc<LeaseSlot>>> {
     DIR_LEASES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -156,12 +93,6 @@ impl DirLease {
         let deadline = Instant::now() + timeout;
         let mut held = lock(&slot.held);
         while *held {
-            #[cfg(test)]
-            if let Some(hooks) = DIR_LEASE_WAIT_HOOKS.get()
-                && let Some(tx) = lock(hooks).remove(&key)
-            {
-                let _ = tx.send(());
-            }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(Failure::core(format!(
                     "timed out waiting for MITM resource directory lease after {timeout:?}"

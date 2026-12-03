@@ -1808,7 +1808,7 @@ async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
         )
         .await
         .unwrap();
-    let errors = mitm.commit(prepared, tasks.clone()).unwrap().errors;
+    let errors = mitm.commit(prepared, tasks.clone()).errors;
     assert!(errors.is_empty(), "{errors:?}");
 
     let expected = Limits {
@@ -2019,12 +2019,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         )
         .await
         .unwrap();
-    assert!(
-        mitm.commit(prepared, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(mitm.commit(prepared, tasks.clone()).errors.is_empty());
 
     // Cold `big.js` under tight 16 KiB candidate slot must fail identically in BOTH validate and
     // prepare/apply (verifying validate respects candidate single-slot memory limit).
@@ -2060,11 +2055,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         .await
         .unwrap();
     assert!(
-        !mitm
-            .commit(tiny_big_prep, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty(),
+        !mitm.commit(tiny_big_prep, tasks.clone()).errors.is_empty(),
         "apply must likewise fail cold big.js under tight 16 KiB candidate slot"
     );
 
@@ -2089,12 +2080,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         )
         .await
         .unwrap();
-    assert!(
-        mitm.commit(prepared, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(mitm.commit(prepared, tasks.clone()).errors.is_empty());
     let out = mitm.run_script("Big").await.unwrap();
     assert!(out.error.is_empty(), "{}", out.error);
     assert_eq!(out.result, r#"{"ok":true}"#);
@@ -2132,12 +2118,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
     .await
     .expect("compile outside ScriptPool must not block on held script slot")
     .unwrap();
-    assert!(
-        mitm.commit(prepared, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(mitm.commit(prepared, tasks.clone()).errors.is_empty());
     assert_eq!(
         mitm.engine().unwrap().core.config.script_names(),
         vec!["Small"],
@@ -2270,12 +2251,7 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
     .await
     .expect("gen 2 prepared")
     .unwrap();
-    assert!(
-        mitm.commit(prepared2, tasks.clone())
-            .unwrap()
-            .errors
-            .is_empty()
-    );
+    assert!(mitm.commit(prepared2, tasks.clone()).errors.is_empty());
     assert_eq!(
         mitm.engine().unwrap().core.config.script_names(),
         vec!["Fresh"]
@@ -2388,7 +2364,7 @@ async fn wire_http1_gzip_chunked_trailers_preserved_on_chained_overflow_and_clea
         )
         .await
         .unwrap();
-    let errors = mitm.commit(prepared, tasks).unwrap().errors;
+    let errors = mitm.commit(prepared, tasks).errors;
     assert!(errors.is_empty(), "{errors:?}");
 
     async fn h1_exchange(mitm: &Mitm, path: &str) -> Vec<u8> {
@@ -2677,7 +2653,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
         )
         .await
         .unwrap();
-    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+    assert!(mitm.commit(prepared, tasks).errors.is_empty());
 
     // (1) H1 response with UNDECLARED trailer + overflow + no-op requires-body script.
     {
@@ -3065,7 +3041,7 @@ async fn wire_http1_connection_trailer_and_header_only_script_after_bypass_prese
         )
         .await
         .unwrap();
-    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+    assert!(mitm.commit(prepared, tasks).errors.is_empty());
 
     // (1) Pure Connection: Trailer (no script) on both request and response.
     // (2) Connection: Trailer + requires-body=false script replacing headers after Bypass.
@@ -3265,7 +3241,7 @@ async fn outbound_framing_clears_or_renames_trailers_and_preserves_trailers_when
         )
         .await
         .unwrap();
-    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+    assert!(mitm.commit(prepared, tasks).errors.is_empty());
 
     let fetch_wire = |path: &str| {
         let mitm = &mitm;
@@ -3453,7 +3429,7 @@ async fn rest_fallback_hands_prefix_permit_to_larger_script_without_body_wait() 
         )
         .await
         .unwrap();
-    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+    assert!(mitm.commit(prepared, tasks).errors.is_empty());
 
     let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
     let offer = mitm
@@ -3603,7 +3579,7 @@ async fn gzip_unchanged_reuses_permit_for_script_and_request_script_101_is_rejec
         )
         .await
         .unwrap();
-    assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+    assert!(mitm.commit(prepared, tasks).errors.is_empty());
 
     // 1. Gzip Unchanged hands permit to response script without BODY_WAIT deadlock.
     let (mut client, mitm_side) = tokio::io::duplex(64 * 1024);
@@ -3790,7 +3766,7 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_pressure_is_checked_o
                 )
                 .await
                 .unwrap();
-            assert!(mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+            assert!(mitm.commit(prepared, tasks).errors.is_empty());
         }
     };
 

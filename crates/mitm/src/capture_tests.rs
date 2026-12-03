@@ -713,7 +713,7 @@ async fn each_action_names_its_line_and_the_module_it_came_from() {
         )
         .await
         .unwrap();
-    assert!(rig.mitm.commit(prepared, tasks).unwrap().errors.is_empty());
+    assert!(rig.mitm.commit(prepared, tasks).errors.is_empty());
     rig.mitm.set_capture(true);
     let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
         .await

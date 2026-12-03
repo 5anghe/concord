@@ -3,9 +3,7 @@
 //! `apply_gate`-serialized same-generation recompose/install.
 
 use std::collections::HashSet;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::sync::lock;
@@ -20,33 +18,20 @@ use super::super::disk::{
 };
 use super::super::index::{FailureReason, FetchFailure, Index};
 use super::{
-    ActiveModuleRefresh, Applied, Lifecycle, Refetch, RefreshCommitOutcome, ResourceStore,
-    StoreAccess, StoreState,
+    ActiveModuleRefresh, Applied, Lifecycle, Refetch, ResourceStore, StoreAccess, StoreState,
 };
-use crate::engine::events::GenerationGate;
 use crate::resources::{StagedDownloadError, download_into_sink, rule_set_request};
 
 enum StagedUrlOutcome {
     Ready {
         url: String,
-        fetch_seq: u64,
         managed_name: String,
         guard: StagedFileGuard,
     },
     Failed {
         url: String,
-        fetch_seq: u64,
         error: FetchFailure,
     },
-}
-
-impl StagedUrlOutcome {
-    fn url_and_seq(&self) -> (&str, u64) {
-        match self {
-            StagedUrlOutcome::Ready { url, fetch_seq, .. }
-            | StagedUrlOutcome::Failed { url, fetch_seq, .. } => (url, *fetch_seq),
-        }
-    }
 }
 
 enum DownloadOutcome {
@@ -58,7 +43,6 @@ enum DownloadOutcome {
 enum RefreshInput {
     Staged(Vec<StagedUrlOutcome>),
     PersistFailed(FetchFailure),
-    Cancelled,
 }
 
 enum TerminalPhase {
@@ -66,14 +50,8 @@ enum TerminalPhase {
     Emit(ResourcePhase),
 }
 
-enum RefreshSettlement {
-    Revoked,
-    Settled { needs_recompose: bool },
-}
-
 #[derive(Default)]
 struct StagedBatch {
-    accepted_seqs: Vec<(String, u64)>,
     any_index_change: bool,
     any_content_change: bool,
     first_failure: Option<FetchFailure>,
@@ -108,40 +86,32 @@ impl ResourceStore {
         applied: Arc<Applied>,
         which: Refetch,
     ) {
-        let store = Arc::clone(self);
-        let tasks = applied.tasks.clone();
-        tasks.spawn_to_end(async move {
-            // Serialize module replacement with `publish_batch` on `publish_gate` so an old
-            // refresh cannot emit a terminal event after a replacement's `Updating` event.
-            let publish = store.publish_gate.lock_owned().await;
-            let plans = store.plan_module_refreshes_locked(generation, &applied, which);
-            drop(publish);
-            for RefreshPlan {
-                module_name,
-                refresh_id,
-                cancel,
-                urls,
-            } in plans
-            {
-                let store = Arc::clone(&store);
-                let mitm = Arc::clone(&mitm);
-                let applied = Arc::clone(&applied);
-                let tasks = applied.tasks.clone();
-                tasks.spawn_to_end(async move {
-                    store
-                        .run_module_refresh(
-                            mitm,
-                            generation,
-                            applied,
-                            module_name,
-                            refresh_id,
-                            cancel,
-                            urls,
-                        )
-                        .await;
-                });
-            }
-        });
+        let plans = self.plan_module_refreshes_locked(generation, &applied, which);
+        for RefreshPlan {
+            module_name,
+            refresh_id,
+            cancel,
+            urls,
+        } in plans
+        {
+            let store = Arc::clone(self);
+            let mitm = Arc::clone(&mitm);
+            let applied = Arc::clone(&applied);
+            let tasks = applied.tasks.clone();
+            tasks.spawn_to_end(async move {
+                store
+                    .run_module_refresh(
+                        mitm,
+                        generation,
+                        applied,
+                        module_name,
+                        refresh_id,
+                        cancel,
+                        urls,
+                    )
+                    .await;
+            });
+        }
     }
 
     fn plan_module_refreshes_locked(
@@ -197,11 +167,7 @@ impl ResourceStore {
         if let Some(reason) = read_only {
             let detail = read_only_failure(reason).detail;
             for (module_name, _) in candidates {
-                self.enqueue_event(
-                    generation,
-                    &module_name,
-                    ResourcePhase::Failed(detail.clone()),
-                );
+                self.enqueue_event(&module_name, ResourcePhase::Failed(detail.clone()));
             }
             return Vec::new();
         }
@@ -223,7 +189,7 @@ impl ResourceStore {
             {
                 prev.cancel.cancel();
             }
-            self.enqueue_event(generation, &module_name, ResourcePhase::Updating);
+            self.enqueue_event(&module_name, ResourcePhase::Updating);
             plans.push(RefreshPlan {
                 module_name,
                 refresh_id,
@@ -249,54 +215,52 @@ impl ResourceStore {
         urls: Vec<String>,
     ) {
         let mut staged = Vec::with_capacity(urls.len());
-        let mut input = None;
+        let mut persist_err = None;
         for url in urls {
-            let Some(permit) = self.try_admit_external_url(generation, &cancel) else {
-                input = Some(RefreshInput::Cancelled);
-                break;
-            };
-            let fetch_seq = permit.fetch_seq;
-            let outcome = self.download_one(&url, fetch_seq, &cancel).await;
-            drop(permit);
-            match outcome {
+            if !self.is_refresh_admitted(generation, &cancel) {
+                drop(staged);
+                self.cancel_owned_refresh(generation, &module_name, refresh_id);
+                return;
+            }
+            match self.download_one(&url, &cancel).await {
                 DownloadOutcome::Staged(item) => staged.push(item),
                 DownloadOutcome::PersistFailed(err) => {
-                    input = Some(RefreshInput::PersistFailed(err));
+                    persist_err = Some(err);
                     break;
                 }
                 DownloadOutcome::Cancelled => {
-                    input = Some(RefreshInput::Cancelled);
-                    break;
+                    drop(staged);
+                    self.cancel_owned_refresh(generation, &module_name, refresh_id);
+                    return;
                 }
             }
         }
-        let input = input.unwrap_or(RefreshInput::Staged(staged));
-
-        #[cfg(test)]
-        if matches!(input, RefreshInput::Staged(_)) {
-            let hook = lock(&self.hooks.after_download_before_publish).take();
-            if let Some((entered_tx, resume_rx)) = hook {
-                let _ = entered_tx.send(());
-                let _ = resume_rx.await;
+        let input = match persist_err {
+            Some(err) => {
+                drop(staged);
+                RefreshInput::PersistFailed(err)
             }
-        }
+            None => RefreshInput::Staged(staged),
+        };
 
-        let settlement = self
+        if self
             .settle_refresh_in_gate(generation, &module_name, refresh_id, &cancel, input)
-            .await;
-        if matches!(
-            settlement,
-            RefreshSettlement::Settled {
-                needs_recompose: true
-            }
-        ) {
+            .await
+        {
             self.recompose_and_install(&mitm, generation, &applied)
                 .await;
         }
-        #[cfg(test)]
-        if let Some(tx) = lock(&self.hooks.on_refresh_exit).take() {
-            let _ = tx.send(());
-        }
+    }
+
+    fn cancel_owned_refresh(self: &Arc<Self>, generation: u64, module_name: &str, refresh_id: u64) {
+        let mut state = lock(&self.state);
+        self.finish_owned_refresh_locked(
+            &mut state,
+            generation,
+            module_name,
+            refresh_id,
+            TerminalPhase::Silent,
+        );
     }
 
     fn finish_owned_refresh_locked(
@@ -316,7 +280,7 @@ impl ResourceStore {
         {
             profile.active_refreshes.remove(module_name);
             if let TerminalPhase::Emit(phase) = terminal {
-                self.enqueue_event(generation, module_name, phase);
+                self.enqueue_event(module_name, phase);
             }
         }
     }
@@ -324,7 +288,6 @@ impl ResourceStore {
     async fn download_one(
         self: &Arc<Self>,
         url: &str,
-        fetch_seq: u64,
         cancel: &CancellationToken,
     ) -> DownloadOutcome {
         if cancel.is_cancelled() {
@@ -333,16 +296,10 @@ impl ResourceStore {
         let staging_rel = self.next_staging_path();
         let home = Arc::clone(&self.home);
         let lease = self.lease.clone();
-        #[cfg(test)]
-        let on_create = lock(&self.hooks.on_staging_create).clone();
         let created = self
             .io_tasks
             .spawn_blocking(move || {
                 let _lease = lease;
-                #[cfg(test)]
-                if let Some(cb) = on_create {
-                    cb(std::thread::current().id());
-                }
                 create_staged_file(home, staging_rel)
             })
             .await;
@@ -353,35 +310,7 @@ impl ResourceStore {
                 return DownloadOutcome::PersistFailed(FetchFailure::other(err.to_string()));
             }
         };
-        #[cfg(test)]
-        let mut req = rule_set_request(url);
-        #[cfg(not(test))]
         let req = rule_set_request(url);
-        #[cfg(test)]
-        if let Some(limit) = *lock(&self.hooks.size_limit_override) {
-            req.budget = concord_group::FetchBudget::uniform(limit);
-        }
-        #[cfg(test)]
-        let sink_fault = lock(&self.hooks.staging_sink_fault_once).take();
-        #[cfg(test)]
-        let download_fut = async {
-            let file = tokio::fs::File::from_std(std_file);
-            if let Some(fault) = sink_fault {
-                let (digest, faulty) = download_into_sink(
-                    &*self.fetcher,
-                    req,
-                    super::super::disk::FaultyStagingFile {
-                        file,
-                        fault: Some(fault),
-                    },
-                )
-                .await?;
-                Ok((digest, faulty.file))
-            } else {
-                download_into_sink(&*self.fetcher, req, file).await
-            }
-        };
-        #[cfg(not(test))]
         let download_fut =
             download_into_sink(&*self.fetcher, req, tokio::fs::File::from_std(std_file));
         let downloaded = tokio::select! {
@@ -395,11 +324,10 @@ impl ResourceStore {
                     return DownloadOutcome::PersistFailed(FetchFailure::local(err));
                 }
                 #[cfg(test)]
-                if self
-                    .hooks
-                    .fail_staging_sync_once
-                    .swap(false, Ordering::SeqCst)
-                {
+                if super::super::disk::test_faults::take(
+                    &self.home,
+                    super::super::disk::test_faults::Fault::StagingSync,
+                ) {
                     return DownloadOutcome::PersistFailed(FetchFailure::local(
                         std::io::Error::other("simulated staging sync_all failure"),
                     ));
@@ -408,7 +336,6 @@ impl ResourceStore {
                 let managed_name = stored_name_of(url, &digest);
                 DownloadOutcome::Staged(StagedUrlOutcome::Ready {
                     url: url.to_string(),
-                    fetch_seq,
                     managed_name,
                     guard,
                 })
@@ -419,7 +346,6 @@ impl ResourceStore {
             Err(StagedDownloadError::Remote(err)) => {
                 DownloadOutcome::Staged(StagedUrlOutcome::Failed {
                     url: url.to_string(),
-                    fetch_seq,
                     error: FetchFailure::of(err),
                 })
             }
@@ -433,34 +359,26 @@ impl ResourceStore {
         refresh_id: u64,
         cancel: &CancellationToken,
         input: RefreshInput,
-    ) -> RefreshSettlement {
-        let publish = self.publish_gate.lock_owned().await;
+    ) -> bool {
+        let publish = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                drop(input);
+                self.cancel_owned_refresh(generation, module_name, refresh_id);
+                return false;
+            }
+            guard = self.publish_gate.clone().lock_owned() => guard,
+        };
         let store = Arc::clone(self);
         let module_name = module_name.to_string();
         let cancel = cancel.clone();
-        let lease = self.lease.clone();
         self.io_tasks
             .spawn_blocking(move || {
                 let _publish = publish;
-                let _lease = lease;
                 store.settle_refresh_blocking(generation, &module_name, refresh_id, &cancel, input)
             })
             .await
-            .unwrap_or(RefreshSettlement::Revoked)
-    }
-
-    fn is_refresh_live_locked(
-        state: &StoreState,
-        generation: u64,
-        cancel: &CancellationToken,
-    ) -> bool {
-        matches!(
-            &state.lifecycle,
-            Lifecycle::Active(profile)
-                if profile.generation == generation
-                    && !profile.gen_cancel.is_cancelled()
-                    && !cancel.is_cancelled()
-        )
+            .unwrap_or(false)
     }
 
     fn settle_refresh_blocking(
@@ -470,21 +388,17 @@ impl ResourceStore {
         refresh_id: u64,
         cancel: &CancellationToken,
         input: RefreshInput,
-    ) -> RefreshSettlement {
+    ) -> bool {
         match input {
-            RefreshInput::Cancelled => {
-                let mut state = lock(&self.state);
-                self.finish_owned_refresh_locked(
-                    &mut state,
+            RefreshInput::PersistFailed(err) => {
+                self.settle_persist_failure_locked(
                     generation,
                     module_name,
                     refresh_id,
-                    TerminalPhase::Silent,
+                    cancel,
+                    err,
                 );
-                RefreshSettlement::Revoked
-            }
-            RefreshInput::PersistFailed(err) => {
-                self.settle_persist_failure_locked(generation, module_name, refresh_id, cancel, err)
+                false
             }
             RefreshInput::Staged(staged) => {
                 self.publish_staged_blocking(generation, module_name, refresh_id, cancel, staged)
@@ -499,22 +413,14 @@ impl ResourceStore {
         refresh_id: u64,
         cancel: &CancellationToken,
         err: FetchFailure,
-    ) -> RefreshSettlement {
+    ) {
         let mut state = lock(&self.state);
-        let active = Self::is_refresh_live_locked(&state, generation, cancel);
-        let terminal = if active {
+        let terminal = if Self::is_refresh_live_locked(&state, generation, cancel) {
             TerminalPhase::Emit(ResourcePhase::Failed(err.detail))
         } else {
             TerminalPhase::Silent
         };
         self.finish_owned_refresh_locked(&mut state, generation, module_name, refresh_id, terminal);
-        if active {
-            RefreshSettlement::Settled {
-                needs_recompose: false,
-            }
-        } else {
-            RefreshSettlement::Revoked
-        }
     }
 
     fn publish_staged_blocking(
@@ -524,11 +430,8 @@ impl ResourceStore {
         refresh_id: u64,
         cancel: &CancellationToken,
         staged: Vec<StagedUrlOutcome>,
-    ) -> RefreshSettlement {
-        #[cfg(test)]
-        wait_sync_hook(&self.hooks.pause_in_publish_before_rename);
-
-        let (mut candidate_index, owned_urls, committed_seqs) = {
+    ) -> bool {
+        let mut candidate_index = {
             let mut state = lock(&self.state);
             if !Self::is_refresh_live_locked(&state, generation, cancel) {
                 self.finish_owned_refresh_locked(
@@ -538,64 +441,40 @@ impl ResourceStore {
                     refresh_id,
                     TerminalPhase::Silent,
                 );
-                return RefreshSettlement::Revoked;
+                return false;
             }
-            let Lifecycle::Active(profile) = &state.lifecycle else {
-                unreachable!("verified active above");
-            };
-            let owned: HashSet<String> = profile
-                .applied
-                .modules
-                .iter()
-                .filter(|m| m.spec.name == module_name)
-                .flat_map(|m| m.def.resources.iter().map(|r| r.url.clone()))
-                .collect();
-            (state.index.clone(), owned, state.url_committed_seq.clone())
+            state.index.clone()
         };
 
-        let batch = match self.apply_staged_items(
-            &mut candidate_index,
-            &owned_urls,
-            &committed_seqs,
-            staged,
-        ) {
+        let batch = match self.apply_staged_items(&mut candidate_index, staged) {
             Ok(batch) => batch,
             Err(err) => {
-                return self.settle_persist_failure_locked(
+                self.settle_persist_failure_locked(
                     generation,
                     module_name,
                     refresh_id,
                     cancel,
                     err,
                 );
+                return false;
             }
         };
 
-        #[cfg(test)]
-        wait_sync_hook(&self.hooks.pause_in_publish_before_index);
-
-        if !batch.accepted_seqs.is_empty() && batch.any_index_change {
-            if let Err(err) = persist_index_atomic(&self.home, &candidate_index, self) {
-                return self.settle_persist_failure_locked(
-                    generation,
-                    module_name,
-                    refresh_id,
-                    cancel,
-                    FetchFailure::local(err),
-                );
-            }
-            #[cfg(test)]
-            if let Some(cb) = lock(&self.hooks.on_timeline_event).clone() {
-                cb("publish_index_written");
-            }
+        if batch.any_index_change
+            && let Err(err) = persist_index_atomic(&self.home, &candidate_index)
+        {
+            self.settle_persist_failure_locked(
+                generation,
+                module_name,
+                refresh_id,
+                cancel,
+                FetchFailure::local(err),
+            );
+            return false;
         }
 
         let (persisted_index, pinned): (Option<Index>, HashSet<String>) = {
             let mut state = lock(&self.state);
-            for (url, seq) in batch.accepted_seqs {
-                let slot = state.url_committed_seq.entry(url).or_insert(0);
-                *slot = (*slot).max(seq);
-            }
             if batch.any_index_change {
                 state.index = candidate_index.clone();
                 if batch.any_content_change {
@@ -620,55 +499,28 @@ impl ResourceStore {
 
         if let Some(persisted) = persisted_index {
             sweep_managed_dir(&self.home, &persisted, &pinned);
-            #[cfg(test)]
-            if let Some(cb) = lock(&self.hooks.on_timeline_event).clone() {
-                cb("publish_sweep_done");
-            }
         }
 
-        RefreshSettlement::Settled {
-            needs_recompose: batch.any_content_change,
-        }
+        batch.any_content_change
     }
 
     fn apply_staged_items(
         &self,
         candidate_index: &mut Index,
-        owned_urls: &HashSet<String>,
-        committed_seqs: &std::collections::HashMap<String, u64>,
         staged: Vec<StagedUrlOutcome>,
     ) -> Result<StagedBatch, FetchFailure> {
         let mut batch = StagedBatch::default();
         let now = unix_now();
         for item in staged {
-            let (url_ref, seq) = item.url_and_seq();
-            if !owned_urls.contains(url_ref) {
-                continue;
-            }
-            if seq <= committed_seqs.get(url_ref).copied().unwrap_or(0) {
-                continue;
-            }
             match item {
                 StagedUrlOutcome::Ready {
                     url,
-                    fetch_seq,
                     managed_name,
-                    mut guard,
+                    guard,
                 } => {
-                    #[cfg(test)]
-                    let fail_sync = self
-                        .hooks
-                        .fail_managed_dir_sync_once
-                        .swap(false, Ordering::SeqCst);
-                    place_staged_into_managed(
-                        &self.home,
-                        &mut guard,
-                        &managed_name,
-                        #[cfg(test)]
-                        fail_sync,
-                    )
-                    .map_err(FetchFailure::local)?;
-                    let entry = candidate_index.urls.entry(url.clone()).or_default();
+                    place_staged_into_managed(&self.home, &guard, &managed_name)
+                        .map_err(FetchFailure::local)?;
+                    let entry = candidate_index.urls.entry(url).or_default();
                     let changed = entry.file.as_deref() != Some(managed_name.as_str());
                     if changed || entry.error.is_some() || entry.fetched_at.is_none() {
                         entry.file = Some(managed_name);
@@ -677,20 +529,14 @@ impl ResourceStore {
                         batch.any_index_change = true;
                     }
                     batch.any_content_change |= changed;
-                    batch.accepted_seqs.push((url, fetch_seq));
                 }
-                StagedUrlOutcome::Failed {
-                    url,
-                    fetch_seq,
-                    error,
-                } => {
+                StagedUrlOutcome::Failed { url, error } => {
                     if batch.first_failure.is_none() {
                         batch.first_failure = Some(error.clone());
                     }
-                    let entry = candidate_index.urls.entry(url.clone()).or_default();
+                    let entry = candidate_index.urls.entry(url).or_default();
                     entry.error = Some(error);
                     batch.any_index_change = true;
-                    batch.accepted_seqs.push((url, fetch_seq));
                 }
             }
         }
@@ -704,71 +550,44 @@ impl ResourceStore {
         applied: &Arc<Applied>,
     ) {
         let _apply = self.apply_gate.lock().await;
-        loop {
-            let Some(super::RefreshSnapshot {
-                composed,
-                inline_files,
-                pin,
-                rev: candidate_rev,
-            }) = self.snapshot_for_refresh(generation, applied)
-            else {
+        let Some(super::RefreshSnapshot {
+            composed,
+            inline_files,
+            pin,
+            rev: candidate_rev,
+        }) = self.snapshot_for_refresh(generation, applied)
+        else {
+            return;
+        };
+        let target = PrepareTarget::from_def(
+            composed,
+            applied.limits,
+            Arc::clone(&applied.trust),
+            Arc::clone(&pin),
+            inline_files,
+        );
+        let prepared = match mitm.prepare(target, &applied.tasks).await {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                tracing::warn!(error = %err, "[MITM] refresh prepare failed");
                 return;
-            };
-            let target = PrepareTarget::from_def(
-                composed,
-                applied.limits,
-                Arc::clone(&applied.trust),
-                Arc::clone(&pin),
-                inline_files,
-            );
-            let prepared = match mitm.prepare(target, &applied.tasks).await {
-                Ok(prepared) => prepared,
-                Err(err) => {
-                    tracing::warn!(error = %err, "[MITM] refresh prepare failed");
-                    return;
-                }
-            };
-            #[cfg(test)]
-            {
-                let hook = lock(&self.hooks.after_refresh_prepare).pop_front();
-                if let Some((entered_tx, resume_rx)) = hook {
-                    let _ = entered_tx.send(());
-                    let _ = resume_rx.await;
-                }
             }
-            match self.commit_refresh(
-                mitm,
-                generation,
-                candidate_rev,
-                prepared,
-                pin,
-                applied.tasks.clone(),
-            ) {
-                RefreshCommitOutcome::Installed | RefreshCommitOutcome::Stale => return,
-                RefreshCommitOutcome::RetryStaleBase => continue,
-            }
-        }
-    }
-
-    fn enqueue_event(self: &Arc<Self>, generation: u64, module_name: &str, phase: ResourcePhase) {
-        let gate: Weak<dyn GenerationGate> = Arc::downgrade(self) as Weak<dyn GenerationGate>;
-        self.events.enqueue_mitm_resource(
-            gate,
+        };
+        self.commit_refresh(
+            mitm,
             generation,
-            ResourceUpdate {
-                kind: ResourceKind::MitmModule,
-                name: Arc::from(module_name),
-                phase,
-            },
+            candidate_rev,
+            prepared,
+            pin,
+            applied.tasks.clone(),
         );
     }
-}
 
-#[cfg(test)]
-pub(super) fn wait_sync_hook(hook: &std::sync::Mutex<Option<super::SyncPauseHook>>) {
-    let pair = lock(hook).take();
-    if let Some((entered_tx, resume_rx)) = pair {
-        let _ = entered_tx.send(());
-        let _ = resume_rx.recv();
+    fn enqueue_event(&self, module_name: &str, phase: ResourcePhase) {
+        self.events.enqueue_mitm_resource(ResourceUpdate {
+            kind: ResourceKind::MitmModule,
+            name: Arc::from(module_name),
+            phase,
+        });
     }
 }
