@@ -178,8 +178,11 @@ mod tests {
         let addr = socket.local_addr().unwrap();
         let (server, client) = tls();
         let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-        let (endpoint, released) =
-            crate::server_endpoint(socket, server, &crate::ObfsSpec::None, &tasks).unwrap();
+        let (endpoint, released, ()) =
+            crate::server_endpoint_custom(socket, &crate::ObfsSpec::None, &tasks, |raw| {
+                (raw, quinn::EndpointConfig::default(), server, ())
+            })
+            .unwrap();
         let accepting = endpoint.clone();
         let accepted = tokio::spawn(async move { accepting.accept().await.unwrap().await });
         let mut peer = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();

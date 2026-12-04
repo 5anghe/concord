@@ -25,8 +25,6 @@ pub(crate) enum Obfs {
 /// Opens a replacement local UDP socket for each port hop.
 pub type SocketOpener = Arc<dyn Fn() -> io::Result<Arc<dyn AsyncUdpSocket>> + Send + Sync>;
 
-type CachedPoller = Mutex<Option<(u64, Pin<Box<dyn UdpPoller>>)>>;
-
 /// The port-hopping schedule. The connection keeps its first server address
 /// while datagrams leave for whichever port and local socket the schedule picked last.
 #[derive(Clone)]
@@ -43,7 +41,6 @@ struct HopSockets {
     prev: Option<Arc<dyn AsyncUdpSocket>>,
     recv_waker: Option<Waker>,
     write_wakers: Vec<Waker>,
-    pollers: Vec<Weak<CachedPoller>>,
 }
 
 struct HopShared {
@@ -81,7 +78,6 @@ impl HopState {
                 prev: None,
                 recv_waker: None,
                 write_wakers: Vec::new(),
-                pollers: Vec::new(),
             }),
         });
         let task = tasks.spawn(hop_loop(Arc::downgrade(&shared), hop, opener));
@@ -117,7 +113,7 @@ fn rotate_hop(shared: &HopShared, port: u16, opener: Option<&SocketOpener>) {
     let Ok(next_socket) = opener() else {
         return;
     };
-    let (new_epoch, old_prev, recv_waker, write_wakers, pollers) = {
+    let (old_prev, recv_waker, write_wakers) = {
         let mut state = lock(&shared.sockets);
         state.port = port;
         state.generation = state.generation.wrapping_add(1);
@@ -125,20 +121,8 @@ fn rotate_hop(shared: &HopShared, port: u16, opener: Option<&SocketOpener>) {
         let old_prev = state.prev.replace(prev);
         let recv_waker = state.recv_waker.take();
         let write_wakers = std::mem::take(&mut state.write_wakers);
-        state.pollers.retain(|weak| weak.strong_count() > 0);
-        let pollers: Vec<_> = state.pollers.iter().filter_map(Weak::upgrade).collect();
-        (
-            state.generation,
-            old_prev,
-            recv_waker,
-            write_wakers,
-            pollers,
-        )
+        (old_prev, recv_waker, write_wakers)
     };
-    for slot in pollers {
-        let stale = lock(&slot).take_if(|(epoch, _)| *epoch != new_epoch);
-        drop(stale);
-    }
     drop(old_prev);
     if let Some(waker) = recv_waker {
         waker.wake();
@@ -150,24 +134,12 @@ fn rotate_hop(shared: &HopShared, port: u16, opener: Option<&SocketOpener>) {
 
 struct HopPoller {
     shared: Arc<HopShared>,
-    slot: Arc<CachedPoller>,
+    cached: Option<(u64, Pin<Box<dyn UdpPoller>>)>,
 }
 
 impl fmt::Debug for HopPoller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HopPoller").finish_non_exhaustive()
-    }
-}
-
-impl HopPoller {
-    fn new(shared: Arc<HopShared>) -> Self {
-        let slot = Arc::new(Mutex::new(None));
-        {
-            let mut state = lock(&shared.sockets);
-            state.pollers.retain(|weak| weak.strong_count() > 0);
-            state.pollers.push(Arc::downgrade(&slot));
-        }
-        HopPoller { shared, slot }
     }
 }
 
@@ -179,18 +151,17 @@ impl UdpPoller for HopPoller {
                 let state = lock(&this.shared.sockets);
                 (state.generation, state.current.clone())
             };
-            let polled = {
-                let mut guard = lock(&this.slot);
-                let needs_new = guard.as_ref().is_none_or(|(cached, _)| *cached != epoch);
-                if needs_new {
-                    *guard = Some((epoch, socket.create_io_poller()));
-                }
-                match guard.as_mut() {
-                    Some((_, inner)) => inner.as_mut().poll_writable(cx),
-                    None => Poll::Ready(Ok(())),
-                }
-            };
-            match polled {
+            if this
+                .cached
+                .as_ref()
+                .is_some_and(|(cached, _)| *cached != epoch)
+            {
+                this.cached = None;
+            }
+            let (_, poller) = this
+                .cached
+                .get_or_insert_with(|| (epoch, socket.create_io_poller()));
+            match poller.as_mut().poll_writable(cx) {
                 Poll::Ready(result) => {
                     if result.is_err() && lock(&this.shared.sockets).generation != epoch {
                         continue;
@@ -550,7 +521,10 @@ impl AsyncUdpSocket for WrappedSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         match &self.transport {
             SocketTransport::Fixed(inner) => inner.clone().create_io_poller(),
-            SocketTransport::Hopping(hop) => Box::pin(HopPoller::new(hop.shared.clone())),
+            SocketTransport::Hopping(hop) => Box::pin(HopPoller {
+                shared: hop.shared.clone(),
+                cached: None,
+            }),
         }
     }
 
@@ -1175,7 +1149,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn hop_poller_switches_to_new_socket_and_releases_old_one() {
+    async fn hop_poller_releases_old_socket_on_next_poll() {
         let peer = SocketAddr::from(([127, 0, 0, 1], 4433));
         let sock0 = QueueSocket::new(40100, peer);
         let sock1 = QueueSocket::new(40101, peer);
@@ -1222,8 +1196,8 @@ mod tests {
         advance_hop(period).await;
         assert_eq!(
             gone0.try_recv(),
-            Err(TryRecvError::Closed),
-            "HopPoller must release the previous socket poller across hops even while idle"
+            Err(TryRecvError::Empty),
+            "the idle poller still owns its cached socket"
         );
         assert_eq!(gone1.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(sock2.poller_creates(), 0);
@@ -1235,6 +1209,7 @@ mod tests {
         .await
         .expect("post-hop poll_writable timed out")
         .unwrap();
+        assert_eq!(gone0.try_recv(), Err(TryRecvError::Closed));
         assert_eq!(sock0.poller_creates(), 1);
         assert_eq!(sock1.poller_creates(), 0);
         assert_eq!(

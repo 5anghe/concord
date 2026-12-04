@@ -17,15 +17,14 @@ const MAX_SESSIONS: u64 = 512;
 const MAX_DEFRAG_ENTRIES: u64 = 128;
 const MAX_DEFRAG_BYTES: u64 = 512 * 1024;
 
-type DefragKey = (u32, u64, u16);
+type DefragKey = (u32, u16);
 
 /// Connection-level budgets enforced by [`Sessions`].
-#[derive(Clone, Copy, Debug)]
-pub struct SessionLimits {
-    pub max_sessions: u64,
-    pub max_defrag_entries: u64,
-    pub max_defrag_bytes: u64,
-    pub max_packet_bytes: usize,
+struct SessionLimits {
+    max_sessions: u64,
+    max_defrag_entries: u64,
+    max_defrag_bytes: u64,
+    max_packet_bytes: usize,
 }
 
 impl Default for SessionLimits {
@@ -74,7 +73,6 @@ struct Pending<A> {
     payload_bytes: usize,
     addr: Option<A>,
     seq: u64,
-    _entry: OwnedQuotaGuard,
     bytes: OwnedQuotaGuard,
 }
 
@@ -111,7 +109,7 @@ struct DefragTable<A> {
     pending: HashMap<DefragKey, Pending<A>>,
     order: VecDeque<(Instant, DefragKey, u64)>,
     next_seq: u64,
-    entries_quota: Arc<Quota>,
+    max_entries: usize,
     bytes_quota: Arc<Quota>,
 }
 
@@ -132,12 +130,12 @@ fn record_expiry(
 }
 
 impl<A: AddrCost> DefragTable<A> {
-    fn new(entries_quota: Arc<Quota>, bytes_quota: Arc<Quota>) -> Self {
+    fn new(max_entries: usize, bytes_quota: Arc<Quota>) -> Self {
         DefragTable {
             pending: HashMap::new(),
             order: VecDeque::new(),
             next_seq: 1,
-            entries_quota,
+            max_entries,
             bytes_quota,
         }
     }
@@ -153,10 +151,7 @@ impl<A: AddrCost> DefragTable<A> {
             }
         }
         // Amortize stale-timestamp compaction to O(1) while keeping tombstones bounded at 2x cap.
-        let compact_at = usize::try_from(self.entries_quota.limit())
-            .unwrap_or(usize::MAX)
-            .saturating_mul(2)
-            .max(16);
+        let compact_at = self.max_entries.saturating_mul(2).max(16);
         if self.order.len() > compact_at {
             let pending = &self.pending;
             self.order
@@ -234,7 +229,9 @@ impl<A: AddrCost> DefragTable<A> {
         // Start small so a spoofed total=255 first piece does not preallocate 255 slots.
         let init_cap = usize::from(part.total).min(4);
         let init_bytes = size_of::<Pending<A>>().saturating_add(piece_bytes(&part, init_cap));
-        let entry_guard = self.entries_quota.try_acquire_owned(1)?;
+        if self.pending.len() >= self.max_entries {
+            return None;
+        }
         let bytes_guard = self
             .bytes_quota
             .try_acquire_owned(u64::try_from(init_bytes).unwrap_or(u64::MAX))?;
@@ -245,7 +242,6 @@ impl<A: AddrCost> DefragTable<A> {
             payload_bytes: 0,
             addr: None,
             seq,
-            _entry: entry_guard,
             bytes: bytes_guard,
         };
         pending.push_owned(part);
@@ -253,9 +249,8 @@ impl<A: AddrCost> DefragTable<A> {
         None
     }
 
-    fn purge_session(&mut self, id: u32, generation: u64) {
-        self.pending
-            .retain(|&(sid, gen_id, _), _| sid != id || gen_id != generation);
+    fn purge_session(&mut self, id: u32) {
+        self.pending.retain(|&(sid, _), _| sid != id);
     }
 
     fn clear(&mut self) {
@@ -277,34 +272,26 @@ struct SessionRelease {
 /// Receives assembled datagrams for one registered session and releases its slot on drop.
 pub struct Inbox {
     rx: mpsc::Receiver<(Address, Bytes)>,
-    release: Option<SessionRelease>,
+    release: SessionRelease,
 }
 
 impl Inbox {
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(Address, Bytes)>> {
         self.rx.poll_recv(cx)
     }
-
-    /// Removes this exact session instance from its [`Sessions`] table; idempotent.
-    pub fn release(&mut self) {
-        if let Some(release) = self.release.take()
-            && let Some(owner) = release.owner.upgrade()
-        {
-            owner.remove_instance(release.id, release.generation);
-        }
-    }
 }
 
 impl Drop for Inbox {
     fn drop(&mut self) {
-        self.release();
+        if let Some(owner) = self.release.owner.upgrade() {
+            owner.remove_instance(self.release.id, self.release.generation);
+        }
     }
 }
 
 struct Entry {
     generation: u64,
     queue: mpsc::Sender<(Address, Bytes)>,
-    _permit: OwnedQuotaGuard,
 }
 
 struct Entries {
@@ -316,14 +303,15 @@ struct SessionsInner<A> {
     entries: Mutex<Entries>,
     defrag: Mutex<DefragTable<A>>,
     next_gen: AtomicU64,
-    session_quota: Arc<Quota>,
+    max_sessions: usize,
     max_packet_bytes: usize,
 }
 
 impl<A: AddrCost + Send + 'static> SessionsInner<A> {
     fn evict_locked(&self, entries: &mut Entries, id: u32) {
         if let Some(entry) = entries.map.remove(&id) {
-            lock(&self.defrag).purge_session(id, entry.generation);
+            lock(&self.defrag).purge_session(id);
+            drop(entry);
         }
     }
 }
@@ -347,13 +335,20 @@ pub struct Sessions<A> {
 
 impl<A: AddrCost + Send + 'static> Default for Sessions<A> {
     fn default() -> Self {
-        Self::new(SessionLimits::default())
+        Self::with_limits(SessionLimits::default())
     }
 }
 
 impl<A: AddrCost + Send + 'static> Sessions<A> {
-    pub fn new(limits: SessionLimits) -> Self {
-        let entries_quota = Arc::new(Quota::new(limits.max_defrag_entries));
+    /// Uses the default connection budgets with a protocol-specific packet limit.
+    pub fn new(max_packet_bytes: usize) -> Self {
+        Self::with_limits(SessionLimits {
+            max_packet_bytes,
+            ..SessionLimits::default()
+        })
+    }
+
+    fn with_limits(limits: SessionLimits) -> Self {
         let bytes_quota = Arc::new(Quota::new(limits.max_defrag_bytes));
         Sessions {
             inner: Arc::new(SessionsInner {
@@ -361,9 +356,12 @@ impl<A: AddrCost + Send + 'static> Sessions<A> {
                     map: HashMap::new(),
                     closed: false,
                 }),
-                defrag: Mutex::new(DefragTable::new(entries_quota, bytes_quota)),
+                defrag: Mutex::new(DefragTable::new(
+                    usize::try_from(limits.max_defrag_entries).unwrap_or(usize::MAX),
+                    bytes_quota,
+                )),
                 next_gen: AtomicU64::new(1),
-                session_quota: Arc::new(Quota::new(limits.max_sessions)),
+                max_sessions: usize::try_from(limits.max_sessions).unwrap_or(usize::MAX),
                 max_packet_bytes: limits.max_packet_bytes,
             }),
         }
@@ -379,31 +377,23 @@ impl<A: AddrCost + Send + 'static> Sessions<A> {
             return None;
         }
         let id = pick(&|id| entries.map.contains_key(&id))?;
-        if entries.map.contains_key(&id) {
+        if entries.map.contains_key(&id) || entries.map.len() >= self.inner.max_sessions {
             return None;
         }
-        let permit = self.inner.session_quota.try_acquire_owned(1)?;
         let generation = self.inner.next_gen.fetch_add(1, Ordering::Relaxed);
         let (queue, rx) = mpsc::channel(QUEUE);
-        entries.map.insert(
-            id,
-            Entry {
-                generation,
-                queue,
-                _permit: permit,
-            },
-        );
+        entries.map.insert(id, Entry { generation, queue });
         let owner: Weak<dyn SessionOwner> =
             Arc::downgrade(&(Arc::clone(&self.inner) as Arc<dyn SessionOwner>));
         Some((
             id,
             Inbox {
                 rx,
-                release: Some(SessionRelease {
+                release: SessionRelease {
                     owner,
                     id,
                     generation,
-                }),
+                },
             },
         ))
     }
@@ -433,7 +423,9 @@ impl<A: AddrCost + Send + 'static> Sessions<A> {
                 if part.total <= 1 {
                     part.addr.map(|addr| (queue, addr, part.data))
                 } else {
-                    let key = (id, entry.generation, part.packet);
+                    // Keep the session live until feed finishes. Eviction purges its
+                    // fragments under this same lock before the id can be reused.
+                    let key = (id, part.packet);
                     lock(&self.inner.defrag)
                         .feed(key, part, self.inner.max_packet_bytes)
                         .map(|(addr, data)| (queue, addr, data))
@@ -529,16 +521,13 @@ mod tests {
         };
         assert_eq!(addr, Address::new("a", 53));
         assert_eq!(&whole[..], b"aabbcc");
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 0);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
     }
 
     #[tokio::test]
     async fn single_packet_respects_max_packet_bytes_and_stray_index_is_dropped() {
-        let sessions = Sessions::<&'static str>::new(SessionLimits {
-            max_packet_bytes: 4,
-            ..SessionLimits::default()
-        });
+        let sessions = Sessions::<&'static str>::new(4);
         let (id, mut inbox) = sessions.register(|_| Some(1)).unwrap();
 
         // Single packet within limit passes through zero-copy without touching defrag.
@@ -569,7 +558,7 @@ mod tests {
 
         sessions.close();
         assert!(recv(&mut inbox).await.is_none());
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 0);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
     }
 
@@ -590,26 +579,26 @@ mod tests {
 
     #[tokio::test]
     async fn session_quota_enforces_cap_releases_and_readmits() {
-        let sessions = Sessions::<&'static str>::new(SessionLimits {
+        let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
             max_sessions: 2,
             ..SessionLimits::default()
         });
-        assert_eq!(sessions.inner.session_quota.limit(), 2);
+        assert_eq!(sessions.inner.max_sessions, 2);
         let (_, inbox1) = sessions.register(|_| Some(1)).unwrap();
         let (_, inbox2) = sessions.register(|_| Some(2)).unwrap();
         assert!(sessions.register(|_| Some(3)).is_none());
-        assert_eq!(quota_used(&sessions.inner.session_quota), 2);
+        assert_eq!(lock(&sessions.inner.entries).map.len(), 2);
 
         // Dropping an Inbox releases its exact slot and returns quota.
         drop(inbox1);
-        assert_eq!(quota_used(&sessions.inner.session_quota), 1);
+        assert_eq!(lock(&sessions.inner.entries).map.len(), 1);
         let (_, _inbox3) = sessions.register(|_| Some(3)).unwrap();
-        assert_eq!(quota_used(&sessions.inner.session_quota), 2);
+        assert_eq!(lock(&sessions.inner.entries).map.len(), 2);
 
         drop(inbox2);
-        assert_eq!(quota_used(&sessions.inner.session_quota), 1);
+        assert_eq!(lock(&sessions.inner.entries).map.len(), 1);
         sessions.close();
-        assert_eq!(quota_used(&sessions.inner.session_quota), 0);
+        assert_eq!(lock(&sessions.inner.entries).map.len(), 0);
     }
 
     #[tokio::test]
@@ -638,27 +627,37 @@ mod tests {
         after_close.wait();
         assert!(handle.join().unwrap(), "register after close must fail");
         assert!(sessions.register(|_| Some(3)).is_none());
-        assert_eq!(quota_used(&sessions.inner.session_quota), 0);
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(lock(&sessions.inner.entries).map.len(), 0);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 0);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
     }
 
     #[tokio::test]
-    async fn stale_inbox_release_does_not_remove_recreated_session() {
+    async fn recreated_session_inherits_neither_fragments_nor_inbox_release() {
         let sessions = Sessions::<&'static str>::default();
         let (_, old_inbox) = sessions.register(|_| Some(7)).unwrap();
+        sessions.deliver(7, piece(0, 2, Some("old"), b"old"), resolve);
         sessions.remove(7);
         let (_, mut new_inbox) = sessions.register(|_| Some(7)).unwrap();
 
         drop(old_inbox);
-        sessions.deliver(7, piece(0, 1, Some("ok"), b"live"), resolve);
-        let (addr, data) = recv(&mut new_inbox).await.unwrap();
-        assert_eq!((addr, &data[..]), (Address::new("ok", 53), &b"live"[..]));
+        sessions.deliver(7, piece(1, 2, None, b"live"), resolve);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(new_inbox.poll_recv(&mut cx).is_pending());
+
+        sessions.deliver(7, piece(0, 2, Some("ok"), b"still "), resolve);
+        let Poll::Ready(Some((addr, data))) = new_inbox.poll_recv(&mut cx) else {
+            panic!("recreated session did not receive its datagram");
+        };
+        assert_eq!(
+            (addr, &data[..]),
+            (Address::new("ok", 53), &b"still live"[..])
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn defrag_enforces_entry_and_byte_quotas_and_expires_across_sessions() {
-        let sessions = Sessions::<&'static str>::new(SessionLimits {
+        let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
             max_sessions: 4,
             max_defrag_entries: 2,
             max_defrag_bytes: 16 * 1024,
@@ -670,12 +669,12 @@ mod tests {
         // Fill connection-level defrag entry cap (2) across two sessions.
         sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"), resolve);
         sessions.deliver(s2, piece_id(1, 0, 2, Some("b"), b"bb"), resolve);
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 2);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 2);
 
         // Third concurrent fragmented packet is rejected by entry cap.
         sessions.deliver(s1, piece_id(2, 0, 2, Some("c"), b"cc"), resolve);
         sessions.deliver(s1, piece_id(2, 1, 2, None, b"dd"), resolve);
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 2);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 2);
 
         // Duplicate fragment at 8s refreshes s1's idle deadline (matching upstream WithUpdateAgeOnGet),
         // while s2 remains untouched since t=0.
@@ -686,21 +685,21 @@ mod tests {
         // freeing one entry slot for a fresh packet.
         tokio::time::advance(Duration::from_secs(3)).await;
         sessions.deliver(s1, piece_id(3, 0, 2, Some("d"), b"hi"), resolve);
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 2);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 2);
         sessions.deliver(s1, piece_id(3, 1, 2, None, b"!"), resolve);
         let (addr, data) = recv(&mut i1).await.unwrap();
         assert_eq!((addr, &data[..]), (Address::new("d", 53), &b"hi!"[..]));
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 1);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 1);
 
         // At 18s (10s after s1's t=8s refresh), s1's incomplete entry also expires.
         tokio::time::advance(Duration::from_secs(7)).await;
         sessions.deliver(s1, piece_id(4, 0, 2, Some("e"), b"part"), resolve);
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 1);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 1);
         assert!(quota_used(&lock(&sessions.inner.defrag).bytes_quota) > 0);
         // Removing a session purges its pending fragments and returns all quotas.
         sessions.remove(s1);
         assert!(recv(&mut i1).await.is_none());
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 0);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
     }
 
@@ -723,7 +722,7 @@ mod tests {
         };
         assert_eq!(addr, Address::new("slow", 53));
         assert_eq!(&whole[..], b"aabbcc");
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 0);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
 
         // A gap reaching DEFRAG_TTL still expires the incomplete packet and releases its quotas.
@@ -732,11 +731,11 @@ mod tests {
         sessions.deliver(sid, piece_id(8, 1, 3, None, b"yy"), resolve);
         tokio::time::advance(DEFRAG_TTL).await;
         sessions.deliver(sid, piece_id(8, 2, 3, None, b"zz"), resolve);
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 1);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 1);
 
         sessions.close();
         assert!(recv(&mut inbox).await.is_none());
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 0);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
     }
 
@@ -754,7 +753,7 @@ mod tests {
         let base_overhead = size_of::<Pending<&'static str>>() + slot_bytes(4);
         // Room for initial 4-slot Pending + 4 pieces of 1 byte, NOT enough for growth to 8 slots.
         let limit = u64::try_from(base_overhead + 10).unwrap();
-        let sessions = Sessions::<&'static str>::new(SessionLimits {
+        let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
             max_sessions: 2,
             max_defrag_entries: 4,
             max_defrag_bytes: limit,
@@ -784,7 +783,7 @@ mod tests {
 
         {
             let defrag = lock(&sessions.inner.defrag);
-            let entry = defrag.pending.get(&(sid, 1, 1)).unwrap();
+            let entry = defrag.pending.get(&(sid, 1)).unwrap();
             assert_eq!(entry.pieces.len(), 4);
             assert_eq!(entry.pieces.capacity(), 4);
             for (_, stored) in &entry.pieces {
@@ -820,7 +819,7 @@ mod tests {
         );
         {
             let defrag = lock(&sessions.inner.defrag);
-            let entry = defrag.pending.get(&(sid, 1, 1)).unwrap();
+            let entry = defrag.pending.get(&(sid, 1)).unwrap();
             assert_eq!(quota_used(&defrag.bytes_quota), used_before);
             assert_eq!(entry.pieces.len(), 4);
             assert_eq!(entry.pieces.capacity(), 4);
@@ -828,7 +827,7 @@ mod tests {
         }
 
         sessions.close();
-        assert_eq!(quota_used(&lock(&sessions.inner.defrag).entries_quota), 0);
+        assert_eq!(lock(&sessions.inner.defrag).pending.len(), 0);
         assert_eq!(quota_used(&lock(&sessions.inner.defrag).bytes_quota), 0);
 
         // String addresses with spare capacity (e.g. from lossy UTF-8 decode) charge full capacity.
@@ -864,7 +863,7 @@ mod tests {
         let one_entry = size_of::<Pending<&'static str>>() + slot_bytes(2) + 4;
         // Budget holds two 4-byte pending packets (A and B), but not A's 64-byte second piece while B lives.
         let limit = u64::try_from(one_entry * 2 + 16).unwrap();
-        let sessions = Sessions::<&'static str>::new(SessionLimits {
+        let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
             max_sessions: 4,
             max_defrag_entries: 4,
             max_defrag_bytes: limit,
@@ -947,7 +946,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn same_tick_replacement_compacts_to_one_expiry_record_per_live_key() {
-        let sessions = Sessions::<&'static str>::new(SessionLimits {
+        let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
             max_sessions: 2,
             max_defrag_entries: 4,
             max_defrag_bytes: 64 * 1024,

@@ -28,7 +28,7 @@ pub use self::obfs::GeckoRange;
 use self::obfs::{Gecko, Salamander, WeChat, XPlus};
 pub use self::release::{Released, release_endpoint};
 pub use self::session_socket::SessionSocket;
-pub use self::sessions::{Fragment, Inbox, SessionLimits, Sessions};
+pub use self::sessions::{Fragment, Inbox, Sessions};
 pub use self::shared::{DatagramHub, SharedConn};
 pub use self::socket::{Hop, SocketOpener};
 use self::socket::{Obfs, WrappedSocket};
@@ -174,37 +174,9 @@ pub fn wrap_socket(
     }
 }
 
-/// A QUIC server on a listener's socket, its datagrams through `obfs`, and what tells
-/// [`release_endpoint`] the socket is gone.
-pub fn server_endpoint(
-    socket: std::net::UdpSocket,
-    config: quinn::ServerConfig,
-    obfs: &ObfsSpec,
-    tasks: &Tasks,
-) -> io::Result<(Endpoint, Released)> {
-    server_endpoint_wrapped(socket, config, obfs, tasks, |raw| raw)
-}
-
-/// Like [`server_endpoint`], inserting a raw-socket wrapper below `obfs` (for example, to
-/// demux un-obfuscated STUN and hole-punching packets on a Hysteria2 realm listener).
-pub fn server_endpoint_wrapped<F>(
-    socket: std::net::UdpSocket,
-    config: quinn::ServerConfig,
-    obfs: &ObfsSpec,
-    tasks: &Tasks,
-    wrap_raw: F,
-) -> io::Result<(Endpoint, Released)>
-where
-    F: FnOnce(Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket>,
-{
-    let (endpoint, released, ()) = server_endpoint_custom(socket, obfs, tasks, |raw| {
-        (wrap_raw(raw), quinn::EndpointConfig::default(), config, ())
-    })?;
-    Ok((endpoint, released))
-}
-
-/// Like [`server_endpoint_wrapped`], letting `setup` construct a per-socket raw wrapper,
-/// [`quinn::EndpointConfig`], [`quinn::ServerConfig`], and caller state together.
+/// Runs a QUIC server on the listener's socket and returns its release notification.
+/// `setup` builds the endpoint and server configs, caller state, and any raw-socket
+/// wrapper that must run below `obfs`.
 pub fn server_endpoint_custom<F, T>(
     socket: std::net::UdpSocket,
     obfs: &ObfsSpec,

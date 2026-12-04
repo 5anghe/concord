@@ -1225,6 +1225,11 @@ impl Incoming {
     pub fn orig_dst_cid(&self) -> &ConnectionId {
         &self.token.orig_dst_cid
     }
+
+    /// Concord: the source connection ID sent in the client's Initial packet.
+    pub fn initial_src_cid(&self) -> &ConnectionId {
+        &self.packet.header.src_cid
+    }
 }
 
 impl fmt::Debug for Incoming {

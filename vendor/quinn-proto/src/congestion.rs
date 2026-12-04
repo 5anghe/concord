@@ -1,26 +1,71 @@
 //! Logic for controlling the rate at which data is sent
 
-use crate::Instant;
-use crate::connection::RttEstimator;
-use std::any::Any;
-use std::sync::Arc;
+use crate::{Instant, connection::RttEstimator};
+use std::{any::Any, sync::Arc};
 
 mod bbr;
 mod cubic;
 mod new_reno;
 
-pub use bbr::{Bbr, BbrConfig};
+pub use crate::packet::SpaceId;
+pub use bbr::{Bbr, BbrConfig, BbrRtt, ProbeRttModel, Quiescence};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
+
+/// Concord: send-side quiescence observations accumulated over a transmit batch.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SendState {
+    /// A packet was sent application-limited with an empty flight before accounting.
+    pub app_limited_with_empty_flight: bool,
+    /// A packet left the flight empty after its own accounting.
+    pub empty_flight_after_send: bool,
+    /// Bytes and the last packet number eligible for the existing batch accounting.
+    pub accounted: Option<(u64, u64)>,
+}
+
+/// Concord: the send time of a delivered packet, with its source.
+#[derive(Clone, Copy, Debug)]
+pub enum AckedSendTime {
+    /// Confirmed by a peer ACK frame.
+    Acked(Instant),
+    /// Delivery inferred from Retry, which does not supply an ACK timing sample.
+    Inferred(Instant),
+}
+
+impl AckedSendTime {
+    /// The send instant used for delivery accounting.
+    pub fn instant(self) -> Instant {
+        match self {
+            Self::Acked(sent) | Self::Inferred(sent) => sent,
+        }
+    }
+}
+
+/// Concord: signals that update the sending controller's application-limited phase.
+pub enum AppLimitedUpdate {
+    /// Mark the first packet in each space that can end the phase.
+    Mark([u64; 3]),
+    /// A packet on the sending path has been acknowledged.
+    Acked(SpaceId, u64),
+}
 
 /// Common interface for different congestion controllers
 pub trait Controller: Send + Sync {
     /// Concord: an ack-eliciting packet was declared lost, excluding MTU probes and ECN-only events.
     fn on_packet_lost(&mut self, _lost_bytes: u16, _pn: u64, _now: Instant) {}
 
-    /// One or more packets were just sent
-    #[allow(unused_variables)]
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {}
+    /// Concord: report a nonempty ordinary batch and its optional byte accounting.
+    fn on_transmit(&mut self, _now: Instant, _state: SendState) {}
+
+    /// Concord: return whether the sender is in the application-limited phase.
+    fn is_app_limited(&self) -> bool {
+        false
+    }
+
+    /// Concord: update the phase and return whether it is active.
+    fn update_app_limited(&mut self, _update: AppLimitedUpdate) -> bool {
+        false
+    }
 
     /// Packet deliveries were confirmed
     ///
@@ -30,7 +75,7 @@ pub trait Controller: Send + Sync {
     fn on_ack(
         &mut self,
         now: Instant,
-        sent: Instant,
+        sent: AckedSendTime,
         bytes: u64,
         app_limited: bool,
         rtt: &RttEstimator,
@@ -45,6 +90,7 @@ pub trait Controller: Send + Sync {
         in_flight: u64,
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
+        next_packet_numbers: [u64; 3],
     ) {
     }
 

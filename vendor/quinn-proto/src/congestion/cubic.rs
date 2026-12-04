@@ -94,15 +94,16 @@ impl Controller for Cubic {
     fn on_ack(
         &mut self,
         now: Instant,
-        sent: Instant,
+        sent: super::AckedSendTime,
         bytes: u64,
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        // Concord: Retry preserves its original send time for Cubic recovery accounting.
         if app_limited
             || self
                 .recovery_start_time
-                .map(|recovery_start_time| sent <= recovery_start_time)
+                .map(|recovery_start_time| sent.instant() <= recovery_start_time)
                 .unwrap_or(false)
         {
             return;
@@ -316,7 +317,13 @@ mod tests {
         // After ten days without a congestion event, w_cubic exceeds u64::MAX.
         // Before this fix, computing the window increment overflowed.
         let later = now + Duration::from_secs(10 * 24 * 60 * 60);
-        cubic.on_ack(later, later, BASE_DATAGRAM_SIZE, false, &rtt);
+        cubic.on_ack(
+            later,
+            crate::congestion::AckedSendTime::Acked(later),
+            BASE_DATAGRAM_SIZE,
+            false,
+            &rtt,
+        );
 
         assert_eq!(cubic.window, window + BASE_DATAGRAM_SIZE);
     }

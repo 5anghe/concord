@@ -98,6 +98,11 @@ impl Incoming {
     pub fn orig_dst_cid(&self) -> ConnectionId {
         *self.0.as_ref().unwrap().inner.orig_dst_cid()
     }
+
+    /// Concord: the source CID sent in the client's Initial packet.
+    pub fn initial_src_cid(&self) -> ConnectionId {
+        *self.0.as_ref().unwrap().inner.initial_src_cid()
+    }
 }
 
 impl Drop for Incoming {

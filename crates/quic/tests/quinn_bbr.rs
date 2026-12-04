@@ -14,7 +14,9 @@ pub mod connection {
     use std::sync::{Arc, OnceLock};
 
     use bytes::BytesMut;
-    use quinn_proto::congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics};
+    use quinn_proto::congestion::{
+        AckedSendTime, BbrConfig, Controller, ControllerFactory, ControllerMetrics, SendState,
+    };
     use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
     use quinn_proto::{
         ClientConfig, DatagramEvent, EcnCodepoint, Endpoint, ServerConfig, TransportConfig,
@@ -48,14 +50,14 @@ pub mod connection {
     }
 
     impl Controller for CaptureController {
-        fn on_sent(&mut self, now: super::Instant, bytes: u64, last_packet_number: u64) {
-            self.inner.on_sent(now, bytes, last_packet_number);
+        fn on_transmit(&mut self, now: super::Instant, state: SendState) {
+            self.inner.on_transmit(now, state);
         }
 
         fn on_ack(
             &mut self,
             now: super::Instant,
-            sent: super::Instant,
+            sent: AckedSendTime,
             bytes: u64,
             app_limited: bool,
             rtt: &RttEstimator,
@@ -70,8 +72,10 @@ pub mod connection {
             in_flight: u64,
             app_limited: bool,
             largest: Option<u64>,
+            next_packet_numbers: [u64; 3],
         ) {
-            self.inner.on_end_acks(now, in_flight, app_limited, largest);
+            self.inner
+                .on_end_acks(now, in_flight, app_limited, largest, next_packet_numbers)
         }
 
         fn on_congestion_event(
@@ -215,7 +219,10 @@ pub mod connection {
 #[path = "."]
 pub mod congestion {
     pub const BASE_DATAGRAM_SIZE: u64 = 1200;
-    pub use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
+    pub use quinn_proto::congestion::{
+        AckedSendTime, AppLimitedUpdate, Controller, ControllerFactory, ControllerMetrics,
+        SendState, SpaceId,
+    };
 
     #[path = "../../../vendor/quinn-proto/src/congestion/bbr/mod.rs"]
     pub mod bbr;

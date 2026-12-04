@@ -34,10 +34,17 @@ struct SendSlot(Mutex<Slot>);
 
 #[derive(Default)]
 struct Slot {
-    packet: Option<PacketBuf>,
-    failed: bool,
+    send: SendState,
     task: Option<Waker>,
     writable: Vec<Waker>,
+}
+
+#[derive(Default)]
+enum SendState {
+    #[default]
+    Idle,
+    Pending(PacketBuf),
+    Failed,
 }
 
 impl fmt::Debug for SessionSocket {
@@ -92,17 +99,20 @@ async fn finish_sends(session: Arc<dyn PacketSession>, target: Address, send: Ar
     poll_fn(|cx| {
         loop {
             let mut slot = lock(&send.0);
-            let Some(packet) = slot.packet.as_mut() else {
+            let SendState::Pending(packet) = &mut slot.send else {
                 slot.task = Some(cx.waker().clone());
                 return Poll::Pending;
             };
             let sent = ready!(session.poll_send(cx, packet, &target));
-            slot.packet = None;
-            slot.failed = sent.is_err();
+            slot.send = if sent.is_ok() {
+                SendState::Idle
+            } else {
+                SendState::Failed
+            };
             for waker in slot.writable.drain(..) {
                 waker.wake();
             }
-            if slot.failed {
+            if sent.is_err() {
                 return Poll::Ready(());
             }
         }
@@ -123,11 +133,10 @@ impl fmt::Debug for SessionPoller {
 impl UdpPoller for SessionPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut slot = lock(&self.send.0);
-        if slot.failed {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if slot.packet.is_none() {
-            return Poll::Ready(Ok(()));
+        match slot.send {
+            SendState::Idle => return Poll::Ready(Ok(())),
+            SendState::Failed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            SendState::Pending(_) => {}
         }
         if !slot.writable.iter().any(|w| w.will_wake(cx.waker())) {
             slot.writable.push(cx.waker().clone());
@@ -148,11 +157,10 @@ impl AsyncUdpSocket for SessionSocket {
     /// session saw, and quinn polls writability only when it has another to send.
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         let mut slot = lock(&self.send.0);
-        if slot.failed {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        if slot.packet.is_some() {
-            return Err(io::ErrorKind::WouldBlock.into());
+        match slot.send {
+            SendState::Idle => {}
+            SendState::Pending(_) => return Err(io::ErrorKind::WouldBlock.into()),
+            SendState::Failed => return Err(io::ErrorKind::BrokenPipe.into()),
         }
         let mut packet = PacketBuf::with_headroom(self.session.headroom());
         packet.extend_from_slice(transmit.contents);
@@ -160,7 +168,7 @@ impl AsyncUdpSocket for SessionSocket {
         match self.session.poll_send(&mut cx, &mut packet, &self.target) {
             Poll::Ready(sent) => sent,
             Poll::Pending => {
-                slot.packet = Some(packet);
+                slot.send = SendState::Pending(packet);
                 if let Some(task) = slot.task.take() {
                     task.wake();
                 }

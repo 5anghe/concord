@@ -12,6 +12,10 @@ use crate::{Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion, p
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
 
+// Concord: enter the phase after the sender has been out of work for one pacing quantum
+// plus timer granularity (sing-box quic-go sent_packet_handler.go:142,373).
+const APP_LIMITED_THRESHOLD: Duration = Duration::from_millis(1).saturating_add(TIMER_GRANULARITY);
+
 /// Description of a particular network path
 pub(super) struct PathData {
     pub(super) remote: SocketAddr,
@@ -40,6 +44,7 @@ pub(super) struct PathData {
     /// Used in persistent congestion determination.
     pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
     pub(super) in_flight: InFlight,
+    idle_since: Option<Instant>,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -145,6 +150,7 @@ impl PathData {
                 ),
             first_packet_after_rtt_sample: None,
             in_flight: InFlight::new(),
+            idle_since: None,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
@@ -180,6 +186,7 @@ impl PathData {
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
+            idle_since: None,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -191,6 +198,7 @@ impl PathData {
     ///
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
+        self.idle_since = None;
         self.rtt = RttEstimator::new(config.initial_rtt);
         self.congestion = config
             .congestion_controller_factory
@@ -214,6 +222,16 @@ impl PathData {
     /// Returns the path's current MTU
     pub(super) fn current_mtu(&self) -> u16 {
         self.mtud.current_mtu()
+    }
+
+    // Concord: the path owns the time at which its sender became idle.
+    pub(super) fn observe_idle(&mut self, since: Option<Instant>) {
+        self.idle_since = since.map(|now| self.idle_since.unwrap_or(now));
+    }
+
+    pub(super) fn idle_long_enough(&self, now: Instant) -> bool {
+        self.idle_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= APP_LIMITED_THRESHOLD)
     }
 
     /// Account for transmission of `packet` with number `pn` in `space`

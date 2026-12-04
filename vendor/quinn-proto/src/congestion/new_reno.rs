@@ -44,12 +44,13 @@ impl Controller for NewReno {
     fn on_ack(
         &mut self,
         _now: Instant,
-        sent: Instant,
+        sent: super::AckedSendTime,
         bytes: u64,
         app_limited: bool,
         _rtt: &RttEstimator,
     ) {
-        if app_limited || sent <= self.recovery_start_time {
+        // Concord: Retry preserves its original send time for Reno recovery accounting.
+        if app_limited || sent.instant() <= self.recovery_start_time {
             return;
         }
 

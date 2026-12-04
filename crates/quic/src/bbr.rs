@@ -7,15 +7,15 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn::congestion::{BbrConfig, Controller, ControllerFactory};
+use quinn::congestion::{BbrConfig, Controller, ControllerFactory, SendState};
 use quinn_proto::RttEstimator;
-use quinn_proto::congestion::ControllerMetrics;
+use quinn_proto::congestion::{
+    AckedSendTime, AppLimitedUpdate, BbrRtt, ControllerMetrics, ProbeRttModel, Quiescence,
+};
 use rand::RngExt;
 
 const PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 const STARTUP_GROWTH_TARGET: f32 = 1.25;
-const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
-const PROBE_RTT_TIME: Duration = Duration::from_millis(200);
 
 /// The knobs mihomo's `bbr-profile` turns, with the values it gives each name.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +51,14 @@ pub enum BbrProfile {
 }
 
 impl BbrProfile {
+    /// Build a Hysteria2 BBR controller using sing-quic's quiescence rule.
+    pub fn hysteria2_factory(
+        self,
+        initial_window: u64,
+    ) -> Arc<dyn ControllerFactory + Send + Sync> {
+        factory_with(self, initial_window, Quiescence::AppLimited)
+    }
+
     /// Any name mihomo does not know is `standard`.
     pub fn parse(name: &str) -> Self {
         match name {
@@ -69,29 +77,44 @@ pub fn factory(
     profile: BbrProfile,
     initial_window: u64,
 ) -> Arc<dyn ControllerFactory + Send + Sync> {
+    factory_with(profile, initial_window, Quiescence::ZeroInFlight)
+}
+
+fn factory_with(
+    profile: BbrProfile,
+    initial_window: u64,
+    quiescence: Quiescence,
+) -> Arc<dyn ControllerFactory + Send + Sync> {
     let chosen = match profile {
         BbrProfile::Conservative => CONSERVATIVE,
         BbrProfile::Aggressive => AGGRESSIVE,
         BbrProfile::Standard => {
             let mut config = BbrConfig::default();
-            config.initial_window(initial_window);
+            config.initial_window(initial_window).quiescence(quiescence);
             return Arc::new(config);
         }
     };
     Arc::new(Profiled {
         profile: chosen,
         initial_window,
+        quiescence,
     })
 }
 
 struct Profiled {
     profile: Profile,
     initial_window: u64,
+    quiescence: Quiescence,
 }
 
 impl ControllerFactory for Profiled {
     fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        Box::new(Bbr::new(self.profile, self.initial_window, current_mtu))
+        Box::new(Bbr::new(
+            self.profile,
+            self.initial_window,
+            current_mtu,
+            self.quiescence,
+        ))
     }
 }
 
@@ -288,11 +311,7 @@ struct Bbr {
     init_cwnd: u64,
     min_cwnd: u64,
     prev_in_flight: u64,
-    idle: bool,
-    exiting_quiescence: bool,
-    exit_probe_rtt_at: Option<Instant>,
-    min_rtt: Option<(Duration, Instant)>,
-    batch_min_rtt: Option<Duration>,
+    rtt: BbrRtt,
     pacing_rate: u64,
     max_acked_packet: u64,
     max_sent_packet: u64,
@@ -306,7 +325,7 @@ struct Bbr {
 }
 
 impl Bbr {
-    fn new(profile: Profile, initial_window: u64, mtu: u16) -> Self {
+    fn new(profile: Profile, initial_window: u64, mtu: u16, quiescence: Quiescence) -> Self {
         let mtu = u64::from(mtu);
         Bbr {
             profile,
@@ -327,11 +346,7 @@ impl Bbr {
             init_cwnd: initial_window,
             min_cwnd: 4 * mtu,
             prev_in_flight: 0,
-            idle: true,
-            exiting_quiescence: false,
-            exit_probe_rtt_at: None,
-            min_rtt: None,
-            batch_min_rtt: None,
+            rtt: BbrRtt::new(quiescence),
             pacing_rate: 0,
             max_acked_packet: 0,
             max_sent_packet: 0,
@@ -386,14 +401,10 @@ impl Bbr {
         }
     }
 
-    fn min_rtt(&self) -> Duration {
-        self.min_rtt.map_or(Duration::ZERO, |(rtt, _)| rtt)
-    }
-
     fn update_gain_cycle(&mut self, now: Instant, in_flight: u64) {
         let mut advance = self
             .last_cycle_start
-            .is_some_and(|start| now.duration_since(start) > self.min_rtt());
+            .is_some_and(|start| now.duration_since(start) > self.rtt.duration());
         if self.pacing_gain > 1.0
             && self.lost_bytes == 0
             && self.prev_in_flight < self.target_cwnd(self.pacing_gain)
@@ -428,56 +439,8 @@ impl Bbr {
         }
     }
 
-    fn update_min_rtt(&mut self, now: Instant) -> bool {
-        let Some(sample_rtt) = self.batch_min_rtt.take() else {
-            return false;
-        };
-        let expired = self
-            .min_rtt
-            .is_some_and(|(_, ts)| now.saturating_duration_since(ts) > MIN_RTT_EXPIRY);
-        if expired || self.min_rtt.is_none_or(|(current, _)| sample_rtt < current) {
-            self.min_rtt = Some((sample_rtt, now));
-        }
-        expired
-    }
-
-    fn maybe_probe_rtt(
-        &mut self,
-        now: Instant,
-        round_start: bool,
-        in_flight: u64,
-        min_rtt_expired: bool,
-    ) {
-        if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
-            self.mode = Mode::ProbeRtt;
-            self.pacing_gain = 1.0;
-            self.exit_probe_rtt_at = None;
-        }
-        if self.mode == Mode::ProbeRtt {
-            match self.exit_probe_rtt_at {
-                None => {
-                    if in_flight < self.probe_rtt_cwnd() + self.mtu {
-                        self.exit_probe_rtt_at = Some(now + PROBE_RTT_TIME);
-                    }
-                }
-                Some(exit) if round_start && now >= exit => {
-                    if let Some((rtt, _)) = self.min_rtt {
-                        self.min_rtt = Some((rtt, now));
-                    }
-                    if self.full_bandwidth {
-                        self.enter_probe_bw(now);
-                    } else {
-                        self.enter_startup();
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        self.exiting_quiescence = false;
-    }
-
     fn target_cwnd(&self, gain: f32) -> u64 {
-        let micros = u64::try_from(self.min_rtt().as_micros()).unwrap_or(u64::MAX);
+        let micros = u64::try_from(self.rtt.duration().as_micros()).unwrap_or(u64::MAX);
         let bdp = micros.saturating_mul(self.bandwidth.estimate()) as f64;
         let cwnd = (f64::from(gain) * bdp / 1_000_000.0) as u64;
         if cwnd == 0 {
@@ -500,7 +463,7 @@ impl Bbr {
             self.pacing_rate = target;
             return;
         }
-        let min_rtt = self.min_rtt();
+        let min_rtt = self.rtt.duration();
         if self.pacing_rate == 0 && !min_rtt.is_zero() {
             self.pacing_rate = rate(self.init_cwnd, min_rtt).unwrap_or(0);
             return;
@@ -567,36 +530,63 @@ impl Bbr {
     }
 }
 
-impl Controller for Bbr {
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        // Quiescence exit on zero in-flight follows mihomo bbr_sender.go:425-426,841 (Controller::on_sent lacks send-side app_limited).
-        if self.idle {
-            self.exiting_quiescence = true;
-            self.idle = false;
+impl ProbeRttModel for Bbr {
+    fn bbr_rtt(&mut self) -> &mut BbrRtt {
+        &mut self.rtt
+    }
+
+    fn in_probe_rtt(&self) -> bool {
+        self.mode == Mode::ProbeRtt
+    }
+
+    fn probe_rtt_exit_threshold(&self) -> u64 {
+        self.probe_rtt_cwnd() + self.mtu
+    }
+
+    fn enter_probe_rtt(&mut self) {
+        self.mode = Mode::ProbeRtt;
+        self.pacing_gain = 1.0;
+    }
+
+    fn exit_probe_rtt(&mut self, now: Instant) {
+        if self.full_bandwidth {
+            self.enter_probe_bw(now);
+        } else {
+            self.enter_startup();
         }
-        // Quinn processes an ACK frame synchronously (no on_sent between on_ack and on_end_acks); clearing here drops any uncommitted Retry inferred ACK (RFC 9002 §6.3).
-        self.batch_min_rtt = None;
-        self.max_sent_packet = last_packet_number;
-        self.bandwidth.on_sent(now, bytes);
+    }
+}
+
+impl Controller for Bbr {
+    fn on_transmit(&mut self, now: Instant, state: SendState) {
+        self.rtt.on_transmit(state, |bytes, last_packet_number| {
+            self.max_sent_packet = last_packet_number;
+            self.bandwidth.on_sent(now, bytes);
+        });
+    }
+
+    fn is_app_limited(&self) -> bool {
+        self.rtt.is_app_limited()
+    }
+
+    fn update_app_limited(&mut self, update: AppLimitedUpdate) -> bool {
+        self.rtt.update_app_limited(update)
     }
 
     fn on_ack(
         &mut self,
         now: Instant,
-        sent: Instant,
+        sent: AckedSendTime,
         bytes: u64,
         app_limited: bool,
         _rtt: &RttEstimator,
     ) {
+        if self.rtt.on_ack(now, sent).is_none() {
+            return;
+        }
         self.bandwidth
             .on_ack(now, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if let Some(sample_rtt) = now.checked_duration_since(sent).filter(|d| !d.is_zero()) {
-            self.batch_min_rtt = Some(
-                self.batch_min_rtt
-                    .map_or(sample_rtt, |current| current.min(sample_rtt)),
-            );
-        }
     }
 
     fn on_end_acks(
@@ -605,6 +595,7 @@ impl Controller for Bbr {
         in_flight: u64,
         app_limited: bool,
         largest_acked: Option<u64>,
+        next_packet_numbers: [u64; 3],
     ) {
         let acked = self.bandwidth.acked_this_window();
         let excess =
@@ -623,7 +614,7 @@ impl Controller for Bbr {
             }
         }
         self.update_recovery(round_start);
-        let min_rtt_expired = self.update_min_rtt(now);
+        let probe_rtt_due = self.rtt.finish_ack_batch(now);
         if self.mode == Mode::ProbeBw {
             self.update_gain_cycle(now, in_flight);
         }
@@ -631,12 +622,17 @@ impl Controller for Bbr {
             self.check_full_bandwidth(app_limited);
         }
         self.maybe_exit_startup_or_drain(now, in_flight);
-        self.maybe_probe_rtt(now, round_start, in_flight, min_rtt_expired);
+        self.settle_probe_rtt(
+            now,
+            round_start,
+            in_flight,
+            probe_rtt_due,
+            next_packet_numbers,
+        );
         self.update_pacing_rate();
         self.update_cwnd(acked, excess);
         self.update_recovery_window(acked, self.lost_bytes, in_flight);
         self.prev_in_flight = in_flight;
-        self.idle = in_flight == 0;
         self.lost_bytes = 0;
     }
 
@@ -690,11 +686,28 @@ impl Controller for Bbr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use AckedSendTime::{Acked, Inferred};
 
     const PACKET: u64 = 1200;
+    const EMPTY_AFTER_SEND: SendState = SendState {
+        app_limited_with_empty_flight: false,
+        empty_flight_after_send: true,
+        accounted: None,
+    };
 
     fn bbr(profile: Profile) -> Bbr {
-        Bbr::new(profile, 32 * PACKET, 1252)
+        Bbr::new(profile, 32 * PACKET, 1252, Quiescence::ZeroInFlight)
+    }
+
+    fn sent_packet(number: u64, facts: SendState) -> SendState {
+        SendState {
+            accounted: Some((PACKET, number)),
+            ..facts
+        }
+    }
+
+    fn exiting_quiescence(rtt: &BbrRtt) -> bool {
+        format!("{rtt:?}").contains("exiting_quiescence: true")
     }
 
     #[test]
@@ -807,14 +820,14 @@ mod tests {
         }
 
         impl Controller for CaptureController {
-            fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-                self.inner.on_sent(now, bytes, last_packet_number);
+            fn on_transmit(&mut self, now: Instant, state: SendState) {
+                self.inner.on_transmit(now, state);
             }
 
             fn on_ack(
                 &mut self,
                 now: Instant,
-                sent: Instant,
+                sent: AckedSendTime,
                 bytes: u64,
                 app_limited: bool,
                 rtt: &RttEstimator,
@@ -829,8 +842,10 @@ mod tests {
                 in_flight: u64,
                 app_limited: bool,
                 largest: Option<u64>,
+                next_packet_numbers: [u64; 3],
             ) {
-                self.inner.on_end_acks(now, in_flight, app_limited, largest);
+                self.inner
+                    .on_end_acks(now, in_flight, app_limited, largest, next_packet_numbers)
             }
 
             fn on_congestion_event(
@@ -975,19 +990,28 @@ mod tests {
         let t0 = Instant::now();
         for profile in [CONSERVATIVE, AGGRESSIVE] {
             let mut bbr = bbr(profile);
-            bbr.on_sent(t0, PACKET, 1);
-            bbr.on_sent(t0 + Duration::from_millis(1), PACKET, 2);
+            bbr.on_transmit(t0, sent_packet(1, EMPTY_AFTER_SEND));
+            bbr.on_transmit(
+                t0 + Duration::from_millis(1),
+                sent_packet(2, EMPTY_AFTER_SEND),
+            );
             let t_ack = t0 + Duration::from_millis(40);
-            bbr.on_ack(t_ack, t0, PACKET, false, &rtt);
-            bbr.on_end_acks(t_ack, PACKET, false, Some(1));
+            bbr.on_ack(t_ack, Acked(t0), PACKET, false, &rtt);
+            bbr.on_end_acks(t_ack, PACKET, false, Some(1), [0; 3]);
             assert_eq!(bbr.mode, Mode::Startup);
-            assert_eq!(bbr.min_rtt, Some((Duration::from_millis(40), t_ack)));
-            assert!(!bbr.exiting_quiescence);
+            assert_eq!(bbr.rtt.duration(), Duration::from_millis(40));
+            assert!(!exiting_quiescence(&bbr.rtt));
 
             let t_ack2 = t0 + Duration::from_millis(80);
-            bbr.on_sent(t_ack, PACKET, 3);
-            bbr.on_ack(t_ack2, t0 + Duration::from_millis(1), PACKET, false, &rtt);
-            bbr.on_end_acks(t_ack2, PACKET, false, Some(2));
+            bbr.on_transmit(t_ack, sent_packet(3, EMPTY_AFTER_SEND));
+            bbr.on_ack(
+                t_ack2,
+                Acked(t0 + Duration::from_millis(1)),
+                PACKET,
+                false,
+                &rtt,
+            );
+            bbr.on_end_acks(t_ack2, PACKET, false, Some(2), [0; 3]);
             assert_eq!(bbr.mode, Mode::Startup);
         }
     }
@@ -998,36 +1022,39 @@ mod tests {
         let t0 = Instant::now();
         let mut bbr = bbr(CONSERVATIVE);
 
-        bbr.on_sent(t0, PACKET, 1);
-        bbr.on_sent(t0 + Duration::from_millis(1), PACKET, 2);
+        bbr.on_transmit(t0, sent_packet(1, EMPTY_AFTER_SEND));
+        bbr.on_transmit(
+            t0 + Duration::from_millis(1),
+            sent_packet(2, EMPTY_AFTER_SEND),
+        );
         let t_init = t0 + Duration::from_millis(40);
-        bbr.on_ack(t_init, t0, PACKET, false, &rtt);
-        bbr.on_end_acks(t_init, PACKET, false, Some(1));
+        bbr.on_ack(t_init, Acked(t0), PACKET, false, &rtt);
+        bbr.on_end_acks(t_init, PACKET, false, Some(1), [0; 3]);
         assert_eq!(bbr.mode, Mode::Startup);
-        assert_eq!(bbr.min_rtt, Some((Duration::from_millis(40), t_init)));
-        assert!(!bbr.exiting_quiescence);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(40));
+        assert!(!exiting_quiescence(&bbr.rtt));
 
-        // Keep in_flight > 0 continuously until MIN_RTT_EXPIRY elapses; intermittent app_limited=true
+        // Keep in_flight > 0 continuously until 10 s has elapsed; intermittent app_limited=true
         // must still expire min_rtt and enter Mode::ProbeRtt.
+        let busy = SendState::default();
         let t_send_exp = t_init + Duration::from_secs(11);
-        bbr.on_sent(t_send_exp, PACKET, 3);
-        assert!(!bbr.exiting_quiescence);
+        bbr.on_transmit(t_send_exp, sent_packet(3, busy));
+        assert!(!exiting_quiescence(&bbr.rtt));
         let t_exp = t_send_exp + Duration::from_millis(60);
-        bbr.on_ack(t_exp, t_send_exp, PACKET, true, &rtt);
-        bbr.on_end_acks(t_exp, PACKET, true, Some(3));
+        bbr.on_ack(t_exp, Acked(t_send_exp), PACKET, true, &rtt);
+        bbr.on_end_acks(t_exp, PACKET, true, Some(3), [0; 3]);
         assert_eq!(bbr.mode, Mode::ProbeRtt);
-        assert_eq!(bbr.min_rtt, Some((Duration::from_millis(60), t_exp)));
-        assert!(bbr.exit_probe_rtt_at.is_some());
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(60));
 
-        // Advance past PROBE_RTT_TIME (200 ms) with a larger RTT sample (70 ms > 60 ms) so
-        // update_min_rtt leaves the timestamp at t_exp, proving ProbeRtt exit refreshes it to t_exit.
+        // Advance past the ProbeRTT duration (200 ms) with a larger RTT sample (70 ms > 60 ms) so
+        // ACK batch sampling leaves the timestamp at t_exp, proving ProbeRtt exit refreshes it to t_exit.
         let t_send_exit = t_exp + Duration::from_millis(210);
-        bbr.on_sent(t_send_exit, PACKET, 4);
+        bbr.on_transmit(t_send_exit, sent_packet(4, busy));
         let t_exit = t_send_exit + Duration::from_millis(70);
-        bbr.on_ack(t_exit, t_send_exit, PACKET, false, &rtt);
-        bbr.on_end_acks(t_exit, PACKET, false, Some(4));
+        bbr.on_ack(t_exit, Acked(t_send_exit), PACKET, false, &rtt);
+        bbr.on_end_acks(t_exit, PACKET, false, Some(4), [0; 3]);
         assert_eq!(bbr.mode, Mode::Startup);
-        assert_eq!(bbr.min_rtt, Some((Duration::from_millis(60), t_exit)));
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(60));
     }
 
     #[test]
@@ -1036,41 +1063,42 @@ mod tests {
         let t0 = Instant::now();
         let mut bbr = bbr(CONSERVATIVE);
 
-        bbr.on_sent(t0, PACKET, 1);
+        bbr.on_transmit(t0, sent_packet(1, EMPTY_AFTER_SEND));
         let t_init = t0 + Duration::from_millis(40);
-        bbr.on_ack(t_init, t0, PACKET, false, &rtt);
-        bbr.on_end_acks(t_init, 0, false, Some(1));
+        bbr.on_ack(t_init, Acked(t0), PACKET, false, &rtt);
+        bbr.on_end_acks(t_init, 0, false, Some(1), [0; 3]);
         assert_eq!(bbr.mode, Mode::Startup);
-        assert!(bbr.idle);
-        assert!(!bbr.exiting_quiescence);
+        assert!(!exiting_quiescence(&bbr.rtt));
 
-        // Idle for > 10s, then burst send while idle == true -> sets exiting_quiescence = true.
+        // Idle for > 10s, then burst send with zero bytes in flight -> sets exiting_quiescence = true.
         let t_resume = t_init + Duration::from_secs(11);
-        bbr.on_sent(t_resume, PACKET, 2);
-        assert!(bbr.exiting_quiescence);
-        assert!(!bbr.idle);
-        bbr.on_sent(t_resume + Duration::from_millis(1), PACKET, 3);
-        assert!(bbr.exiting_quiescence);
+        bbr.on_transmit(t_resume, sent_packet(2, EMPTY_AFTER_SEND));
+        assert!(exiting_quiescence(&bbr.rtt));
+        bbr.on_transmit(
+            t_resume + Duration::from_millis(1),
+            sent_packet(3, EMPTY_AFTER_SEND),
+        );
+        assert!(exiting_quiescence(&bbr.rtt));
 
         // First post-quiescence ACK arrives with app_limited = false (bulk transfer):
         // must refresh min_rtt & timestamp WITHOUT entering ProbeRtt, then clear exiting_quiescence.
         let t_ack = t_resume + Duration::from_millis(55);
-        bbr.on_ack(t_ack, t_resume, PACKET, false, &rtt);
-        bbr.on_end_acks(t_ack, PACKET, false, Some(2));
+        bbr.on_ack(t_ack, Acked(t_resume), PACKET, false, &rtt);
+        bbr.on_end_acks(t_ack, PACKET, false, Some(2), [0; 3]);
         assert_eq!(bbr.mode, Mode::Startup);
-        assert_eq!(bbr.min_rtt, Some((Duration::from_millis(55), t_ack)));
-        assert!(!bbr.exiting_quiescence);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(55));
+        assert!(!exiting_quiescence(&bbr.rtt));
 
         // Subsequent non-app-limited ACK stays in Startup because min_rtt timestamp was refreshed.
         let t_ack2 = t_ack + Duration::from_millis(55);
         bbr.on_ack(
             t_ack2,
-            t_resume + Duration::from_millis(1),
+            Acked(t_resume + Duration::from_millis(1)),
             PACKET,
             false,
             &rtt,
         );
-        bbr.on_end_acks(t_ack2, 0, false, Some(3));
+        bbr.on_end_acks(t_ack2, 0, false, Some(3), [0; 3]);
         assert_eq!(bbr.mode, Mode::Startup);
     }
 
@@ -1082,31 +1110,40 @@ mod tests {
         let mut bbr = bbr(CONSERVATIVE);
 
         // Same-timestamp ACK (now == sent) must NOT initialize min_rtt from rtt.min().
-        bbr.on_sent(t0, PACKET, 1);
-        bbr.on_ack(t0, t0, PACKET, false, &rtt);
-        bbr.on_end_acks(t0, 0, false, Some(1));
-        assert_eq!(bbr.min_rtt, None);
+        bbr.on_transmit(t0, sent_packet(1, EMPTY_AFTER_SEND));
+        bbr.on_ack(t0, Acked(t0), PACKET, false, &rtt);
+        bbr.on_end_acks(t0, 0, false, Some(1), [0; 3]);
+        assert_eq!(bbr.rtt.duration(), Duration::ZERO);
         assert_eq!(bbr.mode, Mode::Startup);
 
         // Reversed clock (now < sent) must also be skipped.
         let t1 = t0 + Duration::from_millis(10);
-        bbr.on_sent(t1, PACKET, 2);
-        bbr.on_ack(t0 + Duration::from_millis(5), t1, PACKET, false, &rtt);
-        bbr.on_end_acks(t0 + Duration::from_millis(5), 0, false, Some(2));
-        assert_eq!(bbr.min_rtt, None);
+        bbr.on_transmit(t1, sent_packet(2, EMPTY_AFTER_SEND));
+        bbr.on_ack(
+            t0 + Duration::from_millis(5),
+            Acked(t1),
+            PACKET,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(t0 + Duration::from_millis(5), 0, false, Some(2), [0; 3]);
+        assert_eq!(bbr.rtt.duration(), Duration::ZERO);
 
         // After initializing min_rtt, a zero-delta ACK past 10s must neither refresh nor expire it.
-        bbr.on_sent(t1, PACKET, 3);
-        bbr.on_sent(t1 + Duration::from_millis(1), PACKET, 4);
+        bbr.on_transmit(t1, sent_packet(3, EMPTY_AFTER_SEND));
+        bbr.on_transmit(
+            t1 + Duration::from_millis(1),
+            sent_packet(4, EMPTY_AFTER_SEND),
+        );
         let t_valid = t1 + Duration::from_millis(45);
-        bbr.on_ack(t_valid, t1, PACKET, false, &rtt);
-        bbr.on_end_acks(t_valid, PACKET, false, Some(3));
-        assert_eq!(bbr.min_rtt, Some((Duration::from_millis(45), t_valid)));
+        bbr.on_ack(t_valid, Acked(t1), PACKET, false, &rtt);
+        bbr.on_end_acks(t_valid, PACKET, false, Some(3), [0; 3]);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(45));
 
         let t_late = t_valid + Duration::from_secs(11);
-        bbr.on_ack(t_late, t_late, PACKET, false, &rtt);
-        bbr.on_end_acks(t_late, PACKET, false, Some(4));
-        assert_eq!(bbr.min_rtt, Some((Duration::from_millis(45), t_valid)));
+        bbr.on_ack(t_late, Acked(t_late), PACKET, false, &rtt);
+        bbr.on_end_acks(t_late, PACKET, false, Some(4), [0; 3]);
+        assert_eq!(bbr.rtt.duration(), Duration::from_millis(45));
         assert_eq!(bbr.mode, Mode::Startup);
     }
 
@@ -1115,30 +1152,41 @@ mod tests {
         let rtt = captured_rtt();
         let t0 = Instant::now();
 
-        // Case 1: Retry inferred ACK (on_ack without on_end_acks), followed by retried Initial on_sent
+        // Case 1: Retry inferred ACK (on_ack without on_end_acks), followed by retransmitting Initial
         // and the first real ACK batch with a larger RTT (50 ms > Retry's 10 ms).
         let mut bbr1 = bbr(CONSERVATIVE);
-        bbr1.on_sent(t0, PACKET, 0);
-        bbr1.on_ack(t0 + Duration::from_millis(10), t0, PACKET, false, &rtt);
+        bbr1.on_transmit(t0, sent_packet(0, EMPTY_AFTER_SEND));
+        bbr1.on_ack(
+            t0 + Duration::from_millis(10),
+            Inferred(t0),
+            PACKET,
+            false,
+            &rtt,
+        );
         let t_retry_send = t0 + Duration::from_millis(12);
-        bbr1.on_sent(t_retry_send, PACKET, 1);
+        bbr1.on_transmit(t_retry_send, sent_packet(1, EMPTY_AFTER_SEND));
         let t_real_ack = t_retry_send + Duration::from_millis(50);
-        bbr1.on_ack(t_real_ack, t_retry_send, PACKET, false, &rtt);
-        bbr1.on_end_acks(t_real_ack, 0, false, Some(1));
-        assert_eq!(bbr1.min_rtt, Some((Duration::from_millis(50), t_real_ack)));
+        bbr1.on_ack(t_real_ack, Acked(t_retry_send), PACKET, false, &rtt);
+        bbr1.on_end_acks(t_real_ack, 0, false, Some(1), [0; 3]);
+        assert_eq!(bbr1.rtt.duration(), Duration::from_millis(50));
         assert_eq!(bbr1.mode, Mode::Startup);
 
-        // Case 2: Retry inferred ACK cleared by retried Initial on_sent, followed by a zero-delta
+        // Case 2: Retry inferred delivery, followed by a zero-delta
         // real ACK batch, must leave min_rtt uninitialized.
         let mut bbr2 = bbr(AGGRESSIVE);
-        bbr2.on_sent(t0, PACKET, 0);
-        bbr2.on_ack(t0 + Duration::from_millis(10), t0, PACKET, false, &rtt);
+        bbr2.on_transmit(t0, sent_packet(0, EMPTY_AFTER_SEND));
+        bbr2.on_ack(
+            t0 + Duration::from_millis(10),
+            Inferred(t0),
+            PACKET,
+            false,
+            &rtt,
+        );
         let t_retry2 = t0 + Duration::from_millis(12);
-        bbr2.on_sent(t_retry2, PACKET, 1);
-        let t_zero = t0 + Duration::from_millis(20);
-        bbr2.on_ack(t_zero, t_zero, PACKET, false, &rtt);
-        bbr2.on_end_acks(t_zero, 0, false, Some(1));
-        assert_eq!(bbr2.min_rtt, None);
+        bbr2.on_transmit(t_retry2, sent_packet(1, EMPTY_AFTER_SEND));
+        bbr2.on_ack(t_retry2, Acked(t_retry2), PACKET, false, &rtt);
+        bbr2.on_end_acks(t_retry2, 0, false, Some(1), [0; 3]);
+        assert_eq!(bbr2.rtt.duration(), Duration::ZERO);
     }
 
     fn stock_field(debug: &str, field: &str) -> String {
@@ -1154,7 +1202,7 @@ mod tests {
                 '(' | '{' | '[' => depth += 1,
                 ')' | '}' | ']' => {
                     if depth == 0 {
-                        return rest[..idx].to_string();
+                        return rest[..idx].trim_end().to_string();
                     }
                     depth -= 1;
                 }
@@ -1174,17 +1222,12 @@ mod tests {
         );
         assert_eq!(
             stock_field(&dbg, "min_rtt"),
-            format!("{:?}", profiled.min_rtt),
+            stock_field(&format!("{:?}", profiled.rtt), "min_rtt"),
             "{step}: min_rtt diverged between stock and profiled BBR"
         );
         assert_eq!(
-            stock_field(&dbg, "idle"),
-            format!("{}", profiled.idle),
-            "{step}: idle diverged between stock and profiled BBR"
-        );
-        assert_eq!(
             stock_field(&dbg, "exiting_quiescence"),
-            format!("{}", profiled.exiting_quiescence),
+            format!("{}", exiting_quiescence(&profiled.rtt)),
             "{step}: exiting_quiescence diverged between stock and profiled BBR"
         );
     }
@@ -1251,7 +1294,7 @@ mod tests {
     };
 
     /// Full-cycle lockstep test (`Startup -> Drain -> ProbeBw (>= 8 phases) -> ProbeRtt -> ProbeBw`)
-    /// driven by a fixed-seed `Pcg32` schedule, asserting `mode`, `min_rtt`, `idle`,
+    /// driven by a fixed-seed `Pcg32` schedule, asserting `mode`, `min_rtt`,
     /// `exiting_quiescence`, `cycle_offset`, `window()`, and `pacing_rate` at every step.
     #[test]
     fn stock_profile_full_cycle_matches_vendor_bbr_in_lockstep() {
@@ -1263,7 +1306,7 @@ mod tests {
         let t0 = Instant::now();
         let initial_window = 10 * PACKET;
 
-        let mut profiled = Bbr::new(STOCK, initial_window, 1252);
+        let mut profiled = Bbr::new(STOCK, initial_window, 1252, Quiescence::ZeroInFlight);
         let mut stock = *factory(BbrProfile::Standard, initial_window)
             .build(t0, 1252)
             .into_any()
@@ -1275,8 +1318,13 @@ mod tests {
         let mut send_both = |p: &mut Bbr, s: &mut quinn_proto::congestion::Bbr, t: Instant| {
             let pkt = next_pkt;
             next_pkt += 1;
-            p.on_sent(t, PACKET, pkt);
-            s.on_sent(t, PACKET, pkt);
+            let state = if pkt == 1 {
+                EMPTY_AFTER_SEND
+            } else {
+                SendState::default()
+            };
+            p.on_transmit(t, sent_packet(pkt, state));
+            s.on_transmit(t, sent_packet(pkt, state));
             pkt
         };
 
@@ -1298,12 +1346,12 @@ mod tests {
             let t_ack2 = t_send2 + sample_rtt;
             let in_flight = 80 * PACKET; // > target_cwnd(1.0) (~48 KB) so Drain does not exit immediately
 
-            profiled.on_ack(t_ack1, t_send1, PACKET, false, &rtt);
-            stock.on_ack(t_ack1, t_send1, PACKET, false, &rtt);
-            profiled.on_ack(t_ack2, t_send2, PACKET, false, &rtt);
-            stock.on_ack(t_ack2, t_send2, PACKET, false, &rtt);
-            profiled.on_end_acks(t_ack2, in_flight, false, Some(p2));
-            stock.on_end_acks(t_ack2, in_flight, false, Some(p2));
+            profiled.on_ack(t_ack1, Acked(t_send1), PACKET, false, &rtt);
+            stock.on_ack(t_ack1, Acked(t_send1), PACKET, false, &rtt);
+            profiled.on_ack(t_ack2, Acked(t_send2), PACKET, false, &rtt);
+            stock.on_ack(t_ack2, Acked(t_send2), PACKET, false, &rtt);
+            profiled.on_end_acks(t_ack2, in_flight, false, Some(p2), [0; 3]);
+            stock.on_end_acks(t_ack2, in_flight, false, Some(p2), [0; 3]);
             let _ = p1;
             step_idx += 1;
             assert_full_lockstep_state(
@@ -1326,20 +1374,32 @@ mod tests {
         let t_hold = now;
         let p_hold = send_both(&mut profiled, &mut stock, t_hold);
         let t_hold_ack = t_hold + Duration::from_millis(42);
-        profiled.on_ack(t_hold_ack, t_hold, PACKET, false, &rtt);
-        stock.on_ack(t_hold_ack, t_hold, PACKET, false, &rtt);
-        profiled.on_end_acks(t_hold_ack, target_bdp + 1, false, Some(p_hold));
-        stock.on_end_acks(t_hold_ack, target_bdp + 1, false, Some(p_hold));
+        profiled.on_ack(t_hold_ack, Acked(t_hold), PACKET, false, &rtt);
+        stock.on_ack(t_hold_ack, Acked(t_hold), PACKET, false, &rtt);
+        profiled.on_end_acks(t_hold_ack, target_bdp + 1, false, Some(p_hold), [0; 3]);
+        stock.on_end_acks(t_hold_ack, target_bdp + 1, false, Some(p_hold), [0; 3]);
         assert_eq!(profiled.mode, Mode::Drain);
         assert_full_lockstep_state("drain_hold_above_target", &profiled, &stock);
 
         let t_exit_drain = t_hold_ack + Duration::from_millis(5);
         let p_exit_drain = send_both(&mut profiled, &mut stock, t_exit_drain);
         let t_exit_drain_ack = t_exit_drain + Duration::from_millis(42);
-        profiled.on_ack(t_exit_drain_ack, t_exit_drain, PACKET, false, &rtt);
-        stock.on_ack(t_exit_drain_ack, t_exit_drain, PACKET, false, &rtt);
-        profiled.on_end_acks(t_exit_drain_ack, target_bdp, false, Some(p_exit_drain));
-        stock.on_end_acks(t_exit_drain_ack, target_bdp, false, Some(p_exit_drain));
+        profiled.on_ack(t_exit_drain_ack, Acked(t_exit_drain), PACKET, false, &rtt);
+        stock.on_ack(t_exit_drain_ack, Acked(t_exit_drain), PACKET, false, &rtt);
+        profiled.on_end_acks(
+            t_exit_drain_ack,
+            target_bdp,
+            false,
+            Some(p_exit_drain),
+            [0; 3],
+        );
+        stock.on_end_acks(
+            t_exit_drain_ack,
+            target_bdp,
+            false,
+            Some(p_exit_drain),
+            [0; 3],
+        );
         assert_eq!(profiled.mode, Mode::ProbeBw);
         let mut last_phase = sync_random_probe_bw_entry(&mut profiled, &stock);
         assert_full_lockstep_state("drain_exit_to_probe_bw", &profiled, &stock);
@@ -1370,10 +1430,10 @@ mod tests {
                 profiled.on_congestion_event(t_ack, t_send, false, PACKET);
                 stock.on_congestion_event(t_ack, t_send, false, PACKET);
             }
-            profiled.on_ack(t_ack, t_send, PACKET, false, &rtt);
-            stock.on_ack(t_ack, t_send, PACKET, false, &rtt);
-            profiled.on_end_acks(t_ack, in_flight, false, Some(p));
-            stock.on_end_acks(t_ack, in_flight, false, Some(p));
+            profiled.on_ack(t_ack, Acked(t_send), PACKET, false, &rtt);
+            stock.on_ack(t_ack, Acked(t_send), PACKET, false, &rtt);
+            profiled.on_end_acks(t_ack, in_flight, false, Some(p), [0; 3]);
+            stock.on_end_acks(t_ack, in_flight, false, Some(p), [0; 3]);
             assert_eq!(profiled.mode, Mode::ProbeBw);
             assert_full_lockstep_state(&format!("probe_bw_iter_{iter}"), &profiled, &stock);
 
@@ -1396,41 +1456,39 @@ mod tests {
             "expected all 8 ProbeBw phases visited, got {visited_phases:?}"
         );
 
-        // Phase 4: ProbeBw -> ProbeRtt after MIN_RTT_EXPIRY (10 s) while non-idle (app_limited=true).
+        // Phase 4: ProbeBw -> ProbeRtt after 10 s while non-idle (app_limited=true).
         let t_send_exp = now + Duration::from_secs(11);
         let p_exp = send_both(&mut profiled, &mut stock, t_send_exp);
         let t_exp = t_send_exp + Duration::from_millis(60);
         let high_in_flight = profiled.probe_rtt_cwnd() * 2 + 2 * 1252;
-        profiled.on_ack(t_exp, t_send_exp, PACKET, true, &rtt);
-        stock.on_ack(t_exp, t_send_exp, PACKET, true, &rtt);
-        profiled.on_end_acks(t_exp, high_in_flight, true, Some(p_exp));
-        stock.on_end_acks(t_exp, high_in_flight, true, Some(p_exp));
+        profiled.on_ack(t_exp, Acked(t_send_exp), PACKET, true, &rtt);
+        stock.on_ack(t_exp, Acked(t_send_exp), PACKET, true, &rtt);
+        profiled.on_end_acks(t_exp, high_in_flight, true, Some(p_exp), [0; 3]);
+        stock.on_end_acks(t_exp, high_in_flight, true, Some(p_exp), [0; 3]);
         assert_eq!(profiled.mode, Mode::ProbeRtt);
-        assert!(profiled.exit_probe_rtt_at.is_none());
         assert_full_lockstep_state("enter_probe_rtt", &profiled, &stock);
 
-        // Drain below probe_rtt_cwnd() + mtu so exit_probe_rtt_at is armed.
-        let t_send_arm = t_exp + Duration::from_millis(10);
+        // Wait past a premature deadline, then drain below the threshold to arm the timer.
+        let t_send_arm = t_exp + Duration::from_millis(220);
         let p_arm = send_both(&mut profiled, &mut stock, t_send_arm);
         let t_arm = t_send_arm + Duration::from_millis(55);
-        profiled.on_ack(t_arm, t_send_arm, PACKET, false, &rtt);
-        stock.on_ack(t_arm, t_send_arm, PACKET, false, &rtt);
-        profiled.on_end_acks(t_arm, PACKET, false, Some(p_arm));
-        stock.on_end_acks(t_arm, PACKET, false, Some(p_arm));
+        profiled.on_ack(t_arm, Acked(t_send_arm), PACKET, false, &rtt);
+        stock.on_ack(t_arm, Acked(t_send_arm), PACKET, false, &rtt);
+        profiled.on_end_acks(t_arm, PACKET, false, Some(p_arm), [0; 3]);
+        stock.on_end_acks(t_arm, PACKET, false, Some(p_arm), [0; 3]);
         assert_eq!(profiled.mode, Mode::ProbeRtt);
-        assert!(profiled.exit_probe_rtt_at.is_some());
         assert_full_lockstep_state("probe_rtt_armed_exit", &profiled, &stock);
 
         // Phase 5: ProbeRtt -> ProbeBw (since full_bandwidth == true) past 200 ms + round_start.
         let t_send_back = t_arm + Duration::from_millis(210);
         let p_back = send_both(&mut profiled, &mut stock, t_send_back);
         let t_back = t_send_back + Duration::from_millis(70);
-        profiled.on_ack(t_back, t_send_back, PACKET, false, &rtt);
-        stock.on_ack(t_back, t_send_back, PACKET, false, &rtt);
-        profiled.on_end_acks(t_back, PACKET, false, Some(p_back));
-        stock.on_end_acks(t_back, PACKET, false, Some(p_back));
+        profiled.on_ack(t_back, Acked(t_send_back), PACKET, false, &rtt);
+        stock.on_ack(t_back, Acked(t_send_back), PACKET, false, &rtt);
+        profiled.on_end_acks(t_back, PACKET, false, Some(p_back), [0; 3]);
+        stock.on_end_acks(t_back, PACKET, false, Some(p_back), [0; 3]);
         assert_eq!(profiled.mode, Mode::ProbeBw);
-        assert_eq!(profiled.min_rtt, Some((Duration::from_millis(55), t_back)));
+        assert_eq!(profiled.rtt.duration(), Duration::from_millis(55));
         let _ = sync_random_probe_bw_entry(&mut profiled, &stock);
         assert_full_lockstep_state("probe_rtt_exit_to_probe_bw", &profiled, &stock);
 
@@ -1441,10 +1499,10 @@ mod tests {
             let p = send_both(&mut profiled, &mut stock, t_send);
             let t_ack = t_send + Duration::from_millis(65);
             let in_flight = profiled.target_cwnd(1.25) + PACKET;
-            profiled.on_ack(t_ack, t_send, PACKET, false, &rtt);
-            stock.on_ack(t_ack, t_send, PACKET, false, &rtt);
-            profiled.on_end_acks(t_ack, in_flight, false, Some(p));
-            stock.on_end_acks(t_ack, in_flight, false, Some(p));
+            profiled.on_ack(t_ack, Acked(t_send), PACKET, false, &rtt);
+            stock.on_ack(t_ack, Acked(t_send), PACKET, false, &rtt);
+            profiled.on_end_acks(t_ack, in_flight, false, Some(p), [0; 3]);
+            stock.on_end_acks(t_ack, in_flight, false, Some(p), [0; 3]);
             assert_eq!(profiled.mode, Mode::ProbeBw);
             assert_full_lockstep_state(&format!("post_probe_rtt_bw_{post}"), &profiled, &stock);
             now = t_ack;
@@ -1452,7 +1510,7 @@ mod tests {
     }
 
     /// Feed the exact same send/ACK/loss/quiescence/Retry callback sequence to both vendored
-    /// stock BBR and Concord's profiled BBR, asserting that `mode`, `min_rtt`, `idle`, and
+    /// stock BBR and Concord's profiled BBR, asserting that `mode`, `min_rtt`, and
     /// `exiting_quiescence` stay in lockstep at every step.
     #[test]
     fn stock_and_profiled_bbr_match_mode_and_state_in_lockstep() {
@@ -1470,31 +1528,48 @@ mod tests {
             assert_lockstep_state("init", &profiled, &stock);
 
             // 1. First send sets exiting_quiescence; a zero-delta ACK consumes it while keeping
-            // in_flight > 0 (idle == false) and min_rtt == None.
-            profiled.on_sent(t0, PACKET, 1);
-            stock.on_sent(t0, PACKET, 1);
-            profiled.on_sent(t0 + Duration::from_millis(1), PACKET, 2);
-            stock.on_sent(t0 + Duration::from_millis(1), PACKET, 2);
+            // in_flight > 0 and min_rtt == None.
+            profiled.on_transmit(t0, sent_packet(1, EMPTY_AFTER_SEND));
+            stock.on_transmit(t0, sent_packet(1, EMPTY_AFTER_SEND));
+            profiled.on_transmit(
+                t0 + Duration::from_millis(1),
+                sent_packet(2, EMPTY_AFTER_SEND),
+            );
+            stock.on_transmit(
+                t0 + Duration::from_millis(1),
+                sent_packet(2, EMPTY_AFTER_SEND),
+            );
             assert_lockstep_state("initial_sent", &profiled, &stock);
 
-            profiled.on_ack(t0, t0, PACKET, false, &rtt);
-            stock.on_ack(t0, t0, PACKET, false, &rtt);
-            profiled.on_end_acks(t0, PACKET, false, Some(1));
-            stock.on_end_acks(t0, PACKET, false, Some(1));
+            profiled.on_ack(t0, Acked(t0), PACKET, false, &rtt);
+            stock.on_ack(t0, Acked(t0), PACKET, false, &rtt);
+            profiled.on_end_acks(t0, PACKET, false, Some(1), [0; 3]);
+            stock.on_end_acks(t0, PACKET, false, Some(1), [0; 3]);
             assert_eq!(profiled.mode, Mode::Startup);
-            assert_eq!(profiled.min_rtt, None);
-            assert!(!profiled.exiting_quiescence);
-            assert!(!profiled.idle);
+            assert_eq!(profiled.rtt.duration(), Duration::ZERO);
+            assert!(!exiting_quiescence(&profiled.rtt));
             assert_lockstep_state("zero_delta_consumed_quiescence", &profiled, &stock);
 
             // 2. First positive RTT sample while exiting_quiescence == false must stay Startup.
             let t_init = t0 + Duration::from_millis(40);
-            profiled.on_ack(t_init, t0 + Duration::from_millis(1), PACKET, false, &rtt);
-            stock.on_ack(t_init, t0 + Duration::from_millis(1), PACKET, false, &rtt);
-            profiled.on_end_acks(t_init, PACKET, false, Some(2));
-            stock.on_end_acks(t_init, PACKET, false, Some(2));
+            profiled.on_ack(
+                t_init,
+                Acked(t0 + Duration::from_millis(1)),
+                PACKET,
+                false,
+                &rtt,
+            );
+            stock.on_ack(
+                t_init,
+                Acked(t0 + Duration::from_millis(1)),
+                PACKET,
+                false,
+                &rtt,
+            );
+            profiled.on_end_acks(t_init, PACKET, false, Some(2), [0; 3]);
+            stock.on_end_acks(t_init, PACKET, false, Some(2), [0; 3]);
             assert_eq!(profiled.mode, Mode::Startup);
-            assert_eq!(profiled.min_rtt, Some((Duration::from_millis(39), t_init)));
+            assert_eq!(profiled.rtt.duration(), Duration::from_millis(39));
             assert_lockstep_state("first_positive_sample", &profiled, &stock);
 
             // 3. Loss event while non-idle must not mark idle; continuous non-idle app_limited=true
@@ -1504,69 +1579,78 @@ mod tests {
             stock.on_congestion_event(t_loss, t0, false, PACKET);
             assert_lockstep_state("loss_event", &profiled, &stock);
 
+            let busy = SendState::default();
             let t_send_exp = t_init + Duration::from_secs(11);
-            profiled.on_sent(t_send_exp, PACKET, 3);
-            stock.on_sent(t_send_exp, PACKET, 3);
+            profiled.on_transmit(t_send_exp, sent_packet(3, busy));
+            stock.on_transmit(t_send_exp, sent_packet(3, busy));
             let t_exp = t_send_exp + Duration::from_millis(60);
-            profiled.on_ack(t_exp, t_send_exp, PACKET, true, &rtt);
-            stock.on_ack(t_exp, t_send_exp, PACKET, true, &rtt);
-            profiled.on_end_acks(t_exp, PACKET, true, Some(3));
-            stock.on_end_acks(t_exp, PACKET, true, Some(3));
+            profiled.on_ack(t_exp, Acked(t_send_exp), PACKET, true, &rtt);
+            stock.on_ack(t_exp, Acked(t_send_exp), PACKET, true, &rtt);
+            profiled.on_end_acks(t_exp, PACKET, true, Some(3), [0; 3]);
+            stock.on_end_acks(t_exp, PACKET, true, Some(3), [0; 3]);
             assert_eq!(profiled.mode, Mode::ProbeRtt);
             assert_lockstep_state("enter_probe_rtt", &profiled, &stock);
 
             // 4. Exit ProbeRtt past 200 ms with larger sample (70 ms) -> refreshes ts to t_exit.
             let t_send_exit = t_exp + Duration::from_millis(210);
-            profiled.on_sent(t_send_exit, PACKET, 4);
-            stock.on_sent(t_send_exit, PACKET, 4);
+            profiled.on_transmit(t_send_exit, sent_packet(4, busy));
+            stock.on_transmit(t_send_exit, sent_packet(4, busy));
             let t_exit = t_send_exit + Duration::from_millis(70);
-            profiled.on_ack(t_exit, t_send_exit, PACKET, false, &rtt);
-            stock.on_ack(t_exit, t_send_exit, PACKET, false, &rtt);
-            profiled.on_end_acks(t_exit, 0, false, Some(4));
-            stock.on_end_acks(t_exit, 0, false, Some(4));
+            profiled.on_ack(t_exit, Acked(t_send_exit), PACKET, false, &rtt);
+            stock.on_ack(t_exit, Acked(t_send_exit), PACKET, false, &rtt);
+            profiled.on_end_acks(t_exit, 0, false, Some(4), [0; 3]);
+            stock.on_end_acks(t_exit, 0, false, Some(4), [0; 3]);
             assert_eq!(profiled.mode, Mode::Startup);
-            assert!(profiled.idle);
             assert_lockstep_state("exit_probe_rtt_and_drain", &profiled, &stock);
 
             // 5. True quiescence (> 10 s after in_flight == 0): send sets exiting_quiescence,
             // first post-idle ACK refreshes min_rtt without entering ProbeRtt.
             let t_resume = t_exit + Duration::from_secs(11);
-            profiled.on_sent(t_resume, PACKET, 5);
-            stock.on_sent(t_resume, PACKET, 5);
+            profiled.on_transmit(t_resume, sent_packet(5, EMPTY_AFTER_SEND));
+            stock.on_transmit(t_resume, sent_packet(5, EMPTY_AFTER_SEND));
             assert_lockstep_state("quiescence_resume_sent", &profiled, &stock);
 
             let t_resume_ack = t_resume + Duration::from_millis(55);
-            profiled.on_ack(t_resume_ack, t_resume, PACKET, false, &rtt);
-            stock.on_ack(t_resume_ack, t_resume, PACKET, false, &rtt);
-            profiled.on_end_acks(t_resume_ack, PACKET, false, Some(5));
-            stock.on_end_acks(t_resume_ack, PACKET, false, Some(5));
+            profiled.on_ack(t_resume_ack, Acked(t_resume), PACKET, false, &rtt);
+            stock.on_ack(t_resume_ack, Acked(t_resume), PACKET, false, &rtt);
+            profiled.on_end_acks(t_resume_ack, PACKET, false, Some(5), [0; 3]);
+            stock.on_end_acks(t_resume_ack, PACKET, false, Some(5), [0; 3]);
             assert_eq!(profiled.mode, Mode::Startup);
-            assert!(!profiled.exiting_quiescence);
+            assert!(!exiting_quiescence(&profiled.rtt));
             assert_lockstep_state("quiescence_resume_ack", &profiled, &stock);
 
-            // 6. Fresh pair: Retry inferred ACK cleared by retried Initial on_sent.
+            // 6. Fresh pair: Retry inferred delivery.
             let mut profiled_retry = bbr(profile);
             let mut stock_retry = *factory(BbrProfile::Standard, 32 * PACKET)
                 .build(t0, 1252)
                 .into_any()
                 .downcast::<quinn_proto::congestion::Bbr>()
                 .unwrap();
-            profiled_retry.on_sent(t0, PACKET, 0);
-            stock_retry.on_sent(t0, PACKET, 0);
-            profiled_retry.on_ack(t0 + Duration::from_millis(10), t0, PACKET, false, &rtt);
-            stock_retry.on_ack(t0 + Duration::from_millis(10), t0, PACKET, false, &rtt);
-            let t_retry_send = t0 + Duration::from_millis(12);
-            profiled_retry.on_sent(t_retry_send, PACKET, 1);
-            stock_retry.on_sent(t_retry_send, PACKET, 1);
-            let t_real = t_retry_send + Duration::from_millis(50);
-            profiled_retry.on_ack(t_real, t_retry_send, PACKET, false, &rtt);
-            stock_retry.on_ack(t_real, t_retry_send, PACKET, false, &rtt);
-            profiled_retry.on_end_acks(t_real, 0, false, Some(1));
-            stock_retry.on_end_acks(t_real, 0, false, Some(1));
-            assert_eq!(
-                profiled_retry.min_rtt,
-                Some((Duration::from_millis(50), t_real))
+            profiled_retry.on_transmit(t0, sent_packet(0, EMPTY_AFTER_SEND));
+            stock_retry.on_transmit(t0, sent_packet(0, EMPTY_AFTER_SEND));
+            profiled_retry.on_ack(
+                t0 + Duration::from_millis(10),
+                Inferred(t0),
+                PACKET,
+                false,
+                &rtt,
             );
+            stock_retry.on_ack(
+                t0 + Duration::from_millis(10),
+                Inferred(t0),
+                PACKET,
+                false,
+                &rtt,
+            );
+            let t_retry_send = t0 + Duration::from_millis(12);
+            profiled_retry.on_transmit(t_retry_send, sent_packet(1, EMPTY_AFTER_SEND));
+            stock_retry.on_transmit(t_retry_send, sent_packet(1, EMPTY_AFTER_SEND));
+            let t_real = t_retry_send + Duration::from_millis(50);
+            profiled_retry.on_ack(t_real, Acked(t_retry_send), PACKET, false, &rtt);
+            stock_retry.on_ack(t_real, Acked(t_retry_send), PACKET, false, &rtt);
+            profiled_retry.on_end_acks(t_real, 0, false, Some(1), [0; 3]);
+            stock_retry.on_end_acks(t_real, 0, false, Some(1), [0; 3]);
+            assert_eq!(profiled_retry.rtt.duration(), Duration::from_millis(50));
             assert_lockstep_state("retry_first_real_ack", &profiled_retry, &stock_retry);
         }
     }

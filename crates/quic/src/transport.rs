@@ -47,10 +47,7 @@ pub struct Transport {
 }
 
 impl Transport {
-    pub fn send_window(&self) -> u64 {
-        if !self.peer_bounded_send {
-            return DEFAULT_SEND_WINDOW;
-        }
+    fn peer_bounded_send_window(&self) -> u64 {
         // Coupled to BBR ProbeBw cwnd_gain (2.0) and Brutal's 2x BDP window (BRUTAL_WINDOW_FACTOR).
         self.stream_window
             .saturating_mul(2)
@@ -61,7 +58,6 @@ impl Transport {
     pub fn build(self) -> Arc<TransportConfig> {
         let varint = |value: u64| VarInt::from_u64(value).unwrap_or(VarInt::MAX);
         let conn_window = varint(self.conn_window);
-        let send_window = self.peer_bounded_send.then(|| self.send_window());
         let mut config = transport_config();
         config
             .max_idle_timeout(IdleTimeout::try_from(self.idle).ok())
@@ -69,8 +65,8 @@ impl Transport {
             .stream_receive_window(varint(self.stream_window))
             .receive_window(conn_window);
         configure_datagrams(&mut config, self.datagram_frame);
-        if let Some(window) = send_window {
-            config.send_window(window);
+        if self.peer_bounded_send {
+            config.send_window(self.peer_bounded_send_window());
         }
         if let Some(streams) = self.streams {
             config
@@ -126,43 +122,42 @@ mod tests {
 
     #[test]
     fn quinn_default_send_window_matches_constant() {
-        let debug = format!("{:?}", TransportConfig::default());
         let expected = format!("send_window: {DEFAULT_SEND_WINDOW},");
-        assert!(debug.contains(&expected), "{expected} not in {debug}");
+        let upstream = TransportConfig::default();
+        let built = sample_transport(STREAM_WINDOW, CONN_WINDOW, false).build();
+        for debug in [format!("{upstream:?}"), format!("{built:?}")] {
+            assert!(debug.contains(&expected), "{expected} not in {debug}");
+        }
     }
 
     #[test]
     fn send_window_formula_covers_protocol_defaults_and_clamps() {
         assert_eq!(
-            sample_transport(STREAM_WINDOW, CONN_WINDOW, false).send_window(),
-            DEFAULT_SEND_WINDOW
-        );
-        assert_eq!(
-            sample_transport(STREAM_WINDOW, CONN_WINDOW, true).send_window(),
+            sample_transport(STREAM_WINDOW, CONN_WINDOW, true).peer_bounded_send_window(),
             2 * STREAM_WINDOW
         );
         assert_eq!(
-            sample_transport(8 * 1024 * 1024, 20 * 1024 * 1024, true).send_window(),
+            sample_transport(8 * 1024 * 1024, 20 * 1024 * 1024, true).peer_bounded_send_window(),
             16 * 1024 * 1024
         );
         assert_eq!(
-            sample_transport(6 * 1024 * 1024, CONN_WINDOW, true).send_window(),
+            sample_transport(6 * 1024 * 1024, CONN_WINDOW, true).peer_bounded_send_window(),
             12 * 1024 * 1024
         );
         assert_eq!(
-            sample_transport(STREAM_WINDOW, 16 * 1024 * 1024, true).send_window(),
+            sample_transport(STREAM_WINDOW, 16 * 1024 * 1024, true).peer_bounded_send_window(),
             16 * 1024 * 1024
         );
         assert_eq!(
-            sample_transport(6 * 1024 * 1024, 8 * 1024 * 1024, true).send_window(),
+            sample_transport(6 * 1024 * 1024, 8 * 1024 * 1024, true).peer_bounded_send_window(),
             DEFAULT_SEND_WINDOW
         );
         assert_eq!(
-            sample_transport(2 * 1024 * 1024, 4 * 1024 * 1024, true).send_window(),
+            sample_transport(2 * 1024 * 1024, 4 * 1024 * 1024, true).peer_bounded_send_window(),
             DEFAULT_SEND_WINDOW
         );
         assert_eq!(
-            sample_transport(128 * 1024 * 1024, 256 * 1024 * 1024, true).send_window(),
+            sample_transport(128 * 1024 * 1024, 256 * 1024 * 1024, true).peer_bounded_send_window(),
             CONN_WINDOW
         );
     }
@@ -193,7 +188,7 @@ mod tests {
 
     fn assert_bounded_under_large_peer_credit(stream_window: u64, conn_window: u64) {
         let transport = sample_transport(stream_window, conn_window, true);
-        let expected_cap = transport.send_window();
+        let expected_cap = transport.peer_bounded_send_window();
         let peer_credit: u32 = 1 << 30;
         assert!(u64::from(peer_credit) > expected_cap * 16);
 
