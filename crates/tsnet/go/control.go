@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -58,18 +59,35 @@ func cts_control(h C.int64_t, id C.uint64_t, request *C.char, length C.size_t) C
 	go func() {
 		defer n.gate.leave()
 		reply, err := n.request(raw)
+		result, final := C.int32_t(C.CTS_CONTROL_OK), string(reply)
 		if err != nil {
-			why, whyLen := cstr(err.Error())
-			C.cts_call_control_reply(n.cb, id, nil, 0, why, whyLen)
-			return
+			result = C.CTS_CONTROL_FAILED
+			if timedOut(err) {
+				result = C.CTS_CONTROL_TIMEOUT
+			}
+			final = err.Error()
 		}
-		text, textLen := cstr(string(reply))
-		C.cts_call_control_reply(n.cb, id, text, textLen, nil, 0)
+		text, textLen := cstr(final)
+		C.cts_call_control_reply(n.cb, id, result, text, textLen)
 	}()
 	return 0
 }
 
-func (n *node) request(raw []byte) ([]byte, error) {
+// timedOut looks through every wrapper: a url.Error asks only its direct cause.
+func timedOut(err error) bool {
+	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		return true
+	}
+	switch wrapper := err.(type) {
+	case interface{ Unwrap() error }:
+		return timedOut(wrapper.Unwrap())
+	case interface{ Unwrap() []error }:
+		return slices.ContainsFunc(wrapper.Unwrap(), timedOut)
+	}
+	return false
+}
+
+func (n *node) request(raw []byte) (_ []byte, err error) {
 	var req controlRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
@@ -84,15 +102,17 @@ func (n *node) request(raw []byte) ([]byte, error) {
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond)
 		defer cancel()
 	}
+	// The LocalAPI reports a request that ran out of time as an untyped server error.
+	defer func() {
+		if err != nil && ctx.Err() == context.DeadlineExceeded {
+			err = fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
+		}
+	}()
 	switch req.Op {
 	case "set_exit_node":
-		return []byte("{}"), n.setExitNode(ctx, strings.TrimSpace(req.ExitNode))
+		return []byte("{}"), n.backend.setExitNode(ctx, strings.TrimSpace(req.ExitNode))
 	case "logout":
-		lc, err := n.server.LocalClient()
-		if err != nil {
-			return nil, err
-		}
-		return []byte("{}"), lc.Logout(ctx)
+		return []byte("{}"), n.backend.logout(ctx)
 	case "ping":
 		return n.ping(ctx, req.Addr)
 	case "traffic":
@@ -101,23 +121,22 @@ func (n *node) request(raw []byte) ([]byte, error) {
 	return nil, errors.New("unknown control request " + req.Op)
 }
 
-func (n *node) setExitNode(ctx context.Context, exitNode string) error {
-	if n.editExitNode != nil {
-		return n.editExitNode(ctx, exitNode)
-	}
-	if exitNode != "" {
-		if _, auto := ipn.ParseAutoExitNodeString(exitNode); !auto {
-			return n.setExitNodeIP(ctx, exitNode)
-		}
+func (b serverBackend) logout(ctx context.Context) error {
+	return b.n.server.Logout(ctx)
+}
+
+func (b serverBackend) setExitNode(ctx context.Context, exitNode string) error {
+	n := b.n
+	auto, isAuto := ipn.ParseAutoExitNodeString(exitNode)
+	if exitNode != "" && !isAuto {
+		return b.setExitNodeIP(ctx, exitNode)
 	}
 	lc, err := n.server.LocalClient()
 	if err != nil {
 		return err
 	}
 	mp := &ipn.MaskedPrefs{ExitNodeIDSet: true, ExitNodeIPSet: true, AutoExitNodeSet: true}
-	if auto, ok := ipn.ParseAutoExitNodeString(exitNode); ok {
-		mp.AutoExitNode = auto
-	}
+	mp.AutoExitNode = auto
 	_, err = lc.EditPrefs(ctx, mp)
 	return err
 }
@@ -151,7 +170,7 @@ func (n *node) traffic(ctx context.Context) ([]byte, error) {
 		return nil, errors.New("traffic sample already in progress")
 	}
 	defer n.trafficBusy.Store(false)
-	status, err := n.readStatus(ctx)
+	status, err := n.backend.status(ctx)
 	if err != nil {
 		return nil, err
 	}

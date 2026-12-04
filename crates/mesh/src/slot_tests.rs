@@ -13,7 +13,7 @@ use tokio_util::task::TaskTracker;
 
 use super::*;
 use crate::launch::{Attempt, AttemptExit, ManagedNode, NodeSlot};
-use crate::slot_view::canonical_dir_key;
+use crate::slot_view::{NameVerdict, canonical_dir_key};
 use crate::testing::{test_env, test_platform};
 use crate::tunnel::{Bridge, Start};
 use concord_common::mesh::NameClaim;
@@ -53,11 +53,7 @@ impl TailnetSlot {
         )
     }
 
-    pub(crate) fn set_on_tunnel_target_commit(&self, hook: Option<TargetCommitHook>) {
-        lock(&self.0.state).on_tunnel_target_commit = hook;
-    }
-
-    pub(crate) fn new_for_unit(tailnet: Arc<Tailnet>) -> Self {
+    pub(crate) fn new_for_unit(tailnet: Tailnet) -> Self {
         let tracked = crate::testing::Tracked::new();
         Self::for_test(
             tailnet,
@@ -175,7 +171,7 @@ enum OutPhase {
 impl OutPhase {
     fn of(phase: &SlotPhase) -> Self {
         match phase {
-            SlotPhase::Staged => Self::Staged,
+            SlotPhase::Staged { .. } => Self::Staged,
             SlotPhase::Stopped { .. } => Self::Stopped,
             SlotPhase::Active {
                 sub: ActiveSub::Starting,
@@ -413,14 +409,13 @@ impl Drop for HoldDrop {
 fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<()>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let detached = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::new(),
         DirReceipts::default(),
         tasks.clone(),
     );
     let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, tasks);
     attempt.generation = 1;
-    attempt.node.set_generation(1);
     let exit = AttemptExit::for_start(
         detached.clone(),
         attempt.clone(),
@@ -450,14 +445,13 @@ fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<
 
 fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel> {
     let detached = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::new(),
         DirReceipts::default(),
         tasks.clone(),
     );
     let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, tasks);
     attempt.generation = 1;
-    attempt.node.set_generation(1);
     let exit = AttemptExit::for_start(
         detached.clone(),
         attempt.clone(),
@@ -510,13 +504,19 @@ struct SlotFixture {
 fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
     let receipts = DirReceipts::default();
     let canon_dir = crate::slot_view::canonical_dir_key(&dir);
-    let tailnet = Arc::new(Tailnet::ephemeral());
+    let mut tailnet = Tailnet::ephemeral();
     let mut keep_tx = None;
     let mut keep_node = None;
     let mut hold_drop = None;
     let mut prev_rx = None;
     let (generation, phase, staged_leases) = match kind {
-        PhaseKind::Staged => (0, SlotPhase::Staged, 1),
+        PhaseKind::Staged => (
+            0,
+            SlotPhase::Staged {
+                authority: Authority::Own,
+            },
+            1,
+        ),
         PhaseKind::Stopped => {
             let (tx, rx) = watch::channel(false);
             let lr = LifecycleReceipt::new(rx.clone(), closed_tracker());
@@ -526,6 +526,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             (
                 1,
                 SlotPhase::Stopped {
+                    authority: Authority::Own,
                     claims: LiveClaims::Unsettled,
                     receipt: Some(lr),
                 },
@@ -535,12 +536,12 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
         PhaseKind::StartingUnleased | PhaseKind::StartingLeased => {
             let (mut attempt, _node_tasks, _node_tracker) = Attempt::new_for_unit(1, tasks);
             attempt.generation = 1;
-            attempt.node.set_generation(1);
             prev_rx = Some(attempt.receipt.done.clone());
             keep_node = Some(attempt.node.clone());
             (
                 1,
                 SlotPhase::Active {
+                    authority: Authority::Own,
                     attempt,
                     sub: ActiveSub::Starting,
                     gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -559,6 +560,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             (
                 1,
                 SlotPhase::Active {
+                    authority: Authority::Own,
                     attempt,
                     sub: ActiveSub::Running { launch },
                     gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -578,6 +580,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             (
                 1,
                 SlotPhase::Failed {
+                    authority: Authority::Own,
                     reason: "boom".into(),
                     receipt: Some(lr),
                     claims: FailedClaims::PendingRestart,
@@ -594,6 +597,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             (
                 1,
                 SlotPhase::Failed {
+                    authority: Authority::Own,
                     reason: "boom".into(),
                     receipt: Some(lr),
                     claims: FailedClaims::Settled,
@@ -607,7 +611,15 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             receipts.record(&canon_dir, lr.clone());
             prev_rx = Some(rx);
             keep_tx = Some(tx);
-            (1, SlotPhase::Retired { receipt: Some(lr) }, 0)
+            (
+                1,
+                SlotPhase::Stopped {
+                    authority: Authority::Own,
+                    claims: LiveClaims::Settled,
+                    receipt: Some(lr),
+                },
+                0,
+            )
         }
     };
     let slot = TailnetSlot::for_test(tailnet, canon_dir, receipts.clone(), tasks.clone());
@@ -616,7 +628,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
         state.generation = generation;
         state.phase = phase;
         if kind == PhaseKind::Retired {
-            state.authority = Authority::Frozen(Arc::new(FrozenClaims::default()));
+            let _ = state.retire();
         }
         state.staged_leases = staged_leases;
         slot.0.view.store(Arc::new(state.view()));
@@ -879,7 +891,7 @@ fn phase_receipt(phase: &SlotPhase) -> Option<&watch::Receiver<bool>> {
         SlotPhase::Active { attempt, .. } | SlotPhase::Closing { attempt, .. } => {
             Some(&attempt.receipt.done)
         }
-        SlotPhase::Staged => None,
+        SlotPhase::Staged { .. } => None,
     }
 }
 
@@ -1117,6 +1129,7 @@ async fn slot_phase_by_event_transition_matrix() {
                 (
                     ResKind::of_decision(&slot.prepare_same_slot_commit(
                         CommitTarget::Running,
+                        [NodeIdentity::new(&Default::default(), std::path::Path::new(""), &[]); 2],
                         &lease_flag,
                         &env,
                         &opts,
@@ -1439,7 +1452,6 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
     // Case B (§13.7 ⑤.5 b): revoke while inside start_fn -> handle installed into original ticket,
     // gate stays Revoked, done stays false until ticket runs cts_stop (Drop).
     let (attempt_b, _, _) = Attempt::new_for_unit(11, &tracked.tasks);
-    attempt_b.node.set_generation(1);
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_start_tx, release_start_rx) = std::sync::mpsc::channel();
     let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel();
@@ -1464,7 +1476,7 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
     let err = start_thread.join().unwrap().unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     assert!(
-        !attempt_b.node.admit_publish(1),
+        attempt_b.node.admit_publish_rev(0).is_err(),
         "gate must stay Revoked after mid-start revoke"
     );
     assert!(!*attempt_b.receipt.done.borrow());
@@ -1550,7 +1562,6 @@ async fn node_slot_gates_and_via_seal_reject_after_revoke() {
         Arc::new(ArcSwap::from_pointee(env)),
         &tracked.tasks,
     );
-    attempt.node.set_generation(3);
     assert!(
         attempt
             .node
@@ -1561,13 +1572,8 @@ async fn node_slot_gates_and_via_seal_reject_after_revoke() {
             }))
             .is_ok()
     );
-    assert!(attempt.node.admit_publish(3));
-    assert!(!attempt.node.admit_publish(2));
-    assert!(attempt.node.with_admitted(3, |_| 42).is_ok());
-    assert_eq!(
-        attempt.node.with_admitted(2, |_| 42).unwrap_err().kind(),
-        std::io::ErrorKind::BrokenPipe
-    );
+    assert!(attempt.node.admit_publish_rev(0).is_ok());
+    assert_eq!(attempt.node.with(|_| 42).unwrap(), 42);
 
     // Before revoke, Via::open succeeds against the configured proxy and spawns a tracked pump.
     let conns_before = attempt.conns.clone();
@@ -1578,9 +1584,9 @@ async fn node_slot_gates_and_via_seal_reject_after_revoke() {
     attempt.conns.close(conn_id);
 
     attempt.revoke();
-    assert!(!attempt.node.admit_publish(3));
+    assert!(attempt.node.admit_publish_rev(0).is_err());
     assert_eq!(
-        attempt.node.with_admitted(3, |_| 42).unwrap_err().kind(),
+        attempt.node.with(|_| 42).unwrap_err().kind(),
         std::io::ErrorKind::BrokenPipe
     );
     let conns_after = attempt.conns.clone();
@@ -1664,7 +1670,13 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
         ResKind::Rejected
     );
     assert!(matches!(
-        slot.prepare_same_slot_commit(CommitTarget::Running, &lease_flag, &env, &opts),
+        slot.prepare_same_slot_commit(
+            CommitTarget::Running,
+            [NodeIdentity::new(&Default::default(), std::path::Path::new(""), &[]); 2],
+            &lease_flag,
+            &env,
+            &opts,
+        ),
         SameSlotDecision::AssistTeardown(_)
     ));
     assert!(matches!(
@@ -1738,6 +1750,56 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
 }
 
 #[tokio::test]
+async fn both_retirement_orders_publish_the_claims_captured_at_declaration() {
+    for exit_first in [false, true] {
+        let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
+        let generation = slot.start_for_unit();
+        let json = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"dns":{"extra":[{"name":"old.mesh.test","type":"A","value":"100.64.0.2"}]}}"#;
+        assert!(matches!(
+            slot.apply(SlotEvent::Netmap {
+                generation,
+                json,
+                links: &[]
+            }),
+            ApplyResult::Applied
+        ));
+        let closing = slot
+            .declare_teardown(TeardownEvent::Admin {
+                target: ClosingTarget::Retired,
+                reason: None,
+            })
+            .unwrap();
+        let expected = {
+            let state = lock(&slot.0.state);
+            let SlotPhase::Closing {
+                plan: ClosePlan::Retired(claims),
+                ..
+            } = &state.phase
+            else {
+                panic!("retirement must freeze claims when declared");
+            };
+            claims.clone()
+        };
+        let competing = slot
+            .declare_teardown(TeardownEvent::Admin {
+                target: ClosingTarget::Retired,
+                reason: None,
+            })
+            .unwrap();
+        assert_eq!(competing.id, closing.id);
+        closing.revoke();
+        if exit_first {
+            slot.finish_close(closing.id);
+        }
+        let frozen = slot.retire();
+        assert!(Arc::ptr_eq(&frozen, &expected));
+        assert_eq!(slot.view().judge_name("old.mesh.test"), NameVerdict::Refuse);
+        slot.finish_close(closing.id);
+        assert!(Arc::ptr_eq(&slot.retire(), &frozen));
+    }
+}
+
+#[tokio::test]
 async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirmed_handover() {
     let tracked = crate::testing::Tracked::new();
     let ready_stop = tracked.tasks.child_token();
@@ -1757,7 +1819,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
 
     // 1. Build running slot A with peer, subnet, host record, and suffix, then retire A.
     let slot_a = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/auth-a"),
         DirReceipts::default(),
         tracked.tasks.clone(),
@@ -1784,7 +1846,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     // 2. Slot B1 adopts A, receives Running digest WITHOUT Ready tunnel -> MUST NOT confirm.
     //    Halt declares Closing{Sealed}; late Ready is rejected; Step 3 seals with A U B.
     let slot_b1 = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/auth-a"),
         DirReceipts::default(),
         tracked.tasks.clone(),
@@ -1837,7 +1899,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     // 3. Slot B2 adopts A, gets BOTH Running digest AND Ready usable tunnel -> confirms to Own,
     //    dropping A's frozen subnet/peer/host; subsequent Halt yields ordinary Stopped (NOT Sealed).
     let slot_b2 = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/auth-a"),
         DirReceipts::default(),
         tracked.tasks.clone(),
@@ -1902,7 +1964,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     // 5. Slot B3 adopts A, gets Running digest, then Fail declares Closing{Sealed} BEFORE Ready ->
     //    late Ready is rejected and Step 3 publishes Sealed{GoFailed} preserving A's frozen claims.
     let slot_b3 = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/auth-a"),
         DirReceipts::default(),
         tracked.tasks.clone(),
@@ -2019,7 +2081,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
 
     let tasks = Tasks::current(Default::default(), Default::default());
     let slot_a = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/v5-8"),
         DirReceipts::default(),
         tasks.clone(),
@@ -2041,7 +2103,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     // (b) + (e): Slot B adopts A's frozen host, gets Ready + Running(shared) -> then NeedsLogin
     // arrives BEFORE Ready is cleared.
     let slot_b = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/v5-8"),
         DirReceipts::default(),
         tasks.clone(),
@@ -2081,11 +2143,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
 
     // (e) Stale same-generation permit `(g=1, old_rev)` is rejected at Gate 2 with 0 FFI calls.
     let stale_err = tunnel_b
-        .exchange_admitted(
-            permit_before_login.generation,
-            permit_before_login.rev,
-            &q_only_a,
-        )
+        .exchange_admitted(permit_before_login.rev, &q_only_a)
         .await
         .expect_err("stale rev permit must be rejected");
     assert!(matches!(stale_err, ExchangeErr::StaleRev));
@@ -2096,7 +2154,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     // the Refuse view is NOT published until the paused call finishes, and verify 0 new FFI calls
     // after the Refuse view becomes visible.
     let slot_e = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/v5-8e"),
         DirReceipts::default(),
         tasks.clone(),
@@ -2137,7 +2195,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     let inflight = std::thread::spawn(move || {
         handle.block_on(async move {
             tunnel_call
-                .exchange_admitted(live_permit.generation, live_permit.rev, &q_call)
+                .exchange_admitted(live_permit.rev, &q_call)
                 .await
         })
     });
@@ -2182,9 +2240,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     assert_eq!(e_hits.load(Ordering::SeqCst), 1);
     assert!(slot_e.view().rev > live_permit.rev);
     assert!(matches!(
-        tunnel_e
-            .exchange_admitted(live_permit.generation, live_permit.rev, &q_only_a)
-            .await,
+        tunnel_e.exchange_admitted(live_permit.rev, &q_only_a).await,
         Err(ExchangeErr::StaleRev)
     ));
     assert_eq!(
@@ -2224,11 +2280,16 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
         links: &[],
     });
     assert!(matches!(
-        tunnel_e2
-            .exchange_admitted(1, slot_e.view().rev, &q_only_a)
+        slot_e
+            .tunnel_for_gen(live_permit.generation, crate::tunnel::DNS_TIMEOUT)
             .await,
+        Err(TunnelGenErr::GenChanged)
+    ));
+    assert!(matches!(
+        tunnel_e.exchange_admitted(live_permit.rev, &q_only_a).await,
         Err(ExchangeErr::Io(err)) if err.kind() == std::io::ErrorKind::BrokenPipe
     ));
+    assert_eq!(e_hits.load(Ordering::SeqCst), 1);
     assert_eq!(e2_hits.load(Ordering::SeqCst), 0);
     let g2_err = slot_e
         .answer("only-a.corp", &q_only_a)
@@ -2428,7 +2489,7 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
     let receipts_b = DirReceipts::default();
     let dir_b = PathBuf::from("/tmp/r16-5-driver-scope");
     let slot_b = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         dir_b.clone(),
         receipts_b.clone(),
         tracked.tasks.clone(),
@@ -2553,7 +2614,7 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
     let ready_stop = tracked.tasks.child_token();
     let ready_tunnel = stub_tunnel(&tracked.tasks, &ready_stop);
     let slot_a = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/v5-9-bridge"),
         DirReceipts::default(),
         tracked.tasks.clone(),
@@ -2572,7 +2633,7 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
     let frozen_a = slot_a.retire();
 
     let slot_b = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/v5-9-bridge"),
         DirReceipts::default(),
         tracked.tasks.clone(),
@@ -2660,7 +2721,7 @@ async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254()
 
     let tracked = crate::testing::Tracked::new();
     let slot = TailnetSlot::for_test(
-        Arc::new(Tailnet::ephemeral()),
+        Tailnet::ephemeral(),
         PathBuf::from("/tmp/ts-f254-apply-rev"),
         DirReceipts::default(),
         tracked.tasks.clone(),
@@ -2720,13 +2781,12 @@ async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254()
         .expect("Thread A did not reach after_drain_hook");
     assert_eq!(slot.view().rev, r0);
 
-    // Park a real Gate 2 control RPC (`with_admitted`, bound to generation rather than a
-    // fabricated future rev) inside `NodeSlot.inner`.
+    // Hold the real node gate while the next revision waits to drain.
     let (gate_entered_tx, gate_entered_rx) = std_mpsc::sync_channel::<()>(1);
     let (gate_release_tx, gate_release_rx) = std_mpsc::sync_channel::<()>(1);
     let node_gate = attempt.node.clone();
     let gate_thread = std::thread::spawn(move || {
-        node_gate.with_admitted(r0_permit.generation, |_| {
+        node_gate.with(|_| {
             let _ = gate_entered_tx.try_send(());
             gate_release_rx
                 .recv_timeout(Duration::from_secs(5))
@@ -2802,8 +2862,8 @@ async fn undrained_netmap_does_not_leak_remembered_suffix_before_stage2_drain_f2
     let file = Arc::new(crate::remembered::testing::MemoryFile::default());
     file.replace(br#"["old.example"]"#).unwrap();
     let loaded = crate::remembered::read_state_file(&*file);
-    let tailnet = Arc::new(Tailnet::from_store(
-        crate::remembered::SuffixStore::from_loaded(file, loaded, None),
+    let tailnet = Tailnet::from_store(crate::remembered::SuffixStore::from_loaded(
+        file, loaded, None,
     ));
     let slot = TailnetSlot::for_test(
         tailnet,
@@ -2834,12 +2894,12 @@ async fn undrained_netmap_does_not_leak_remembered_suffix_before_stage2_drain_f2
     let r0 = slot.view().rev;
     assert_eq!(claims.name("db.old.example"), NameClaim::Unsettled);
 
-    // Park a real control RPC holding `NodeSlot.inner`.
+    // Hold the real node gate until the test releases it.
     let (rpc_entered_tx, rpc_entered_rx) = std_mpsc::sync_channel::<()>(1);
     let (rpc_release_tx, rpc_release_rx) = std_mpsc::sync_channel::<()>(1);
     let node_rpc = attempt.node.clone();
     let rpc_thread = std::thread::spawn(move || {
-        node_rpc.with_admitted(1, |_| {
+        node_rpc.with(|_| {
             let _ = rpc_entered_tx.try_send(());
             rpc_release_rx
                 .recv_timeout(Duration::from_secs(5))

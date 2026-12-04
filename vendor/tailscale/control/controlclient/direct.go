@@ -872,7 +872,7 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 	resp := tailcfg.RegisterResponse{}
 	if err := decode(res, &resp); err != nil {
 		c.logf("error decoding RegisterResponse with server key %s and machine key %s: %v", serverKey, machinePrivKey.Public(), err)
-		return regen, opt.URL, nil, fmt.Errorf("register request: %v", err)
+		return regen, opt.URL, nil, fmt.Errorf("register request: %w", err)
 	}
 	if DevKnob.DumpRegister() {
 		j, _ := json.MarshalIndent(resp, "", "\t")
@@ -1541,12 +1541,12 @@ func loadServerPubKeys(ctx context.Context, httpc *http.Client, serverURL string
 	}
 	res, err := httpc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch control key: %v", err)
+		return nil, fmt.Errorf("fetch control key: %w", err)
 	}
 	defer res.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	if err != nil {
-		return nil, fmt.Errorf("fetch control key response: %v", err)
+		return nil, fmt.Errorf("fetch control key response: %w", err)
 	}
 	if res.StatusCode != 200 {
 		return nil, fmt.Errorf("fetch control key: %v", res.Status)

@@ -12,9 +12,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-#[cfg(feature = "test-support")]
-use crate::test_support::DrainTestHooks;
-
 /// Upper bound for a replaced or halted tsnet node to finish `cts_stop` and drain its per-attempt
 /// task scope (matches sing-box `FatalStopTimeout = 10 s`, `824dbcf` `constant/timeout.go:18`).
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -119,8 +116,6 @@ pub(crate) struct DirReceipts {
     map: Arc<Mutex<HashMap<PathBuf, Vec<ReceiptEntry>>>>,
     #[cfg(any(test, feature = "test-support"))]
     on_wait_draining: Arc<Mutex<Option<WaitDrainingHook>>>,
-    #[cfg(feature = "test-support")]
-    pub(crate) hooks: Arc<DrainTestHooks>,
 }
 
 impl DirReceipts {
@@ -264,19 +259,9 @@ impl DirReceipts {
         }
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn set_on_slot_lock_contended(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        self.hooks.set_on_slot_lock_contended(hook);
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_on_wait_draining(&self, hook: Option<WaitDrainingHook>) {
         *lock(&self.on_wait_draining) = hook;
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) fn fire_on_slot_lock_contended(&self) {
-        self.hooks.fire_on_slot_lock_contended();
     }
 
     #[cfg(any(test, feature = "test-support"))]

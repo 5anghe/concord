@@ -18,10 +18,11 @@ const (
 )
 
 type testViaOps struct {
-	open  func(datagram bool, addr string, timeout int64) int64
-	read  func(conn int64, buf []byte) (n int64, from string)
-	write func(conn int64, data []byte, to string) int64
-	close func(conn int64)
+	readable func()
+	open     func(datagram bool, addr string, timeout int64) int64
+	read     func(conn int64, buf []byte) (n int64, from string)
+	write    func(conn int64, data []byte, to string) int64
+	close    func(conn int64)
 }
 
 var (
@@ -52,6 +53,19 @@ func testLastNetmap() string {
 		return ""
 	}
 	return testNetmaps[len(testNetmaps)-1]
+}
+
+func testNetmapEvents() []string {
+	testNetmapMu.Lock()
+	defer testNetmapMu.Unlock()
+	return append([]string(nil), testNetmaps...)
+}
+
+//export cts_test_go_readable
+func cts_test_go_readable() {
+	if ops := currentTestViaOps(); ops != nil && ops.readable != nil {
+		ops.readable()
+	}
 }
 
 func setTestViaOps(ops *testViaOps) {

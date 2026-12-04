@@ -333,7 +333,7 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 				panic("invalid")
 			}
 			if err80 != nil && err443 != nil {
-				return nil, fmt.Errorf("all connection attempts failed (HTTP: %v, HTTPS: %v)", err80, err443)
+				return nil, fmt.Errorf("all connection attempts failed (HTTP: %w, HTTPS: %w)", err80, err443)
 			}
 		}
 	}

@@ -1,11 +1,7 @@
 //! The current view of a tailnet: the last digest its node sent and what follows from it.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
-use arc_swap::ArcSwap;
-use concord_common::sync::lock;
+use std::sync::Arc;
 
 use crate::claims::{Claims, LeftOut};
 use crate::digest::Digest;
@@ -13,19 +9,17 @@ use crate::remembered::{SuffixStore, SuffixWrite};
 
 #[derive(Debug, Default)]
 pub struct Snapshot {
-    pub generation: u64,
     pub digest: Digest,
     pub claims: Claims,
     pub reported: bool,
 }
 
+/// Snapshot writes are serialized by the owning slot state.
 pub(crate) struct Tailnet {
-    snapshot: ArcSwap<Snapshot>,
-    publish: Mutex<()>,
-    next_gen: AtomicU64,
+    snapshot: Arc<Snapshot>,
     store: Arc<SuffixStore>,
     /// The routes last left out, each reported once for as long as it stays so.
-    warned: Mutex<Vec<String>>,
+    warned: Vec<String>,
 }
 
 impl Tailnet {
@@ -36,11 +30,9 @@ impl Tailnet {
     /// Creates a fresh unsettled `Tailnet` sharing an existing `SuffixStore` owner (zero disk I/O).
     pub(crate) fn from_store(store: Arc<SuffixStore>) -> Tailnet {
         Tailnet {
-            snapshot: ArcSwap::default(),
-            publish: Mutex::new(()),
-            next_gen: AtomicU64::new(0),
+            snapshot: Arc::default(),
             store,
-            warned: Mutex::default(),
+            warned: Vec::new(),
         }
     }
 
@@ -63,13 +55,12 @@ impl Tailnet {
     /// Parses and applies a netmap digest without performing any disk I/O under locks; returns an
     /// optional ordered `SuffixWrite` for the caller to run on a blocking worker off-lock.
     pub(crate) fn plan_update(
-        &self,
+        &mut self,
         digest: &str,
         links: &[(IpAddr, u8)],
     ) -> Result<Option<SuffixWrite>, serde_json::Error> {
         let digest: Digest = serde_json::from_str(digest)?;
         let claims = Claims::new(&digest, links);
-        let _guard = lock(&self.publish);
         for LeftOut { route, link } in self.newly_left_out(&claims) {
             tracing::warn!(
                 "[Tailscale] the route {route} is left out: it overlaps this device's own network {link}"
@@ -82,23 +73,20 @@ impl Tailnet {
         } else {
             None
         };
-        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        self.snapshot.store(Arc::new(Snapshot {
-            generation,
+        self.snapshot = Arc::new(Snapshot {
             digest,
             claims,
             reported: true,
-        }));
+        });
         Ok(persist)
     }
 
     /// The routes `claims` leaves out that the last digest did not, which are the ones to
     /// report: a route stays reported for as long as it stays out.
-    fn newly_left_out(&self, claims: &Claims) -> Vec<LeftOut> {
-        let mut warned = lock(&self.warned);
-        let known = |left: &&LeftOut| !warned.contains(&left.route);
+    fn newly_left_out(&mut self, claims: &Claims) -> Vec<LeftOut> {
+        let known = |left: &&LeftOut| !self.warned.contains(&left.route);
         let new: Vec<LeftOut> = claims.left_out().iter().filter(known).cloned().collect();
-        *warned = claims
+        self.warned = claims
             .left_out()
             .iter()
             .map(|left| left.route.clone())
@@ -106,66 +94,46 @@ impl Tailnet {
         new
     }
 
-    pub(crate) fn settle_failed(&self) {
-        let _guard = lock(&self.publish);
-        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        self.snapshot.store(Arc::new(Snapshot {
-            generation,
+    pub(crate) fn settle_failed(&mut self) {
+        self.snapshot = Arc::new(Snapshot {
             digest: Digest {
                 state: "Stopped".into(),
                 ..Digest::default()
             },
             claims: Claims::default(),
             reported: true,
-        }));
+        });
     }
 
     /// Holds remembered suffixes in `Unsettled` while a staged reload is waiting to restart.
-    pub(crate) fn set_pending_restart(&self) {
-        let _guard = lock(&self.publish);
-        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        self.snapshot.store(Arc::new(Snapshot {
-            generation,
-            digest: Digest::default(),
-            claims: Claims::default(),
-            reported: false,
-        }));
+    pub(crate) fn set_pending_restart(&mut self) {
+        self.snapshot = Arc::default();
     }
 
-    pub(crate) fn refresh_links(&self, links: &[(IpAddr, u8)]) {
-        let current = self.snapshot.load_full();
-        self.refresh_snapshot(&current, links);
-    }
-
-    fn refresh_snapshot(&self, current: &Snapshot, links: &[(IpAddr, u8)]) -> bool {
+    pub(crate) fn refresh_links(&mut self, links: &[(IpAddr, u8)]) {
+        let current = self.snapshot.clone();
         if !current.reported || !current.digest.running() {
-            return false;
+            return;
         }
         let claims = Claims::new(&current.digest, links);
-        let _guard = lock(&self.publish);
-        if self.snapshot.load().generation != current.generation {
-            return false;
-        }
         for LeftOut { route, link } in self.newly_left_out(&claims) {
             tracing::warn!(
                 "[Tailscale] the route {route} is left out: it overlaps this device's own network {link}"
             );
         }
-        self.snapshot.store(Arc::new(Snapshot {
-            generation: current.generation,
+        self.snapshot = Arc::new(Snapshot {
             digest: current.digest.clone(),
             claims,
             reported: true,
-        }));
-        true
+        });
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
-        self.snapshot.load_full()
+        self.snapshot.clone()
     }
 
     pub(crate) fn is_unsettled(&self) -> bool {
-        let snapshot = self.snapshot.load();
+        let snapshot = &self.snapshot;
         !snapshot.reported || snapshot.digest.starting()
     }
 }
@@ -175,6 +143,7 @@ mod tests {
     use std::time::Duration;
 
     use concord_common::mesh::NameClaim;
+    use concord_common::sync::lock;
     use serde_json::json;
 
     use super::*;
@@ -197,7 +166,7 @@ mod tests {
             Some(f) => SuffixStore::open_for_test(f),
             None => SuffixStore::ephemeral(),
         };
-        let tailnet = Arc::new(Tailnet::from_store(store));
+        let tailnet = Tailnet::from_store(store);
         let slot = TailnetSlot::new_for_unit(tailnet);
         let generation = slot.start_for_unit();
         (slot, generation)
@@ -218,7 +187,7 @@ mod tests {
         let file = Arc::new(MemoryFile::default());
         {
             let store = SuffixStore::open_for_test(file.clone());
-            let tn = Tailnet::from_store(store);
+            let mut tn = Tailnet::from_store(store);
             if let Some(w) = tn.plan_update(&running(), &[]).unwrap() {
                 assert!(w.commit());
             }
@@ -253,7 +222,7 @@ mod tests {
         let file = Arc::new(MemoryFile::default());
         {
             let store = SuffixStore::open_for_test(file.clone());
-            let tn = Tailnet::from_store(store);
+            let mut tn = Tailnet::from_store(store);
             if let Some(w) = tn.plan_update(&running(), &[]).unwrap() {
                 assert!(w.commit());
             }
@@ -338,8 +307,8 @@ mod tests {
             "peers": [{"id": "b", "name": "router", "addrs": ["100.64.0.3"], "routes": ["192.168.1.0/24"]}],
         })
         .to_string();
-        let tailnet = Tailnet::ephemeral();
-        let reported = |link: &str| {
+        let mut tailnet = Tailnet::ephemeral();
+        let mut reported = |link: &str| {
             let digest: Digest = serde_json::from_str(&overlapping).unwrap();
             let claims = Claims::new(&digest, &[(link.parse().unwrap(), 24)]);
             tailnet.newly_left_out(&claims).len()
@@ -351,48 +320,35 @@ mod tests {
         assert_eq!(reported("192.168.1.20"), 1);
     }
 
-    #[test]
-    fn stale_refresh_links_does_not_overwrite_newer_digest() {
-        let tailnet = Tailnet::ephemeral();
-        let older = json!({
-            "state": "Running",
-            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-            "peers": [{"id": "b", "name": "router", "addrs": ["100.64.0.3"], "routes": ["10.1.0.0/16"]}],
-            "dns": {"forward": ["old.example"]}
-        })
-        .to_string();
-        let newer = json!({
-            "state": "Running",
-            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-            "peers": [{"id": "b", "name": "router", "addrs": ["100.64.0.3"], "routes": ["10.2.0.0/16"]}],
-            "dns": {"forward": ["new.example"]}
-        })
-        .to_string();
-        tailnet.plan_update(&older, &[]).unwrap();
-        let stale = tailnet.snapshot();
-        assert!(stale.claims.name("a.old.example"));
-
-        tailnet.plan_update(&newer, &[]).unwrap();
-        assert!(tailnet.snapshot().generation > stale.generation);
-        assert!(!tailnet.refresh_snapshot(&stale, &[("10.1.0.5".parse().unwrap(), 16)]));
-        assert!(!tailnet.snapshot().claims.name("a.old.example"));
-        assert!(tailnet.snapshot().claims.name("a.new.example"));
-        assert!(
-            tailnet
-                .snapshot()
-                .claims
-                .addr("10.2.0.5".parse().unwrap())
-                .is_some()
-        );
-
-        let current = tailnet.snapshot();
-        assert!(tailnet.refresh_snapshot(&current, &[("10.2.0.5".parse().unwrap(), 16)]));
-        assert!(
-            tailnet
-                .snapshot()
-                .claims
-                .addr("10.2.0.5".parse().unwrap())
-                .is_none()
-        );
+    #[tokio::test]
+    async fn refresh_links_rebuilds_claims_from_the_latest_digest() {
+        let (slot, generation) = started_slot(None);
+        for (suffix, route) in [
+            ("old.example", "10.1.0.0/16"),
+            ("new.example", "10.2.0.0/16"),
+        ] {
+            assert!(matches!(
+                slot.apply(SlotEvent::Netmap {
+                    generation,
+                    json: &json!({
+                        "state": "Running",
+                        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                        "peers": [{"id": "b", "name": "router", "addrs": ["100.64.0.3"], "routes": [route]}],
+                        "dns": {"forward": [suffix]}
+                    }).to_string(),
+                    links: &[],
+                }),
+                crate::slot::ApplyResult::Applied
+            ));
+        }
+        let claims = slot.scoped_claims();
+        let new_subnet = "10.2.0.5".parse().unwrap();
+        assert!(claims.addr(new_subnet).is_some());
+        slot.apply(SlotEvent::RefreshLinks {
+            links: &[(new_subnet, 16)],
+        });
+        assert_eq!(claims.name("a.old.example"), NameClaim::No);
+        assert_eq!(claims.name("a.new.example"), NameClaim::Yes);
+        assert_eq!(claims.addr(new_subnet), None);
     }
 }

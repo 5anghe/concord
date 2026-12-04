@@ -60,39 +60,15 @@ impl StopHandle {
     }
 }
 
-pub(super) enum GateState {
+enum GateState {
     Idle,
     Attached { stack: Arc<Stack> },
     Detaching { stack: Arc<Stack> },
-    Closed,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum DetachFinal {
-    Idle,
-    Closed,
-}
-
-impl DetachFinal {
-    fn into_gate_state(self) -> GateState {
-        match self {
-            Self::Idle => GateState::Idle,
-            Self::Closed => GateState::Closed,
-        }
-    }
 }
 
 pub(super) enum DetachStart {
     Detached,
     Draining,
-}
-
-pub(super) enum NonBlockingDetach {
-    /// No active borrows remain; caller must fire `stop` off-lock.
-    ReadyToStop(StopHandle),
-    /// Active borrows remain in `Detaching`; caller must spawn a cold finisher task to await
-    /// `wait_drained()`, call `finish_detach(final_state)`, and fire `stop`.
-    SpawnFinisher(StopHandle),
 }
 
 struct BorrowRelease<'a>(&'a InlineGate);
@@ -128,8 +104,6 @@ pub(super) struct InlineGate {
     drained: Notify,
     #[cfg(test)]
     on_detach_contended: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
-    on_idle_read: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl InlineGate {
@@ -143,8 +117,6 @@ impl InlineGate {
             drained: Notify::new(),
             #[cfg(test)]
             on_detach_contended: std::sync::OnceLock::new(),
-            #[cfg(test)]
-            on_idle_read: std::sync::OnceLock::new(),
         }
     }
 
@@ -163,11 +135,6 @@ impl InlineGate {
     pub(super) fn try_borrow(&self) -> Option<InlineBorrowGuard<'_>> {
         let guard = self.state.try_lock().ok()?;
         let GateState::Attached { stack } = &*guard else {
-            drop(guard);
-            #[cfg(test)]
-            if let Some(hook) = self.on_idle_read.get() {
-                hook();
-            }
             return None;
         };
         self.in_flight.acquire();
@@ -191,59 +158,43 @@ impl InlineGate {
         }
     }
 
-    fn complete_drained_locked(
-        &self,
-        state: &mut GateState,
-        stack: Arc<Stack>,
-        final_state: DetachFinal,
-    ) -> Arc<Stack> {
-        assert!(
-            self.in_flight.is_drained(),
-            "InlineGate::finish_detach called before borrows drained"
-        );
-        *state = final_state.into_gate_state();
-        self.in_flight.reset();
-        stack
-    }
-
     /// Completes a `Detaching` cycle after `in_flight` has drained (`3 -> 1`), dropping the
     /// gate's `Arc<Stack>` off-lock. Caller must be the sole cold-side owner after `wait_drained`.
-    pub(super) fn finish_detach(&self, final_state: DetachFinal) {
+    pub(super) fn finish_detach(&self) {
         let stack = {
             let mut state = lock(&self.state);
             let GateState::Detaching { stack } = std::mem::replace(&mut *state, GateState::Idle)
             else {
                 panic!("InlineGate::finish_detach called outside Detaching");
             };
-            self.complete_drained_locked(&mut state, stack, final_state)
+            assert!(
+                self.in_flight.is_drained(),
+                "InlineGate::finish_detach called before borrows drained"
+            );
+            self.in_flight.reset();
+            stack
         };
         drop(stack);
     }
 
-    fn detach_attached_locked(
-        &self,
-        state: &mut GateState,
-        stack: Arc<Stack>,
-        next_idle: GateState,
-    ) -> Option<Arc<Stack>> {
-        if self.in_flight.begin_detach() {
-            *state = next_idle;
-            Some(stack)
-        } else {
-            *state = GateState::Detaching { stack };
-            None
-        }
-    }
-
+    /// `Draining` leaves the gate holding `target` until the caller has seen `wait_drained` and
+    /// called `finish_detach`; a callback that never returns keeps it there, with everything the
+    /// stack and its tasks retain. A `target` the gate does not hold is already detached.
     pub(super) fn begin_detach(&self, target: &Arc<Stack>) -> DetachStart {
         let (start, removed) = {
             let mut state = lock(&self.state);
             match std::mem::replace(&mut *state, GateState::Idle) {
                 GateState::Attached { stack } if Arc::ptr_eq(&stack, target) => {
-                    match self.detach_attached_locked(&mut state, stack, GateState::Idle) {
-                        Some(stack) => (DetachStart::Detached, Some(stack)),
-                        None => (DetachStart::Draining, None),
+                    if self.in_flight.begin_detach() {
+                        (DetachStart::Detached, Some(stack))
+                    } else {
+                        *state = GateState::Detaching { stack };
+                        (DetachStart::Draining, None)
                     }
+                }
+                GateState::Detaching { stack } if Arc::ptr_eq(&stack, target) => {
+                    *state = GateState::Detaching { stack };
+                    (DetachStart::Draining, None)
                 }
                 other => {
                     *state = other;
@@ -261,60 +212,9 @@ impl InlineGate {
         start
     }
 
-    /// Non-blocking stop/timeout handover: finishes immediately if already detached or drained
-    /// (dropping `stack` off-lock and returning `ReadyToStop`), or leaves the gate `Detaching`
-    /// and returns `SpawnFinisher(stop)` for the caller's cold-side finisher task.
-    ///
-    /// Tradeoff (Option A, `DetachFinal::Closed`): a never-exiting borrowed callback keeps the
-    /// gate `Detaching` and the finisher task alive (retaining stack, C ring ref, `StackRecv`,
-    /// tasks, and tracker tokens), blocks same-dir re-admission (`StopTimedOut`), and warns on
-    /// engine drain.
-    pub(super) fn take_nonblocking_detach(
-        &self,
-        target: &Arc<Stack>,
-        stop: StopHandle,
-        final_state: DetachFinal,
-    ) -> NonBlockingDetach {
-        let (step, removed) = {
-            let mut state = lock(&self.state);
-            match std::mem::replace(&mut *state, final_state.into_gate_state()) {
-                GateState::Attached { stack } if Arc::ptr_eq(&stack, target) => {
-                    match self.detach_attached_locked(
-                        &mut state,
-                        stack,
-                        final_state.into_gate_state(),
-                    ) {
-                        Some(stack) => (NonBlockingDetach::ReadyToStop(stop), Some(stack)),
-                        None => (NonBlockingDetach::SpawnFinisher(stop), None),
-                    }
-                }
-                GateState::Detaching { stack } if Arc::ptr_eq(&stack, target) => {
-                    if self.in_flight.is_drained() {
-                        let stack = self.complete_drained_locked(&mut state, stack, final_state);
-                        (NonBlockingDetach::ReadyToStop(stop), Some(stack))
-                    } else {
-                        *state = GateState::Detaching { stack };
-                        (NonBlockingDetach::SpawnFinisher(stop), None)
-                    }
-                }
-                other => {
-                    *state = other;
-                    (NonBlockingDetach::ReadyToStop(stop), None)
-                }
-            }
-        };
-        drop(removed);
-        step
-    }
-
     #[cfg(test)]
     pub(super) fn set_on_detach_contended(&self, hook: impl Fn() + Send + Sync + 'static) {
         let _ = self.on_detach_contended.set(Arc::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_on_idle_read(&self, hook: impl Fn() + Send + Sync + 'static) {
-        let _ = self.on_idle_read.set(Arc::new(hook));
     }
 
     #[cfg(test)]
@@ -328,22 +228,7 @@ impl InlineGate {
     }
 
     #[cfg(test)]
-    pub(super) fn is_lock_free(&self) -> bool {
-        self.state.try_lock().is_ok()
-    }
-
-    #[cfg(test)]
-    pub(super) fn lock_state_for_test(&self) -> std::sync::MutexGuard<'_, GateState> {
-        lock(&self.state)
-    }
-
-    #[cfg(test)]
     pub(super) fn is_idle(&self) -> bool {
         matches!(*lock(&self.state), GateState::Idle)
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_closed(&self) -> bool {
-        matches!(*lock(&self.state), GateState::Closed)
     }
 }

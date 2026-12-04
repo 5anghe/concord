@@ -72,10 +72,6 @@ impl TailscaleSpec {
         self.token.identity
     }
 
-    pub fn same_node(&self, other: &TailscaleSpec) -> bool {
-        self.token.identity == other.token.identity
-    }
-
     pub(crate) fn slot(&self) -> &TailnetSlot {
         &self.token.slot
     }
@@ -193,11 +189,6 @@ pub(crate) async fn run_start(task: StartTask) {
                 "[Tailscale] start aborted: previous node stop timed out for {}",
                 task.canonical_dir.display()
             );
-            let _ = task.spec.slot().apply(SlotEvent::Fail {
-                attempt_id: task.attempt.id,
-                generation: task.attempt.generation,
-                reason: ExitReason::StopTimedOut,
-            });
             if let Some(exit) = lock(&exit_slot).take() {
                 exit.finish(ExitReason::StopTimedOut);
             }

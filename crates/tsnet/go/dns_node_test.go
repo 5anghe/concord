@@ -17,7 +17,6 @@ import (
 
 	"github.com/metacubex/tailscale/health"
 	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/net/dns"
 	"github.com/metacubex/tailscale/net/netmon"
 	"github.com/metacubex/tailscale/net/tsdial"
@@ -588,13 +587,11 @@ func TestExitNodeFilteredSplitRouteDropsFromDigestAndQueryTailnet(t *testing.T) 
 		ctx:       ctx,
 		cancel:    cancel,
 		digestDue: make(chan struct{}, 1),
-		statusReader: func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-			return h.lb.Status(), h.lb.Prefs().AsStruct(), nil
-		},
+		backend:   harnessBackend{h},
 	}
 	n.attachDNSConfigHook(h.manager)
 	n.wg.Add(1)
-	go n.digestLoop()
+	go n.digestLoop(n.startExit())
 	t.Cleanup(func() {
 		cancel()
 		n.wg.Wait()

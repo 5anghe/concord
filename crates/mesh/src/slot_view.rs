@@ -1,16 +1,14 @@
-use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
-use concord_common::mesh::{MeshClaims, MeshState, MeshStatus, NameClaim};
+use concord_common::mesh::{MeshState, NameClaim};
 use concord_common::{DialEnv, SockOpts};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::claims::under_any;
+use crate::claims::{Claims, under_any};
 use crate::digest::Digest;
 use crate::launch::{Attempt, Launch};
 #[cfg(any(test, feature = "test-support"))]
@@ -38,8 +36,8 @@ impl FrozenClaims {
         self.layers.iter().any(|snap| snap.claims.name(host)) || under_any(host, &self.names)
     }
 
-    pub(crate) fn holds_addr(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.layers.iter().find_map(|snap| snap.claims.addr(ip))
+    fn holds_by(&self, ip: IpAddr, held: Held) -> Option<Arc<str>> {
+        self.layers.iter().find_map(|snap| held(&snap.claims, ip))
     }
 
     pub(crate) fn has_subnets(&self) -> bool {
@@ -54,7 +52,7 @@ pub(crate) enum GuardOrigin {
 }
 
 /// Sole claim authority of a slot (`§13.7 ③.2`).
-/// Invariant: `phase ∈ {Sealed, Retired} ⇔ matches!(authority, Authority::Frozen(_))`.
+/// The published authority for a sealed or retired slot is frozen.
 #[derive(Clone, Debug)]
 pub(crate) enum Authority {
     Own,
@@ -80,12 +78,16 @@ pub(crate) enum ActiveSub {
 }
 
 pub(crate) enum SlotPhase {
-    Staged,
+    Staged {
+        authority: Authority,
+    },
     Stopped {
+        authority: Authority,
         claims: LiveClaims,
         receipt: Option<LifecycleReceipt>,
     },
     Active {
+        authority: Authority,
         attempt: Attempt,
         sub: ActiveSub,
         gen_env: GenerationEnv,
@@ -94,35 +96,51 @@ pub(crate) enum SlotPhase {
         claims: LiveClaims,
     },
     Closing {
+        authority: Authority,
         attempt: Attempt,
         launch: Option<Arc<Launch>>,
-        kept: Authority,
-        target: ClosingTarget,
+        plan: ClosePlan,
         reason: Option<ExitReason>,
         claims: LiveClaims,
     },
     Failed {
+        authority: Authority,
         reason: String,
         receipt: Option<LifecycleReceipt>,
         claims: FailedClaims,
     },
     Sealed {
+        frozen: Arc<FrozenClaims>,
         reason: String,
         receipt: Option<LifecycleReceipt>,
     },
     Retired {
+        frozen: Arc<FrozenClaims>,
         receipt: Option<LifecycleReceipt>,
     },
 }
 
 impl SlotPhase {
+    pub(crate) fn authority(&self) -> Authority {
+        match self {
+            Self::Staged { authority }
+            | Self::Stopped { authority, .. }
+            | Self::Active { authority, .. }
+            | Self::Closing { authority, .. }
+            | Self::Failed { authority, .. } => authority.clone(),
+            Self::Sealed { frozen, .. } | Self::Retired { frozen, .. } => {
+                Authority::Frozen(frozen.clone())
+            }
+        }
+    }
+
     pub(crate) fn view_status(&self) -> ViewStatus {
         match self {
             Self::Failed { reason, .. } | Self::Sealed { reason, .. } => {
                 ViewStatus::Simple(MeshState::Failed, reason.clone())
             }
             Self::Closing {
-                target: ClosingTarget::Failed | ClosingTarget::Sealed,
+                plan: ClosePlan::Failed(_) | ClosePlan::Sealed(_),
                 reason,
                 ..
             } => ViewStatus::Simple(
@@ -137,20 +155,26 @@ impl SlotPhase {
             } => ViewStatus::Simple(MeshState::Starting, String::new()),
             Self::Active {
                 sub: ActiveSub::Running { .. },
-                tunnel: TunnelState::NeedsLogin(url),
-                ..
-            } => ViewStatus::NeedsLogin(url.clone()),
-            Self::Active {
-                sub: ActiveSub::Running { .. },
                 ..
             } => ViewStatus::Digest,
             _ => ViewStatus::Simple(MeshState::Stopped, String::new()),
         }
     }
 
+    /// The login page, possibly not yet known, when the tunnel asks for a login.
+    pub(crate) fn tunnel_login(&self) -> Option<&str> {
+        match self {
+            Self::Active {
+                tunnel: TunnelState::NeedsLogin(url),
+                ..
+            } => Some(url),
+            _ => None,
+        }
+    }
+
     pub(crate) fn claims_state(&self) -> ClaimsState {
         match self {
-            Self::Staged => ClaimsState::Unsettled,
+            Self::Staged { .. } => ClaimsState::Unsettled,
             Self::Stopped { claims, .. }
             | Self::Active { claims, .. }
             | Self::Closing { claims, .. } => match claims {
@@ -237,8 +261,14 @@ pub(crate) enum FailedClaims {
 pub(crate) enum ClosingTarget {
     Stopped,
     Failed,
-    Sealed,
     Retired,
+}
+
+pub(crate) enum ClosePlan {
+    Stopped(Authority),
+    Failed(Authority),
+    Sealed(Arc<FrozenClaims>),
+    Retired(Arc<FrozenClaims>),
 }
 
 pub(crate) enum TunnelState {
@@ -270,7 +300,6 @@ pub(crate) struct StepOutcome {
     pub(crate) effect: SlotEffect,
     pub(crate) stop_launch: Option<CancellationToken>,
     pub(crate) dropped_launch: Option<Arc<Launch>>,
-    pub(crate) dropped_authority: Option<Authority>,
     pub(crate) persist: Option<SuffixWrite>,
 }
 
@@ -281,7 +310,6 @@ impl StepOutcome {
             effect,
             stop_launch: None,
             dropped_launch: None,
-            dropped_authority: None,
             persist: None,
         }
     }
@@ -297,11 +325,6 @@ impl StepOutcome {
     ) -> Self {
         self.stop_launch = stop_launch;
         self.dropped_launch = dropped_launch;
-        self
-    }
-
-    pub(crate) fn with_dropped_authority(mut self, authority: Option<Authority>) -> Self {
-        self.dropped_authority = authority;
         self
     }
 
@@ -481,6 +504,23 @@ pub(crate) enum NameVerdict {
     NotMine,
 }
 
+pub(crate) enum HeldName {
+    Answer(ViewPermit),
+    Wait(u64),
+    Refuse,
+}
+
+impl NameVerdict {
+    pub(crate) fn held(self) -> Option<HeldName> {
+        match self {
+            Self::Answer(permit) => Some(HeldName::Answer(permit)),
+            Self::Wait { rev, .. } => Some(HeldName::Wait(rev)),
+            Self::Refuse => Some(HeldName::Refuse),
+            Self::NotMine => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AddrVerdict {
     Dial(ViewPermit),
@@ -493,8 +533,9 @@ pub(crate) enum AddrVerdict {
 #[derive(Clone, Debug)]
 pub(crate) enum ViewStatus {
     Simple(MeshState, String),
-    NeedsLogin(String),
     Digest,
+    /// The digest, overridden by the tunnel asking for a login at this URL, if it knows it yet.
+    Login(String),
 }
 
 /// Lock-free atomic snapshot read by `ScopedClaims`, `TailscaleOutbound`, and `Mesh::status`.
@@ -505,36 +546,13 @@ pub(crate) struct PublishedView {
     pub(crate) claims: ClaimsState,
     pub(crate) authority: Authority,
     pub(crate) waiting_guarded: bool,
-    pub(crate) is_needs_login: bool,
+    pub(crate) needs_login: bool,
     pub(crate) status: ViewStatus,
     pub(crate) snapshot: Arc<Snapshot>,
     pub(crate) remembered_suffixes: Arc<Vec<String>>,
 }
 
 impl PublishedView {
-    pub(crate) fn mesh_status(&self) -> MeshStatus {
-        match &self.status {
-            ViewStatus::Simple(state, error) => MeshStatus {
-                state: *state,
-                error: error.clone(),
-                ..Default::default()
-            },
-            ViewStatus::Digest => self.snapshot.digest.status(),
-            ViewStatus::NeedsLogin(url) => {
-                let mut status = self.snapshot.digest.status();
-                status.state = MeshState::NeedsLogin;
-                if !url.is_empty() {
-                    status.login_url = url.clone();
-                }
-                status
-            }
-        }
-    }
-
-    pub(crate) fn is_controllable(&self) -> bool {
-        matches!(self.status, ViewStatus::Digest) && self.snapshot.digest.running()
-    }
-
     pub(crate) fn permit(&self) -> ViewPermit {
         ViewPermit {
             generation: self.generation,
@@ -567,7 +585,7 @@ impl PublishedView {
                     } else {
                         NameVerdict::Refuse
                     }
-                } else if !self.is_needs_login
+                } else if !self.needs_login
                     && remembered
                     && matches!(
                         self.claims,
@@ -616,24 +634,21 @@ impl PublishedView {
         }
     }
 
-    fn addr_owner(&self, ip: IpAddr) -> Option<AddrOwner> {
+    fn addr_owner(&self, ip: IpAddr, held: Held) -> Option<(AddrOwner, Arc<str>)> {
+        let live = || Some((AddrOwner::Live, held(&self.snapshot.claims, ip)?));
+        let frozen = |claims: &FrozenClaims| Some((AddrOwner::Frozen, claims.holds_by(ip, held)?));
         match &self.authority {
-            Authority::Frozen(frozen) => frozen.holds_addr(ip).map(AddrOwner::Frozen),
-            Authority::Guarded { frozen, .. } => self
-                .snapshot
-                .claims
-                .addr(ip)
-                .map(AddrOwner::Live)
-                .or_else(|| frozen.holds_addr(ip).map(AddrOwner::Frozen)),
-            Authority::Own => self.snapshot.claims.addr(ip).map(AddrOwner::Live),
+            Authority::Frozen(claims) => frozen(claims),
+            Authority::Guarded { frozen: claims, .. } => live().or_else(|| frozen(claims)),
+            Authority::Own => live(),
         }
     }
 
     pub(crate) fn judge_addr(&self, ip: IpAddr) -> AddrVerdict {
-        match self.addr_owner(ip) {
-            Some(AddrOwner::Live(_)) => AddrVerdict::Dial(self.permit()),
-            Some(AddrOwner::Frozen(_)) if self.waiting_guarded => AddrVerdict::Wait(self.rev),
-            Some(AddrOwner::Frozen(_)) => AddrVerdict::Refuse,
+        match self.addr_owner(ip, Claims::addr) {
+            Some((AddrOwner::Live, _)) => AddrVerdict::Dial(self.permit()),
+            Some((AddrOwner::Frozen, _)) if self.waiting_guarded => AddrVerdict::Wait(self.rev),
+            Some((AddrOwner::Frozen, _)) => AddrVerdict::Refuse,
             None => AddrVerdict::NotMine,
         }
     }
@@ -648,9 +663,11 @@ impl PublishedView {
     }
 
     pub(crate) fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.addr_owner(ip).map(|owner| match owner {
-            AddrOwner::Live(name) | AddrOwner::Frozen(name) => name,
-        })
+        self.addr_owner(ip, Claims::addr).map(|(_, name)| name)
+    }
+
+    pub(crate) fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.addr_owner(ip, Claims::subnet).map(|(_, name)| name)
     }
 
     pub(crate) fn has_subnets(&self) -> bool {
@@ -668,7 +685,7 @@ impl PublishedView {
             Authority::Frozen(_) => false,
             Authority::Guarded { .. } => {
                 self.waiting_guarded
-                    || (!self.is_needs_login
+                    || (!self.needs_login
                         && matches!(
                             self.claims,
                             ClaimsState::Unsettled | ClaimsState::PendingRestart
@@ -679,43 +696,6 @@ impl PublishedView {
                 ClaimsState::Unsettled | ClaimsState::PendingRestart
             ),
         }
-    }
-}
-
-pub(crate) struct ScopedClaims {
-    slot: TailnetSlot,
-}
-
-impl ScopedClaims {
-    pub(crate) fn new(slot: TailnetSlot) -> Self {
-        Self { slot }
-    }
-}
-
-#[async_trait]
-impl MeshClaims for ScopedClaims {
-    fn name(&self, host: &str) -> NameClaim {
-        self.slot.name(host)
-    }
-
-    fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.slot.addr(ip)
-    }
-
-    fn has_subnets(&self) -> bool {
-        self.slot.has_subnets()
-    }
-
-    fn completions(&self, host: &str) -> Vec<String> {
-        self.slot.completions(host)
-    }
-
-    async fn answer(&self, host: &str, query: &[u8]) -> io::Result<Vec<u8>> {
-        self.slot.answer(host, query).await
-    }
-
-    async fn settled(&self) {
-        self.slot.settled().await;
     }
 }
 
@@ -735,9 +715,11 @@ pub(crate) enum TeardownEvent {
 }
 
 enum AddrOwner {
-    Live(Arc<str>),
-    Frozen(Arc<str>),
+    Live,
+    Frozen,
 }
+
+type Held = fn(&Claims, IpAddr) -> Option<Arc<str>>;
 
 /// Desired target phase for a candidate commit (`ConfigureStopped` vs `EnsureRunning`).
 #[derive(Clone, Copy, PartialEq, Eq)]

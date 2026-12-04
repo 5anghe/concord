@@ -48,9 +48,11 @@ static void cts_test_note(void) {
     atomic_fetch_add(&cts_test_calls, 1);
     if (atomic_load(&cts_test_stopped)) atomic_fetch_add(&cts_test_late, 1);
 }
+extern void cts_test_go_readable(void);
 static void t_readable(void *u) {
     cts_test_note();
     atomic_fetch_add(&cts_test_readables, 1);
+    cts_test_go_readable();
 }
 static void t_writable(void *u) { cts_test_note(); }
 static int32_t t_prepare(void *u, int64_t fd, int32_t f, int32_t d, const char *a, size_t l) {
@@ -111,10 +113,13 @@ static void cts_test_keep(char *into, size_t cap, const char *from, size_t len) 
     if (from != NULL) memcpy(into, from, n); else n = 0;
     into[n] = 0;
 }
-static void t_control(void *u, uint64_t id, const char *r, size_t l, const char *e, size_t el) {
+static atomic_int cts_test_reply_result;
+static void t_control(void *u, uint64_t id, int32_t result, const char *text, size_t len) {
     cts_test_note();
-    cts_test_keep(cts_test_reply, sizeof cts_test_reply, r, l);
-    cts_test_keep(cts_test_reply_error, sizeof cts_test_reply_error, e, el);
+    atomic_store(&cts_test_reply_result, result);
+    int ok = result == CTS_CONTROL_OK;
+    cts_test_keep(cts_test_reply, sizeof cts_test_reply, text, ok ? len : 0);
+    cts_test_keep(cts_test_reply_error, sizeof cts_test_reply_error, text, ok ? 0 : len);
     atomic_store(&cts_test_reply_id, id);
     atomic_fetch_add(&cts_test_replies, 1);
 }
@@ -122,6 +127,7 @@ static long cts_test_reply_count(void) { return atomic_load(&cts_test_replies); 
 static unsigned long long cts_test_last_reply_id(void) { return atomic_load(&cts_test_reply_id); }
 static const char *cts_test_last_reply(void) { return cts_test_reply; }
 static const char *cts_test_last_reply_error(void) { return cts_test_reply_error; }
+static int cts_test_last_reply_result(void) { return atomic_load(&cts_test_reply_result); }
 
 static cts_callbacks cts_test_cb = {
     0, t_readable, t_writable, t_prepare, t_event, t_dns, t_lookup, t_verbose,
@@ -372,6 +378,8 @@ func testReplies() int64 { return int64(C.cts_test_reply_count()) }
 func testLastReply() (uint64, string, string) {
 	return uint64(C.cts_test_last_reply_id()), C.GoString(C.cts_test_last_reply()), C.GoString(C.cts_test_last_reply_error())
 }
+
+func testLastReplyTimedOut() bool { return C.cts_test_last_reply_result() == C.CTS_CONTROL_TIMEOUT }
 
 func testTun() *packetTun { return newPacketTun(C.cts_test_callbacks(), newGate(), nil) }
 

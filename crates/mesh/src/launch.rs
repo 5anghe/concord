@@ -208,18 +208,15 @@ impl Launch {
             node: attempt.node.clone(),
         });
         let owner = tasks.clone();
-        assert!(
-            tasks.spawn_to_end(supervise(
-                bridge,
-                attempt.node,
-                desired,
-                owner,
-                attempt.stop,
-                swap_grace,
-                exit_guard,
-            )),
-            "Launch::spawn_supervise requires a Tokio runtime"
-        );
+        tasks.spawn_to_end(supervise(
+            bridge,
+            attempt.node,
+            desired,
+            owner,
+            attempt.stop,
+            swap_grace,
+            exit_guard,
+        ));
         launch
     }
 
@@ -231,32 +228,31 @@ impl Launch {
         let _ = self.node.with(NodeOps::link_changed);
     }
 
-    pub(super) async fn control(&self, request: &str) -> io::Result<String> {
+    pub(super) async fn control(
+        self: &Arc<Self>,
+        tasks: &Tasks,
+        request: String,
+    ) -> io::Result<String> {
         let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
-        let (id, rx) = self.bridge.next_control();
-        let _cancel = CancelControl(self.bridge.clone(), id);
-        self.admit_control(id, deadline, |_| request.to_string())?;
-        await_control(rx, deadline).await
+        self.control_until(tasks, deadline, move |_| request).await
     }
 
-    pub(super) async fn control_slot_until(
-        slot: TailnetSlot,
+    /// The request stays registered only as long as this future. The node gate and the FFI submit
+    /// run on a blocking worker so `deadline` bounds the caller's wait while the gate is held; the
+    /// worker itself is not cancelled.
+    pub(super) async fn control_until(
+        self: &Arc<Self>,
         tasks: &Tasks,
         deadline: tokio::time::Instant,
         build_req: impl FnOnce(Duration) -> String + Send + 'static,
     ) -> io::Result<String> {
-        let admit = tasks.spawn_blocking(move || {
-            let (_, launch) = slot.controllable()?;
-            let (id, rx) = launch.bridge.next_control();
-            let cancel = CancelControl(launch.bridge.clone(), id);
-            launch.admit_control(id, deadline, build_req)?;
-            Ok::<_, io::Error>((cancel, rx))
-        });
-        let (_cancel, rx) = match tokio::time::timeout_at(deadline, admit).await {
-            Ok(Ok(res)) => res?,
-            Ok(Err(_)) => return Err(io::Error::from(io::ErrorKind::BrokenPipe)),
-            Err(_) => return Err(io::Error::from(io::ErrorKind::TimedOut)),
-        };
+        let (id, rx) = self.bridge.next_control();
+        let _cancel = CancelControl(self.bridge.clone(), id);
+        let launch = self.clone();
+        blocking_until(tasks, deadline, move || {
+            launch.admit_control(id, deadline, build_req)
+        })
+        .await?;
         await_control(rx, deadline).await
     }
 
@@ -266,8 +262,7 @@ impl Launch {
         deadline: tokio::time::Instant,
         build_req: impl FnOnce(Duration) -> String,
     ) -> io::Result<()> {
-        let generation = self.bridge.attempt().generation;
-        self.node.with_admitted(generation, |node| {
+        self.node.with(|node| {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
@@ -282,6 +277,18 @@ impl Launch {
     #[cfg(test)]
     pub(super) fn pending_control_count(&self) -> usize {
         self.bridge.pending_control_count()
+    }
+}
+
+pub(super) async fn blocking_until<T: Send + 'static>(
+    tasks: &Tasks,
+    deadline: tokio::time::Instant,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    match tokio::time::timeout_at(deadline, tasks.spawn_blocking(work)).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+        Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
     }
 }
 
@@ -390,7 +397,7 @@ impl ActiveStack {
                 tunnel.bridge().name(),
                 swap_grace.as_secs()
             );
-            tunnel.defer_on_timeout();
+            tunnel.request_stop();
             drop(rx_return);
             after_detach();
             return None;
@@ -456,34 +463,6 @@ async fn await_teardown(
             None
         }
     }
-}
-
-async fn publish_ready(
-    bridge: &Bridge,
-    slot: &TailnetSlot,
-    generation: u64,
-    target_ver: u64,
-    tunnel: &Arc<Tunnel>,
-) {
-    #[cfg(test)]
-    {
-        let pause = lock(&bridge.before_publish_ready).take();
-        if let Some((entered, release)) = pause {
-            entered.notify_one();
-            release.notified().await;
-        }
-    }
-    let _ = bridge;
-    let res = slot.apply(SlotEvent::Tunnel {
-        generation,
-        target_ver,
-        update: TunnelUpdate::Ready(tunnel.clone()),
-    });
-    #[cfg(test)]
-    if let Some(tx) = lock(&bridge.on_publish_ready_result).as_ref() {
-        let _ = tx.send((target_ver, res));
-    }
-    let _ = res;
 }
 
 enum Reclaim {
@@ -579,7 +558,6 @@ async fn supervise(
                 "[Tailscale]({}) RX ring unavailable; failing node",
                 bridge.name()
             );
-            declare_supervise_fail(slot, &bridge, generation, ExitReason::RxRingUnavailable);
             exit_guard.finish(ExitReason::RxRingUnavailable);
             return;
         }
@@ -618,11 +596,11 @@ async fn supervise(
                 }
             }
             DesiredStack::Run(addrs) => {
-                if let Some(current) = active.as_ref()
+                let tunnel = if let Some(current) = active.as_ref()
                     && current.tunnel.addrs() == addrs.as_slice()
                     && current.tunnel.usable()
                 {
-                    publish_ready(&bridge, slot, generation, target_ver, &current.tunnel).await;
+                    current.tunnel.clone()
                 } else {
                     match reclaim_active(
                         &mut active,
@@ -652,8 +630,13 @@ async fn supervise(
                         ActiveStack::wire(bridge.clone(), node.clone(), rx, addrs, &tasks, &stop);
                     let tunnel = next.tunnel.clone();
                     active = Some(next);
-                    publish_ready(&bridge, slot, generation, target_ver, &tunnel).await;
-                }
+                    tunnel
+                };
+                let _ = slot.apply(SlotEvent::Tunnel {
+                    generation,
+                    target_ver,
+                    update: TunnelUpdate::Ready(tunnel),
+                });
             }
         }
         match await_supervise_wake(&stop, active.as_mut(), &mut desired).await {
@@ -719,6 +702,7 @@ pub(super) mod tests {
         pub(in super::super) in_visit: AtomicBool,
         pub(in super::super) inline_calls: AtomicUsize,
         pub(in super::super) rx_dropped: AtomicBool,
+        on_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         pause_once: AtomicBool,
         pause_inline_once: AtomicBool,
         release_visit: (Mutex<bool>, std::sync::Condvar),
@@ -759,6 +743,10 @@ pub(super) mod tests {
         fn open(&mut self) {
             self.log.opens.fetch_add(1, Ordering::SeqCst);
             lock(&self.log.events).push("open");
+            let hook = lock(&self.log.on_open).take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
 
         fn close(&mut self) {
@@ -823,6 +811,7 @@ pub(super) mod tests {
     }
 
     pub(in super::super) type SendHook = Box<dyn Fn(&[u8]) + Send + Sync>;
+    pub(in super::super) type DnsHook = Box<dyn Fn(u64, &[u8]) -> bool + Send + Sync>;
     pub(in super::super) type ControlHook = Box<dyn Fn(u64, &str) -> bool + Send + Sync>;
 
     #[derive(Default)]
@@ -834,6 +823,7 @@ pub(super) mod tests {
         pub(in super::super) block_send: AtomicBool,
         pub(in super::super) no_rx: AtomicBool,
         pub(in super::super) on_send: Mutex<Option<SendHook>>,
+        pub(in super::super) on_dns: Mutex<Option<DnsHook>>,
         pub(in super::super) on_control: Mutex<Option<ControlHook>>,
     }
 
@@ -868,8 +858,10 @@ pub(super) mod tests {
             }))
         }
 
-        fn query_dns(&self, _id: u64, _query: &[u8]) -> bool {
-            false
+        fn query_dns(&self, id: u64, query: &[u8]) -> bool {
+            lock(&self.state.on_dns)
+                .as_ref()
+                .is_some_and(|reply| reply(id, query))
         }
 
         fn control(&self, id: u64, request: &str) -> bool {
@@ -1378,7 +1370,7 @@ pub(super) mod tests {
             let state = Arc::new(MockState::default());
             state.block_send.store(true, Ordering::SeqCst);
             let slot = TailnetSlot::for_test(
-                Arc::new(Tailnet::ephemeral()),
+                Tailnet::ephemeral(),
                 PathBuf::from("/tmp/launch-bp-direct"),
                 DirReceipts::default(),
                 tracked.tasks.clone(),
@@ -1386,7 +1378,6 @@ pub(super) mod tests {
             let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
             let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, &tracked.tasks);
             attempt.generation = 1;
-            attempt.node.set_generation(1);
             let exit = AttemptExit::for_start(
                 slot.clone(),
                 attempt.clone(),
@@ -1522,7 +1513,7 @@ pub(super) mod tests {
         let tracked = crate::testing::Tracked::new();
         let state = Arc::new(MockState::default());
         let slot = TailnetSlot::for_test(
-            Arc::new(Tailnet::ephemeral()),
+            Tailnet::ephemeral(),
             PathBuf::from("/tmp/launch-pre-poll"),
             DirReceipts::default(),
             tracked.tasks.clone(),
@@ -1608,38 +1599,64 @@ pub(super) mod tests {
         wait_until(|| h.state.dropped.load(Ordering::SeqCst)).await;
     }
 
+    #[tokio::test]
+    async fn an_expired_control_request_is_not_submitted_through_an_open_node_gate() {
+        let tracked = crate::testing::Tracked::new();
+        let h = mock_launch(&tracked.tasks);
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let seen = submitted.clone();
+        *lock(&h.state.on_control) = Some(Box::new(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        let err = h
+            .launch
+            .admit_control(0, tokio::time::Instant::now(), |_| "{}".into())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(submitted.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_login_arriving_while_the_stack_opens_is_not_overwritten_by_that_stack() {
+        let tracked = crate::testing::Tracked::new();
+        let h = mock_launch(&tracked.tasks);
+        let bridge = h.bridge.clone();
+        *lock(&h.state.handover.on_open) = Some(Box::new(move || {
+            bridge.event(Event::LoginUrl("https://login.test/open"));
+        }));
+        h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+        wait_until(|| h.state.handover.closes.load(Ordering::SeqCst) == 1).await;
+        let err = failed(wait_tunnel(&h.slot, WAIT).await);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("https://login.test/open"));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn target_version_handles_aba_coalescing_needs_login_interleaving_and_stale_clear() {
         let tracked = crate::testing::Tracked::new();
         let h = mock_launch(&tracked.tasks);
         let (slot, generation) = h.bridge.slot();
 
-        // Pin `Bridge::publish_target` ordering right inside `TailnetSlot::apply_tunnel`:
-        // when `slot` commits `target_ver`, the real `watch` channel MUST NOT have published
-        // `target_ver` yet (moving even ONLY `desired.send_replace` 1 line above `slot.apply`
-        // fails this assertion deterministically).
-        let bridge_for_watch = h.bridge.clone();
-        slot.set_on_tunnel_target_commit(Some(Box::new(move |ver| {
-            let watch_ver = bridge_for_watch.watch_ver();
-            assert!(
-                watch_ver < ver,
-                "Bridge::publish_target published watch version {watch_ver} before slot committed {ver}"
-            );
+        let desired = crate::tunnel::tests::desired_receiver(&h.bridge);
+        let (pending_tx, pending_rx) = std::sync::mpsc::sync_channel(1);
+        let (publish_tx, publish_rx) = std::sync::mpsc::sync_channel(1);
+        slot.set_after_drain_hook(Some(Box::new(move || {
+            pending_tx.send(()).unwrap();
+            publish_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         })));
-
-        // Observe every real `ApplyResult` returned by production `publish_ready`.
-        let (ready_res_tx, ready_res_rx) = std::sync::mpsc::channel();
-        *lock(&h.bridge.on_publish_ready_result) = Some(ready_res_tx);
-
-        // A: establish running stack on 100.64.0.2 (v1).
-        h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+        let bridge = h.bridge.clone();
+        let publisher = std::thread::spawn(move || {
+            bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
+        });
+        pending_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let before_publish = desired.borrow().0;
+        publish_tx.send(()).unwrap();
+        publisher.join().unwrap();
+        assert_eq!(before_publish, 0, "target watch led the slot publication");
+        assert_eq!(desired.borrow().0, 1);
         let first = wait_tunnel(slot, SWAP_WAIT).await.unwrap();
         assert_eq!(first.addrs(), &[IpAddr::from([100, 64, 0, 2])]);
-        assert!(matches!(
-            ready_res_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (1, ApplyResult::Applied)
-        ));
-
         // Part C: same-version `Cleared(v1)` arriving after `Ready(v1)` is rejected.
         assert!(matches!(
             slot.apply(SlotEvent::Tunnel {
@@ -1672,54 +1689,29 @@ pub(super) mod tests {
             Arc::ptr_eq(&first, &recovered),
             "coalesced A -> B -> A must reuse the exact same Arc<Tunnel> at target_ver 3"
         );
-        assert!(matches!(
-            ready_res_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (3, ApplyResult::Applied)
-        ));
-
-        // Part B: Production `publish_ready` vs `NeedsLogin` interleaving + future-version Ready:
-        // Pause production `supervise` right before it calls `slot.apply(Ready(v4))`, publish
-        // `NeedsLogin(v5)` into `slot` (verified committed BEFORE watch via `on_watch_publish`),
-        // then release `supervise` and assert its REAL stale `Ready(v4)` returns `Rejected`!
-        let pub_entered = Arc::new(Notify::new());
-        let pub_release = Arc::new(Notify::new());
-        *lock(&h.bridge.before_publish_ready) = Some((pub_entered.clone(), pub_release.clone()));
-        let pub_fut = pub_entered.notified();
-        tokio::pin!(pub_fut);
-        pub_fut.as_mut().enable();
-        h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.4"}"#));
-        tokio::time::timeout(Duration::from_secs(2), pub_fut)
-            .await
-            .expect("supervise did not reach publish_ready boundary");
-        h.bridge.event(Event::LoginUrl("https://login.test/v5"));
+        // Part B: after `NeedsLogin(v4)`, neither the stale `Ready(v3)` nor a future `Ready(v5)`
+        // may land.
+        h.bridge.event(Event::LoginUrl("https://login.test/v4"));
         assert_eq!(
             slot.needs_login_url().as_deref(),
-            Some("https://login.test/v5")
+            Some("https://login.test/v4")
         );
-        pub_release.notify_one();
-        let (stale_ver, stale_res) = ready_res_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("production publish_ready(v4) did not complete after release");
-        assert_eq!(stale_ver, 4);
-        assert!(
-            matches!(stale_res, ApplyResult::Rejected),
-            "real stale production Ready(v4) after NeedsLogin(v5) must return Rejected, got {stale_res:?}"
-        );
-        // Future-version `Ready(v5 + 1)` must also be rejected (strict `target_ver == cur_ver`).
-        assert!(matches!(
-            slot.apply(SlotEvent::Tunnel {
-                generation,
-                target_ver: 6,
-                update: TunnelUpdate::Ready(recovered.clone()),
-            }),
-            ApplyResult::Rejected
-        ));
+        for target_ver in [3, 5] {
+            assert!(matches!(
+                slot.apply(SlotEvent::Tunnel {
+                    generation,
+                    target_ver,
+                    update: TunnelUpdate::Ready(recovered.clone()),
+                }),
+                ApplyResult::Rejected
+            ));
+        }
         let err = wait_tunnel(slot, SWAP_WAIT)
             .await
             .err()
             .expect("slot must remain NeedsLogin");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        assert!(err.to_string().contains("https://login.test/v5"));
+        assert!(err.to_string().contains("https://login.test/v4"));
     }
 
     #[test]
@@ -1737,7 +1729,6 @@ pub(super) mod tests {
             }
         }
 
-        // Part 1: Tokio blocking pool shut down -> falls back to `"tsnet-stop"` OS thread.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1775,34 +1766,6 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(*receipt.borrow(), "receipt did not flip true after drop");
-
-        // Part 2: Per-dispatch OS thread spawn failure bound directly to `slot2`'s `CloseTicket`
-        // (zero process-global toggle) -> node is leaked via `ManuallyDrop` and receipt stays false.
-        struct DropCounter(Arc<AtomicUsize>);
-        impl Drop for DropCounter {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        let drops = Arc::new(AtomicUsize::new(0));
-        let (slot2, receipt2) = NodeSlot::new_for_test_with_receipt(ManagedNode::Stub {
-            _guard: Box::new(DropCounter(drops.clone())),
-            sent_packets: None,
-            dns: None,
-        });
-        let receipt2 = receipt2.done;
-        slot2.inject_os_thread_spawn_failure();
-        let ticket2 = slot2.take_close_ticket().expect("node ticket");
-        ticket2.dispatch_on(&tasks);
-        assert_eq!(
-            drops.load(Ordering::SeqCst),
-            0,
-            "failed tsnet-stop thread spawn must leak node instead of dropping on caller thread"
-        );
-        assert!(
-            !*receipt2.borrow(),
-            "failed tsnet-stop thread spawn must not falsely complete shutdown receipt"
-        );
     }
 
     /// §13.7 ⑧.1 / ⑤.6a (r16 #4): when `Node` has no RX ring and never receives `Addrs` (stays
@@ -1815,7 +1778,7 @@ pub(super) mod tests {
         let receipts = DirReceipts::default();
         let dir = PathBuf::from("/tmp/r16-4-ringless");
         let slot = TailnetSlot::for_test(
-            Arc::new(Tailnet::ephemeral()),
+            Tailnet::ephemeral(),
             dir.clone(),
             receipts.clone(),
             tracked.tasks.clone(),
@@ -2091,10 +2054,6 @@ pub(super) mod tests {
             entered_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("Bridge::readable did not borrow stack");
-            assert!(
-                held_tunnel.stack.inner_is_unlocked(),
-                "barrier must fire before Bridge::readable enters Stack.inner"
-            );
 
             if trigger_fail {
                 h.bridge.event(Event::Failed("control-plane-lost"));
@@ -2119,10 +2078,6 @@ pub(super) mod tests {
             assert!(
                 !held_tunnel.usable(),
                 "parent cancel must mark held tunnel unusable immediately"
-            );
-            assert!(
-                held_tunnel.stack.inner_is_unlocked(),
-                "driver must NOT lock Stack.inner or stop before Bridge.inline detach completes"
             );
             assert_eq!(
                 h.state.handover.closes.load(Ordering::SeqCst),
@@ -2413,8 +2368,8 @@ pub(super) mod tests {
                 "receipt.drained() must stay pending while lingering borrow keeps send/drive alive"
             );
 
-            // Release the stuck callback AFTER timeout: DeferredStop fires off-lock, closes & drops
-            // DirectRx (never returned to a replacement stack), seals Bridge Closed, and drains tracker.
+            // Release the stuck callback AFTER timeout: the deferred stop fires off-lock, closes and
+            // drops DirectRx (never returned to a replacement stack), and drains the tracker.
             release_tx.send(()).unwrap();
             cb_thread.join().unwrap();
 
@@ -2424,8 +2379,7 @@ pub(super) mod tests {
             )
             .await
             .expect("attempt must drain cleanly once lingering callback exits");
-            assert!(h.bridge.is_inline_closed());
-            assert!(!h.bridge.attach_inline(first.stack.clone()));
+            assert!(h.bridge.is_inline_idle());
             assert_eq!(h.state.handover.closes.load(Ordering::SeqCst), 1);
             assert_eq!(h.state.handover.opens.load(Ordering::SeqCst), 1);
             assert!(h.state.handover.rx_dropped.load(Ordering::SeqCst));

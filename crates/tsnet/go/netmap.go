@@ -214,23 +214,16 @@ func (n *node) digestChanged() {
 	}
 }
 
-func (n *node) readStatus(ctx context.Context) (*ipnstate.Status, error) {
-	if n.statusReader != nil {
-		status, _, err := n.statusReader(ctx)
-		return status, err
-	}
-	lc, err := n.server.LocalClient()
+func (b serverBackend) status(ctx context.Context) (*ipnstate.Status, error) {
+	lc, err := b.n.server.LocalClient()
 	if err != nil {
 		return nil, err
 	}
 	return lc.Status(ctx)
 }
 
-func (n *node) readStatusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-	if n.statusReader != nil {
-		return n.statusReader(ctx)
-	}
-	lc, err := n.server.LocalClient()
+func (b serverBackend) statusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	lc, err := b.n.server.LocalClient()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -270,9 +263,26 @@ func checkedDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs
 	return buildDigest(status, effDNS, prefs), nil
 }
 
-func (n *node) digestLoop() {
+// startExit applies the configured exit node IP on its first call and reports whether it did.
+func (n *node) startExit() func() bool {
+	pending := n.exitNodeByIP()
+	return func() bool {
+		if !pending {
+			return false
+		}
+		pending = false
+		ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
+		defer cancel()
+		err := n.backend.setExitNodeIP(ctx, n.cfg.ExitNode)
+		if err != nil {
+			n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
+		}
+		return err == nil
+	}
+}
+
+func (n *node) digestLoop(startExit func() bool) {
 	defer n.wg.Done()
-	exitPending := n.exitNodeByIP()
 	var last []byte
 	for {
 		select {
@@ -280,12 +290,9 @@ func (n *node) digestLoop() {
 			return
 		case <-n.digestDue:
 		}
-		status, prefs, err := n.readStatusAndPrefs(n.ctx)
-		if err == nil && exitPending && status.BackendState == ipn.Running.String() && n.effectiveDNS.Load() != nil {
-			exitPending = false
-			if exitErr := n.applyExitNodeIP(); exitErr != nil {
-				n.emit(C.CTS_EVENT_ERROR, "exit node: "+exitErr.Error())
-			} else if s2, p2, err2 := n.readStatusAndPrefs(n.ctx); err2 == nil {
+		status, prefs, err := n.backend.statusAndPrefs(n.ctx)
+		if err == nil && status.BackendState == ipn.Running.String() && n.effectiveDNS.Load() != nil && startExit() {
+			if s2, p2, err2 := n.backend.statusAndPrefs(n.ctx); err2 == nil {
 				status, prefs = s2, p2
 			}
 		}

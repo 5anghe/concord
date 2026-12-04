@@ -35,7 +35,7 @@ impl Mesh {
                     .map(|guard| (cur.slot().clone(), guard))
             });
         let (slot, guard) = matching.unwrap_or_else(|| {
-            let tailnet = Arc::new(Tailnet::from_store(make_store()));
+            let tailnet = Tailnet::from_store(make_store());
             let slot = TailnetSlot::for_mesh(
                 tailnet,
                 canonical_dir.to_path_buf(),
@@ -81,9 +81,7 @@ impl Mesh {
                             let _ = release.await;
                         }
                     }
-                    self.lock_current()
-                        .dirs
-                        .settle_draining(canonical_dir, ver, &rx);
+                    self.lock_current().dirs.settle_draining(canonical_dir, ver);
                 }
                 PendingDirStage::LoadDisk { ver } => {
                     let loaded = read_state_file(&*file);
@@ -182,6 +180,10 @@ impl MeshClaims for Mesh {
 
     fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
         self.inner.active.load().addr(ip)
+    }
+
+    fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.inner.active.load().subnet(ip)
     }
 
     fn has_subnets(&self) -> bool {

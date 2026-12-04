@@ -2363,6 +2363,12 @@ func (s *Server) Sys() *tsd.System {
 	return s.sys
 }
 
+// Logout logs the node out on its LocalBackend, so the error keeps the cause the
+// LocalAPI would flatten into text. Call it only after Start succeeded.
+func (s *Server) Logout(ctx context.Context) error {
+	return s.lb.Logout(ctx, ipnauth.Self)
+}
+
 type listenKey struct {
 	network string
 	host    netip.Addr // or zero value for unspecified

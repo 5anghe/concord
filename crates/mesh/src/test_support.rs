@@ -2,11 +2,10 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
 
 use concord_common::Tasks;
-use concord_common::sync::lock;
 use concord_platform::Platform;
 use concord_tsnet::{Event, Host, Library};
 use tokio_util::sync::CancellationToken;
@@ -20,24 +19,6 @@ use crate::tailnet::Tailnet;
 use crate::tunnel::{Bridge, Start};
 
 pub use crate::slot_view::WaitDrainingHook;
-
-#[derive(Default)]
-pub(crate) struct DrainTestHooks {
-    on_slot_lock_contended: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-}
-
-impl DrainTestHooks {
-    pub(crate) fn set_on_slot_lock_contended(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *lock(&self.on_slot_lock_contended) = hook;
-    }
-
-    pub(crate) fn fire_on_slot_lock_contended(&self) {
-        let hook = lock(&self.on_slot_lock_contended).clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-}
 
 /// Opaque startup arguments passed by `Mesh` into a test starter.
 pub struct StartArgs(Start);
@@ -149,7 +130,7 @@ impl TestSlotClaims {
     pub fn new() -> Self {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::for_test(
-            Arc::new(Tailnet::ephemeral()),
+            Tailnet::ephemeral(),
             std::path::PathBuf::new(),
             DirReceipts::default(),
             tasks.clone(),

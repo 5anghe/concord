@@ -9,6 +9,7 @@
 //! the library sees IP packets only.
 
 use std::ffi::{c_char, c_void};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -29,7 +30,7 @@ pub use rx_ring::{RX_SLOTS, RX_STRIDE, RxRing};
 #[cfg(feature = "test-support")]
 pub use test_support::{StubFfiHooks, clear_stub_library_hooks, install_stub_library};
 
-const ABI_VERSION: i32 = 6;
+const ABI_VERSION: i32 = 8;
 /// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
@@ -40,6 +41,8 @@ const EVENT_ERROR: i32 = 5;
 const EVENT_DEBUG: i32 = 6;
 const EVENT_FAILED: i32 = 7;
 const EVENT_NETMAP: i32 = 8;
+const CONTROL_OK: i32 = 0;
+const CONTROL_TIMEOUT: i32 = 2;
 const IO_TIMEOUT: i64 = -1;
 const IO_FAILED: i64 = -2;
 const IO_CLOSED: i64 = -3;
@@ -77,8 +80,7 @@ struct Callbacks {
         unsafe extern "C" fn(*const c_void, i64, *const u8, usize, *const c_char, usize) -> i64,
     conn_deadline: unsafe extern "C" fn(*const c_void, i64, i32, i64),
     conn_close: unsafe extern "C" fn(*const c_void, i64),
-    control_reply:
-        unsafe extern "C" fn(*const c_void, u64, *const c_char, usize, *const c_char, usize),
+    control_reply: unsafe extern "C" fn(*const c_void, u64, i32, *const c_char, usize),
 }
 
 type StartFn =
@@ -565,21 +567,24 @@ unsafe extern "C" fn on_dns_answer(
 unsafe extern "C" fn on_control_reply(
     user: *const c_void,
     id: u64,
+    result: i32,
     reply: *const c_char,
     len: usize,
-    err: *const c_char,
-    err_len: usize,
 ) {
     guarded((), || {
         // SAFETY: `user` belongs to a live node.
         let host = &unsafe { shared(user) }.host;
-        if err_len > 0 {
-            // SAFETY: Go passes `err_len` bytes valid for this call.
-            host.control_reply(id, Err(unsafe { text(err, err_len) }));
-        } else {
-            // SAFETY: Go passes `len` bytes valid for this call.
-            host.control_reply(id, Ok(unsafe { text(reply, len) }));
-        }
+        // SAFETY: Go passes `len` bytes valid for this call.
+        let text = unsafe { text(reply, len) };
+        let failed = |kind| Err(io::Error::new(kind, text));
+        host.control_reply(
+            id,
+            match result {
+                CONTROL_OK => Ok(text),
+                CONTROL_TIMEOUT => failed(io::ErrorKind::TimedOut),
+                _ => failed(io::ErrorKind::Other),
+            },
+        );
     });
 }
 
@@ -732,8 +737,8 @@ mod tests {
         let Err(err) = bound else {
             panic!("expected version mismatch");
         };
-        assert!(matches!(err, LoadError::Version { found: 5 }));
-        assert!(err.to_string().contains("ABI 5"));
+        assert!(matches!(err, LoadError::Version { found: 7 }));
+        assert!(err.to_string().contains("ABI 7"));
         assert!(err.to_string().contains(&format!("needs {ABI_VERSION}")));
         assert!(!unloaded.load(Ordering::SeqCst));
     }
@@ -774,6 +779,8 @@ mod tests {
             ("CTS_EVENT_DEBUG", EVENT_DEBUG),
             ("CTS_EVENT_FAILED", EVENT_FAILED),
             ("CTS_EVENT_NETMAP", EVENT_NETMAP),
+            ("CTS_CONTROL_OK", CONTROL_OK),
+            ("CTS_CONTROL_TIMEOUT", CONTROL_TIMEOUT),
             ("CTS_IO_READ", IO_READ),
             ("CTS_IO_WRITE", IO_WRITE),
         ] {
@@ -782,6 +789,52 @@ mod tests {
         assert_eq!(define("CTS_IO_TIMEOUT"), IO_TIMEOUT);
         assert_eq!(define("CTS_IO_FAILED"), IO_FAILED);
         assert_eq!(define("CTS_IO_CLOSED"), IO_CLOSED);
+    }
+
+    #[test]
+    fn a_control_result_decides_the_reply_whatever_its_text_is() {
+        type Got = Vec<Result<String, io::ErrorKind>>;
+        #[derive(Default)]
+        struct Replies(std::sync::Mutex<Got>);
+        impl Host for Replies {
+            fn control_reply(&self, _: u64, reply: io::Result<&str>) {
+                let reply = reply.map(str::to_string).map_err(|err| err.kind());
+                concord_common::sync::lock(&self.0).push(reply);
+            }
+            fn readable(&self) {}
+            fn writable(&self) {}
+            fn prepare_socket(&self, _: RawSocket, _: bool, _: bool, _: Option<&str>) -> bool {
+                true
+            }
+            fn event(&self, _: Event<'_>) {}
+            fn dns_answer(&self, _: u64, _: Result<&[u8], &str>) {}
+            fn lookup(&self, _: &str) -> Option<Vec<std::net::IpAddr>> {
+                None
+            }
+            fn verbose(&self) -> bool {
+                false
+            }
+            fn conns(&self) -> &dyn Conns {
+                unreachable!()
+            }
+        }
+        let replies = Arc::new(Replies::default());
+        let shared = Shared {
+            host: replies.clone(),
+        };
+        let user = (&raw const shared).cast::<c_void>();
+        for (result, text) in [(CONTROL_TIMEOUT, ""), (1, ""), (1, "i/o timeout")] {
+            // SAFETY: `shared` and `text` outlive the call.
+            unsafe { on_control_reply(user, 1, result, text.as_ptr().cast(), text.len()) };
+        }
+        assert_eq!(
+            *concord_common::sync::lock(&replies.0),
+            [
+                Err(io::ErrorKind::TimedOut),
+                Err(io::ErrorKind::Other),
+                Err(io::ErrorKind::Other)
+            ]
+        );
     }
 
     unsafe extern "C" fn stub_abi_current() -> i32 {
@@ -871,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_abi_v6_layout_binds_all_symbols() {
+    fn matching_current_abi_layout_binds_all_symbols() {
         let res = Library::bind_with(|name| match name {
             "cts_abi_version" => Ok(stub_abi_current as *const c_void),
             "cts_rx_ring_layout" => Ok(stub_layout_expected as *const c_void),
@@ -890,7 +943,7 @@ mod tests {
                 cause: "unexpected symbol".to_string(),
             }),
         });
-        assert!(res.is_ok(), "matching ABI v6 layout should bind cleanly");
+        assert!(res.is_ok(), "matching ABI v8 layout should bind cleanly");
     }
 
     #[test]
@@ -929,7 +982,7 @@ mod tests {
             }
             fn event(&self, _: Event<'_>) {}
             fn dns_answer(&self, _: u64, _: Result<&[u8], &str>) {}
-            fn control_reply(&self, _: u64, _: Result<&str, &str>) {}
+            fn control_reply(&self, _: u64, _: io::Result<&str>) {}
             fn lookup(&self, _: &str) -> Option<Vec<IpAddr>> {
                 None
             }

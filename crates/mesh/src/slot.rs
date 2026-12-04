@@ -15,13 +15,13 @@ use crate::remembered::SuffixWrite;
 pub use crate::slot_view::StagedGuard;
 pub(crate) use crate::slot_view::{
     AcquireKind, AddrVerdict, ApplyResult, Authority, ClosingTarget, CommitTarget, DirReceipts,
-    ExitReason, FrozenClaims, GenerationEnv, GuardOrigin, LifecycleReceipt, NameVerdict,
-    PublishedView, SameSlotDecision, ScopedClaims, SlotEvent, StartLease, StartRequest,
-    TeardownEvent, TunnelUpdate, ViewPermit,
+    ExitReason, FrozenClaims, GenerationEnv, GuardOrigin, HeldName, LifecycleReceipt,
+    PublishedView, SameSlotDecision, SlotEvent, StartLease, StartRequest, TeardownEvent,
+    TunnelUpdate, ViewPermit, ViewStatus,
 };
 use crate::slot_view::{
-    ActiveSub, ClaimsState, FailedClaims, LiveClaims, SlotEffect, SlotPhase, StepOutcome,
-    TailnetReset, TunnelState, advance_target_ver, bump_watch,
+    ActiveSub, ClaimsState, ClosePlan, FailedClaims, LiveClaims, NodeIdentity, SlotEffect,
+    SlotPhase, StepOutcome, TailnetReset, TunnelState, advance_target_ver, bump_watch,
 };
 use crate::tailnet::{Snapshot, Tailnet};
 use crate::tunnel::Tunnel;
@@ -31,52 +31,57 @@ use crate::tunnel::Tunnel;
 #[derive(Clone)]
 pub struct TailnetSlot(Arc<SlotInner>);
 
-#[cfg(test)]
-pub(crate) type TargetCommitHook = Box<dyn Fn(u64) + Send>;
-
 struct SlotState {
     generation: u64,
     rev: u64,
     published_rev: u64,
     phase: SlotPhase,
-    authority: Authority,
-    tailnet: Arc<Tailnet>,
+    tailnet: Tailnet,
     staged_leases: usize,
     canonical_dir: PathBuf,
     receipts: DirReceipts,
-    #[cfg(test)]
-    on_tunnel_target_commit: Option<TargetCommitHook>,
+}
+
+impl ClosePlan {
+    fn upgrade_to_retired(&mut self, freeze: impl FnOnce() -> Arc<FrozenClaims>) {
+        if !matches!(self, Self::Retired(_)) {
+            *self = Self::Retired(freeze());
+        }
+    }
 }
 
 impl SlotState {
     fn view(&self) -> PublishedView {
         let snapshot = self.tailnet.snapshot();
-        let digest_needs_login = snapshot.digest.state == "NeedsLogin";
-        let (waiting_guarded, is_needs_login, ready_stack_id) = match &self.phase {
+        let authority = self.phase.authority();
+        let login = self.phase.tunnel_login();
+        let needs_login = login.is_some() || snapshot.digest.state == "NeedsLogin";
+        let status = match (self.phase.view_status(), login) {
+            (ViewStatus::Digest, Some(url)) => ViewStatus::Login(url.to_string()),
+            (status, _) => status,
+        };
+        let (waiting_guarded, ready_stack_id) = match &self.phase {
             SlotPhase::Active { tunnel, .. } => {
-                let needs_login =
-                    matches!(tunnel, TunnelState::NeedsLogin(_)) || digest_needs_login;
                 let ready = match tunnel {
                     TunnelState::Ready(t) if t.usable() => Some(t.stack_id()),
                     _ => None,
                 };
                 (
-                    matches!(self.authority, Authority::Guarded { .. }) && !needs_login,
-                    needs_login,
+                    matches!(authority, Authority::Guarded { .. }) && !needs_login,
                     ready,
                 )
             }
-            _ => (false, digest_needs_login, None),
+            _ => (false, None),
         };
         PublishedView {
             generation: self.generation,
             rev: self.rev,
             ready_stack_id,
             claims: self.phase.claims_state(),
-            authority: self.authority.clone(),
+            authority,
             waiting_guarded,
-            is_needs_login,
-            status: self.phase.view_status(),
+            needs_login,
+            status,
             snapshot,
             remembered_suffixes: self.tailnet.store().snapshot_arc(),
         }
@@ -98,13 +103,17 @@ impl SlotState {
     }
 
     fn freeze(&self) -> Arc<FrozenClaims> {
+        Self::freeze_claims(&self.tailnet, &self.phase.authority())
+    }
+
+    fn freeze_claims(tailnet: &Tailnet, authority: &Authority) -> Arc<FrozenClaims> {
         let mut layers = Vec::new();
-        let cur = self.tailnet.snapshot();
+        let cur = tailnet.snapshot();
         if !cur.claims.is_empty() {
             layers.push(cur);
         }
-        let mut names = self.tailnet.current_suffixes();
-        if let Some(prev) = self.authority.frozen() {
+        let mut names = tailnet.current_suffixes();
+        if let Some(prev) = authority.frozen() {
             layers.extend(prev.layers.iter().cloned());
             names.extend(prev.names.iter().cloned());
         }
@@ -113,21 +122,19 @@ impl SlotState {
         Arc::new(FrozenClaims { layers, names })
     }
 
-    fn maybe_confirm(&mut self) -> Option<Authority> {
-        let ready = matches!(
-            &self.phase,
-            SlotPhase::Active {
-                tunnel: TunnelState::Ready(t),
-                ..
-            } if t.usable()
-        );
-        if ready
+    fn maybe_confirm(&mut self) -> bool {
+        if let SlotPhase::Active {
+            tunnel: TunnelState::Ready(t),
+            authority: authority @ Authority::Guarded { .. },
+            ..
+        } = &mut self.phase
+            && t.usable()
             && self.tailnet.snapshot().digest.running()
-            && matches!(self.authority, Authority::Guarded { .. })
         {
-            Some(std::mem::replace(&mut self.authority, Authority::Own))
+            *authority = Authority::Own;
+            true
         } else {
-            None
+            false
         }
     }
 
@@ -149,7 +156,7 @@ impl SlotState {
     fn advance_generation(&mut self, reset: TailnetReset) {
         self.generation = self.generation.wrapping_add(1);
         if matches!(reset, TailnetReset::Reset) {
-            self.tailnet = Arc::new(self.tailnet.reset_preserving_suffixes());
+            self.tailnet = self.tailnet.reset_preserving_suffixes();
         }
     }
 
@@ -169,6 +176,15 @@ impl SlotState {
         }
     }
 
+    fn take_phase(&mut self) -> SlotPhase {
+        std::mem::replace(
+            &mut self.phase,
+            SlotPhase::Staged {
+                authority: Authority::Own,
+            },
+        )
+    }
+
     /// Tears down the currently held `Active` or `Closing` attempt (if any), records its shutdown
     /// receipt in `DirReceipts` using the pre-canonicalized dir key (zero FS syscalls), and
     /// returns any stop token + launch handle to cancel and drop off-lock.
@@ -179,67 +195,54 @@ impl SlotState {
         Option<CancellationToken>,
         Option<Arc<Launch>>,
     ) {
-        let prev = std::mem::replace(
-            &mut self.phase,
-            SlotPhase::Stopped {
-                claims: LiveClaims::Settled,
-                receipt: None,
-            },
-        );
-        match prev {
+        let (attempt, launch) = match self.take_phase() {
             SlotPhase::Active { attempt, sub, .. } => {
                 let launch = match sub {
                     ActiveSub::Starting => None,
                     ActiveSub::Running { launch } => Some(launch),
                 };
-                self.receipts
-                    .record(&self.canonical_dir, attempt.receipt.clone());
-                (Some(attempt.receipt), Some(attempt.stop), launch)
+                (attempt, launch)
             }
             SlotPhase::Closing {
                 attempt, launch, ..
-            } => {
-                self.receipts
-                    .record(&self.canonical_dir, attempt.receipt.clone());
-                (Some(attempt.receipt), Some(attempt.stop), launch)
-            }
+            } => (attempt, launch),
             SlotPhase::Failed { receipt, .. }
             | SlotPhase::Stopped { receipt, .. }
             | SlotPhase::Sealed { receipt, .. }
-            | SlotPhase::Retired { receipt, .. } => (receipt, None, None),
-            SlotPhase::Staged => (None, None, None),
+            | SlotPhase::Retired { receipt, .. } => return (receipt, None, None),
+            SlotPhase::Staged { .. } => return (None, None, None),
+        };
+        self.receipts
+            .record(&self.canonical_dir, attempt.receipt.clone());
+        (Some(attempt.receipt), Some(attempt.stop), launch)
+    }
+
+    fn plan_close(&self, target: ClosingTarget) -> ClosePlan {
+        let plan: fn(Authority) -> ClosePlan = match target {
+            ClosingTarget::Stopped => ClosePlan::Stopped,
+            ClosingTarget::Failed => ClosePlan::Failed,
+            ClosingTarget::Retired => return ClosePlan::Retired(self.freeze()),
+        };
+        match self.phase.authority() {
+            Authority::Guarded {
+                origin: GuardOrigin::Handover,
+                ..
+            } => ClosePlan::Sealed(self.freeze()),
+            Authority::Guarded {
+                origin: GuardOrigin::Restart,
+                ..
+            } => plan(Authority::Guarded {
+                frozen: self.freeze(),
+                origin: GuardOrigin::Restart,
+            }),
+            Authority::Own => plan(Authority::Own),
+            Authority::Frozen(frozen) => ClosePlan::Sealed(frozen),
         }
     }
 
-    fn resolve_teardown_target(&self, target: ClosingTarget) -> (ClosingTarget, Authority) {
-        match target {
-            ClosingTarget::Retired => (ClosingTarget::Retired, Authority::Frozen(self.freeze())),
-            ClosingTarget::Stopped | ClosingTarget::Failed | ClosingTarget::Sealed => {
-                match &self.authority {
-                    Authority::Guarded {
-                        origin: GuardOrigin::Handover,
-                        ..
-                    } => (ClosingTarget::Sealed, Authority::Frozen(self.freeze())),
-                    Authority::Guarded {
-                        origin: GuardOrigin::Restart,
-                        ..
-                    } => (
-                        target,
-                        Authority::Guarded {
-                            frozen: self.freeze(),
-                            origin: GuardOrigin::Restart,
-                        },
-                    ),
-                    Authority::Own => (target, Authority::Own),
-                    Authority::Frozen(f) => (ClosingTarget::Sealed, Authority::Frozen(f.clone())),
-                }
-            }
-        }
-    }
-
-    /// Step 1 of teardown (under slot lock): moves `Active` -> `Closing`, fixing `kept`,
-    /// `target`, and `reason` without republishing `view`. Competing callers on `Closing` may
-    /// only upgrade `target` to `Retired` and log any competing exit reason.
+    /// Step 1 of teardown (under slot lock): moves `Active` to `Closing` with its plan and reason
+    /// without republishing the view. Competing callers may upgrade the plan to retirement
+    /// and log a competing exit reason.
     fn declare_teardown(&mut self, event: TeardownEvent) -> (Option<Attempt>, bool) {
         let (target, reason, match_attempt) = match event {
             TeardownEvent::Admin { target, reason } => (target, reason, None),
@@ -262,14 +265,14 @@ impl SlotState {
             SlotPhase::Active { attempt, .. } if matches_target(attempt)
         );
         if is_matching_active {
-            let (resolved_target, kept) = self.resolve_teardown_target(target);
-            let prev = std::mem::replace(&mut self.phase, SlotPhase::Staged);
+            let plan = self.plan_close(target);
             let SlotPhase::Active {
+                authority,
                 attempt,
                 sub,
                 claims,
                 ..
-            } = prev
+            } = self.take_phase()
             else {
                 unreachable!()
             };
@@ -279,10 +282,10 @@ impl SlotState {
             };
             let out = attempt.clone();
             self.phase = SlotPhase::Closing {
+                authority,
                 attempt,
                 launch,
-                kept,
-                target: resolved_target,
+                plan,
                 reason,
                 claims,
             };
@@ -293,20 +296,12 @@ impl SlotState {
             SlotPhase::Closing { attempt, .. } if matches_target(attempt)
         );
         if is_matching_closing {
-            let refrozen =
-                (target == ClosingTarget::Retired).then(|| Authority::Frozen(self.freeze()));
-            let SlotPhase::Closing {
-                attempt,
-                kept,
-                target: cur_target,
-                ..
-            } = &mut self.phase
-            else {
+            let authority = self.phase.authority();
+            let SlotPhase::Closing { attempt, plan, .. } = &mut self.phase else {
                 unreachable!()
             };
-            if let Some(frozen) = refrozen {
-                *cur_target = ClosingTarget::Retired;
-                *kept = frozen;
+            if target == ClosingTarget::Retired {
+                plan.upgrade_to_retired(|| Self::freeze_claims(&self.tailnet, &authority));
             }
             if let Some(why) = reason {
                 tracing::debug!(
@@ -322,16 +317,16 @@ impl SlotState {
     /// Rule M2: a commit the slot refused while closing toward `Stopped` leaves it `Failed`
     /// with that refusal once the close finishes; any other end of the close stands.
     pub(crate) fn fail_after_close(&mut self, why: &'static str) {
-        if let SlotPhase::Closing { target, reason, .. } = &mut self.phase
-            && *target == ClosingTarget::Stopped
+        if let SlotPhase::Closing { plan, reason, .. } = &mut self.phase
+            && let ClosePlan::Stopped(kept) = plan
         {
-            *target = ClosingTarget::Failed;
+            *plan = ClosePlan::Failed(kept.clone());
             *reason = Some(ExitReason::Refused(why));
         }
     }
 
-    /// Step 3 of teardown (under slot lock, idempotent): publishes final phase and `kept`
-    /// authority from `Closing`.
+    /// Step 3 of teardown (under slot lock, idempotent): publishes the phase and its authority
+    /// from the closing plan.
     fn finish_close(&mut self, attempt_id: u64) -> StepOutcome {
         let matches = matches!(
             &self.phase,
@@ -340,43 +335,43 @@ impl SlotState {
         if !matches {
             return StepOutcome::plain(ApplyResult::Applied, SlotEffect::None);
         }
-        let prev = std::mem::replace(&mut self.phase, SlotPhase::Staged);
         let SlotPhase::Closing {
             attempt,
             launch,
-            kept,
-            target,
+            plan,
             reason,
             claims,
-        } = prev
+            ..
+        } = self.take_phase()
         else {
             unreachable!()
         };
         self.receipts
             .record(&self.canonical_dir, attempt.receipt.clone());
-        let old_auth = std::mem::replace(&mut self.authority, kept);
-        match target {
-            ClosingTarget::Retired => {
-                self.phase = SlotPhase::Retired {
-                    receipt: Some(attempt.receipt),
-                };
+        let receipt = Some(attempt.receipt);
+        self.phase = match plan {
+            ClosePlan::Retired(frozen) => {
+                return self
+                    .enter_retired(frozen, receipt)
+                    .1
+                    .with_teardown(Some(attempt.stop), launch);
             }
-            ClosingTarget::Sealed => {
+            ClosePlan::Sealed(frozen) => {
                 let msg = reason
                     .unwrap_or(ExitReason::SupervisorDropped)
                     .into_message();
-                self.phase = SlotPhase::Sealed {
+                SlotPhase::Sealed {
+                    frozen,
                     reason: msg,
-                    receipt: Some(attempt.receipt),
-                };
+                    receipt,
+                }
             }
-            ClosingTarget::Stopped => {
-                self.phase = SlotPhase::Stopped {
-                    claims,
-                    receipt: Some(attempt.receipt),
-                };
-            }
-            ClosingTarget::Failed => {
+            ClosePlan::Stopped(authority) => SlotPhase::Stopped {
+                authority,
+                claims,
+                receipt,
+            },
+            ClosePlan::Failed(kept) => {
                 let failed_claims = if self.staged_leases > 0 {
                     self.tailnet.set_pending_restart();
                     FailedClaims::PendingRestart
@@ -387,16 +382,16 @@ impl SlotState {
                 let msg = reason
                     .unwrap_or(ExitReason::SupervisorDropped)
                     .into_message();
-                self.phase = SlotPhase::Failed {
+                SlotPhase::Failed {
+                    authority: kept,
                     reason: msg,
-                    receipt: Some(attempt.receipt),
+                    receipt,
                     claims: failed_claims,
-                };
+                }
             }
-        }
+        };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
             .with_teardown(Some(attempt.stop), launch)
-            .with_dropped_authority(Some(old_auth))
     }
 
     fn prepare_start_current(&mut self, env: &DialEnv, opts: &SockOpts) -> SameSlotDecision {
@@ -407,7 +402,7 @@ impl SlotState {
                 gen_env.swap(env, opts);
                 SameSlotDecision::Kept
             }
-            SlotPhase::Staged | SlotPhase::Stopped { .. } | SlotPhase::Failed { .. } => {
+            SlotPhase::Staged { .. } | SlotPhase::Stopped { .. } | SlotPhase::Failed { .. } => {
                 SameSlotDecision::Ready
             }
         }
@@ -416,37 +411,37 @@ impl SlotState {
     fn prepare_same_slot_commit(
         &mut self,
         target: CommitTarget,
+        [current, candidate]: [NodeIdentity; 2],
         lease: &AtomicBool,
         env: &DialEnv,
         opts: &SockOpts,
     ) -> (SameSlotDecision, bool) {
+        let can_keep = current == candidate;
         match &self.phase {
             SlotPhase::Retired { .. } => (SameSlotDecision::Terminal, false),
             SlotPhase::Closing { attempt, .. } => {
                 (SameSlotDecision::AssistTeardown(attempt.clone()), false)
             }
             SlotPhase::Sealed { .. } => (SameSlotDecision::Ready, false),
-            SlotPhase::Active { gen_env, .. } => match target {
-                CommitTarget::Running => {
-                    gen_env.swap(env, opts);
-                    self.consume_lease(lease);
-                    (SameSlotDecision::Kept, false)
-                }
-                CommitTarget::Stopped => {
-                    let (attempt, transitioned) = self.declare_teardown(TeardownEvent::Admin {
-                        target: ClosingTarget::Stopped,
-                        reason: None,
-                    });
-                    let decision =
-                        attempt.map_or(SameSlotDecision::Ready, SameSlotDecision::AssistTeardown);
-                    (decision, transitioned)
-                }
-            },
-            SlotPhase::Stopped { .. } if target == CommitTarget::Stopped => {
+            SlotPhase::Active { gen_env, .. } if can_keep && target == CommitTarget::Running => {
+                gen_env.swap(env, opts);
                 self.consume_lease(lease);
                 (SameSlotDecision::Kept, false)
             }
-            SlotPhase::Staged | SlotPhase::Stopped { .. } | SlotPhase::Failed { .. } => {
+            SlotPhase::Active { .. } => {
+                let (attempt, transitioned) = self.declare_teardown(TeardownEvent::Admin {
+                    target: ClosingTarget::Stopped,
+                    reason: None,
+                });
+                let decision =
+                    attempt.map_or(SameSlotDecision::Ready, SameSlotDecision::AssistTeardown);
+                (decision, transitioned)
+            }
+            SlotPhase::Stopped { .. } if can_keep && target == CommitTarget::Stopped => {
+                self.consume_lease(lease);
+                (SameSlotDecision::Kept, false)
+            }
+            SlotPhase::Staged { .. } | SlotPhase::Stopped { .. } | SlotPhase::Failed { .. } => {
                 (SameSlotDecision::Ready, false)
             }
         }
@@ -475,7 +470,7 @@ impl SlotState {
         }
         let reset = if matches!(
             self.phase,
-            SlotPhase::Staged
+            SlotPhase::Staged { .. }
                 | SlotPhase::Stopped {
                     claims: LiveClaims::Unsettled,
                     ..
@@ -485,25 +480,23 @@ impl SlotState {
         } else {
             TailnetReset::Reset
         };
-        let old_auth = if matches!(reset, TailnetReset::Reset) {
+        let authority = self.phase.authority();
+        let authority = if matches!(reset, TailnetReset::Reset) {
             let frozen = self.freeze();
-            let origin = match &self.authority {
-                Authority::Guarded { origin, .. } => *origin,
+            let origin = match authority {
+                Authority::Guarded { origin, .. } => origin,
                 Authority::Own | Authority::Frozen(_) => GuardOrigin::Restart,
             };
-            Some(std::mem::replace(
-                &mut self.authority,
-                Authority::Guarded { frozen, origin },
-            ))
+            Authority::Guarded { frozen, origin }
         } else {
-            None
+            authority
         };
         let (_prev_rx, stop_launch, dropped_launch) = self.teardown_phase();
         self.advance_generation(reset);
         let mut attempt = req.attempt;
         attempt.generation = self.generation;
-        attempt.node.set_generation(self.generation);
         self.phase = SlotPhase::Active {
+            authority,
             attempt,
             sub: ActiveSub::Starting,
             gen_env: req.gen_env,
@@ -518,7 +511,6 @@ impl SlotState {
             SlotEffect::RepublishAndNotify,
         )
         .with_teardown(stop_launch, dropped_launch)
-        .with_dropped_authority(old_auth)
     }
 
     fn apply_register_launch(
@@ -527,9 +519,9 @@ impl SlotState {
         generation: u64,
         launch: Arc<Launch>,
     ) -> StepOutcome {
-        let prev = std::mem::replace(&mut self.phase, SlotPhase::Staged);
-        match prev {
+        match self.take_phase() {
             SlotPhase::Active {
+                authority,
                 attempt,
                 sub: ActiveSub::Starting,
                 gen_env,
@@ -538,6 +530,7 @@ impl SlotState {
                 claims,
             } if attempt.id == id && generation == self.generation => {
                 self.phase = SlotPhase::Active {
+                    authority,
                     attempt,
                     sub: ActiveSub::Running { launch },
                     gen_env,
@@ -561,8 +554,6 @@ impl SlotState {
         update: TunnelUpdate,
     ) -> StepOutcome {
         let cur_gen = self.generation;
-        #[cfg(test)]
-        let commit_hook = self.on_tunnel_target_commit.as_ref();
         let Some((cur_ver, slot)) = self.phase.tunnel_mut().filter(|_| generation == cur_gen)
         else {
             return StepOutcome::rejected();
@@ -577,19 +568,12 @@ impl SlotState {
             TunnelUpdate::NeedsLogin(url) => TunnelState::NeedsLogin(url),
             TunnelUpdate::Cleared => TunnelState::Starting,
         };
-        if !matches!(next, TunnelState::Ready(_)) {
-            if !advance_target_ver(cur_ver, target_ver) {
-                return StepOutcome::rejected();
-            }
-            #[cfg(test)]
-            if let Some(hook) = commit_hook {
-                hook(target_ver);
-            }
+        if !matches!(next, TunnelState::Ready(_)) && !advance_target_ver(cur_ver, target_ver) {
+            return StepOutcome::rejected();
         }
         *slot = next;
-        let old_auth = self.maybe_confirm();
+        self.maybe_confirm();
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
-            .with_dropped_authority(old_auth)
     }
 
     fn apply_netmap(&mut self, generation: u64, json: &str, links: &[(IpAddr, u8)]) -> StepOutcome {
@@ -610,15 +594,13 @@ impl SlotState {
         }
         let snapshot = self.tailnet.snapshot();
         self.phase.follow_login(&snapshot.digest);
-        let old_auth = self.maybe_confirm();
-        let effect = if old_auth.is_some() || snapshot.digest.state == "NeedsLogin" {
+        let confirmed = self.maybe_confirm();
+        let effect = if confirmed || snapshot.digest.state == "NeedsLogin" {
             SlotEffect::RepublishAndNotify
         } else {
             SlotEffect::Republish
         };
-        StepOutcome::plain(ApplyResult::Applied, effect)
-            .with_persist(persist)
-            .with_dropped_authority(old_auth)
+        StepOutcome::plain(ApplyResult::Applied, effect).with_persist(persist)
     }
 
     fn apply_configure_stopped(&mut self, lease: &AtomicBool) -> StepOutcome {
@@ -631,78 +613,82 @@ impl SlotState {
             ClaimsState::Unsettled | ClaimsState::PendingRestart => LiveClaims::Unsettled,
             ClaimsState::Settled | ClaimsState::Frozen => LiveClaims::Settled,
         };
+        let authority = self.phase.authority();
         let (receipt, stop_launch, dropped_launch) = self.teardown_phase();
-        self.phase = SlotPhase::Stopped { claims, receipt };
+        self.phase = SlotPhase::Stopped {
+            authority,
+            claims,
+            receipt,
+        };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
             .with_teardown(stop_launch, dropped_launch)
     }
 
     fn apply_adopt(&mut self, frozen: Arc<FrozenClaims>) -> StepOutcome {
-        if !matches!(self.phase, SlotPhase::Staged) {
+        let SlotPhase::Staged { authority } = &mut self.phase else {
             return StepOutcome::rejected();
-        }
-        let old_auth = std::mem::replace(
-            &mut self.authority,
-            Authority::Guarded {
-                frozen,
-                origin: GuardOrigin::Handover,
-            },
-        );
+        };
+        *authority = Authority::Guarded {
+            frozen,
+            origin: GuardOrigin::Handover,
+        };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::Republish)
-            .with_dropped_authority(Some(old_auth))
     }
 
     fn apply_reopen(&mut self, lease: &AtomicBool) -> StepOutcome {
         if !self.phase.is_sealed_terminal() || !self.consume_lease(lease) {
             return StepOutcome::rejected();
         }
-        let prev = std::mem::replace(&mut self.phase, SlotPhase::Staged);
-        let SlotPhase::Sealed { receipt, .. } = prev else {
+        let SlotPhase::Sealed {
+            frozen, receipt, ..
+        } = self.take_phase()
+        else {
             unreachable!()
         };
-        let frozen = self
-            .authority
-            .frozen()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(FrozenClaims::default()));
-        let old_auth = std::mem::replace(
-            &mut self.authority,
-            Authority::Guarded {
+        self.tailnet = self.tailnet.reset_preserving_suffixes();
+        self.phase = SlotPhase::Stopped {
+            authority: Authority::Guarded {
                 frozen,
                 origin: GuardOrigin::Handover,
             },
-        );
-        self.tailnet = Arc::new(self.tailnet.reset_preserving_suffixes());
-        self.phase = SlotPhase::Stopped {
             claims: LiveClaims::Unsettled,
             receipt,
         };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
-            .with_dropped_authority(Some(old_auth))
+    }
+
+    fn enter_retired(
+        &mut self,
+        frozen: Arc<FrozenClaims>,
+        receipt: Option<LifecycleReceipt>,
+    ) -> (Arc<FrozenClaims>, StepOutcome) {
+        self.phase = SlotPhase::Retired {
+            frozen: frozen.clone(),
+            receipt,
+        };
+        (
+            frozen,
+            StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify),
+        )
     }
 
     fn retire(&mut self) -> (Arc<FrozenClaims>, StepOutcome) {
-        if self.phase.is_retired() {
-            let frozen = self
-                .authority
-                .frozen()
-                .cloned()
-                .unwrap_or_else(|| Arc::new(FrozenClaims::default()));
-            return (
-                frozen,
-                StepOutcome::plain(ApplyResult::Applied, SlotEffect::None),
-            );
-        }
-        let frozen = self.freeze();
-        let old_auth = std::mem::replace(&mut self.authority, Authority::Frozen(frozen.clone()));
+        let frozen = match &self.phase {
+            SlotPhase::Retired { frozen, .. } => {
+                return (
+                    frozen.clone(),
+                    StepOutcome::plain(ApplyResult::Applied, SlotEffect::None),
+                );
+            }
+            SlotPhase::Closing {
+                plan: ClosePlan::Retired(frozen),
+                ..
+            } => frozen.clone(),
+            _ => self.freeze(),
+        };
         let (receipt, stop_launch, dropped_launch) = self.teardown_phase();
-        self.phase = SlotPhase::Retired { receipt };
-        (
-            frozen,
-            StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
-                .with_teardown(stop_launch, dropped_launch)
-                .with_dropped_authority(Some(old_auth)),
-        )
+        let (frozen, outcome) = self.enter_retired(frozen, receipt);
+        (frozen, outcome.with_teardown(stop_launch, dropped_launch))
     }
 
     /// Single transition function for ALL slot events: leases, lifecycle, versioned tunnel state,
@@ -775,8 +761,6 @@ struct SlotInner {
     traffic: ArcSwap<(u64, Vec<crate::control::Traffic>)>,
     traffic_sampling: Arc<Semaphore>,
     tasks: Tasks,
-    #[cfg(feature = "test-support")]
-    receipts: DirReceipts,
     #[cfg(any(test, feature = "test-support"))]
     settled_waiters: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -785,13 +769,11 @@ struct SlotInner {
     before_publish_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_drain_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    on_state_unlock: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[path = "slot_access.rs"]
 mod access;
-pub(crate) use access::{SlotDeferred, TunnelGenErr};
+pub(crate) use access::{ScopedClaims, SlotDeferred, TunnelGenErr};
 
 #[cfg(test)]
 #[path = "slot_tests.rs"]

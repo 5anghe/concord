@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::digest::{Digest, Peer};
+use crate::slot_view::{PublishedView, ViewStatus};
 
 pub(crate) const LOGOUT: &str = r#"{"op":"logout"}"#;
 
@@ -99,8 +100,10 @@ fn peer(peer: &Peer) -> MeshPeer {
 }
 
 impl Digest {
-    pub(crate) fn status(&self) -> MeshStatus {
+    /// `login` is the tunnel's login page, which outranks the netmap's state and page.
+    pub(crate) fn status(&self, login: Option<&str>) -> MeshStatus {
         let state = match self.state.as_str() {
+            _ if login.is_some() => MeshState::NeedsLogin,
             "Running" => MeshState::Running,
             "NeedsLogin" => MeshState::NeedsLogin,
             "NeedsMachineAuth" => MeshState::NeedsApproval,
@@ -109,13 +112,34 @@ impl Digest {
         };
         MeshStatus {
             state,
-            login_url: self.auth_url.clone(),
+            login_url: login
+                .filter(|url| !url.is_empty())
+                .unwrap_or(&self.auth_url)
+                .to_string(),
             error: String::new(),
             network: self.tailnet.clone(),
             own: self.own.as_ref().map(peer),
             exit_node: self.exit_node.clone(),
             peers: self.peers.iter().map(peer).collect(),
         }
+    }
+}
+
+impl PublishedView {
+    pub(crate) fn mesh_status(&self) -> MeshStatus {
+        match &self.status {
+            ViewStatus::Simple(state, error) => MeshStatus {
+                state: *state,
+                error: error.clone(),
+                ..Default::default()
+            },
+            ViewStatus::Digest => self.snapshot.digest.status(None),
+            ViewStatus::Login(url) => self.snapshot.digest.status(Some(url)),
+        }
+    }
+
+    pub(crate) fn is_controllable(&self) -> bool {
+        matches!(self.status, ViewStatus::Digest) && self.snapshot.digest.running()
     }
 }
 
@@ -159,7 +183,7 @@ mod tests {
             ],
             "exit_node": "b",
         }))
-        .status();
+        .status(None);
         assert_eq!(status.state, MeshState::Running);
         assert_eq!(status.network, "example.com");
         let own = status.own.unwrap();
@@ -175,7 +199,7 @@ mod tests {
 
     #[test]
     fn each_node_state_reads_as_what_the_user_has_to_do() {
-        let state = |name: &str| digest(json!({"state": name})).status().state;
+        let state = |name: &str| digest(json!({"state": name})).status(None).state;
         assert_eq!(state("Running"), MeshState::Running);
         assert_eq!(state("NeedsLogin"), MeshState::NeedsLogin);
         assert_eq!(state("NeedsMachineAuth"), MeshState::NeedsApproval);
@@ -200,7 +224,7 @@ mod tests {
 
     #[test]
     fn traffic_counts_land_on_the_peers_they_name() {
-        let mut status = digest(json!({"peers": [{"id": "a"}, {"id": "c"}]})).status();
+        let mut status = digest(json!({"peers": [{"id": "a"}, {"id": "c"}]})).status(None);
         let reply = r#"[{"id":"a","rx":10,"tx":20},{"id":"b","rx":1,"tx":2}]"#;
         let counts = parse_traffic(reply).unwrap();
         apply_traffic(&mut status, &counts);

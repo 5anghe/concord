@@ -2,4 +2,7 @@
 
 package main
 
-func startTestNode(*node) bool { return false }
+func launchNode(n *node) {
+	n.wg.Add(1)
+	go n.run()
+}

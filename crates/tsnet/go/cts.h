@@ -5,7 +5,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define CTS_ABI_VERSION 6
+#define CTS_ABI_VERSION 8
+
+#define CTS_CONTROL_OK 0
+#define CTS_CONTROL_FAILED 1
+#define CTS_CONTROL_TIMEOUT 2
 
 /* The most packets one cts_send or RX ring batch carries: wireguard-go's conn.IdealBatchSize. */
 #define CTS_BATCH 128
@@ -172,9 +176,9 @@ typedef struct cts_callbacks {
     /* Waiting reads, writes or both give up timeout_ns from now; < 0 means never. */
     void (*conn_deadline)(void *user, int64_t conn, int32_t dir, int64_t timeout_ns);
     void (*conn_close)(void *user, int64_t conn);
-    /* What a cts_control request came to: JSON, or an error when err_len > 0. */
-    void (*control_reply)(void *user, uint64_t id, const char *reply, size_t len, const char *err,
-                          size_t err_len);
+    /* What a cts_control request came to: result is a CTS_CONTROL_*; text is the JSON of an OK
+       and the error otherwise, possibly empty. */
+    void (*control_reply)(void *user, uint64_t id, int32_t result, const char *text, size_t len);
 } cts_callbacks;
 
 /* Every pointer a callback gets is valid for that call only, and no callback runs once cts_stop
@@ -238,9 +242,9 @@ static inline void cts_call_conn_close(const cts_callbacks *cb, int64_t conn) {
     cb->conn_close(cb->user, conn);
 }
 
-static inline void cts_call_control_reply(const cts_callbacks *cb, uint64_t id, const char *reply,
-                                          size_t len, const char *err, size_t err_len) {
-    cb->control_reply(cb->user, id, reply, len, err, err_len);
+static inline void cts_call_control_reply(const cts_callbacks *cb, uint64_t id, int32_t result,
+                                          const char *text, size_t len) {
+    cb->control_reply(cb->user, id, result, text, len);
 }
 
 #endif

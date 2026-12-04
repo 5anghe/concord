@@ -1,3 +1,4 @@
+use std::io;
 use std::time::Duration;
 
 use concord_common::RawSocket;
@@ -42,7 +43,7 @@ pub trait Host: Send + Sync + 'static {
     ) -> bool;
     fn event(&self, event: Event<'_>);
     fn dns_answer(&self, id: u64, answer: Result<&[u8], &str>);
-    fn control_reply(&self, id: u64, reply: Result<&str, &str>);
+    fn control_reply(&self, id: u64, reply: io::Result<&str>);
     /// The addresses of a control or DERP host; may block.
     fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>>;
     /// Whether tsnet's own log is wanted now.

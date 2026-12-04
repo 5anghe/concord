@@ -5,9 +5,23 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/metacubex/http/httptest"
+	"github.com/metacubex/tailscale/client/local"
+	"github.com/metacubex/tailscale/ipn/ipnauth"
+	"github.com/metacubex/tailscale/ipn/localapi"
+	"github.com/metacubex/tailscale/ipn/store/mem"
+	"github.com/metacubex/tailscale/tsnet"
+	"net"
 	"net/netip"
+	"net/url"
+	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/ipnstate"
@@ -216,6 +230,139 @@ func ask(t *testing.T, h int64, id uint64, request string) (string, string) {
 	return reply, why
 }
 
+func TestControlSaysARequestThatRanOutOfTimeTimedOut(t *testing.T) {
+	testReset()
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{}), started: true}
+	close(n.startDone)
+	n.backend = &fakeBackend{edit: func(rctx context.Context, exit string) error {
+		if exit == "slow" {
+			<-rctx.Done()
+		}
+		return errors.New("backend failed")
+	}}
+	h := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[h] = n
+	nodesMu.Unlock()
+	defer func() {
+		cancel()
+		nodesMu.Lock()
+		delete(nodes, h)
+		nodesMu.Unlock()
+		n.gate.close()
+	}()
+
+	ask(t, h, 1, `{"op":"set_exit_node","exit_node":"slow","timeout_ms":10}`)
+	if !testLastReplyTimedOut() {
+		t.Fatal("an untyped error past the deadline was not marked as a timeout")
+	}
+	ask(t, h, 2, `{"op":"set_exit_node","exit_node":"fast","timeout_ms":60000}`)
+	if testLastReplyTimedOut() {
+		t.Fatal("an error within the deadline was marked as a timeout")
+	}
+}
+
+func TestTimedOutLooksAtEveryWrappedCause(t *testing.T) {
+	if !timedOut(fmt.Errorf("both ports: %w, %w", errors.New("refused"), context.DeadlineExceeded)) {
+		t.Fatal("a timeout that is only the second cause was missed")
+	}
+}
+
+func TestLogoutWhoseDialTimedOutSaysSo(t *testing.T) {
+	testReset()
+	harness, err := startExitFilterHarness("dropped.test", "kept.test", "100.64.0.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer harness.close()
+	// What ts2021 returns when both ports time out, as net/http and the register request wrap it.
+	cause := &url.Error{Op: "Post", URL: deadControl, Err: fmt.Errorf("all connection attempts failed: %w", context.DeadlineExceeded)}
+	harness.control.logoutErr = fmt.Errorf("register request: %w", cause)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{}), started: true}
+	close(n.startDone)
+	// The production backend over a server whose LocalBackend only the test can build.
+	n.server = &tsnet.Server{Dir: t.TempDir(), ControlURL: deadControl, Ephemeral: true, Store: new(mem.Store)}
+	field := reflect.ValueOf(n.server).Elem().FieldByName("lb")
+	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(harness.lb))
+	n.backend = serverBackend{n}
+	h := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[h] = n
+	nodesMu.Unlock()
+	defer func() {
+		cancel()
+		nodesMu.Lock()
+		delete(nodes, h)
+		nodesMu.Unlock()
+		n.gate.close()
+	}()
+
+	if _, why := ask(t, h, 1, `{"op":"logout"}`); !testLastReplyTimedOut() {
+		t.Fatalf("a logout whose dial timed out was not marked as a timeout: %q", why)
+	}
+	// The same backend and fault through the LocalAPI, which keeps only the text.
+	handler := localapi.NewHandler(localapi.HandlerConfig{
+		Actor:    ipnauth.Self,
+		Backend:  harness.lb,
+		Logf:     func(string, ...any) {},
+		EventBus: harness.bus,
+	})
+	handler.PermitRead, handler.PermitWrite = true, true
+	api := httptest.NewServer(handler)
+	defer api.Close()
+	client := &local.Client{OmitAuth: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", api.Listener.Addr().String())
+	}}
+	err = client.Logout(context.Background())
+	if err == nil || timedOut(err) || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("the LocalAPI answered %v", err)
+	}
+	if harness.control.logouts != 2 {
+		t.Fatalf("the control client was asked to log out %d times, want 2", harness.control.logouts)
+	}
+}
+
+// blockedLogout holds a logout until the node cancels it, then records that it returned.
+type blockedLogout struct {
+	localBackend
+	entered  chan struct{}
+	returned *atomic.Bool
+}
+
+func (b blockedLogout) logout(ctx context.Context) error {
+	close(b.entered)
+	<-ctx.Done()
+	time.Sleep(50 * time.Millisecond)
+	b.returned.Store(true)
+	return ctx.Err()
+}
+
+func TestStopCancelsAndWaitsForAControlRequestInFlight(t *testing.T) {
+	testReset()
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{}), started: true, tun: testTun()}
+	close(n.startDone)
+	var returned atomic.Bool
+	blocked := blockedLogout{&fakeBackend{}, make(chan struct{}), &returned}
+	n.backend = blocked
+	h := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[h] = n
+	nodesMu.Unlock()
+	if testControl(h, 1, `{"op":"logout"}`) != 0 {
+		t.Fatal("logout was refused")
+	}
+	<-blocked.entered
+	before := testReplies()
+	testStop(h)
+	if !returned.Load() || testReplies() != before+1 {
+		t.Fatal("cts_stop returned with a control request still running or unanswered")
+	}
+}
+
 func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
 	testReset()
 	h := startNode(t, nodeJSON(t, "", true))
@@ -232,7 +379,7 @@ func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
 		return string(prefs.AutoExitNode)
 	}
 
-	if reply, why := ask(t, h, 41, `{"op":"set_exit_node","exit_node":"auto:any"}`); reply != "{}" || why != "" {
+	if reply, why := ask(t, h, 41, `{"op":"set_exit_node","exit_node":" auto:any "}`); reply != "{}" || why != "" {
 		t.Fatalf("set_exit_node: %q %q", reply, why)
 	}
 	if got := autoExit(); got != "any" {
@@ -240,6 +387,12 @@ func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
 	}
 	if reply, why := ask(t, h, 42, `{"op":"traffic"}`); reply != "[]" || why != "" {
 		t.Fatalf("traffic with no peers: %q %q", reply, why)
+	}
+	if reply, why := ask(t, h, 45, `{"op":"set_exit_node","exit_node":"nonexistent"}`); reply != "" || why == "" {
+		t.Fatalf("selecting an unknown exit node: %q %q", reply, why)
+	}
+	if got := autoExit(); got != "any" {
+		t.Fatalf("failed selection changed the running exit node preference to %q", got)
 	}
 	if reply, why := ask(t, h, 43, `{"op":"set_exit_node","exit_node":""}`); reply != "{}" || why != "" {
 		t.Fatalf("clearing the exit node: %q %q", reply, why)

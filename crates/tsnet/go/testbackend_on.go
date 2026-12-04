@@ -17,6 +17,7 @@ import (
 
 	"github.com/metacubex/tailscale/control/controlclient"
 	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/ipn/ipnauth"
 	"github.com/metacubex/tailscale/ipn/ipnlocal"
 	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/ipn/store/mem"
@@ -30,6 +31,7 @@ import (
 	"github.com/metacubex/tailscale/types/logid"
 	"github.com/metacubex/tailscale/types/netmap"
 	"github.com/metacubex/tailscale/types/persist"
+	"github.com/metacubex/tailscale/util/eventbus"
 	"github.com/metacubex/tailscale/wgengine"
 )
 
@@ -38,12 +40,17 @@ func init() {
 }
 
 type stubControlClient struct {
-	obs controlclient.Observer
+	obs       controlclient.Observer
+	logoutErr error
+	logouts   int
 }
 
-func (*stubControlClient) Shutdown()                          {}
-func (*stubControlClient) Login(controlclient.LoginFlags)     {}
-func (*stubControlClient) Logout(context.Context) error       { return nil }
+func (*stubControlClient) Shutdown()                      {}
+func (*stubControlClient) Login(controlclient.LoginFlags) {}
+func (c *stubControlClient) Logout(context.Context) error {
+	c.logouts++
+	return c.logoutErr
+}
 func (*stubControlClient) SetPaused(bool)                     {}
 func (*stubControlClient) AuthCantContinue() bool             { return false }
 func (*stubControlClient) SetHostinfo(*tailcfg.Hostinfo)      {}
@@ -72,6 +79,8 @@ func (e *liveEngine) SetStatusCallback(cb wgengine.StatusCallback) {
 type exitFilterHarness struct {
 	lb      *ipnlocal.LocalBackend
 	manager *dns.Manager
+	control *stubControlClient
+	bus     *eventbus.Bus
 	close   func()
 }
 
@@ -179,13 +188,80 @@ func startExitFilterHarness(dropped, kept, exitDNS string) (*exitFilterHarness, 
 	return &exitFilterHarness{
 		lb:      lb,
 		manager: sys.DNSManager.Get(),
+		control: cc,
+		bus:     bus,
 		close:   cleanup,
 	}, nil
 }
 
-func startTestNode(n *node) bool {
+type harnessBackend struct{ h *exitFilterHarness }
+
+func (b harnessBackend) status(context.Context) (*ipnstate.Status, error) {
+	return b.h.lb.Status(), nil
+}
+
+func (b harnessBackend) statusAndPrefs(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	return b.h.lb.Status(), b.h.lb.Prefs().AsStruct(), nil
+}
+
+func (b harnessBackend) setExitNode(_ context.Context, exitNode string) error {
+	_, err := b.h.lb.EditPrefs(&ipn.MaskedPrefs{
+		Prefs:         ipn.Prefs{ExitNodeID: tailcfg.StableNodeID(exitNode)},
+		ExitNodeIDSet: true,
+	})
+	return err
+}
+
+func (b harnessBackend) setExitNodeIP(ctx context.Context, exitNode string) error {
+	return b.setExitNode(ctx, exitNode)
+}
+
+func (b harnessBackend) logout(ctx context.Context) error {
+	return b.h.lb.Logout(ctx, ipnauth.Self)
+}
+
+func (b harnessBackend) linkChanged() {}
+
+func (b harnessBackend) dnsManager() (*dns.Manager, bool) { return b.h.manager, true }
+
+func (b harnessBackend) close() { b.h.close() }
+
+// fakeBackend answers with the functions a test sets; calling an unset one panics.
+type fakeBackend struct {
+	read func(context.Context) (*ipnstate.Status, *ipn.Prefs, error)
+	edit func(context.Context, string) error
+}
+
+func (b *fakeBackend) status(ctx context.Context) (*ipnstate.Status, error) {
+	status, _, err := b.read(ctx)
+	return status, err
+}
+
+func (b *fakeBackend) statusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	return b.read(ctx)
+}
+
+func (b *fakeBackend) setExitNode(ctx context.Context, exitNode string) error {
+	return b.edit(ctx, exitNode)
+}
+
+func (b *fakeBackend) setExitNodeIP(ctx context.Context, exitNode string) error {
+	return b.edit(ctx, exitNode)
+}
+
+func (b *fakeBackend) logout(context.Context) error { return nil }
+
+func (b *fakeBackend) linkChanged() {}
+
+func (b *fakeBackend) dnsManager() (*dns.Manager, bool) { return nil, false }
+
+func (b *fakeBackend) close() {}
+
+func launchNode(n *node) {
 	if !strings.HasPrefix(n.cfg.ControlURL, "https://ctstest.invalid/exit-filter?") {
-		return false
+		n.wg.Add(1)
+		go n.run()
+		return
 	}
 	u, err := url.Parse(n.cfg.ControlURL)
 	if err != nil {
@@ -195,7 +271,7 @@ func startTestNode(n *node) bool {
 			n.finishStart(false)
 			n.emit(C.CTS_EVENT_FAILED, "bad test control_url: "+err.Error())
 		}()
-		return true
+		return
 	}
 	q := u.Query()
 	dropped, kept, exitDNS := q.Get("dropped"), q.Get("kept"), q.Get("exit")
@@ -212,25 +288,13 @@ func startTestNode(n *node) bool {
 			n.emit(C.CTS_EVENT_FAILED, "test harness: "+err.Error())
 			return
 		}
-		n.dnsMgr = h.manager
-		n.statusReader = func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-			return h.lb.Status(), h.lb.Prefs().AsStruct(), nil
-		}
-		n.editExitNode = func(_ context.Context, exitNode string) error {
-			_, err := h.lb.EditPrefs(&ipn.MaskedPrefs{
-				Prefs:         ipn.Prefs{ExitNodeID: tailcfg.StableNodeID(exitNode)},
-				ExitNodeIDSet: true,
-			})
-			return err
-		}
-		n.closeBackend = h.close
+		n.backend = harnessBackend{h}
 		if n.cfg.Netmap {
 			n.attachDNSConfigHook(h.manager)
 			n.wg.Add(1)
-			go n.digestLoop()
+			go n.digestLoop(n.startExit())
 		}
 		n.finishStart(true)
 		n.emit(C.CTS_EVENT_ADDRS, `{"ipv4":"100.64.0.1"}`)
 	}()
-	return true
 }

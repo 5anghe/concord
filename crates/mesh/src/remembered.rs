@@ -65,8 +65,6 @@ pub(crate) struct SuffixStore {
     on_write_result: Option<SharedWriteResultHook>,
     #[cfg(test)]
     on_before_io_lock: Mutex<Option<IoLockHook>>,
-    #[cfg(test)]
-    on_io_lock_contended: Mutex<Option<IoLockHook>>,
 }
 
 /// Deferred off-lock suffix persistence task ordered by its owning `SuffixStore`'s monotonic
@@ -87,20 +85,7 @@ impl SuffixWrite {
                 hook();
             }
         }
-        let _io = match self.store.io_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                {
-                    let hook = lock(&self.store.on_io_lock_contended).take();
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                }
-                lock(&self.store.io_lock)
-            }
-        };
+        let _io = lock(&self.store.io_lock);
         if self.seq < lock(&self.store.state).next_seq {
             return false;
         }
@@ -205,8 +190,6 @@ impl SuffixStore {
             on_write_result: None,
             #[cfg(test)]
             on_before_io_lock: Mutex::new(None),
-            #[cfg(test)]
-            on_io_lock_contended: Mutex::new(None),
         })
     }
 
@@ -230,8 +213,6 @@ impl SuffixStore {
             on_write_result,
             #[cfg(test)]
             on_before_io_lock: Mutex::new(None),
-            #[cfg(test)]
-            on_io_lock_contended: Mutex::new(None),
         })
     }
 
@@ -248,11 +229,6 @@ impl SuffixStore {
     #[cfg(test)]
     pub(crate) fn set_before_io_lock(&self, hook: Option<IoLockHook>) {
         *lock(&self.on_before_io_lock) = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_io_lock_contended(&self, hook: Option<IoLockHook>) {
-        *lock(&self.on_io_lock_contended) = hook;
     }
 
     /// Lock-free read of the authoritative in-memory suffix snapshot for `PublishedView`.
@@ -380,14 +356,14 @@ impl DirTable {
         Err(PendingDirStage::LoadDisk { ver })
     }
 
-    /// Settles `Draining` -> `Vacant` ONLY when the entry still matches `(ver, same_channel)`.
-    pub(crate) fn settle_draining(&mut self, dir: &Path, ver: u64, rx: &watch::Receiver<bool>) {
+    /// Settles `Draining` -> `Vacant` ONLY when the entry still carries `ver`.
+    pub(crate) fn settle_draining(&mut self, dir: &Path, ver: u64) {
         let same = matches!(
             self.entries.get(dir),
             Some(DirEntry {
                 ver: cur_ver,
-                store: DirStore::Draining(cur_rx),
-            }) if *cur_ver == ver && cur_rx.same_channel(rx)
+                store: DirStore::Draining(_),
+            }) if *cur_ver == ver
         );
         if same {
             let next_ver = self.alloc_ver();
@@ -629,7 +605,6 @@ mod tests {
 
         let (a_in_io_tx, a_in_io_rx) = std::sync::mpsc::channel();
         let (a_release_tx, a_release_rx) = std::sync::mpsc::channel();
-        let (b_contended_tx, b_contended_rx) = std::sync::mpsc::channel();
         let (b_in_io_tx, b_in_io_rx) = std::sync::mpsc::channel();
         let (b_release_tx, b_release_rx) = std::sync::mpsc::channel();
 
@@ -647,20 +622,12 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("write A did not enter StateFile::replace");
 
-        // Plan B WHILE A is actively inside replace I/O, and wait until B genuinely hits
-        // `TryLockError::WouldBlock` on `SuffixStore::io_lock`.
-        store.set_io_lock_contended(Some(Box::new(move || {
-            let _ = b_contended_tx.send(());
-        })));
+        assert!(
+            store.io_lock.try_lock().is_err(),
+            "replace must run under io_lock"
+        );
         let w2 = store.plan_write(&["b.example".into()]).unwrap();
         let t2 = std::thread::spawn(move || w2.commit());
-        b_contended_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("write B did not hit WouldBlock on SuffixStore::io_lock while A held it");
-        assert!(
-            b_in_io_rx.try_recv().is_err(),
-            "write B must not enter replace while A still holds io_lock"
-        );
 
         a_release_tx.send(()).unwrap();
         assert!(t1.join().unwrap(), "in-flight write A must succeed");
