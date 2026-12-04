@@ -8,8 +8,10 @@ mod ping_pong;
 mod settings;
 mod streams;
 
-pub(crate) use self::connection::{Config, Connection, DataFrameBudget, SplitConnection};
-pub(crate) use self::direct_writer::{DirectWriter, DirectWriterState};
+pub(crate) use self::connection::{
+    Config, Connection, ConnectionInner, DataFrameBudget, SplitConnection,
+};
+pub(crate) use self::direct_writer::{DirectWriter, DirectWriterState, Phase};
 pub use self::error::{Error, Initiator};
 pub(crate) use self::peer::{Dyn as DynPeer, Peer};
 pub(crate) use self::ping_pong::UserPings;

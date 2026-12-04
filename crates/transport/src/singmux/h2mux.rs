@@ -3,13 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, Tasks};
 use futures_util::future::BoxFuture;
 use http::{Method, Request, Uri};
-use tokio::sync::watch;
-use tokio::time::{Instant, timeout};
+use tokio::time::Instant;
 
 use super::MuxSession;
 use crate::h2io::{
@@ -43,37 +41,15 @@ pub(super) fn client_builder() -> h2::client::Builder {
 pub(super) async fn serve(io: BoxStream, on_stream: &(dyn Fn(BoxStream) + Send + Sync)) {
     let mut builder = server::server_builder();
     builder.max_frame_size(MAX_FRAME_SIZE);
-    let handshake = builder.handshake::<_, Bytes>(io);
-    let Ok(Ok(mut connection)) = timeout(PREFACE, handshake).await else {
-        return;
-    };
-    let (count, mut open) = watch::channel(0usize);
-    let count = Arc::new(count);
-    loop {
-        let accepted = tokio::select! {
-            accepted = connection.accept() => accepted,
-            () = server::idle(&mut open) => break,
-        };
-        let Some(Ok((request, mut respond))) = accepted else {
+    let deadline = Instant::now() + PREFACE;
+    server::serve_h2_streams(builder, io, deadline, |request, mut respond, count| {
+        let Ok(send) = respond.send_response(http::Response::new(()), false) else {
             return;
         };
-        let Ok(response) = http::Response::builder().status(200).body(()) else {
-            continue;
-        };
-        let Ok(send) = respond.send_response(response, false) else {
-            continue;
-        };
-        count.send_modify(|n| *n += 1);
-        let closed = Arc::clone(&count);
         let body = H2Body::new(send, Incoming::Body(request.into_body()))
-            .on_drop(move || closed.send_modify(|n| *n = n.saturating_sub(1)));
+            .holding(server::count_stream(count));
         on_stream(Box::new(body));
-    }
-    connection.graceful_shutdown();
-    let _ = timeout(
-        server::GOAWAY_GRACE,
-        std::future::poll_fn(|cx| connection.poll_closed(cx)),
-    )
+    })
     .await;
 }
 
@@ -130,9 +106,7 @@ impl MuxSession for H2MuxSession {
             let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
             let (body, owner) = H2Body::opening(send, response, deadline, Box::new(only_ok));
             drop(self.tasks.spawn(owner));
-            let body = body
-                .with_activity(self.activity.clone())
-                .on_drop(move || drop(guard));
+            let body = body.with_activity(self.activity.clone()).holding(guard);
             Ok(Box::new(body) as BoxStream)
         })
     }
@@ -174,8 +148,11 @@ fn only_ok(head: &http::response::Parts) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use concord_common::serve::HANDSHAKE_TIMEOUT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio::sync::oneshot;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -335,5 +312,30 @@ mod tests {
             let err = stream.write_all(b"late").await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         }
+    }
+
+    /// A client that opens a stream and then reads nothing is dropped once the server's
+    /// writes have stalled for `HANDSHAKE_TIMEOUT`.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_whose_writes_stall_closes_the_connection() {
+        let (mut client, io) = duplex(256);
+        let streams = Mutex::new(Vec::new());
+        let writer = async move {
+            let mut head = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            head.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+            head.extend_from_slice(&[0, 0, 20, 1, 4, 0, 0, 0, 1]);
+            head.extend_from_slice(b"\x02\x07CONNECT\x01\x09localhost");
+            let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            head.extend(ping.repeat(64));
+            let _ = client.write_all(&head).await;
+            std::future::pending::<()>().await;
+        };
+        let keep = |stream| lock(&streams).push(stream);
+        let served = timeout(HANDSHAKE_TIMEOUT * 2, serve(Box::new(io), &keep));
+        tokio::select! {
+            served = served => served.expect("the stalled connection stayed open"),
+            () = writer => unreachable!(),
+        }
+        assert_eq!(lock(&streams).len(), 1);
     }
 }

@@ -8,8 +8,8 @@ use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
+use concord_common::BoxWrite;
 use concord_common::sync::lock;
-use concord_common::{BoxWrite, Tasks};
 
 #[derive(Default)]
 struct State {
@@ -27,16 +27,16 @@ pub(super) struct Inbox {
 }
 
 impl Inbox {
-    /// False when the read side has closed and the data was dropped.
+    /// Returns false once the read side has ended.
     pub fn push(&self, data: Bytes) -> bool {
         let mut state = lock(&self.state);
-        let kept = !state.read_closed;
-        if kept {
-            state.chunks.push_back(data);
+        if state.fin || state.read_closed || state.error.is_some() {
+            return false;
         }
+        state.chunks.push_back(data);
         drop(state);
         self.waker.wake();
-        kept
+        true
     }
 
     /// Marks peer FIN and returns whether no unread chunks remain.
@@ -47,6 +47,10 @@ impl Inbox {
         drop(state);
         self.waker.wake();
         empty
+    }
+
+    pub fn finned(&self) -> bool {
+        lock(&self.state).fin
     }
 
     pub fn fail(&self, kind: io::ErrorKind, message: &str) {
@@ -88,16 +92,6 @@ impl Inbox {
             return Poll::Ready(Ok(0));
         }
         Poll::Pending
-    }
-}
-
-/// Queues a frame from a context that cannot wait for room.
-pub(super) fn send_detached(tasks: &Tasks, tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) {
-    if let Err(mpsc::error::TrySendError::Full(frame)) = tx.try_send(frame) {
-        let tx = tx.clone();
-        tasks.spawn_detached(async move {
-            let _ = tx.send(frame).await;
-        });
     }
 }
 

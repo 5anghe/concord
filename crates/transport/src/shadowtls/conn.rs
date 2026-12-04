@@ -212,17 +212,12 @@ pub(super) fn v3_conn(
 }
 
 impl V3Write {
-    fn queue_alert_if_raised(&mut self) -> bool {
-        let Some(flag) = &self.alert else {
-            return false;
-        };
-        if !flag.load(Ordering::Acquire) {
-            return false;
+    fn queue_alert_if_raised(&mut self) {
+        let raised = |flag: &Arc<AtomicBool>| flag.load(Ordering::Acquire);
+        if !self.alert.as_ref().is_some_and(raised) {
+            return;
         }
         self.alert = None;
-        if !self.out.is_active() {
-            return false;
-        }
         let mut record = [0u8; ALERT_RECORD];
         rand::RngExt::fill(&mut rand::rng(), &mut record);
         let [hi, lo] = u16::try_from(ALERT_RECORD - HEADER)
@@ -230,7 +225,6 @@ impl V3Write {
             .to_be_bytes();
         record[..HEADER].copy_from_slice(&[ALERT, 3, 3, hi, lo]);
         self.out.queue_raw(&record);
-        true
     }
 }
 
@@ -364,9 +358,6 @@ impl WriteLayer for V3Write {
     ) -> Poll<io::Result<()>> {
         self.queue_alert_if_raised();
         ready!(self.out.poll_drain(io, cx))?;
-        if self.queue_alert_if_raised() {
-            ready!(self.out.poll_drain(io, cx))?;
-        }
         self.alert = None;
         Pin::new(io).poll_shutdown(cx)
     }
@@ -534,11 +525,7 @@ mod tests {
         assert_eq!(io2.written, want2);
 
         let mut io3 = crate::outgoing::GateWriter::new(8);
-        let mut v3 = V3Write {
-            add: new_hmac(b"k"),
-            out: Outgoing::new(),
-            alert: Some(Arc::new(AtomicBool::new(false))),
-        };
+        let (mut v3, _) = v3_write_pair();
         assert!(matches!(
             v3.poll_write(&mut io3, &mut cx, b"FIRST-LONG"),
             Poll::Ready(Ok(10))
@@ -784,15 +771,12 @@ mod tests {
             v3_failed.poll_flush(&mut failed_io, &mut cx),
             Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
         ));
-        assert_eq!(v3_failed.out.buffered_len(), 0);
         assert!(failed_io.written.is_empty());
     }
 
     struct ShutdownSpy {
-        budget: usize,
         writes: usize,
         written: Vec<u8>,
-        raise_on_write: Option<Arc<AtomicBool>>,
         shutdown_pending: bool,
         shutdowns: usize,
     }
@@ -800,10 +784,8 @@ mod tests {
     impl ShutdownSpy {
         fn new(shutdown_pending: bool) -> Self {
             Self {
-                budget: usize::MAX,
                 writes: 0,
                 written: Vec::new(),
-                raise_on_write: None,
                 shutdown_pending,
                 shutdowns: 0,
             }
@@ -816,17 +798,9 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            if self.budget == 0 {
-                return Poll::Pending;
-            }
-            let take = buf.len().min(self.budget);
-            self.budget -= take;
             self.writes += 1;
-            self.written.extend_from_slice(&buf[..take]);
-            if let Some(flag) = self.raise_on_write.take() {
-                flag.store(true, Ordering::Release);
-            }
-            Poll::Ready(Ok(take))
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -857,25 +831,6 @@ mod tests {
         assert_eq!(prior_io.written.len(), ALERT_RECORD);
         assert_eq!(prior_io.written[0], ALERT);
         assert_eq!(prior_io.shutdowns, 1);
-
-        let (mut mid, mid_alert) = v3_write_pair();
-        let mut mid_io = ShutdownSpy::new(false);
-        mid_io.budget = 4;
-        assert!(matches!(
-            mid.poll_write(&mut mid_io, &mut cx, b"DATA"),
-            Poll::Ready(Ok(4))
-        ));
-        mid_io.budget = usize::MAX;
-        mid_io.raise_on_write = Some(Arc::clone(&mid_alert));
-        assert!(matches!(
-            mid.poll_shutdown(&mut mid_io, &mut cx),
-            Poll::Ready(Ok(()))
-        ));
-        let data_rec_len = HMAC_HEADER + 4;
-        assert_eq!(mid_io.written.len(), data_rec_len + ALERT_RECORD);
-        assert_eq!(&mid_io.written[HMAC_HEADER..data_rec_len], b"DATA");
-        assert_eq!(mid_io.written[data_rec_len], ALERT);
-        assert_eq!(mid_io.shutdowns, 1);
 
         let (mut late, late_alert) = v3_write_pair();
         let mut late_io = ShutdownSpy::new(true);

@@ -2,7 +2,7 @@ use bytes::{Buf, Bytes};
 use concord_common::stream_buffer::StreamBuffer;
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
 use h2::client::ResponseFuture;
-use h2::{RecvStream, SendStream};
+use h2::{RecvStream, ResetHandle, SendStream};
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -99,23 +99,29 @@ impl Opening {
     }
 }
 
-/// A CONNECT's open as its write half sees it; until it is decided, the write half's waker.
+/// A CONNECT's open. Leaving `Waiting` decides it.
 enum Open {
-    Waiting(Option<Waker>),
+    Waiting(Waiting),
     Opened,
     Failed(io::ErrorKind, String),
+}
+
+struct Waiting {
+    writer: Option<Waker>,
+    reset: ResetHandle<Bytes>,
+    opened: oneshot::Sender<io::Result<RecvStream>>,
 }
 
 fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "the stream's open was stopped")
 }
 
-/// `future`'s output if it is ready before `deadline`; the deadline wins a tie and a late poll.
+/// `future`'s output unless the deadline's timer has fired; the timer wins when both are ready.
 pub(crate) async fn by_deadline<F: Future>(deadline: Instant, future: F) -> Option<F::Output> {
     tokio::select! {
         biased;
         () = sleep_until(deadline) => None,
-        output = future => (Instant::now() < deadline).then_some(output),
+        output = future => Some(output),
     }
 }
 
@@ -325,12 +331,28 @@ impl AsyncRead for H2Reader {
 /// with RST_STREAM once its DATA is out when `end` takes the reader down with it.
 pub(crate) struct H2Writer {
     send: SendStream<Bytes>,
-    ending: bool,
-    ended: bool,
-    end: Option<Arc<Ended>>,
-    drain: Option<Pin<Box<Sleep>>>,
+    half: WriteHalf,
     /// A CONNECT's open while it may still fail, which the writer reports in place of writing.
     opening: Option<Arc<Mutex<Open>>>,
+}
+
+/// How far the write half has got towards its end.
+enum WriteHalf {
+    Open(Shutdown),
+    /// A direct END_STREAM is accepted and not yet flushed.
+    EosPending,
+    Ended,
+}
+
+/// What a shutdown of an open write half does.
+enum Shutdown {
+    /// Ends this side with END_STREAM.
+    HalfClose,
+    /// Resets the whole stream once its DATA has drained or `drain` fires, ending `reader` too.
+    Tunnel {
+        reader: Arc<Ended>,
+        drain: Option<Pin<Box<Sleep>>>,
+    },
 }
 
 struct OwnedData(StreamBuffer);
@@ -345,25 +367,8 @@ impl H2Writer {
     pub fn new(send: SendStream<Bytes>) -> Self {
         H2Writer {
             send,
-            ending: false,
-            ended: false,
-            end: None,
-            drain: None,
+            half: WriteHalf::Open(Shutdown::HalfClose),
             opening: None,
-        }
-    }
-
-    /// Runs a write step, failing it with the open's own error once the open has failed, also
-    /// when the failure lands while the step is in h2.
-    fn while_open<T>(
-        &mut self,
-        cx: &mut Context<'_>,
-        step: impl FnOnce(&mut Self, &mut Context<'_>) -> Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
-        self.poll_opened(cx)?;
-        match step(self, cx) {
-            Poll::Ready(Err(err)) => Poll::Ready(Err(self.poll_opened(cx).err().unwrap_or(err))),
-            polled => polled,
         }
     }
 
@@ -372,8 +377,8 @@ impl H2Writer {
             return Ok(());
         };
         match &mut *concord_common::sync::lock(open) {
-            Open::Waiting(waker) => {
-                *waker = Some(cx.waker().clone());
+            Open::Waiting(waiting) => {
+                waiting.writer = Some(cx.waker().clone());
                 return Ok(());
             }
             Open::Failed(kind, text) => return Err(io::Error::new(*kind, text.clone())),
@@ -391,8 +396,8 @@ impl H2Writer {
     }
 
     pub(crate) fn send_reset(&mut self, reason: h2::Reason) {
-        if !self.ended {
-            self.ended = true;
+        if !matches!(self.half, WriteHalf::Ended) {
+            self.half = WriteHalf::Ended;
             self.send.send_reset(reason);
         }
     }
@@ -402,38 +407,37 @@ impl H2Writer {
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        self.while_open(cx, |this, cx| this.write_owned(cx, buffer))
+        let length = buffer.len();
+        self.poll_send(cx, length, |take| {
+            if take == length {
+                Bytes::from_owner(OwnedData(buffer.take_owned()))
+            } else {
+                let bytes = Bytes::copy_from_slice(buffer.as_slice().get(..take).unwrap_or(&[]));
+                // `take` is within the buffer, so this cannot fail.
+                let _ = buffer.consume(take);
+                bytes
+            }
+        })
     }
 
-    fn write_owned(
+    /// Sends up to `length` bytes as DATA, calling `take_bytes` once for as many as go out.
+    fn poll_send(
         &mut self,
         cx: &mut Context<'_>,
-        buffer: &mut StreamBuffer,
+        length: usize,
+        take_bytes: impl FnOnce(usize) -> Bytes,
     ) -> Poll<io::Result<usize>> {
-        if self.ended || self.ending {
+        self.poll_opened(cx)?;
+        if !matches!(self.half, WriteHalf::Open(_)) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if self.send.has_direct_writer() {
-            let length = buffer.len();
-            if length == 0 {
-                return Poll::Ready(Ok(0));
-            }
-            let written = ready!(self.send.poll_write_direct(cx, length, false, |take| {
-                if take == length {
-                    Bytes::from_owner(OwnedData(buffer.take_owned()))
-                } else {
-                    let bytes =
-                        Bytes::copy_from_slice(buffer.as_slice().get(..take).unwrap_or(&[]));
-                    let _ = buffer.consume(take);
-                    bytes
-                }
-            }))
-            .map_err(h2_io_error)?;
-            return Poll::Ready(Ok(written));
-        }
-        let length = buffer.len();
         if length == 0 {
             return Poll::Ready(Ok(0));
+        }
+        if self.send.has_direct_writer() {
+            let written = ready!(self.send.poll_write_direct(cx, length, false, take_bytes))
+                .map_err(h2_io_error)?;
+            return Poll::Ready(Ok(written));
         }
         self.send.reserve_capacity(length);
         match ready!(self.send.poll_capacity(cx)) {
@@ -441,37 +445,30 @@ impl H2Writer {
             Some(Err(error)) => Poll::Ready(Err(h2_io_error(error))),
             Some(Ok(capacity)) => {
                 let take = capacity.min(length);
-                let data = if take == length {
-                    Bytes::from_owner(OwnedData(buffer.take_owned()))
-                } else {
-                    let Some(chunk) = buffer.as_slice().get(..take) else {
-                        return Poll::Ready(Ok(0));
-                    };
-                    let bytes = Bytes::copy_from_slice(chunk);
-                    buffer.consume(take)?;
-                    bytes
-                };
-                self.send.send_data(data, false).map_err(h2_io_error)?;
+                self.send
+                    .send_data(take_bytes(take), false)
+                    .map_err(h2_io_error)?;
                 Poll::Ready(Ok(take))
             }
         }
     }
 }
 
-/// A tunnel dropped before its shutdown still ends as Chromium cancels a stream, and its reader,
-/// which may sit in the other half of a split, ends without an error; the connection finishes any
-/// in-flight frame in `sink` before sending the queued padded reset.
+/// Ends a tunnel as Chromium cancels a stream, and its reader, which may sit in the other half
+/// of a split, without an error.
+fn end_tunnel(send: &mut SendStream<Bytes>, reader: &Ended) {
+    // Ended before the reset, so a reader that sees the reset as an error also sees it ended.
+    reader.end();
+    send.send_reset_padded(h2::Reason::CANCEL, end_padding());
+}
+
+/// A tunnel dropped before its shutdown still ends; the connection finishes any in-flight frame
+/// in `sink` before sending the queued padded reset.
 impl Drop for H2Writer {
     fn drop(&mut self) {
-        let Some(end) = &self.end else {
-            return;
-        };
-        if self.ended {
-            return;
+        if let WriteHalf::Open(Shutdown::Tunnel { reader, .. }) = &self.half {
+            end_tunnel(&mut self.send, reader);
         }
-        end.end();
-        self.send
-            .send_reset_padded(h2::Reason::CANCEL, end_padding());
     }
 }
 
@@ -481,107 +478,55 @@ impl AsyncWrite for H2Writer {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        this.while_open(cx, |this, cx| {
-            if this.ended || this.ending {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
-            if this.send.has_direct_writer() {
-                if data.is_empty() {
-                    return Poll::Ready(Ok(0));
-                }
-                let written = ready!(this.send.poll_write_direct(cx, data.len(), false, |take| {
-                    Bytes::copy_from_slice(data.get(..take).unwrap_or(&[]))
-                }))
-                .map_err(h2_io_error)?;
-                return Poll::Ready(Ok(written));
-            }
-            if data.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            this.send.reserve_capacity(data.len());
-            match ready!(this.send.poll_capacity(cx)) {
-                None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                Some(Err(err)) => Poll::Ready(Err(h2_io_error(err))),
-                Some(Ok(capacity)) => {
-                    let take = capacity.min(data.len());
-                    let Some(chunk) = data.get(..take) else {
-                        return Poll::Ready(Ok(0));
-                    };
-                    this.send
-                        .send_data(Bytes::copy_from_slice(chunk), false)
-                        .map_err(h2_io_error)?;
-                    Poll::Ready(Ok(take))
-                }
-            }
+        self.get_mut().poll_send(cx, data.len(), |take| {
+            Bytes::copy_from_slice(data.get(..take).unwrap_or(&[]))
         })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.while_open(cx, |this, cx| {
-            if this.send.has_direct_writer() {
-                ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
-            }
-            Poll::Ready(Ok(()))
-        })
+        this.poll_opened(cx)?;
+        if this.send.has_direct_writer() {
+            ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.while_open(cx, |this, cx| {
-            if this.ended {
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(end) = &this.end {
-                if this.send.has_direct_writer() {
+        this.poll_opened(cx)?;
+        let direct = this.send.has_direct_writer();
+        match &mut this.half {
+            WriteHalf::Ended => return Poll::Ready(Ok(())),
+            WriteHalf::Open(Shutdown::Tunnel { reader, drain }) => {
+                if direct {
                     ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
                 }
                 if this.send.poll_drained(cx).is_pending() {
-                    let deadline = this
-                        .drain
-                        .get_or_insert_with(|| Box::pin(sleep(crate::RESET_DRAIN)));
+                    let deadline = drain.get_or_insert_with(|| Box::pin(sleep(crate::RESET_DRAIN)));
                     if deadline.as_mut().poll(cx).is_pending() {
                         return Poll::Pending;
                     }
                 }
-                // Ended before the reset, so a reader that sees the reset as an error also sees it ended.
-                end.end();
-                this.send
-                    .send_reset_padded(h2::Reason::CANCEL, end_padding());
-                this.ended = true;
-                return Poll::Ready(Ok(()));
+                end_tunnel(&mut this.send, reader);
             }
-            if this.send.has_direct_writer() {
-                if !this.ending {
-                    ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
-                    ready!(this.send.poll_write_direct(cx, 0, true, |_| Bytes::new()))
-                        .map_err(h2_io_error)?;
-                    this.ending = true;
-                }
+            WriteHalf::Open(Shutdown::HalfClose) if direct => {
                 ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
-                this.ended = true;
-                return Poll::Ready(Ok(()));
+                ready!(this.send.poll_write_direct(cx, 0, true, |_| Bytes::new()))
+                    .map_err(h2_io_error)?;
+                this.half = WriteHalf::EosPending;
+                ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
             }
-            this.ended = true;
-            this.send
+            WriteHalf::Open(Shutdown::HalfClose) => this
+                .send
                 .send_data(Bytes::new(), true)
-                .map_err(h2_io_error)?;
-            Poll::Ready(Ok(()))
-        })
-    }
-}
-
-/// Hooks run in the order they were set; a whole body owns them alone and shares them only
-/// once it splits.
-#[derive(Default)]
-struct DropHook(Vec<Box<dyn FnOnce() + Send>>);
-
-impl Drop for DropHook {
-    fn drop(&mut self) {
-        for hook in self.0.drain(..) {
-            hook();
+                .map_err(h2_io_error)?,
+            WriteHalf::EosPending => {
+                ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
+            }
         }
+        this.half = WriteHalf::Ended;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -589,7 +534,7 @@ impl Drop for DropHook {
 pub struct H2Body {
     reader: H2Reader,
     writer: H2Writer,
-    hook: DropHook,
+    held: Vec<Box<dyn Send>>,
 }
 
 impl H2Body {
@@ -597,7 +542,7 @@ impl H2Body {
         H2Body {
             reader: H2Reader::new(incoming),
             writer: H2Writer::new(send),
-            hook: DropHook::default(),
+            held: Vec::new(),
         }
     }
 
@@ -617,13 +562,16 @@ impl H2Body {
     pub fn without_half_close(mut self) -> Self {
         let ended = Arc::new(Ended::default());
         self.reader.ended = Some(ended.clone());
-        self.writer.end = Some(ended);
+        self.writer.half = WriteHalf::Open(Shutdown::Tunnel {
+            reader: ended,
+            drain: None,
+        });
         self
     }
 
-    /// Runs `hook` once both halves are gone, after any hook set before.
-    pub fn on_drop(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
-        self.hook.0.push(Box::new(hook));
+    /// Keeps `value` until both halves are gone.
+    pub fn holding(mut self, value: impl Send + 'static) -> Self {
+        self.held.push(Box::new(value));
         self
     }
 }
@@ -672,26 +620,26 @@ impl Stream for H2Body {
         let H2Body {
             reader,
             writer,
-            hook,
+            held,
         } = *self;
-        let hook = Arc::new(Mutex::new(hook));
+        let held = Arc::new(Mutex::new(held));
         (
             Box::new(Held {
                 io: reader,
-                _hook: Arc::clone(&hook),
+                _held: Arc::clone(&held),
             }),
             Box::new(Held {
                 io: writer,
-                _hook: hook,
+                _held: held,
             }),
         )
     }
 }
 
-/// A half that keeps the drop hook alive, so it runs once both halves are gone.
+/// A half that keeps the held values alive until both halves are gone.
 struct Held<T> {
     io: T,
-    _hook: Arc<Mutex<DropHook>>,
+    _held: Arc<Mutex<Vec<Box<dyn Send>>>>,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Held<T> {

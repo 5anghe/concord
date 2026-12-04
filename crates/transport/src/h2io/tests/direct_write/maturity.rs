@@ -246,7 +246,11 @@ async fn read_half_connection_reset_propagates_error_and_closes_write_half() {
 
     let server = echo_server(server_io);
     let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
-    let driver = tokio::spawn(conn);
+    let mut conn = Box::pin(conn);
+    let driver = tokio::spawn(async move {
+        let result = (&mut conn).await;
+        (conn, result)
+    });
 
     let (resp, send) = sender
         .clone()
@@ -280,24 +284,20 @@ async fn read_half_connection_reset_propagates_error_and_closes_write_half() {
         }
     }
 
-    let driver_err = tokio::time::timeout(Duration::from_secs(2), driver)
+    let (conn, result) = tokio::time::timeout(Duration::from_secs(2), driver)
         .await
         .expect("driver should exit on read reset")
-        .unwrap()
-        .expect_err("driver should return ConnectionReset");
+        .unwrap();
+    let driver_err = result.expect_err("driver should return ConnectionReset");
     assert_eq!(
         driver_err.get_io().map(io::Error::kind),
         Some(io::ErrorKind::ConnectionReset)
     );
-
-    // Driver ended and dropped SplitConnection: write half must already be dropped even while
-    // `sender` and `body` remain alive!
-    if !write_dropped.load(Ordering::Acquire) {
-        tokio::time::timeout(Duration::from_secs(2), drop_notify.notified())
-            .await
-            .expect("write half must drop when SplitConnection ends");
-    }
-    assert!(write_dropped.load(Ordering::Acquire));
+    assert!(
+        write_dropped.load(Ordering::Acquire),
+        "the failed connection closes the write half before it is dropped"
+    );
+    drop(conn);
 
     let (_body, flush_err) = tokio::time::timeout(Duration::from_secs(2), flush_task)
         .await
@@ -468,7 +468,7 @@ async fn mt_write_io_error_reaches_driver_with_real_error_kind() {
     server.abort();
 }
 
-/// Gap 4c + NHP ① (multi-thread, no sleep): protocol error (`fail_keep_sink`) records
+/// Gap 4c + NHP ① (multi-thread, no sleep): protocol error (`shut_out_streams`) records
 /// `conn_error` BEFORE waking blocked writers so woken writers observe `FLOW_CONTROL_ERROR`
 /// (never `BrokenPipe`) while `SETTINGS ACK` and `GOAWAY` still flush in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -861,11 +861,21 @@ async fn async_write_replace_buffer_after_pending_and_empty_write_in_flight() {
     server.abort();
 }
 
-/// Problem 4: if a panic under `DirectWriter`'s mutex poisons it, dropping `SplitConnection`
-/// must still recover the mutex, drop the outbound write half, and deliver FIN to the peer even
-/// while `SendRequest` / `SendStream` handles remain alive.
+/// The first to find the mutex poisoned closes the write half; here that is the connection's
+/// drop.
 #[tokio::test]
 async fn poisoned_direct_writer_mutex_still_closes_write_half_on_connection_drop() {
+    poisoned_direct_writer(false).await;
+}
+
+/// Here it is a sibling's write; the connection, polled afterwards, fails the streams on finding
+/// the writer gone.
+#[tokio::test]
+async fn poisoned_direct_writer_mutex_fails_a_sibling_write() {
+    poisoned_direct_writer(true).await;
+}
+
+async fn poisoned_direct_writer(sibling_first: bool) {
     let (client_near, mut server_far) = duplex(1 << 16);
     let (raw_read, raw_write) = tokio::io::split(client_near);
     let ctrl = WriteControl::new();
@@ -887,10 +897,8 @@ async fn poisoned_direct_writer_mutex_still_closes_write_half_on_connection_drop
     let peer = tokio::spawn(async move {
         let mut preface = [0u8; 24];
         server_far.read_exact(&mut preface).await.unwrap();
-        server_far
-            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
-            .await
-            .unwrap();
+        // The client may be gone already.
+        let _ = server_far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
         let mut rest = Vec::new();
         server_far.read_to_end(&mut rest).await.unwrap();
         rest
@@ -904,7 +912,7 @@ async fn poisoned_direct_writer_mutex_still_closes_write_half_on_connection_drop
         .unwrap()
         .send_request(http::Request::new(()), false)
         .unwrap();
-    let (_resp2, send2) = sender
+    let (resp2, mut send2) = sender
         .clone()
         .ready()
         .await
@@ -912,32 +920,37 @@ async fn poisoned_direct_writer_mutex_still_closes_write_half_on_connection_drop
         .send_request(http::Request::new(()), false)
         .unwrap();
 
-    // Poison `DirectWriter`'s mutex by panicking inside `ControlledWrite::poll_write`.
+    // `send1` stays alive, so its drop cannot be what recovers the mutex.
     ctrl.inject_panic_once();
-    let panic_task = tokio::spawn(async move {
-        let _ =
-            poll_fn(|cx| send1.poll_write_direct(cx, 4, false, |_| Bytes::from_static(b"boom")))
-                .await;
-    });
-    let join_err = panic_task
-        .await
-        .expect_err("task should panic and poison mutex");
-    assert!(join_err.is_panic());
+    poll_fn(|cx| {
+        let write = || send1.poll_write_direct(cx, 4, false, |_| Bytes::from_static(b"boom"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)).is_err());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(!write_dropped.load(Ordering::Acquire));
 
-    // Dropping `SplitConnection` while `sender` and `send2` still hold `Arc<DirectWriter>`
-    // must STILL recover the poisoned mutex and drop the write half immediately!
-    drop(conn);
-    if !write_dropped.load(Ordering::Acquire) {
-        tokio::time::timeout(Duration::from_secs(2), drop_notify.notified())
+    if sibling_first {
+        poll_fn(|cx| send2.poll_write_direct(cx, 4, false, |_| Bytes::from_static(b"next")))
             .await
-            .expect("poisoned mutex must not prevent dropping write half on SplitConnection drop");
+            .expect_err("a poisoned writer takes no more frames");
+        assert!(write_dropped.load(Ordering::Acquire));
+        let driver = tokio::spawn(conn);
+        tokio::time::timeout(Duration::from_secs(2), resp2)
+            .await
+            .expect("the connection must fail the streams")
+            .expect_err("the connection is broken");
+        driver.await.unwrap().expect_err("the writer is gone");
+    } else {
+        drop(conn);
+        assert!(write_dropped.load(Ordering::Acquire));
     }
-    assert!(write_dropped.load(Ordering::Acquire));
 
     tokio::time::timeout(Duration::from_secs(2), peer)
         .await
         .expect("peer must observe EOF after SplitConnection drop despite poisoned mutex")
         .unwrap();
+    drop(send1);
     drop(send2);
     drop(sender);
 }
@@ -1145,33 +1158,32 @@ async fn abandoned_queued_write_waiter_does_not_stall_following_sibling_when_con
         .unwrap();
     tokio::task::yield_now().await;
 
-    // 3. Stream B queues as a write waiter (`target == 0`, not registered in `IoFanout`), then
+    // 3. Stream B queues as a write waiter (not registered in `IoFanout`), then
     //    its write future is abandoned while `body_b` stays alive.
     let b_poll =
         poll_fn(|cx| Poll::Ready(Pin::new(&mut body_b).poll_write(cx, b"abandoned-b"))).await;
     assert!(matches!(b_poll, Poll::Pending));
 
-    // 4. Stream C queues behind B (`target == 0`, not registered in `IoFanout`).
-    let c_task = tokio::spawn(async move {
-        body_c.write_all(b"sibling-c").await.unwrap();
-        body_c.shutdown().await.unwrap();
-        let mut got = Vec::new();
-        body_c.read_to_end(&mut got).await.unwrap();
-        got
-    });
-    tokio::task::yield_now().await;
+    // 4. Stream C queues behind B, under a waker of its own.
+    let woken = Arc::new(Woken(Notify::new()));
+    let waker = std::task::Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
     assert!(
-        !c_task.is_finished(),
-        "sibling stream C must be parked before unpausing flush"
+        Pin::new(&mut body_c)
+            .poll_write(&mut cx, b"sibling-c")
+            .is_pending()
     );
 
-    // 5. Unpause flush: `SplitConnection` finishes flushing frame A and goes idle. Stream C
-    //    must still wake and complete without touching `body_b` or sending any other frame.
+    // 5. Unpause flush: `SplitConnection` finishes flushing frame A and goes idle, which must
+    //    wake C without anyone touching `body_b` or sending another frame.
     ctrl.set_flush_paused(false);
-    let got_c = tokio::time::timeout(Duration::from_secs(3), c_task)
+    tokio::time::timeout(Duration::from_secs(3), woken.0.notified())
         .await
-        .expect("sibling stream C stalled behind abandoned write waiter B")
-        .unwrap();
+        .expect("sibling stream C stalled behind abandoned write waiter B");
+    body_c.write_all(b"sibling-c").await.unwrap();
+    body_c.shutdown().await.unwrap();
+    let mut got_c = Vec::new();
+    body_c.read_to_end(&mut got_c).await.unwrap();
     assert_eq!(got_c, b"initsibling-c");
 
     drop(body_b);
@@ -1179,4 +1191,152 @@ async fn abandoned_queued_write_waiter_does_not_stall_following_sibling_when_con
     drop(sender);
     let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
     server.abort();
+}
+
+/// A frame the sink took is reported as written even when the same poll's write fails; the
+/// error reaches the flush after it.
+#[tokio::test]
+async fn an_accepted_frame_is_reported_written_when_its_write_fails_at_once() {
+    for owned in [false, true] {
+        let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
+        let server = echo_server(server_io);
+        let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+        let driver = tokio::spawn(conn);
+        let (resp, send) = sender
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(http::Request::new(()), false)
+            .unwrap();
+        let mut body = H2Body::new(send, Incoming::Body(resp.await.unwrap().into_body()));
+        body.write_all(b"opened").await.unwrap();
+        body.flush().await.unwrap();
+
+        ctrl.inject_error(io::ErrorKind::ConnectionReset);
+        let written = if owned {
+            let mut buf = concord_common::stream_buffer::ReadBufferOptions::for_copy(
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap()
+            .take();
+            buf.append(4).unwrap().copy_from_slice(b"last");
+            let written = poll_fn(|cx| Pin::new(&mut body).poll_write_buffer(cx, &mut buf)).await;
+            assert!(buf.is_empty());
+            written
+        } else {
+            body.write(b"last").await
+        };
+        assert_eq!(written.expect("the frame was accepted"), 4);
+        let err = body.flush().await.expect_err("the frame never left");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+
+        drop(body);
+        drop(sender);
+        let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
+        server.abort();
+    }
+}
+
+/// A shutdown that failed to end the stream keeps failing.
+#[tokio::test]
+async fn a_failed_plain_shutdown_does_not_succeed_on_retry() {
+    let (client_io, server_io) = duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server_io).await.unwrap();
+        let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+        respond.send_reset(h2::Reason::REFUSED_STREAM);
+        while conn.accept().await.is_some() {}
+    });
+    let (sender, conn) = h2::client::handshake(client_io).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let (resp, send) = sender
+        .ready()
+        .await
+        .unwrap()
+        .send_request(http::Request::new(()), false)
+        .unwrap();
+    resp.await.expect_err("the server resets the stream");
+
+    let mut writer = H2Writer::new(send);
+    writer.shutdown().await.expect_err("the stream is reset");
+    writer.shutdown().await.expect_err("nothing ended it since");
+
+    driver.abort();
+    server.abort();
+}
+
+/// An END_STREAM lost to a write error keeps failing, however often shutdown is retried.
+#[tokio::test]
+async fn a_split_shutdown_that_lost_its_eos_keeps_failing() {
+    let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
+    let server = echo_server(server_io);
+    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let (resp, send) = sender
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(http::Request::new(()), false)
+        .unwrap();
+    let mut body = H2Body::new(send, Incoming::Body(resp.await.unwrap().into_body()));
+    body.write_all(b"opened").await.unwrap();
+    body.flush().await.unwrap();
+
+    ctrl.inject_error(io::ErrorKind::ConnectionReset);
+    for _ in 0..3 {
+        let err = body
+            .shutdown()
+            .await
+            .expect_err("the END_STREAM never left");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    drop(body);
+    drop(sender);
+    let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
+    server.abort();
+}
+
+/// A direct write takes no more than the smaller of the stream's and the connection's window.
+#[tokio::test]
+async fn split_direct_writes_stop_at_either_send_window() {
+    const CONNECTION_WINDOW: usize = 65_535;
+    for (stream_window, accepted) in [(16_384, 16_384), (1 << 20, CONNECTION_WINDOW)] {
+        let (client_io, server_io) = duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(stream_window)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let mut held = Vec::new();
+            while let Some(Ok((request, mut respond))) = conn.accept().await {
+                let send = respond.send_response(http::Response::new(()), false);
+                held.push((request, send.unwrap()));
+            }
+        });
+        let (sender, conn) = handshake_split(&client_builder(), Box::new(client_io))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(conn);
+        let (resp, send) = sender
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(http::Request::new(()), false)
+            .unwrap();
+        let mut body = H2Body::new(send, Incoming::Body(resp.await.unwrap().into_body()));
+
+        let data = vec![7u8; accepted];
+        body.write_all(&data).await.unwrap();
+        let more = tokio::time::timeout(Duration::from_millis(100), body.write(b"over")).await;
+        assert!(more.is_err(), "{stream_window}: {more:?}");
+
+        driver.abort();
+        server.abort();
+    }
 }

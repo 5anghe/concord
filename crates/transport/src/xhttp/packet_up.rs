@@ -8,7 +8,7 @@ use futures_util::task::AtomicWaker;
 use tokio::io::AsyncWrite;
 use tokio::sync::Notify;
 
-use super::config::Range;
+use super::config::{Draw, Range};
 use super::request::RequestFactory;
 use super::transport::Lease;
 
@@ -291,10 +291,7 @@ mod tests {
             crate::DialScope::default(),
             "session-1".into(),
             1024,
-            Range {
-                min: interval_ms,
-                max: interval_ms,
-            },
+            Range::new(interval_ms, interval_ms),
             &tasks,
         )
     }

@@ -8,11 +8,13 @@ use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::sync::lock;
 use tokio::time::{Instant, timeout};
 
+use super::super::BoxRead;
+use super::SessionId;
 use super::upload_queue::{PushError, UploadQueue};
 use super::{ORPHAN_TIMEOUT, PRE_AUTH_SESSION_OVERHEAD};
 
 pub(crate) struct HttpSession {
-    key: Arc<str>,
+    key: SessionId,
     seq_id: u64,
     pub queue: UploadQueue,
     authenticated: AtomicBool,
@@ -24,54 +26,41 @@ impl HttpSession {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SessionPhase {
-    Pending(Instant),
-    Orphan(Instant),
+enum SessionState {
+    PreAuth,
+    Authenticated,
+    Gone,
+}
+
+enum Download {
+    /// None yet: the reaper removes the session at this deadline.
+    Awaited(Instant),
     Connected,
-}
-
-impl SessionPhase {
-    fn deadline(self) -> Option<Instant> {
-        match self {
-            Self::Pending(deadline) | Self::Orphan(deadline) => Some(deadline),
-            Self::Connected => None,
-        }
-    }
-
-    fn adopt(&mut self) {
-        if let Self::Pending(deadline) = *self {
-            *self = Self::Orphan(deadline);
-        }
-    }
-}
-
-enum Upload {
-    Stream(usize),
-    Packet(usize),
-}
-
-enum Reservation {
-    NewSession,
-    Existing(u64),
 }
 
 struct PreAuthEntry {
     session: Arc<HttpSession>,
     bytes: usize,
-    phase: SessionPhase,
+    download: Download,
 }
 
-type Evicted = Arc<HttpSession>;
+impl PreAuthEntry {
+    fn set_charge(&mut self, total: &mut usize, bytes: usize) {
+        *total = *total - self.bytes + bytes;
+        self.bytes = bytes;
+    }
+}
 
 #[derive(Default)]
 struct Sessions {
     next_id: u64,
-    map: HashMap<Arc<str>, Arc<HttpSession>>,
+    map: HashMap<SessionId, Arc<HttpSession>>,
     pre_auth: BTreeMap<u64, PreAuthEntry>,
     orphan_expiries: BTreeSet<(Instant, u64)>,
     pre_auth_bytes: usize,
     reaper_running: bool,
+    max_packets: usize,
+    max_pre_auth_bytes: usize,
 }
 
 impl Sessions {
@@ -81,37 +70,126 @@ impl Sessions {
             .is_some_and(|current| Arc::ptr_eq(current, session))
     }
 
-    fn entry_for(&mut self, session: &Arc<HttpSession>) -> Option<&mut PreAuthEntry> {
-        self.pre_auth
-            .get_mut(&session.seq_id)
-            .filter(|entry| Arc::ptr_eq(&entry.session, session))
-    }
-
-    fn refund(&mut self, id: u64, bytes: usize) {
-        if let Some(entry) = self.pre_auth.get_mut(&id) {
-            entry.bytes -= bytes;
-            self.pre_auth_bytes -= bytes;
+    fn state_of(&self, session: &Arc<HttpSession>) -> SessionState {
+        if !self.contains(session) {
+            SessionState::Gone
+        } else if session.is_authenticated() {
+            SessionState::Authenticated
+        } else {
+            SessionState::PreAuth
         }
     }
 
-    fn release(&mut self, id: u64) -> Option<PreAuthEntry> {
-        let entry = self.pre_auth.remove(&id)?;
-        self.pre_auth_bytes -= entry.bytes;
-        if let Some(deadline) = entry.phase.deadline() {
-            self.orphan_expiries.remove(&(deadline, id));
+    fn release(&mut self, id: u64) {
+        if let Some(mut entry) = self.pre_auth.remove(&id) {
+            entry.set_charge(&mut self.pre_auth_bytes, 0);
+            if let Download::Awaited(deadline) = entry.download {
+                self.orphan_expiries.remove(&(deadline, id));
+            }
         }
-        Some(entry)
     }
 
-    fn evict(&mut self, id: u64) -> Option<Evicted> {
-        let entry = self.release(id)?;
-        self.map.remove(&entry.session.key);
-        Some(entry.session)
+    fn detach(&mut self, session: &HttpSession) {
+        self.map.remove(&session.key);
+        self.release(session.seq_id);
     }
 
-    fn expired_orphan(&self, now: Instant) -> Option<u64> {
+    fn evict(&mut self, id: u64) -> Option<Arc<HttpSession>> {
+        let session = self.pre_auth.get(&id)?.session.clone();
+        self.detach(&session);
+        Some(session)
+    }
+
+    fn evict_expired(&mut self, now: Instant) -> Option<Arc<HttpSession>> {
         let &(deadline, id) = self.orphan_expiries.first()?;
-        (deadline <= now).then_some(id)
+        (deadline <= now).then(|| self.evict(id)).flatten()
+    }
+
+    fn make_room(
+        &mut self,
+        evicted: &mut Vec<Arc<HttpSession>>,
+        existing: Option<(u64, usize)>,
+        bytes: usize,
+    ) -> bool {
+        let (target, own) = existing.map_or((None, 0), |(id, bytes)| (Some(id), bytes));
+        if let Some(remaining) = self.max_pre_auth_bytes.checked_sub(bytes)
+            && own <= remaining
+        {
+            loop {
+                if self.pre_auth_bytes <= remaining {
+                    return true;
+                }
+                let Some(victim) = self
+                    .pre_auth
+                    .first_key_value()
+                    .map(|(&oldest, _)| oldest)
+                    .filter(|&oldest| target.is_none_or(|id| oldest < id))
+                    .and_then(|oldest| self.evict(oldest))
+                else {
+                    break;
+                };
+                evicted.push(victim);
+            }
+        }
+        evicted.extend(target.and_then(|id| self.evict(id)));
+        false
+    }
+
+    fn charge_entry(
+        &mut self,
+        evicted: &mut Vec<Arc<HttpSession>>,
+        id: u64,
+        bytes: usize,
+    ) -> Option<()> {
+        let own = self.pre_auth.get(&id)?.bytes;
+        self.make_room(evicted, Some((id, own)), bytes)
+            .then_some(())?;
+        let entry = self.pre_auth.get_mut(&id)?;
+        entry.set_charge(&mut self.pre_auth_bytes, entry.bytes + bytes);
+        Some(())
+    }
+
+    fn insert(
+        &mut self,
+        evicted: &mut Vec<Arc<HttpSession>>,
+        key: SessionId,
+        bytes: usize,
+        download: Download,
+    ) -> Option<&mut PreAuthEntry> {
+        let bytes = PRE_AUTH_SESSION_OVERHEAD
+            .saturating_add(key.len())
+            .saturating_add(bytes);
+        self.make_room(evicted, None, bytes).then_some(())?;
+        self.next_id = self.next_id.wrapping_add(1);
+        let seq_id = self.next_id;
+        let session = Arc::new(HttpSession {
+            key,
+            seq_id,
+            queue: UploadQueue::new(self.max_packets),
+            authenticated: AtomicBool::new(false),
+        });
+        self.map.insert(session.key.clone(), session.clone());
+        if let Download::Awaited(deadline) = download {
+            self.orphan_expiries.insert((deadline, seq_id));
+        }
+        let mut entry = PreAuthEntry {
+            session,
+            bytes: 0,
+            download,
+        };
+        entry.set_charge(&mut self.pre_auth_bytes, bytes);
+        Some(self.pre_auth.entry(seq_id).insert_entry(entry).into_mut())
+    }
+
+    fn insert_orphan(
+        &mut self,
+        evicted: &mut Vec<Arc<HttpSession>>,
+        key: SessionId,
+        bytes: usize,
+    ) -> Option<Arc<HttpSession>> {
+        let download = Download::Awaited(Instant::now() + ORPHAN_TIMEOUT);
+        self.insert(evicted, key, bytes, download)
+            .map(|entry| entry.session.clone())
     }
 }
 
@@ -119,6 +197,17 @@ impl Sessions {
 pub(crate) enum ConnectError {
     AlreadyConnected,
     BudgetTooSmall,
+}
+
+pub(crate) enum StreamUpError {
+    BudgetExceeded,
+    Queue(PushError),
+}
+
+impl From<PushError> for StreamUpError {
+    fn from(error: PushError) -> Self {
+        Self::Queue(error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,21 +223,8 @@ pub(crate) enum PacketPushError {
     TimedOut,
 }
 
-impl std::fmt::Display for PacketPushError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Queue(err) => err.fmt(f),
-            Self::Evicted => write!(f, "xhttp pre-auth buffer exceeded"),
-            Self::TimedOut => write!(f, "xhttp upload queue timed out"),
-        }
-    }
-}
-
 pub(crate) struct SessionStore {
     sessions: Mutex<Sessions>,
-    max_packets: usize,
-    max_pre_auth_bytes: usize,
-    max_pre_auth_sessions: usize,
 }
 
 impl Drop for SessionStore {
@@ -161,20 +237,17 @@ impl Drop for SessionStore {
 }
 
 impl SessionStore {
-    pub(crate) fn new(
-        max_packets: usize,
-        max_pre_auth_bytes: usize,
-        max_pre_auth_sessions: usize,
-    ) -> Arc<Self> {
+    pub(crate) fn new(max_packets: usize, max_pre_auth_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
-            sessions: Mutex::default(),
-            max_packets,
-            max_pre_auth_bytes,
-            max_pre_auth_sessions,
+            sessions: Mutex::new(Sessions {
+                max_packets,
+                max_pre_auth_bytes,
+                ..Sessions::default()
+            }),
         })
     }
 
-    fn with_lock<T>(&self, op: impl FnOnce(&mut Sessions, &mut Vec<Evicted>) -> T) -> T {
+    fn change<T>(&self, op: impl FnOnce(&mut Sessions, &mut Vec<Arc<HttpSession>>) -> T) -> T {
         let mut evicted = Vec::new();
         let result = op(&mut lock(&self.sessions), &mut evicted);
         for session in evicted {
@@ -183,168 +256,61 @@ impl SessionStore {
         result
     }
 
-    fn reserve_locked(
-        &self,
-        s: &mut Sessions,
-        evicted: &mut Vec<Evicted>,
-        target: Reservation,
-        bytes: usize,
-    ) -> bool {
-        let (slots, older_than) = match target {
-            Reservation::NewSession => (1, None),
-            Reservation::Existing(id) => (0, Some(id)),
-        };
-        let reject = |s: &mut Sessions, evicted: &mut Vec<Evicted>| {
-            evicted.extend(older_than.and_then(|id| s.evict(id)));
-            false
-        };
-        let own = older_than.and_then(|id| s.pre_auth.get(&id));
-        if slots > self.max_pre_auth_sessions
-            || bytes > self.max_pre_auth_bytes
-            || own.is_some_and(|entry| entry.bytes > self.max_pre_auth_bytes - bytes)
-        {
-            return reject(s, evicted);
-        }
-        while let Some((&oldest, _)) = s.pre_auth.first_key_value() {
-            if s.pre_auth.len() + slots <= self.max_pre_auth_sessions
-                && s.pre_auth_bytes <= self.max_pre_auth_bytes - bytes
-            {
-                break;
-            }
-            if let Some(id) = s.expired_orphan(Instant::now()) {
-                evicted.extend(s.evict(id));
-                if older_than == Some(id) {
-                    return false;
-                }
-                continue;
-            }
-            if older_than.is_some_and(|limit| oldest >= limit) {
-                return reject(s, evicted);
-            }
-            evicted.extend(s.evict(oldest));
-        }
-        s.pre_auth_bytes += bytes;
-        if let Some(entry) = older_than.and_then(|id| s.pre_auth.get_mut(&id)) {
-            entry.bytes += bytes;
-        }
-        true
-    }
-
-    fn insert_locked(
-        &self,
-        s: &mut Sessions,
-        evicted: &mut Vec<Evicted>,
-        key: Arc<str>,
-        phase: SessionPhase,
-        bytes: usize,
-    ) -> Option<Arc<HttpSession>> {
-        let bytes = base_charge(&key).saturating_add(bytes);
-        if !self.reserve_locked(s, evicted, Reservation::NewSession, bytes) {
-            return None;
-        }
-        s.next_id = s.next_id.wrapping_add(1);
-        let seq_id = s.next_id;
-        let session = Arc::new(HttpSession {
-            key,
-            seq_id,
-            queue: UploadQueue::new(self.max_packets),
-            authenticated: AtomicBool::new(false),
-        });
-        s.map.insert(session.key.clone(), session.clone());
-        s.pre_auth.insert(
-            seq_id,
-            PreAuthEntry {
-                session: session.clone(),
-                bytes,
-                phase,
-            },
-        );
-        if let Some(deadline) = phase.deadline() {
-            s.orphan_expiries.insert((deadline, seq_id));
-        }
-        Some(session)
-    }
-
-    fn upsert_upload(
+    /// [`Self::change`] for an upload, which may leave the reaper a session to expire.
+    fn admit<T>(
         self: &Arc<Self>,
-        key: Arc<str>,
-        upload: Upload,
         tasks: &Tasks,
-    ) -> Option<(Arc<HttpSession>, usize)> {
-        let (session, start_reaper) = self.with_lock(|s, evicted| {
-            if let Some(session) = s.map.get(&key).cloned() {
-                let mut head_bytes = 0;
-                if let Some(entry) = s.entry_for(&session) {
-                    match upload {
-                        Upload::Stream(bytes) => {
-                            entry.phase.adopt();
-                            head_bytes = bytes;
-                        }
-                        Upload::Packet(bytes) => {
-                            if !self.reserve_locked(
-                                s,
-                                evicted,
-                                Reservation::Existing(session.seq_id),
-                                bytes,
-                            ) {
-                                return (None, false);
-                            }
-                        }
-                    }
-                }
-                return (Some((session, head_bytes)), false);
-            }
-            let deadline = Instant::now() + ORPHAN_TIMEOUT;
-            let (phase, bytes) = match upload {
-                Upload::Stream(bytes) => (SessionPhase::Orphan(deadline), bytes),
-                Upload::Packet(bytes) => (SessionPhase::Pending(deadline), bytes),
-            };
-            let session = self.insert_locked(s, evicted, key, phase, bytes);
-            let start_reaper = session.is_some() && !s.reaper_running;
-            s.reaper_running |= start_reaper;
-            (session.map(|session| (session, 0)), start_reaper)
+        op: impl FnOnce(&mut Sessions, &mut Vec<Arc<HttpSession>>) -> T,
+    ) -> T {
+        let (result, start) = self.change(|s, evicted| {
+            let result = op(s, evicted);
+            let start = !s.reaper_running && !s.orphan_expiries.is_empty();
+            s.reaper_running |= start;
+            (result, start)
         });
-        if start_reaper {
+        if start {
             tasks.spawn(reap_loop(Arc::downgrade(self)));
         }
-        session
+        result
     }
 
-    pub(crate) fn upsert_for_upload(
+    pub(crate) fn admit_stream_up(
         self: &Arc<Self>,
-        session_id: Arc<str>,
-        head_bytes: usize,
+        session_id: SessionId,
+        reader: BoxRead,
         tasks: &Tasks,
-    ) -> Option<(Arc<HttpSession>, usize)> {
-        self.upsert_upload(session_id, Upload::Stream(head_bytes), tasks)
+    ) -> Result<Arc<HttpSession>, StreamUpError> {
+        let (session, waker) = self.admit(tasks, |s, evicted| {
+            let session = match s.map.get(&session_id) {
+                Some(current) => current.clone(),
+                None => s
+                    .insert_orphan(evicted, session_id, 0)
+                    .ok_or(StreamUpError::BudgetExceeded)?,
+            };
+            let waker = session.queue.install_reader(reader)?;
+            Ok::<_, StreamUpError>((session, waker))
+        })?;
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(session)
     }
 
-    pub(crate) fn connect(
-        &self,
-        key: Arc<str>,
-        head_bytes: usize,
-    ) -> Result<Arc<HttpSession>, ConnectError> {
-        self.with_lock(|s, evicted| {
+    pub(crate) fn connect(&self, key: SessionId) -> Result<Arc<HttpSession>, ConnectError> {
+        self.change(|s, evicted| {
             if let Some(session) = s.map.get(&key).cloned() {
-                let Some(deadline) = s.entry_for(&session).and_then(|entry| {
-                    std::mem::replace(&mut entry.phase, SessionPhase::Connected).deadline()
-                }) else {
+                let Some(Download::Awaited(deadline)) = s
+                    .pre_auth
+                    .get_mut(&session.seq_id)
+                    .map(|entry| std::mem::replace(&mut entry.download, Download::Connected))
+                else {
                     return Err(ConnectError::AlreadyConnected);
                 };
                 s.orphan_expiries.remove(&(deadline, session.seq_id));
-                if head_bytes != 0
-                    && !self.reserve_locked(
-                        s,
-                        evicted,
-                        Reservation::Existing(session.seq_id),
-                        head_bytes,
-                    )
-                {
-                    return Err(ConnectError::BudgetTooSmall);
-                }
                 return Ok(session);
             }
-            self.insert_locked(s, evicted, key, SessionPhase::Connected, head_bytes)
+            s.insert(evicted, key, 0, Download::Connected)
+                .map(|entry| entry.session.clone())
                 .ok_or(ConnectError::BudgetTooSmall)
         })
     }
@@ -359,58 +325,77 @@ impl SessionStore {
 
     pub(crate) fn begin_packet_up(
         self: &Arc<Self>,
-        key: Arc<str>,
-        initial_bytes: usize,
+        key: SessionId,
+        request_overhead: usize,
+        header_and_cookie: [Vec<u8>; 2],
         prepaid: usize,
         tasks: &Tasks,
     ) -> Option<PacketUpload<'_>> {
-        let bytes = initial_bytes.saturating_add(prepaid);
-        let (session, _) = self.upsert_upload(key, Upload::Packet(bytes), tasks)?;
-        let reserved = if session.is_authenticated() { 0 } else { bytes };
+        let [mut payload, cookie] = header_and_cookie;
+        let bytes = request_overhead
+            .saturating_add(payload.len())
+            .saturating_add(cookie.len())
+            .saturating_add(prepaid);
+        let (session, reserved) = self.admit(tasks, |s, evicted| {
+            if let Some(session) = s.map.get(&key).cloned() {
+                if session.is_authenticated() {
+                    return Some((session, None));
+                }
+                s.charge_entry(evicted, session.seq_id, bytes)?;
+                return Some((session, Some(bytes)));
+            }
+            let session = s.insert_orphan(evicted, key, bytes)?;
+            Some((session, Some(bytes)))
+        })?;
+        if payload.is_empty() {
+            payload = cookie;
+        } else {
+            payload.extend_from_slice(&cookie);
+        }
         Some(PacketUpload {
             store: self,
             session,
             reserved,
             prepaid,
+            payload,
         })
     }
 
-    pub(crate) fn reserve_response_head(&self, session: &Arc<HttpSession>, bytes: usize) -> bool {
-        self.reserve_for(session, bytes).is_ok()
-    }
-
-    fn reserve_for(&self, session: &Arc<HttpSession>, bytes: usize) -> Result<bool, ChargeError> {
+    fn packet_push_state(&self, session: &Arc<HttpSession>) -> SessionState {
+        // A previously authenticated upload finishes against its original queue.
         if session.is_authenticated() {
-            return if session.queue.closed_token().is_cancelled() {
-                Err(ChargeError::Evicted)
-            } else {
-                Ok(false)
-            };
+            SessionState::Authenticated
+        } else {
+            lock(&self.sessions).state_of(session)
         }
-        self.with_lock(|s, evicted| {
-            if s.entry_for(session).is_none() {
-                return s
-                    .contains(session)
-                    .then_some(false)
-                    .ok_or(ChargeError::Evicted);
-            }
-            if self.reserve_locked(s, evicted, Reservation::Existing(session.seq_id), bytes) {
-                Ok(true)
-            } else {
-                Err(ChargeError::BudgetExceeded)
-            }
-        })
     }
 
     pub(crate) fn delete_if_same(&self, session: &Arc<HttpSession>) {
         {
             let mut s = lock(&self.sessions);
             if s.contains(session) {
-                s.map.remove(&session.key);
-                s.release(session.seq_id);
+                s.detach(session);
             }
         }
         session.queue.close();
+    }
+
+    /// `reserved` covers `stored` only while the entry exists: authentication releases it and
+    /// the upload then grows unreserved.
+    fn settle_packet(
+        &self,
+        session: &Arc<HttpSession>,
+        reserved: usize,
+        stored: usize,
+        replaced: usize,
+    ) {
+        let s = &mut *lock(&self.sessions);
+        if s.contains(session)
+            && let Some(entry) = s.pre_auth.get_mut(&session.seq_id)
+        {
+            let refund = reserved - stored + replaced;
+            entry.set_charge(&mut s.pre_auth_bytes, entry.bytes - refund);
+        }
     }
 
     #[cfg(test)]
@@ -425,15 +410,12 @@ impl SessionStore {
     }
 }
 
-fn base_charge(key: &str) -> usize {
-    PRE_AUTH_SESSION_OVERHEAD.saturating_add(key.len())
-}
-
 pub(crate) struct PacketUpload<'a> {
     store: &'a SessionStore,
     session: Arc<HttpSession>,
-    reserved: usize,
+    reserved: Option<usize>,
     prepaid: usize,
+    payload: Vec<u8>,
 }
 
 impl PacketUpload<'_> {
@@ -441,80 +423,109 @@ impl PacketUpload<'_> {
         self.session.queue.closed_token().cancelled().await;
     }
 
-    pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), ChargeError> {
-        let extra = bytes.saturating_sub(self.prepaid);
-        self.prepaid = self.prepaid.saturating_sub(bytes);
-        if extra != 0 && self.store.reserve_for(&self.session, extra)? {
-            self.reserved += extra;
+    pub(super) fn len(&self) -> usize {
+        self.payload.len()
+    }
+
+    pub(super) fn append(&mut self, bytes: &[u8]) -> Result<(), ChargeError> {
+        let extra = bytes.len().saturating_sub(self.prepaid);
+        self.prepaid = self.prepaid.saturating_sub(bytes.len());
+        if let Some(reserved) = self.reserved.as_mut().filter(|_| extra != 0) {
+            self.store
+                .change(|s, evicted| match s.state_of(&self.session) {
+                    SessionState::Gone => Err(ChargeError::Evicted),
+                    SessionState::Authenticated => Ok(()),
+                    SessionState::PreAuth => s
+                        .charge_entry(evicted, self.session.seq_id, extra)
+                        .map(|_| *reserved += extra)
+                        .ok_or(ChargeError::BudgetExceeded),
+                })?;
         }
+        self.payload.extend_from_slice(bytes);
         Ok(())
     }
 
-    pub(crate) async fn push(mut self, seq: u64, payload: Bytes) -> Result<(), PacketPushError> {
+    pub(super) async fn push(mut self, seq: u64) -> Result<(), PacketPushError> {
+        let payload = Bytes::from(std::mem::take(&mut self.payload));
         let len = payload.len();
-        let authenticated = self.session.is_authenticated();
-        if !authenticated && !lock(&self.store.sessions).contains(&self.session) {
-            return Err(PacketPushError::Evicted);
-        }
+        let state = self.store.packet_push_state(&self.session);
         let push = self.session.queue.push_packet(seq, payload);
-        let replaced = if authenticated {
-            push.await
-        } else {
-            timeout(HANDSHAKE_TIMEOUT, push)
+        let replaced = match state {
+            SessionState::Gone => return Err(PacketPushError::Evicted),
+            SessionState::Authenticated => push.await,
+            SessionState::PreAuth => timeout(HANDSHAKE_TIMEOUT, push)
                 .await
-                .map_err(|_| PacketPushError::TimedOut)?
+                .map_err(|_| PacketPushError::TimedOut)?,
         }
         .map_err(PacketPushError::Queue)?;
-        self.commit(len, replaced);
+        if let Some(reserved) = self.reserved.take() {
+            self.store
+                .settle_packet(&self.session, reserved, len, replaced);
+        }
         Ok(())
-    }
-
-    fn commit(&mut self, len: usize, replaced: usize) {
-        let reserved = std::mem::take(&mut self.reserved);
-        if reserved == 0 || self.session.is_authenticated() {
-            return;
-        }
-        let mut s = lock(&self.store.sessions);
-        if let Some(entry) = s.entry_for(&self.session) {
-            entry.phase.adopt();
-            s.refund(self.session.seq_id, reserved - len + replaced);
-        }
     }
 }
 
 impl Drop for PacketUpload<'_> {
     fn drop(&mut self) {
-        if self.reserved == 0 || self.session.is_authenticated() {
-            return;
+        if let Some(reserved) = self.reserved {
+            self.store.settle_packet(&self.session, reserved, 0, 0);
         }
-        self.store.with_lock(|s, evicted| {
-            let Some(entry) = s.entry_for(&self.session) else {
-                return;
-            };
-            let orphan = matches!(entry.phase, SessionPhase::Pending(_))
-                && entry.bytes - self.reserved == base_charge(&self.session.key);
-            if orphan {
-                evicted.extend(s.evict(self.session.seq_id));
-            } else {
-                s.refund(self.session.seq_id, self.reserved);
-            }
-        });
     }
 }
 
 async fn reap_loop(weak: Weak<SessionStore>) {
-    while let Some(store) = weak.upgrade() {
-        let next = store.with_lock(|s, evicted| {
+    while let Some(deadline) = weak.upgrade().and_then(|store| {
+        store.change(|s, evicted| {
             let now = Instant::now();
-            while let Some(id) = s.expired_orphan(now) {
-                evicted.extend(s.evict(id));
+            while let Some(session) = s.evict_expired(now) {
+                evicted.push(session);
             }
             let next = s.orphan_expiries.first().map(|&(deadline, _)| deadline);
             s.reaper_running = next.is_some();
             next
-        });
-        drop(store);
-        let Some(deadline) = next else { return };
+        })
+    }) {
         tokio::time::sleep_until(deadline).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::XhttpServer;
+    use super::*;
+    use concord_common::xhttp::XhttpServerOptions;
+
+    #[test]
+    fn listener_defaults_reach_the_session_store() {
+        let server = XhttpServer::new(XhttpServerOptions::default());
+        let sessions = lock(&server.store.sessions);
+        assert_eq!(sessions.max_pre_auth_bytes, 32 * 1024 * 1024);
+        assert_eq!(sessions.max_packets, 30);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn orphan_deadline_is_thirty_seconds_from_creation() {
+        let server = XhttpServer::new(XhttpServerOptions::default());
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let _upload = server
+            .store
+            .begin_packet_up(
+                b"orphan"[..].into(),
+                PRE_AUTH_SESSION_OVERHEAD,
+                Default::default(),
+                0,
+                &tasks,
+            )
+            .unwrap();
+        let deadline = lock(&server.store.sessions)
+            .orphan_expiries
+            .first()
+            .unwrap()
+            .0;
+        assert_eq!(
+            deadline - Instant::now(),
+            std::time::Duration::from_secs(30)
+        );
     }
 }

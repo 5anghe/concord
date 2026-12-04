@@ -15,18 +15,21 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::{BoxStream, PeekedStream, Tasks};
+use h2::server::SendResponse;
+use http::HeaderValue;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 use tokio::time::{Instant, Sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use crate::gun::{gun_framed, service_path};
+use crate::gun::gun_framed;
 use crate::h2io::{H2Body, Incoming};
-use crate::http1::HeadReader;
+use crate::http1::{HeadReader, RequestPath, SimpleResponse, invalid, percent_decode};
 use crate::ws::WsStream;
 use crate::xhttp::XhttpServer;
-use crate::xhttp::server::h1::serve_h1;
-use crate::xhttp::server::h2::{decode_h2_path, handle_h2_request};
+use crate::xhttp::server::h1::{HeadRead, serve_h1};
+use crate::xhttp::server::h2::{H2Request, handle_h2_request, send_h2_simple};
+use crate::xhttp::server::parse::header_first;
 
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -56,44 +59,110 @@ pub(crate) const GOAWAY_GRACE: Duration = Duration::from_secs(1);
 #[derive(Clone, Default)]
 pub struct HttpCarriers {
     pub ws_path: Option<String>,
-    pub grpc_service_name: Option<String>,
+    pub grpc_path: Option<String>,
     pub xhttp: Option<Arc<XhttpServer>>,
 }
 
 impl HttpCarriers {
     pub fn is_empty(&self) -> bool {
-        self.ws_path.is_none() && self.grpc_service_name.is_none() && self.xhttp.is_none()
+        self.ws_path.is_none() && self.grpc_path.is_none() && self.xhttp.is_none()
+    }
+
+    fn serves_h2(&self) -> bool {
+        self.grpc_path.is_some() || self.xhttp.is_some()
+    }
+
+    fn serves_h1(&self) -> bool {
+        self.ws_path.is_some() || self.xhttp.is_some()
     }
 
     /// What TLS offers in ALPN for these carriers, as mihomo sets `NextProtos`.
     pub fn alpn(&self) -> Vec<Vec<u8>> {
         let mut alpn = Vec::new();
-        if self.grpc_service_name.is_some() || self.xhttp.is_some() {
+        if self.serves_h2() {
             alpn.push(b"h2".to_vec());
         }
-        if self.ws_path.is_some() || self.xhttp.is_some() {
+        if self.serves_h1() {
             alpn.push(b"http/1.1".to_vec());
         }
         alpn
     }
 }
 
+pub(crate) enum Version<'a> {
+    Http1,
+    Http2 { content_type: Option<&'a [u8]> },
+}
+
+pub(crate) struct Target<'a> {
+    pub version: Version<'a>,
+    pub method: &'a str,
+    pub path: &'a RequestPath,
+}
+
+pub(crate) enum Carrier<'a> {
+    /// With the decoded path past xhttp's own.
+    Xhttp(&'a Arc<XhttpServer>, Vec<u8>),
+    /// The connection's stream carrier: websocket over HTTP/1, gun over HTTP/2.
+    Stream,
+    /// An answer no handler is needed for.
+    Reply(SimpleResponse),
+}
+
+impl HttpCarriers {
+    /// The one decision of what answers a request. mihomo chains the handlers as xhttp,
+    /// then gun, then the websocket path
+    /// (`listener/sing_vless/server.go:167-239`): xhttp takes the paths under its own
+    /// (`transport/xhttp/server.go:227-244`). Gun is served over HTTP/2 only.
+    pub(crate) fn route(&self, target: Target<'_>) -> Carrier<'_> {
+        if let Some(xhttp) = &self.xhttp
+            && let Some(rest) = xhttp.under_path(target.path.decoded())
+        {
+            return Carrier::Xhttp(xhttp, rest.to_vec());
+        }
+        if let (Version::Http2 { content_type }, Some(path)) =
+            (&target.version, &self.grpc_path)
+            // mihomo `transport/gun/server.go:31-33`.
+            && target.method == "POST"
+            && target.path.decoded() == path.as_bytes()
+            && content_type.is_some_and(|value| value.starts_with(b"application/grpc"))
+        {
+            return Carrier::Stream;
+        }
+        let websocket = self
+            .ws_path
+            .as_deref()
+            .is_some_and(|pattern| path_matches(pattern, target.path.raw()));
+        let reply = match target.version {
+            _ if !websocket => SimpleResponse::not_found(),
+            Version::Http1 => return Carrier::Stream,
+            // `StreamUpgradedWebsocketConn` cannot hijack an HTTP/2 stream.
+            Version::Http2 { .. } => SimpleResponse::error(
+                500,
+                "Internal Server Error",
+                b"invalid connection, maybe HTTP/2\n",
+            ),
+        };
+        Carrier::Reply(reply)
+    }
+}
+
 /// Callback invoked by the inner protocol once its own header authentication succeeds, so
 /// stateful carriers (xhttp) can release per-listener pre-auth budget immediately.
-#[derive(Clone, Default)]
-pub struct AuthHandle(Option<Arc<dyn Fn() + Send + Sync>>);
+#[derive(Default)]
+pub struct AuthHandle(Option<Box<dyn FnOnce() + Send>>);
 
 impl AuthHandle {
     pub fn noop() -> Self {
         AuthHandle(None)
     }
 
-    pub(crate) fn from_fn(f: impl Fn() + Send + Sync + 'static) -> Self {
-        AuthHandle(Some(Arc::new(f)))
+    pub(crate) fn from_fn(f: impl FnOnce() + Send + 'static) -> Self {
+        AuthHandle(Some(Box::new(f)))
     }
 
-    pub fn mark_authenticated(&self) {
-        if let Some(f) = &self.0 {
+    pub fn mark_authenticated(self) {
+        if let Some(f) = self.0 {
             f();
         }
     }
@@ -132,114 +201,61 @@ pub async fn accept(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "carrier handshake timed out"))??;
     head.truncate(have);
     if head.as_slice() == H2_PREFACE {
-        if carriers.grpc_service_name.is_none() && carriers.xhttp.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP/2 is not served",
-            ));
+        if !carriers.serves_h2() {
+            return Err(invalid("HTTP/2 is not served"));
         }
         let settings_deadline = deadline.min(Instant::now() + FIRST_SETTINGS);
         first_settings(&mut stream, &mut head, settings_deadline).await?;
         let stream: BoxStream = Box::new(PeekedStream::new(head, stream));
-        let grpc_path = carriers.grpc_service_name.as_deref().map(service_path);
         tasks.spawn(serve_h2(
             stream,
-            grpc_path,
-            carriers.xhttp.clone(),
+            carriers.clone(),
             tasks.clone(),
             on_stream,
             settings_deadline,
         ));
         return Ok(());
     }
+    if !carriers.serves_h1() {
+        return Err(invalid("HTTP/1 is not served"));
+    }
     let mut stream: BoxStream = Box::new(PeekedStream::new(head, stream));
-    if let Some(xhttp) = carriers.xhttp.clone() {
-        let mut reader = HeadReader::with_limit(MAX_REQUEST_HEAD);
-        let first_head = timeout_at(deadline, reader.read_head(&mut stream))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "HTTP/1 request head timed out")
-            })??;
-        let rest = reader.into_rest();
-        tasks.spawn(serve_h1(
-            stream,
-            first_head,
-            rest,
-            xhttp,
-            carriers.ws_path.clone(),
-            tasks.clone(),
-            on_stream,
-            deadline,
-        ));
+    let mut reader = HeadReader::with_limit(MAX_REQUEST_HEAD);
+    let first_head = timeout_at(deadline, reader.read_head(&mut stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP/1 request head timed out"))??;
+    let first = HeadRead {
+        head: first_head,
+        rest: reader.into_rest(),
+        deadline,
+    };
+    let serving = serve_h1(stream, first, carriers.clone(), tasks.clone(), on_stream);
+    if carriers.xhttp.is_some() {
+        tasks.spawn(async move {
+            let _ = serving.await;
+        });
         return Ok(());
     }
-    match &carriers.ws_path {
-        Some(path) => {
-            let upgraded = timeout_at(deadline, upgrade(stream, path))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "websocket upgrade timed out")
-                })??;
-            on_stream(upgraded, AuthHandle::noop());
-            Ok(())
-        }
-        None => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "HTTP/1 is not served",
-        )),
-    }
+    // A websocket's one stream is handed on before this returns.
+    serving.await
 }
 
-struct RequestHead<'a> {
-    path: &'a str,
-    headers: Vec<(&'a str, &'a str)>,
-}
-
-impl<'a> RequestHead<'a> {
-    fn parse(text: &'a str) -> io::Result<Self> {
-        let mut lines = text.split("\r\n");
-        let line = lines.next().unwrap_or_default();
-        let mut parts = line.split(' ');
-        let (_method, target) = (parts.next(), parts.next().unwrap_or_default());
-        let path = target.split(['?', '#']).next().unwrap_or_default();
-        if !path.starts_with('/') {
-            return Err(invalid("not an HTTP request"));
-        }
-        let headers = lines
-            .filter_map(|line| line.split_once(':'))
-            .map(|(key, value)| (key.trim(), value.trim()))
-            .collect();
-        Ok(RequestHead { path, headers })
-    }
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
-}
-
-/// Go's `ServeMux`: a pattern ending in `/` takes the paths under it, any other only itself.
-fn path_matches(pattern: &str, path: &str) -> bool {
-    if pattern.ends_with('/') {
-        path.starts_with(pattern)
-    } else {
-        path == pattern
-    }
-}
-
-/// mihomo's `StreamUpgradedWebsocketConn`: any request at the path is upgraded; one
-/// without `Sec-WebSocket-Key` is v2ray's HTTP upgrade and carries raw bytes after, and
-/// `Sec-WebSocket-Protocol` may carry the first bytes as Xray's early data.
-async fn upgrade(mut stream: BoxStream, pattern: &str) -> io::Result<BoxStream> {
-    let mut reader = HeadReader::with_limit(MAX_REQUEST_HEAD);
-    let raw = reader.read_head(&mut stream).await?;
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let head = RequestHead::parse(&text)?;
-    let headers: Vec<(String, String)> = head
-        .headers
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect();
-    upgrade_parsed(stream, head.path, &headers, reader.into_rest(), pattern).await
+/// Go's `ServeMux`: pattern and path are compared segment by segment, each unescaped on its
+/// own (`pattern.go:148`, `routing_tree.go:205`), and a pattern ending in `/` takes the paths
+/// under it.
+fn path_matches(pattern: &str, raw_path: &[u8]) -> bool {
+    let unescape = |segment: &[u8]| percent_decode(segment).unwrap_or_else(|_| segment.into());
+    let (pattern, subtree) = match pattern.strip_suffix('/') {
+        Some(pattern) => (pattern, true),
+        None => (pattern, false),
+    };
+    let mut segments = raw_path.split(|&b| b == b'/');
+    let head = pattern.split('/').all(|expected| {
+        segments
+            .next()
+            .is_some_and(|segment| unescape(segment) == unescape(expected.as_bytes()))
+    });
+    head && segments.next().is_some() == subtree
 }
 
 pub(crate) async fn write_all_timed<W: AsyncWrite + Unpin>(
@@ -254,37 +270,28 @@ pub(crate) async fn write_all_timed<W: AsyncWrite + Unpin>(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http1 write timed out"))?
 }
 
+/// mihomo's `StreamUpgradedWebsocketConn`: any request at the path is upgraded; one
+/// asking for `websocket` without `Sec-WebSocket-Key` is v2ray's HTTP upgrade and carries
+/// raw bytes after, and `Sec-WebSocket-Protocol` may carry the first bytes as Xray's early
+/// data. The caller's deadline bounds the reply.
 pub(crate) async fn upgrade_parsed(
     mut stream: BoxStream,
-    path: &str,
-    headers: &[(String, String)],
+    headers: &[(String, Vec<u8>)],
     rest: Vec<u8>,
-    pattern: &str,
 ) -> io::Result<BoxStream> {
-    if !path_matches(pattern, path) {
-        let _ = write_all_timed(
-            &mut stream,
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 19\r\nConnection: close\r\n\r\n404 page not found\n",
-        )
-        .await;
-        return Err(invalid("no websocket at this path"));
-    }
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    };
-    let key = header("Sec-WebSocket-Key").filter(|key| !key.is_empty());
+    let key = header_first(headers, "Sec-WebSocket-Key").unwrap_or_default();
+    // `IsV2rayHttpUpdate` (mihomo `transport/vmess/websocket.go:545-551`).
+    let raw = header_first(headers, "Upgrade") == Some(b"websocket") && key.is_empty();
     let mut response = String::from(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n",
     );
-    if let Some(key) = key {
+    if !raw {
         response.push_str(&format!("Sec-Websocket-Accept: {}\r\n", accept_key(key)));
     }
     response.push_str("\r\n");
-    write_all_timed(&mut stream, response.as_bytes()).await?;
-    let early = header("Sec-WebSocket-Protocol")
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    let early = header_first(headers, "Sec-WebSocket-Protocol")
         .and_then(decode_early_data)
         .unwrap_or_default();
     let inner: BoxStream = if rest.is_empty() {
@@ -292,10 +299,10 @@ pub(crate) async fn upgrade_parsed(
     } else {
         Box::new(PeekedStream::new(rest, stream))
     };
-    let carried: BoxStream = if key.is_some() {
-        Box::new(WsStream::new(inner, false))
-    } else {
+    let carried: BoxStream = if raw {
         inner
+    } else {
+        Box::new(WsStream::new(inner, false))
     };
     Ok(if early.is_empty() {
         carried
@@ -304,20 +311,26 @@ pub(crate) async fn upgrade_parsed(
     })
 }
 
-fn accept_key(key: &str) -> String {
+/// `GetWebSocketSecAccept` (mihomo `common/net/websocket.go:135-142`): the key fills 24
+/// bytes, padded with zeros or cut.
+fn accept_key(key: &[u8]) -> String {
+    let mut nonce = [0u8; 24];
+    for (slot, byte) in nonce.iter_mut().zip(key) {
+        *slot = *byte;
+    }
     let mut context = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-    context.update(key.as_bytes());
+    context.update(&nonce);
     context.update(WS_GUID);
     STANDARD.encode(context.finish().as_ref())
 }
 
-fn decode_early_data(value: &str) -> Option<Vec<u8>> {
-    let url_safe: String = value
-        .chars()
-        .filter(|c| *c != '=')
-        .map(|c| match c {
-            '+' => '-',
-            '/' => '_',
+fn decode_early_data(value: &[u8]) -> Option<Vec<u8>> {
+    let url_safe: Vec<u8> = value
+        .iter()
+        .filter(|&&c| c != b'=')
+        .map(|&c| match c {
+            b'+' => b'-',
+            b'/' => b'_',
             other => other,
         })
         .collect();
@@ -354,7 +367,7 @@ pub(crate) fn server_builder() -> h2::server::Builder {
 }
 
 /// Resolves once no stream has been open for [`IDLE`].
-pub(crate) async fn idle(open: &mut watch::Receiver<usize>) {
+async fn idle(open: &mut watch::Receiver<usize>) {
     loop {
         if *open.borrow_and_update() == 0 {
             if timeout(IDLE, open.changed()).await.is_err() {
@@ -367,7 +380,7 @@ pub(crate) async fn idle(open: &mut watch::Receiver<usize>) {
 }
 
 /// Bounds stalled writes on an HTTP/2 server transport: if `poll_write` or `poll_flush`
-/// makes no forward progress for [`HANDSHAKE_TIMEOUT`], fail with `TimedOut` so `serve_h2`
+/// makes no forward progress for [`HANDSHAKE_TIMEOUT`], fail with `TimedOut` so the server
 /// tears down the connection and drops any queued response frames in `h2`'s send buffer.
 struct WriteTimeoutStream {
     inner: BoxStream,
@@ -460,80 +473,45 @@ impl AsyncWrite for WriteTimeoutStream {
     }
 }
 
-async fn serve_h2(
+pub(crate) type OpenStreams = Arc<watch::Sender<usize>>;
+
+/// One open stream of an HTTP/2 connection, given back when dropped.
+pub(crate) struct Counted(OpenStreams);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+pub(crate) fn count_stream(count: &OpenStreams) -> Counted {
+    count.send_modify(|n| *n += 1);
+    Counted(Arc::clone(count))
+}
+
+/// Accepts the streams of an HTTP/2 server connection until it fails, a write stalls, or no
+/// stream has been open for [`IDLE`].
+pub(crate) async fn serve_h2_streams(
+    builder: h2::server::Builder,
     stream: BoxStream,
-    grpc_path: Option<String>,
-    xhttp: Option<Arc<XhttpServer>>,
-    tasks: Tasks,
-    on_stream: OnStream,
     handshake_deadline: Instant,
+    mut on_request: impl FnMut(http::Request<h2::RecvStream>, SendResponse<Bytes>, &OpenStreams),
 ) {
-    let handshake = server_builder().handshake::<_, Bytes>(WriteTimeoutStream::new(stream));
+    let handshake = builder.handshake::<_, Bytes>(WriteTimeoutStream::new(stream));
     let Ok(Ok(mut connection)) = timeout_at(handshake_deadline, handshake).await else {
         return;
     };
     let (count, mut open) = watch::channel(0usize);
     let count = Arc::new(count);
-    let conn_cancel = CancellationToken::new();
-    let _cancel_guard = conn_cancel.clone().drop_guard();
     loop {
         let accepted = tokio::select! {
             accepted = connection.accept() => accepted,
             () = idle(&mut open) => break,
         };
-        let Some(Ok((request, mut respond))) = accepted else {
+        let Some(Ok((request, respond))) = accepted else {
             return;
         };
-        if let Some(xhttp) = &xhttp {
-            let take_xhttp = grpc_path.is_none()
-                || decode_h2_path(&request).is_some_and(|p| xhttp.matches_path(&p));
-            if take_xhttp {
-                count.send_modify(|n| *n += 1);
-                let closed = Arc::clone(&count);
-                tasks.spawn(handle_h2_request(
-                    request,
-                    respond,
-                    xhttp.clone(),
-                    tasks.clone(),
-                    on_stream.clone(),
-                    conn_cancel.clone(),
-                    move || closed.send_modify(|n| *n = n.saturating_sub(1)),
-                ));
-                continue;
-            }
-        }
-        let (parts, body) = request.into_parts();
-        let grpc = grpc_path.as_deref().is_some_and(|path| {
-            parts.method == http::Method::POST
-                && parts.uri.path() == path
-                && parts
-                    .headers
-                    .get(http::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| value.starts_with("application/grpc"))
-        });
-        if !grpc {
-            if let Ok(response) = http::Response::builder().status(404).body(()) {
-                let _ = respond.send_response(response, true);
-            }
-            continue;
-        }
-        let Ok(response) = http::Response::builder()
-            .status(200)
-            .header(http::header::CONTENT_TYPE, "application/grpc")
-            .header("te", "trailers")
-            .body(())
-        else {
-            continue;
-        };
-        let Ok(send) = respond.send_response(response, false) else {
-            continue;
-        };
-        count.send_modify(|n| *n += 1);
-        let closed = Arc::clone(&count);
-        let body = H2Body::new(send, Incoming::Body(body))
-            .on_drop(move || closed.send_modify(|n| *n = n.saturating_sub(1)));
-        on_stream(gun_framed(body), AuthHandle::noop());
+        on_request(request, respond, &count);
     }
     connection.graceful_shutdown();
     let _ = timeout(
@@ -543,29 +521,324 @@ async fn serve_h2(
     .await;
 }
 
+async fn serve_h2(
+    stream: BoxStream,
+    carriers: HttpCarriers,
+    tasks: Tasks,
+    on_stream: OnStream,
+    handshake_deadline: Instant,
+) {
+    let conn_cancel = CancellationToken::new();
+    let _cancel_guard = conn_cancel.clone().drop_guard();
+    let on_request =
+        |request: http::Request<_>, mut respond: SendResponse<_>, count: &OpenStreams| {
+            let request = match H2Request::new(request) {
+                Ok(request) => request,
+                Err((method, refusal)) => {
+                    send_h2_simple(&mut respond, method.as_str(), refusal);
+                    return;
+                }
+            };
+            match carriers.route(request.target()) {
+                Carrier::Xhttp(xhttp, rest) => {
+                    let counted = count_stream(count);
+                    tasks.spawn(handle_h2_request(
+                        request,
+                        respond,
+                        (xhttp.clone(), rest),
+                        tasks.clone(),
+                        on_stream.clone(),
+                        conn_cancel.clone(),
+                        counted,
+                    ));
+                    return;
+                }
+                Carrier::Reply(reply) => {
+                    send_h2_simple(&mut respond, request.method(), reply);
+                    return;
+                }
+                Carrier::Stream => {}
+            }
+            let body = request.into_body();
+            let mut response = http::Response::new(());
+            let headers = response.headers_mut();
+            let grpc = HeaderValue::from_static("application/grpc");
+            headers.insert(http::header::CONTENT_TYPE, grpc);
+            headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
+            let Ok(send) = respond.send_response(response, false) else {
+                return;
+            };
+            let body = H2Body::new(send, Incoming::Body(body)).holding(count_stream(count));
+            on_stream(gun_framed(body), AuthHandle::noop());
+        };
+    serve_h2_streams(server_builder(), stream, handshake_deadline, on_request).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gun::service_path;
+    use crate::xhttp::server::parse::parse_h1_head;
+    use tokio::io::DuplexStream;
 
     #[test]
     fn the_accept_key_is_rfc_6455s() {
         assert_eq!(
-            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            accept_key(b"dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
     }
 
+    fn answer(carriers: &HttpCarriers, h2: Option<&str>, method: &str, uri: &str) -> String {
+        let raw_path = uri.split_once('?').map_or(uri, |(path, _)| path);
+        let path = RequestPath::parse(raw_path.as_bytes()).unwrap();
+        let target = Target {
+            version: match h2 {
+                Some(content_type) => Version::Http2 {
+                    content_type: Some(content_type.as_bytes()),
+                },
+                None => Version::Http1,
+            },
+            method,
+            path: &path,
+        };
+        match carriers.route(target) {
+            Carrier::Xhttp(..) => "xhttp".into(),
+            Carrier::Stream => "stream".into(),
+            Carrier::Reply(reply) => {
+                format!("{} {}", reply.status, String::from_utf8_lossy(&reply.body))
+            }
+        }
+    }
+
+    const NOT_FOUND: &str = "404 404 page not found\n";
+    const GRPC: Option<&str> = Some("application/grpc");
+
+    fn carriers(ws: Option<&str>, gun: Option<&str>, xhttp: bool) -> HttpCarriers {
+        let xhttp = xhttp.then(|| {
+            XhttpServer::new(concord_common::xhttp::XhttpServerOptions {
+                path: "/x".into(),
+                ..Default::default()
+            })
+        });
+        HttpCarriers {
+            ws_path: ws.map(str::to_owned),
+            grpc_path: gun.map(service_path),
+            xhttp,
+        }
+    }
+
+    #[test]
+    fn requests_fall_through_the_carriers_as_mihomos_handlers_chain() {
+        let all = carriers(Some("/ws"), Some("gun"), true);
+        let alone = carriers(None, None, true);
+        for h2 in [None, GRPC] {
+            assert_eq!(answer(&all, h2, "POST", "/x/s"), "xhttp");
+            assert_eq!(answer(&all, h2, "GET", "/other"), NOT_FOUND);
+            assert_eq!(answer(&alone, h2, "GET", "/other"), NOT_FOUND);
+            assert_eq!(answer(&alone, h2, "GET", "//other"), NOT_FOUND);
+        }
+        assert_eq!(answer(&all, None, "GET", "/ws"), "stream");
+        assert_eq!(answer(&all, GRPC, "POST", "/gun/Tun"), "stream");
+        assert_eq!(answer(&all, None, "POST", "/gun/Tun"), NOT_FOUND);
+        // No hijack over HTTP/2.
+        let ws_xhttp = carriers(Some("/ws"), None, true);
+        assert_eq!(
+            answer(&ws_xhttp, GRPC, "GET", "/ws"),
+            "500 invalid connection, maybe HTTP/2\n"
+        );
+        let gun_xhttp = carriers(None, Some("gun"), true);
+        assert_eq!(answer(&gun_xhttp, None, "GET", "/other"), NOT_FOUND);
+    }
+
+    #[test]
+    fn gun_alone_answers_everything_else_with_gos_404() {
+        let gun = carriers(None, Some("gun"), false);
+        assert_eq!(answer(&gun, GRPC, "GET", "/gun/Tun"), NOT_FOUND);
+        assert_eq!(answer(&gun, GRPC, "POST", "//gun/Tun"), NOT_FOUND);
+        assert_eq!(
+            answer(&gun, Some("text/plain"), "POST", "/gun/Tun"),
+            NOT_FOUND
+        );
+        let Carrier::Reply(reply) = gun.route(Target {
+            version: Version::Http2 { content_type: None },
+            method: "POST",
+            path: &RequestPath::parse(b"/gun/Tun").unwrap(),
+        }) else {
+            panic!("not gun");
+        };
+        let headers: Vec<_> = reply
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_slice()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("Content-Type", &b"text/plain; charset=utf-8"[..]),
+                ("X-Content-Type-Options", &b"nosniff"[..]),
+            ]
+        );
+        // Paths compare as bytes: `%FF` is not U+FFFD.
+        let replaced = carriers(None, Some("/g\u{FFFD}"), false);
+        assert_eq!(answer(&replaced, GRPC, "POST", "/g%EF%BF%BD"), "stream");
+        assert_eq!(answer(&replaced, GRPC, "POST", "/g%FF"), NOT_FOUND);
+    }
+
+    #[test]
+    fn only_the_configured_path_is_served_and_nothing_redirects() {
+        let ws = carriers(Some("/ws/"), None, false);
+        for path in ["/ws", "//ws/x", "//a/./../ws/x"] {
+            assert_eq!(answer(&ws, None, "GET", path), NOT_FOUND, "{path}");
+        }
+        assert_eq!(answer(&ws, None, "GET", "/ws/x?q=1"), "stream");
+    }
+
+    async fn ws_only_at(
+        pattern: &str,
+        request: &[u8],
+    ) -> (Option<BoxStream>, String, DuplexStream) {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let carriers = carriers(Some(pattern), None, false);
+        client.write_all(request).await.unwrap();
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let (streams, mut opened) = tokio::sync::mpsc::unbounded_channel();
+        let on_stream: OnStream = Arc::new(move |stream, _| drop(streams.send(stream)));
+        let _ = accept(Box::new(server), &carriers, &tasks, on_stream).await;
+        let mut reply = Vec::new();
+        while !reply.windows(4).any(|w| w == b"\r\n\r\n") {
+            reply.push(client.read_u8().await.unwrap());
+        }
+        let stream = opened.try_recv().ok();
+        if stream.is_none() {
+            client.read_to_end(&mut reply).await.unwrap();
+        }
+        (stream, String::from_utf8_lossy(&reply).into_owned(), client)
+    }
+
+    async fn ws_only(request: &[u8]) -> (bool, String) {
+        let (stream, reply, _client) = ws_only_at("/%61%20b", request).await;
+        (stream.is_some(), reply)
+    }
+
+    #[tokio::test]
+    async fn a_websocket_only_listener_matches_the_unescaped_path() {
+        let (served, reply) = ws_only(b"GET /a%20b HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(served);
+        assert!(
+            reply.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{reply}"
+        );
+        let (served, reply) = ws_only(b"GET /other HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(!served);
+        assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
+        let (stream, reply, _client) =
+            ws_only_at("/a/b", b"GET /a%2Fb HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(stream.is_none());
+        assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn heads_are_refused_in_gos_words() {
+        let plain = "\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n";
+        for (request, status, body) in [
+            (
+                "GET /a%20b HTTP/1.1\r\n\r\n",
+                "400 Bad Request: missing required Host header",
+                "400 Bad Request: missing required Host header",
+            ),
+            (
+                "GET /a%20b HTTP/1.1\r\nHost: a b\r\n\r\n",
+                "400 Bad Request: malformed Host header",
+                "400 Bad Request: malformed Host header",
+            ),
+            (
+                "GET /a%20b HTTP/1.0\r\nHost: x\r\nHost: x\r\n\r\n",
+                "400 Bad Request",
+                "400 Bad Request",
+            ),
+            (
+                "GET /a%20b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+                "501 Not Implemented",
+                "Unsupported transfer encoding",
+            ),
+        ] {
+            let (served, reply) = ws_only(request.as_bytes()).await;
+            assert!(!served, "{request}");
+            assert_eq!(reply, format!("HTTP/1.1 {status}{plain}{body}"));
+        }
+        for request in [
+            "CONNECT /a%20b HTTP/1.1\r\n\r\n",
+            "GET /a%20b HTTP/1.0\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "GET http://y/a%20b HTTP/1.1\r\nHost: x\r\n\r\n",
+        ] {
+            assert!(ws_only(request.as_bytes()).await.0, "{request}");
+        }
+        let head = parse_h1_head(
+            b"POST http://y/p HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\
+              Transfer-Encoding: chunked\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(head.host, b"y");
+        assert_eq!(format!("{:?}", head.framing), "Chunked");
+    }
+
+    #[tokio::test]
+    async fn a_websocket_only_listener_takes_header_bytes_past_ascii() {
+        let (served, reply) =
+            ws_only(b"GET /a%20b HTTP/1.1\r\nHost: x\r\nX-Raw: \xff\r\n\r\n").await;
+        assert!(served);
+        assert!(
+            reply.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_websocket_upgrade_without_a_key_carries_raw_bytes() {
+        // A masked binary frame holding "hi".
+        const FRAME: &[u8] = &[0x82, 0x82, 0, 0, 0, 0, b'h', b'i'];
+        for (headers, accept) in [
+            ("Upgrade: websocket\r\n", None),
+            (
+                "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            ),
+            ("", Some("X7sdFi1aZDLMcFz+yURsFmFjwvU=")),
+        ] {
+            let request = format!("GET /ws HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+            let (stream, reply, mut client) = ws_only_at("/ws", request.as_bytes()).await;
+            let sent = reply
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-Websocket-Accept: "));
+            assert_eq!(sent, accept, "{headers}");
+            client.write_all(FRAME).await.unwrap();
+            let expected = if accept.is_some() { &b"hi"[..] } else { FRAME };
+            let mut got = vec![0; expected.len()];
+            stream.unwrap().read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected, "{headers}");
+        }
+    }
+
     #[test]
     fn paths_match_as_gos_serve_mux_does() {
-        assert!(path_matches("/ws", "/ws"));
-        assert!(!path_matches("/ws", "/ws/x"));
-        assert!(path_matches("/ws/", "/ws/x"));
+        assert!(path_matches("/ws", b"/ws"));
+        assert!(!path_matches("/ws", b"/ws/x"));
+        assert!(path_matches("/ws/", b"/ws/x"));
+        assert!(path_matches("/ws/", b"/ws/x/y"));
+        assert!(path_matches("/ws/", b"/ws/"));
+        assert!(!path_matches("/ws/", b"/ws"));
+        assert!(path_matches("/", b"/anything"));
+        assert!(path_matches("/a%20b", b"/a%20b"));
+        assert!(path_matches("/%61%20b", b"/a%20b"));
+        assert!(path_matches("/a/b", b"/a/b"));
+        assert!(!path_matches("/a/b", b"/a%2Fb"));
     }
 
     fn grpc(name: &str) -> HttpCarriers {
         HttpCarriers {
             ws_path: None,
-            grpc_service_name: Some(name.to_owned()),
+            grpc_path: Some(service_path(name)),
             xhttp: None,
         }
     }
@@ -587,6 +860,77 @@ mod tests {
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_head_reply_states_its_length_and_sends_no_body() {
+        let request = b"HEAD /other HTTP/1.1\r\nHost: x\r\n\r\n";
+        let (served, reply) = ws_only(request).await;
+        assert!(!served);
+        assert!(reply.contains("\r\nContent-Length: 19\r\n"), "{reply}");
+        assert_eq!(reply.find("\r\n\r\n"), Some(reply.len() - 4), "{reply}");
+        let (_, reply) = ws_only(b"GET /other HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(reply.ends_with("\r\n\r\n404 page not found\n"), "{reply}");
+        assert!(reply.contains("\r\nContent-Length: 19\r\n"), "{reply}");
+
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let on_stream: OnStream = Arc::new(|_, _| {});
+        let (mut requests, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        accept(Box::new(server), &grpc("g"), &tasks, on_stream)
+            .await
+            .unwrap();
+        for (method, uri, status, length, sent_body) in [
+            ("HEAD", "https://x/other", 404, Some("19"), ""),
+            (
+                "GET",
+                "https://x/other",
+                404,
+                Some("19"),
+                "404 page not found\n",
+            ),
+            ("HEAD", "https://x/%zz", 400, Some("12"), ""),
+            ("GET", "https://x/%zz", 400, Some("12"), "bad request\n"),
+        ] {
+            let request = http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(())
+                .unwrap();
+            let (response, _) = requests.send_request(request, true).unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), status, "{method} {uri}");
+            let sent = response.headers().get("content-length");
+            assert_eq!(sent.map(|v| v.to_str().unwrap()), length);
+            let mut body = response.into_body();
+            // HEAD ends on its headers, with no DATA frame after them.
+            assert_eq!(body.is_end_stream(), method == "HEAD", "{method} {uri}");
+            let mut got = Vec::new();
+            while let Some(chunk) = body.data().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, sent_body.as_bytes(), "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gun_matches_the_unescaped_path() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let on_stream: OnStream = Arc::new(|_, _| {});
+        let carriers = grpc("gun");
+        let (mut requests, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        accept(Box::new(server), &carriers, &tasks, on_stream)
+            .await
+            .unwrap();
+        let request = http::Request::post("https://x/%67un/Tun")
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(())
+            .unwrap();
+        let (response, _body) = requests.send_request(request, false).unwrap();
+        assert_eq!(response.await.unwrap().status(), 200);
     }
 
     #[tokio::test(start_paused = true)]
@@ -632,17 +976,20 @@ mod tests {
             }
             client
         });
-        let Err(err) = upgrade(Box::new(server), "/ws").await else {
-            panic!("an oversized head was upgraded");
-        };
+        let on_stream: OnStream = Arc::new(|_, _| panic!("an oversized head was upgraded"));
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let ws = carriers(Some("/ws"), None, false);
+        let err = accept(Box::new(server), &ws, &tasks, on_stream)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         drop(writer.await.unwrap());
     }
 
     #[test]
     fn early_data_decodes_either_base64_alphabet() {
-        assert_eq!(decode_early_data("aGk"), Some(b"hi".to_vec()));
-        assert_eq!(decode_early_data("+/8="), Some(vec![0xfb, 0xff]));
+        assert_eq!(decode_early_data(b"aGk"), Some(b"hi".to_vec()));
+        assert_eq!(decode_early_data(b"+/8="), Some(vec![0xfb, 0xff]));
     }
 
     #[tokio::test(start_paused = true)]
@@ -725,7 +1072,7 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(4096);
         let carriers = HttpCarriers {
             ws_path: Some("/ws".to_owned()),
-            grpc_service_name: None,
+            grpc_path: None,
             xhttp: None,
         };
         let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
@@ -751,18 +1098,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_websocket_only_listener_bounds_a_stalled_upgrade_reply() {
+        // The reply does not fit the buffer and the client never reads it.
+        let (mut client, server) = tokio::io::duplex(32);
+        let carriers = HttpCarriers {
+            ws_path: Some("/ws".to_owned()),
+            ..HttpCarriers::default()
+        };
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
+        let accepting =
+            tokio::spawn(
+                async move { accept(Box::new(server), &carriers, &tasks, on_stream).await },
+            );
+        client
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let err = accepting.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() <= HANDSHAKE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn xhttp_cohosted_first_ws_upgrade_shares_accept_deadline() {
         use tokio_util::sync::CancellationToken;
         use tokio_util::task::TaskTracker;
 
-        let xhttp = XhttpServer::new(crate::XhttpServerOptions {
+        let xhttp = XhttpServer::new(concord_common::xhttp::XhttpServerOptions {
             path: "/xhttp".into(),
             ..Default::default()
-        })
-        .unwrap();
+        });
         let carriers = HttpCarriers {
             ws_path: Some("/ws".to_owned()),
-            grpc_service_name: None,
+            grpc_path: None,
             xhttp: Some(xhttp),
         };
         let tracker = TaskTracker::new();
@@ -814,7 +1184,7 @@ mod tests {
         // Case 1: 1.5 s before 9-byte SETTINGS header + stalled server SETTINGS flush -> closes at 2 s.
         let carriers = HttpCarriers {
             ws_path: None,
-            grpc_service_name: Some("grpc".to_owned()),
+            grpc_path: Some(service_path("grpc")),
             xhttp: None,
         };
         let tracker = TaskTracker::new();
@@ -904,5 +1274,14 @@ mod tests {
             "H2 handshake must respect outer 15 s HANDSHAKE_TIMEOUT cap"
         );
         drop(_client);
+    }
+
+    #[test]
+    fn a_dropped_stream_guard_uncounts_its_stream() {
+        let count = Arc::new(watch::channel(0usize).0);
+        let counted = count_stream(&count);
+        assert_eq!(*count.borrow(), 1);
+        drop(counted);
+        assert_eq!(*count.borrow(), 0);
     }
 }

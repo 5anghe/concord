@@ -11,6 +11,7 @@ mod http1;
 mod http_obfs;
 mod outgoing;
 mod read_byte;
+mod request_target;
 pub mod server;
 mod shadowtls;
 mod simple_obfs;
@@ -28,7 +29,7 @@ use concord_common::{BoxStream, DialCx, DialEnv, Tasks};
 use concord_tls::TlsConnector;
 use futures_util::future::BoxFuture;
 
-pub use gun::{GrpcOptions, GunClient};
+pub use gun::{GrpcOptions, GunClient, service_path};
 pub use h2_transport::H2Options;
 pub use http_obfs::HttpOptions;
 pub use outgoing::Outgoing;
@@ -40,15 +41,14 @@ pub use shadowtls::{
 pub use simple_obfs::{ObfsMode, ObfsOptions};
 pub use simple_obfs_server::wrap_simple_obfs_server;
 pub use singmux::{
-    Brutal, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind, MuxStreamRequest,
-    OnMuxStream, SING_MUX_HOST, SING_MUX_PORT, SingMuxClient, SingMuxOptions,
+    BRUTAL_EXCHANGE_DOMAIN, Brutal, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind,
+    MuxStreamRequest, OnMuxStream, SING_MUX_HOST, SING_MUX_PORT, SingMuxClient, SingMuxOptions,
     serve_session as serve_mux_session,
 };
 pub use v2ray_plugin::V2rayPluginOptions;
 pub use ws::WsOptions;
 pub use xhttp::{
     QuicDialFn, XhttpClient, XhttpDial, XhttpDownload, XhttpOptions, XhttpReuse, XhttpServer,
-    XhttpServerOptions,
 };
 
 #[cfg(feature = "fuzzing")]

@@ -48,9 +48,12 @@ impl IoFanout {
     }
 
     fn drain_waiters(&self, out: &mut Vec<Waker>) {
-        if !self.has_waiters.load(Ordering::Acquire) {
-            return;
+        if self.has_waiters.load(Ordering::Acquire) {
+            self.take_registered(out);
         }
+    }
+
+    fn take_registered(&self, out: &mut Vec<Waker>) {
         let mut guard = self.wakers.lock().unwrap_or_else(PoisonError::into_inner);
         self.epoch.fetch_add(1, Ordering::Release);
         self.has_waiters.store(false, Ordering::Release);
@@ -59,12 +62,7 @@ impl IoFanout {
 
     fn wake_all_registered(&self) {
         let mut wakers = Vec::new();
-        {
-            let mut guard = self.wakers.lock().unwrap_or_else(PoisonError::into_inner);
-            self.epoch.fetch_add(1, Ordering::Release);
-            self.has_waiters.store(false, Ordering::Release);
-            std::mem::swap(&mut wakers, &mut *guard);
-        }
+        self.take_registered(&mut wakers);
         wake_all(wakers);
     }
 }
@@ -79,30 +77,43 @@ impl Wake for IoFanout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Open,
+    /// `SplitConnection` is closing; buffered frames still finish.
+    Closing,
+    /// Streams are shut out; the connection may still send control frames, GOAWAY and shutdown.
+    ConnOnly,
+}
+
+/// What exists only while the write half does.
+struct Live<B> {
+    phase: Phase,
+    sink: Box<dyn FrameSink<Prioritized<B>>>,
+    /// Stays true even after `FramedWrite`'s buffer empties while the inner `AsyncWrite::poll_flush`
+    /// is still `Pending`.
+    flush_pending: bool,
+    /// The `IoFanout` epoch the connection task last left a pending poll under.
+    conn_io_epoch: Option<u64>,
+    /// Set only while `SplitConnection` is parked waiting for an in-flight flush to drain.
+    conn_waker: Option<Waker>,
+}
+
 pub(crate) struct DirectWriter<B> {
     state: Mutex<DirectWriterState<B>>,
 }
 
 pub(crate) struct DirectWriterState<B> {
-    // Concord: Option so fail/drop releases the outbound write half immediately instead of
-    // keeping the socket open until every SendRequest/SendStream drops its Arc<DirectWriter>.
-    pub(crate) sink: Option<Box<dyn FrameSink<Prioritized<B>>>>,
+    // Concord: `None` once dead, so the outbound write half is released at once instead of when
+    // the last SendRequest or SendStream drops its Arc<DirectWriter>.
+    live: Option<Live<B>>,
     io_fanout: Arc<IoFanout>,
     io_waker: Waker,
-    conn_io_epoch: u64,
-    /// Stays true even after `FramedWrite`'s buffer empties while the inner `AsyncWrite::poll_flush`
-    /// is still `Pending`.
-    pub(crate) flush_pending: bool,
     pub(crate) flush_seq: u64,
-    /// Rejects new direct writes during `State::Closing` while letting buffered frames finish.
-    pub(crate) closing: bool,
-    /// Set on fatal write I/O error, connection protocol error (`fail_keep_sink`), or close.
-    pub(crate) broken: bool,
-    /// Set only while `SplitConnection` is parked waiting for an in-flight flush to drain.
-    pub(crate) conn_waker: Option<Waker>,
-    /// Unified stream waiters: `target > 0` waits for `flush_seq >= target` (`poll_flush_direct`);
-    /// `target == 0` waits for the sink to become idle (`poll_write_direct`).
-    pub(crate) waiters: VecDeque<(StoreKey, u64, Waker)>,
+    /// `poll_write_direct` callers waiting for the sink to become idle.
+    write_waiters: VecDeque<(StoreKey, Waker)>,
+    /// `poll_flush_direct` callers waiting for `flush_seq` to reach their target.
+    flush_waiters: VecDeque<(StoreKey, (u64, Waker))>,
 }
 
 impl<B> fmt::Debug for DirectWriter<B> {
@@ -117,64 +128,45 @@ impl<B> DirectWriter<B> {
         let io_waker = Waker::from(io_fanout.clone());
         DirectWriter {
             state: Mutex::new(DirectWriterState {
-                sink: Some(sink),
+                live: Some(Live {
+                    phase: Phase::Open,
+                    sink,
+                    flush_pending: false,
+                    conn_io_epoch: None,
+                    conn_waker: None,
+                }),
                 io_fanout,
                 io_waker,
-                conn_io_epoch: u64::MAX,
-                flush_pending: false,
                 flush_seq: 0,
-                closing: false,
-                broken: false,
-                conn_waker: None,
-                waiters: VecDeque::new(),
+                write_waiters: VecDeque::new(),
+                flush_waiters: VecDeque::new(),
             }),
         }
     }
 
+    /// A panic under the lock leaves the sink unusable, so the first caller to see the
+    /// poisoned mutex drops it; later callers find a dead writer.
     pub(crate) fn lock(&self) -> MutexGuard<'_, DirectWriterState<B>> {
-        self.state.lock().unwrap()
+        self.state.lock().unwrap_or_else(|poisoned| {
+            self.state.clear_poison();
+            DirectWriterState::drop_sink(poisoned.into_inner());
+            self.lock()
+        })
     }
 
     pub(crate) fn needs_flush(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .needs_flush()
+        self.lock().needs_flush()
     }
 
-    pub(crate) fn wake_all_on_close(&self) {
-        let (sink, waiters) = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .fail_and_take();
-        drop(sink);
-        wake_all(waiters);
-    }
-
-    /// Removes waiters on stream drop (recovering poisoned locks), wakes queued writers if `sink`
-    /// is idle, and reports whether `SplitConnection` must finish an in-flight flush.
+    /// Removes waiters on stream drop, releases the writer, and reports whether
+    /// `SplitConnection` must finish an in-flight flush.
     pub(crate) fn on_stream_drop(&self, key: StoreKey) -> bool {
-        match self.state.lock() {
-            Ok(mut state) => {
-                state.waiters.retain(|(k, _, _)| *k != key);
-                let needs_flush = state.needs_flush();
-                let wakers = if !needs_flush && !state.broken && state.conn_waker.is_none() {
-                    state.drain_write_waiters()
-                } else {
-                    Vec::new()
-                };
-                drop(state);
-                wake_all(wakers);
-                needs_flush
-            }
-            Err(poisoned) => {
-                let (sink, waiters) = poisoned.into_inner().fail_and_take();
-                drop(sink);
-                wake_all(waiters);
-                true
-            }
-        }
+        let mut state = self.lock();
+        state.write_waiters.retain(|(k, _)| *k != key);
+        state.flush_waiters.retain(|(k, _)| *k != key);
+        let needs_flush = state.needs_flush();
+        DirectWriterState::release(state);
+        needs_flush
     }
 }
 
@@ -184,36 +176,62 @@ pub(crate) fn wake_all(wakers: Vec<Waker>) {
     }
 }
 
+fn upsert<V>(queue: &mut VecDeque<(StoreKey, V)>, key: StoreKey, value: V) {
+    match queue.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, slot)) => *slot = value,
+        None => queue.push_back((key, value)),
+    }
+}
+
 impl<B> DirectWriterState<B> {
     pub(crate) fn sink_mut(
         &mut self,
     ) -> io::Result<&mut (dyn FrameSink<Prioritized<B>> + 'static)> {
-        self.sink
-            .as_deref_mut()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+        match &mut self.live {
+            Some(live) => Ok(&mut *live.sink),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
     }
 
-    pub(crate) fn is_sink_empty(&self) -> bool {
-        self.sink.as_ref().is_none_or(|sink| sink.is_write_empty())
+    pub(crate) fn phase(&self) -> Option<Phase> {
+        self.live.as_ref().map(|live| live.phase)
+    }
+
+    pub(crate) fn streams_shut_out(&self) -> bool {
+        matches!(self.phase(), Some(Phase::ConnOnly) | None)
+    }
+
+    pub(crate) fn begin_closing(&mut self) {
+        if let Some(live) = &mut self.live {
+            if live.phase == Phase::Open {
+                live.phase = Phase::Closing;
+            }
+        }
     }
 
     pub(crate) fn needs_flush(&self) -> bool {
-        self.sink.is_some() && (self.flush_pending || !self.is_sink_empty())
+        self.live.as_ref().is_some_and(Live::unflushed)
     }
 
     pub(crate) fn conn_is_watching_io(&self) -> bool {
-        self.conn_io_epoch == self.io_fanout.epoch()
+        let epoch = Some(self.io_fanout.epoch());
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.conn_io_epoch == epoch)
     }
 
-    pub(crate) fn register_waiter(&mut self, key: StoreKey, target: u64, waker: &Waker) {
-        for (existing, seq, slot) in &mut self.waiters {
-            if *existing == key {
-                *seq = target;
-                slot.clone_from(waker);
-                return;
-            }
-        }
-        self.waiters.push_back((key, target, waker.clone()));
+    pub(crate) fn conn_is_waiting(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.conn_waker.is_some())
+    }
+
+    pub(crate) fn register_write_waiter(&mut self, key: StoreKey, waker: &Waker) {
+        upsert(&mut self.write_waiters, key, waker.clone());
+    }
+
+    pub(crate) fn register_flush_waiter(&mut self, key: StoreKey, target: u64, waker: &Waker) {
+        upsert(&mut self.flush_waiters, key, (target, waker.clone()));
     }
 
     pub(crate) fn poll_with_sink<T>(
@@ -223,117 +241,117 @@ impl<B> DirectWriterState<B> {
     ) -> io::Result<Poll<T>> {
         let epoch = self.io_fanout.epoch();
         let mut io_cx = Context::from_waker(&self.io_waker);
-        let sink = self
-            .sink
-            .as_deref_mut()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        let poll = f(&mut io_cx, sink);
+        let Some(live) = &mut self.live else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
+        let poll = f(&mut io_cx, &mut *live.sink);
         if poll.is_pending() {
-            self.flush_pending = true;
-            self.conn_io_epoch = epoch;
+            live.conn_io_epoch = Some(epoch);
+            live.flush_pending = true;
             self.io_fanout.register(cx.waker(), epoch);
         }
         Ok(poll)
     }
 
+    pub(crate) fn poll_flush_sink_for_conn(
+        &mut self,
+        cx: &mut Context,
+        reclaim: impl FnOnce(&mut dyn FrameSink<Prioritized<B>>),
+    ) -> Poll<io::Result<()>> {
+        let epoch = self.io_fanout.epoch();
+        let poll = self.flush_sink_at(epoch, cx, reclaim);
+        if let (true, Some(live)) = (poll.is_pending(), &mut self.live) {
+            live.conn_io_epoch = Some(epoch);
+        }
+        poll
+    }
+
     pub(crate) fn poll_flush_sink(
         &mut self,
         cx: &mut Context,
-        is_conn: bool,
         reclaim: impl FnOnce(&mut dyn FrameSink<Prioritized<B>>),
     ) -> Poll<io::Result<()>> {
-        if !self.needs_flush() {
+        self.flush_sink_at(self.io_fanout.epoch(), cx, reclaim)
+    }
+
+    fn flush_sink_at(
+        &mut self,
+        epoch: u64,
+        cx: &mut Context,
+        reclaim: impl FnOnce(&mut dyn FrameSink<Prioritized<B>>),
+    ) -> Poll<io::Result<()>> {
+        let Some(live) = self.live.as_mut().filter(|live| live.unflushed()) else {
             return Poll::Ready(Ok(()));
-        }
-        self.flush_pending = true;
-        let epoch = self.io_fanout.epoch();
-        let mut io_cx = Context::from_waker(&self.io_waker);
-        let res = match self.sink.as_deref_mut() {
-            Some(sink) => sink.flush(&mut io_cx),
-            None => {
-                self.flush_pending = false;
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-            }
         };
-        match res {
+        live.flush_pending = true;
+        let mut io_cx = Context::from_waker(&self.io_waker);
+        match live.sink.flush(&mut io_cx) {
             Poll::Pending => {
-                if is_conn {
-                    self.conn_io_epoch = epoch;
-                }
                 self.io_fanout.register(cx.waker(), epoch);
                 Poll::Pending
             }
-            Poll::Ready(Err(err)) => {
-                self.flush_pending = false;
-                self.conn_io_epoch = u64::MAX;
-                Poll::Ready(Err(err))
-            }
-            Poll::Ready(Ok(())) => {
-                self.flush_pending = false;
-                self.conn_io_epoch = u64::MAX;
-                if let Some(sink) = self.sink.as_deref_mut() {
-                    reclaim(sink);
+            Poll::Ready(result) => {
+                live.flush_pending = false;
+                live.conn_io_epoch = None;
+                if result.is_ok() {
+                    reclaim(&mut *live.sink);
+                    self.flush_seq = self.flush_seq.wrapping_add(1);
                 }
-                self.flush_seq = self.flush_seq.wrapping_add(1);
-                Poll::Ready(Ok(()))
+                Poll::Ready(result)
             }
         }
     }
 
-    fn drain_waiters_matching(&mut self, mut pred: impl FnMut(u64) -> bool, out: &mut Vec<Waker>) {
-        let mut i = 0;
-        while i < self.waiters.len() {
-            if pred(self.waiters[i].1) {
-                if let Some((_, _, w)) = self.waiters.remove(i) {
-                    out.push(w);
-                }
-            } else {
-                i += 1;
+    fn drain_flushed_waiters(&mut self, out: &mut Vec<Waker>) {
+        let seq = self.flush_seq;
+        self.flush_waiters.retain(|(_, (target, waker))| {
+            let waiting = *target > seq;
+            if !waiting {
+                out.push(waker.clone());
             }
-        }
+            waiting
+        });
     }
 
     pub(crate) fn drain_write_waiters(&mut self) -> Vec<Waker> {
-        let mut out = Vec::new();
-        self.drain_waiters_matching(|t| t == 0, &mut out);
-        out
+        self.write_waiters.drain(..).map(|(_, w)| w).collect()
     }
 
     /// Wakes satisfied flush waiters and, once `sink` becomes idle, wakes any parked
     /// `SplitConnection` along with queued write waiters so neither an abandoned write future
     /// ahead in the queue nor an idle early-return on the connection task can strand siblings.
     pub(crate) fn release(mut state: MutexGuard<'_, Self>) {
-        let seq = state.flush_seq;
         let mut wakers = Vec::new();
-        state.drain_waiters_matching(|t| t > 0 && t <= seq, &mut wakers);
+        state.drain_flushed_waiters(&mut wakers);
         if !state.needs_flush() {
             state.io_fanout.drain_waiters(&mut wakers);
-            if let Some(w) = state.conn_waker.take() {
+            if let Some(w) = state.live.as_mut().and_then(|live| live.conn_waker.take()) {
                 wakers.push(w);
             }
-            state.drain_waiters_matching(|t| t == 0, &mut wakers);
+            wakers.append(&mut state.drain_write_waiters());
         }
         drop(state);
         wake_all(wakers);
     }
 
     pub(crate) fn unlock_pending(mut state: MutexGuard<'_, Self>) {
-        let seq = state.flush_seq;
         let mut wakers = Vec::new();
-        state.drain_waiters_matching(|t| t > 0 && t <= seq, &mut wakers);
+        state.drain_flushed_waiters(&mut wakers);
         drop(state);
         wake_all(wakers);
     }
 
-    pub(crate) fn fail(mut state: MutexGuard<'_, Self>) {
-        let (sink, waiters) = state.fail_and_take();
+    /// Drops the write half, closing it at once.
+    pub(crate) fn drop_sink(mut state: MutexGuard<'_, Self>) {
+        let (live, waiters) = state.take_live();
         drop(state);
-        drop(sink);
+        drop(live);
         wake_all(waiters);
     }
 
-    pub(crate) fn fail_keep_sink(mut state: MutexGuard<'_, Self>) {
-        let waiters = state.fail_and_take_wakers();
+    /// Shuts the streams out while the connection keeps the sink.
+    pub(crate) fn shut_out_streams(mut state: MutexGuard<'_, Self>) {
+        let waiters = state.shut_out_and_take_wakers();
         drop(state);
         wake_all(waiters);
     }
@@ -343,42 +361,37 @@ impl<B> DirectWriterState<B> {
         cx: &mut Context,
         reclaim: impl FnOnce(&mut dyn FrameSink<Prioritized<B>>),
     ) -> Poll<io::Result<()>> {
-        match self.poll_flush_sink(cx, true, reclaim) {
-            Poll::Pending => {
-                self.conn_waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-            Poll::Ready(Err(err)) => {
-                self.conn_waker = None;
-                Poll::Ready(Err(err))
-            }
-            Poll::Ready(Ok(())) => {
-                self.conn_waker = None;
-                Poll::Ready(self.sink_mut().map(|_| ()))
-            }
+        let poll = self.poll_flush_sink_for_conn(cx, reclaim);
+        if let Some(live) = &mut self.live {
+            live.conn_waker = poll.is_pending().then(|| cx.waker().clone());
+        }
+        match poll {
+            Poll::Ready(Ok(())) => Poll::Ready(self.sink_mut().map(|_| ())),
+            other => other,
         }
     }
 
-    pub(crate) fn fail_and_take_wakers(&mut self) -> Vec<Waker> {
-        self.broken = true;
-        self.conn_io_epoch = u64::MAX;
-        let mut out = Vec::with_capacity(self.waiters.len() + 1);
-        if let Some(w) = self.conn_waker.take() {
-            out.push(w);
+    fn shut_out_and_take_wakers(&mut self) -> Vec<Waker> {
+        let mut out = Vec::new();
+        if let Some(live) = &mut self.live {
+            live.phase = Phase::ConnOnly;
+            live.conn_io_epoch = None;
+            out.extend(live.conn_waker.take());
         }
-        while let Some((_, _, w)) = self.waiters.pop_front() {
-            out.push(w);
-        }
+        out.append(&mut self.drain_write_waiters());
+        out.extend(self.flush_waiters.drain(..).map(|(_, (_, w))| w));
         self.io_fanout.drain_waiters(&mut out);
         out
     }
 
-    pub(crate) fn fail_and_take(
-        &mut self,
-    ) -> (Option<Box<dyn FrameSink<Prioritized<B>>>>, Vec<Waker>) {
-        self.flush_pending = false;
-        let sink = self.sink.take();
-        let out = self.fail_and_take_wakers();
-        (sink, out)
+    fn take_live(&mut self) -> (Option<Live<B>>, Vec<Waker>) {
+        let out = self.shut_out_and_take_wakers();
+        (self.live.take(), out)
+    }
+}
+
+impl<B> Live<B> {
+    fn unflushed(&self) -> bool {
+        self.flush_pending || !self.sink.is_write_empty()
     }
 }

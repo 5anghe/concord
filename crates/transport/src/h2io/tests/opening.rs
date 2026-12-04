@@ -1,19 +1,17 @@
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::sync::lock;
 use concord_common::{Stream, Tasks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, advance, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::super::{H2Body, ResponseCheck, by_deadline, client_builder, handshake_split};
+use super::super::{H2Body, ResponseCheck, client_builder, handshake_split};
 use super::direct_write::controlled_duplex;
 
 fn any_status() -> ResponseCheck {
@@ -67,19 +65,6 @@ async fn reset_seen(resets: &mut mpsc::UnboundedReceiver<h2::Reason>) -> Option<
         .await
         .ok()
         .flatten()
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_deadline_wins_a_tie_and_a_late_poll() {
-    let now = Instant::now();
-    assert_eq!(by_deadline(now, std::future::ready(())).await, None);
-    let deadline = now + Duration::from_secs(1);
-    assert_eq!(
-        by_deadline(deadline, std::future::ready(())).await,
-        Some(())
-    );
-    advance(Duration::from_secs(2)).await;
-    assert_eq!(by_deadline(deadline, std::future::ready(())).await, None);
 }
 
 /// Another request's response is the barrier: once it is in, so is the first one's, and the
@@ -154,83 +139,30 @@ async fn an_open_that_fails_reaches_a_write_half_held_up_by_the_transport() {
     }
 }
 
-/// The head passes its check before the deadline and the deadline passes before the owner
-/// publishes: the open fails.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_head_checked_in_time_but_published_after_the_deadline_fails_the_open() {
-    let (mut sender, mut resets) = server(true).await;
-    let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let (entered, checking) = oneshot::channel();
-    let (go, wait) = std::sync::mpsc::channel::<()>();
-    let check: ResponseCheck = Box::new(move |_| {
-        let _ = entered.send(());
-        let _ = wait.recv();
-        Ok(())
-    });
-    let (mut body, owner) = H2Body::opening(send, response, deadline, check);
-    let owner = tokio::spawn(owner);
-    checking.await.unwrap();
-    tokio::time::sleep_until(deadline).await;
-    go.send(()).unwrap();
-    owner.await.unwrap();
-    let read = timeout(Duration::from_secs(1), body.read(&mut [0u8; 1])).await;
-    assert_eq!(read.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
-    assert_eq!(reset_seen(&mut resets).await, Some(h2::Reason::CANCEL));
-}
-
-/// A stream given up before its owner runs is never checked, and one given up while its owner
-/// checks it is not published; either way the owner cancels it, not h2's last reference, which a
-/// handle the test holds keeps alive. Tokio's unbiased select would take the ready response half
-/// the time, so the first case runs often enough to catch it.
+/// A stream given up before its owner runs is never checked, and the owner cancels it, not h2's
+/// last reference, which a handle the test holds keeps alive. Tokio's unbiased select would take
+/// the ready response half the time, so the case runs often enough to catch it.
 #[tokio::test(start_paused = true)]
-async fn a_stream_given_up_before_its_open_is_published_is_cancelled_by_its_owner() {
-    for during_check in [vec![false; 32], vec![true]].concat() {
+async fn a_stream_given_up_before_its_owner_runs_is_cancelled_unchecked() {
+    for _ in 0..32 {
         let (mut sender, mut resets) = server(true).await;
         let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
         let (marker, _marker_send) = sender.send_request(http::Request::new(()), false).unwrap();
         marker.await.unwrap();
         let _held = send.reset_handle();
-        let slot = Arc::new(Mutex::new(None::<H2Body>));
-        let (taken, checked) = (slot.clone(), Arc::new(AtomicBool::new(false)));
+        let checked = Arc::new(AtomicBool::new(false));
         let seen = checked.clone();
         let check: ResponseCheck = Box::new(move |_| {
             seen.store(true, Ordering::SeqCst);
-            drop(lock(&taken).take());
             Ok(())
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let (body, owner) = H2Body::opening(send, response, deadline, check);
-        if during_check {
-            *lock(&slot) = Some(body);
-        } else {
-            drop(body);
-        }
+        drop(body);
         owner.await;
-        assert_eq!(checked.load(Ordering::SeqCst), during_check);
+        assert!(!checked.load(Ordering::SeqCst));
         assert_eq!(reset_seen(&mut resets).await, Some(h2::Reason::CANCEL));
     }
-}
-
-/// The open fails while a write step is already in h2: the step's own error gives way to the
-/// open's, as it would had the step started a moment later.
-#[tokio::test(start_paused = true)]
-async fn a_write_step_under_way_when_the_open_fails_reports_the_open_error() {
-    let (mut sender, _resets) = server(false).await;
-    let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let (mut body, owner) = H2Body::opening(send, response, deadline, any_status());
-    let mut owner = Box::pin(owner);
-    advance(Duration::from_secs(2)).await;
-    let mut cx = Context::from_waker(Waker::noop());
-    let polled = body.writer.while_open(&mut cx, |_, cx| {
-        assert!(owner.as_mut().poll(cx).is_ready());
-        Poll::<io::Result<()>>::Ready(Err(io::ErrorKind::ConnectionReset.into()))
-    });
-    let Poll::Ready(Err(err)) = polled else {
-        panic!("{polled:?}");
-    };
-    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }
 
 #[tokio::test(start_paused = true)]

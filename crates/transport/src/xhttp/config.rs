@@ -1,5 +1,7 @@
 use std::io;
 
+pub(crate) use concord_common::xhttp::Range;
+use concord_common::xhttp::{NonZeroRange, SC_MAX_EACH_POST_BYTES, X_PADDING_BYTES, XhttpMode};
 use rand::RngExt;
 
 use crate::http1::invalid;
@@ -60,62 +62,49 @@ pub struct XhttpReuse {
     pub h_max_reusable_secs: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Range {
-    pub min: usize,
-    pub max: usize,
+/// A value drawn from a [`Range`].
+pub(crate) trait Draw {
+    fn rand(self) -> usize;
 }
 
-impl Range {
-    pub fn rand(self) -> usize {
-        if self.min == self.max {
-            return self.min;
+impl Draw for Range {
+    fn rand(self) -> usize {
+        if self.min() == self.max() {
+            return self.min();
         }
-        rand::rng().random_range(self.min..=self.max)
+        rand::rng().random_range(self.min()..=self.max())
     }
 }
 
-pub(crate) fn parse_range(text: &str, fallback: &str) -> io::Result<Range> {
-    let text = if text.trim().is_empty() {
-        fallback
-    } else {
-        text
-    };
-    let number = |s: &str| {
-        s.trim()
-            .parse::<usize>()
-            .map_err(|_| invalid(format!("invalid range: {text}")))
-    };
-    let parts: Vec<&str> = text.trim().split('-').collect();
-    match parts.as_slice() {
-        [one] => {
-            let value = number(one)?;
-            Ok(Range {
-                min: value,
-                max: value,
-            })
+/// What a placement left unset stands for.
+#[derive(Clone, Copy)]
+pub(crate) enum PlacementRole {
+    Session,
+    Seq,
+    UplinkData,
+}
+
+impl PlacementRole {
+    pub(crate) fn key(self, explicit: &str, placement: &str) -> String {
+        let header = match self {
+            Self::Session => "X-Session",
+            Self::Seq => "X-Seq",
+            Self::UplinkData => "",
+        };
+        normalize_key(explicit, placement, header)
+    }
+
+    pub(crate) fn or_default(self, set: &str) -> String {
+        match (set, self) {
+            ("", Self::Session | Self::Seq) => PLACEMENT_PATH,
+            ("", Self::UplinkData) => PLACEMENT_BODY,
+            _ => set,
         }
-        [lo, hi] => {
-            let (min, max) = (number(lo)?, number(hi)?);
-            if max < min {
-                return Err(invalid(format!("invalid range: {text}")));
-            }
-            Ok(Range { min, max })
-        }
-        _ => Err(invalid(format!("invalid range: {text}"))),
+        .to_string()
     }
 }
 
-pub(crate) fn nonzero(range: Range, name: &str) -> io::Result<Range> {
-    if range.max == 0 {
-        return Err(invalid(format!(
-            "invalid {name}: must be greater than zero"
-        )));
-    }
-    Ok(range)
-}
-
-pub(crate) fn normalize_key(explicit: &str, placement: &str, default_header: &str) -> String {
+fn normalize_key(explicit: &str, placement: &str, default_header: &str) -> String {
     if !explicit.is_empty() {
         return explicit.to_string();
     }
@@ -160,51 +149,48 @@ pub(crate) struct Settings {
 
 impl Settings {
     pub fn resolve(opts: &XhttpOptions) -> io::Result<Settings> {
-        let x_padding_bytes = parse_range(&opts.x_padding_bytes, "100-1000")
+        let x_padding_bytes = Range::parse(&opts.x_padding_bytes, X_PADDING_BYTES)
             .map_err(|e| invalid(format!("invalid x-padding-bytes: {e}")))?;
-        let sc_max_each_post_bytes = nonzero(
-            parse_range(&opts.sc_max_each_post_bytes, "1000000")
-                .map_err(|e| invalid(format!("invalid sc-max-each-post-bytes: {e}")))?,
+        let limit = |text: &str, fallback, name: &str| {
+            NonZeroRange::parse(text, fallback)
+                .map(|range| *range)
+                .map_err(|e| invalid(format!("invalid {name}: {e}")))
+        };
+        let sc_max_each_post_bytes = limit(
+            &opts.sc_max_each_post_bytes,
+            SC_MAX_EACH_POST_BYTES,
             "sc-max-each-post-bytes",
         )?;
-        let sc_min_posts_interval_ms = nonzero(
-            parse_range(&opts.sc_min_posts_interval_ms, "30")
-                .map_err(|e| invalid(format!("invalid sc-min-posts-interval-ms: {e}")))?,
+        let sc_min_posts_interval_ms = limit(
+            &opts.sc_min_posts_interval_ms,
+            Range::fixed(30),
             "sc-min-posts-interval-ms",
         )?;
-        let or = |value: &str, fallback: &str| {
-            if value.is_empty() { fallback } else { value }.to_string()
-        };
-        let session_placement = or(&opts.session_placement, PLACEMENT_PATH);
-        let seq_placement = or(&opts.seq_placement, PLACEMENT_PATH);
-        let data_placement = or(&opts.uplink_data_placement, PLACEMENT_BODY);
-        let session_key = normalize_key(&opts.session_key, &session_placement, "X-Session");
-        let seq_key = normalize_key(&opts.seq_key, &seq_placement, "X-Seq");
+        let session_placement = PlacementRole::Session.or_default(&opts.session_placement);
+        let seq_placement = PlacementRole::Seq.or_default(&opts.seq_placement);
+        let data_placement = PlacementRole::UplinkData.or_default(&opts.uplink_data_placement);
+        let session_key = PlacementRole::Session.key(&opts.session_key, &session_placement);
+        let seq_key = PlacementRole::Seq.key(&opts.seq_key, &seq_placement);
         let uplink_chunk_size = {
-            let range = parse_range(&opts.uplink_chunk_size, "0")
+            let range = Range::parse(&opts.uplink_chunk_size, Range::fixed(0))
                 .map_err(|e| invalid(format!("invalid uplink-chunk-size: {e}")))?;
-            if range.max == 0 {
+            if range.max() == 0 {
                 match data_placement.as_str() {
-                    PLACEMENT_COOKIE => Range {
-                        min: 2 * 1024,
-                        max: 3 * 1024,
-                    },
-                    PLACEMENT_HEADER => Range {
-                        min: 3 * 1024,
-                        max: 4 * 1024,
-                    },
+                    PLACEMENT_COOKIE => Range::new(2 * 1024, 3 * 1024),
+                    PLACEMENT_HEADER => Range::new(3 * 1024, 4 * 1024),
                     _ => sc_max_each_post_bytes,
                 }
-            } else if range.min < 64 {
-                Range {
-                    min: 64,
-                    max: range.max.max(64),
-                }
+            } else if range.min() < 64 {
+                Range::new(64, range.max())
             } else {
                 range
             }
         };
-        let method = or(&opts.uplink_http_method, "POST");
+        let method = match opts.uplink_http_method.as_str() {
+            "" => "POST",
+            method => method,
+        }
+        .to_string();
         Ok(Settings {
             x_padding_bytes,
             sc_max_each_post_bytes,
@@ -220,21 +206,25 @@ impl Settings {
     }
 }
 
-pub(crate) fn effective_mode(opts: &XhttpOptions, has_download: bool) -> &str {
-    match opts.mode.as_str() {
-        "" | "auto" => {
-            if opts.has_reality {
-                if has_download {
-                    "stream-up"
-                } else {
-                    "stream-one"
-                }
-            } else {
-                "packet-up"
-            }
-        }
-        other => other,
-    }
+/// The mode a client dials in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    StreamOne,
+    StreamUp,
+    PacketUp,
+}
+
+/// `auto` picks a streaming mode under REALITY.
+pub(crate) fn effective_mode(opts: &XhttpOptions, has_download: bool) -> io::Result<Mode> {
+    let mode = XhttpMode::parse(&opts.mode)
+        .ok_or_else(|| invalid(format!("xhttp mode {} is not implemented yet", opts.mode)))?;
+    Ok(match mode {
+        XhttpMode::Auto if !opts.has_reality => Mode::PacketUp,
+        XhttpMode::Auto if has_download => Mode::StreamUp,
+        XhttpMode::Auto | XhttpMode::StreamOne => Mode::StreamOne,
+        XhttpMode::StreamUp => Mode::StreamUp,
+        XhttpMode::PacketUp => Mode::PacketUp,
+    })
 }
 
 pub(crate) fn normalized_path(opts: &XhttpOptions, settings: &Settings) -> String {
@@ -274,17 +264,17 @@ pub(crate) fn session_id_generator(opts: &XhttpOptions) -> io::Result<SessionIds
                 .iter()
                 .find(|(name, _)| *name == table)
                 .map_or(table, |(_, chars)| chars);
-            let length = parse_range(&opts.session_length, "16-32")
+            let length = Range::parse(&opts.session_length, Range::new(16, 32))
                 .map_err(|e| invalid(format!("invalid session-length: {e}")))?;
             let base = table.len() as u128;
             let mut room: u128 = 0;
-            for k in length.min..=length.max {
+            for k in length.min()..=length.max() {
                 room = room.saturating_add(base.saturating_pow(k.min(64) as u32));
             }
             if room < (2u128 << 30) {
                 return Err(invalid("session-table or session-length is too small"));
             }
-            if length.min == 0 {
+            if length.min() == 0 {
                 return Err(invalid("session-length must be greater than 0"));
             }
             if !table.is_ascii() {
@@ -344,39 +334,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ranges_parse_like_go() {
-        assert_eq!(
-            parse_range("", "100-1000").unwrap(),
-            Range {
-                min: 100,
-                max: 1000
-            }
-        );
-        assert_eq!(parse_range("5", "0").unwrap(), Range { min: 5, max: 5 });
-        assert_eq!(
-            parse_range(" 2 - 4 ", "0").unwrap(),
-            Range { min: 2, max: 4 }
-        );
-        assert!(parse_range("4-2", "0").is_err());
-        assert!(parse_range("a", "0").is_err());
-        assert!(parse_range("1-2-3", "0").is_err());
-        assert!(parse_range("-1", "0").is_err());
-    }
-
-    #[test]
     fn defaults_and_keys_follow_the_client() {
         let settings = Settings::resolve(&XhttpOptions::default()).unwrap();
         assert_eq!(
             settings.sc_max_each_post_bytes,
-            Range {
-                min: 1_000_000,
-                max: 1_000_000
-            }
+            Range::new(1_000_000, 1_000_000)
         );
-        assert_eq!(
-            settings.sc_min_posts_interval_ms,
-            Range { min: 30, max: 30 }
-        );
+        assert_eq!(settings.sc_min_posts_interval_ms, Range::new(30, 30));
         assert_eq!(settings.session_placement, "path");
         assert_eq!(settings.data_placement, "body");
         assert_eq!(settings.session_key, "");
@@ -391,13 +355,7 @@ mod tests {
         let settings = Settings::resolve(&opts).unwrap();
         assert_eq!(settings.session_key, "X-Session");
         assert_eq!(settings.seq_key, "x_seq");
-        assert_eq!(
-            settings.uplink_chunk_size,
-            Range {
-                min: 3072,
-                max: 4096
-            }
-        );
+        assert_eq!(settings.uplink_chunk_size, Range::new(3072, 4096));
     }
 
     #[test]
@@ -421,12 +379,12 @@ mod tests {
     #[test]
     fn auto_mode_depends_on_reality_and_download_settings() {
         let mut opts = XhttpOptions::default();
-        assert_eq!(effective_mode(&opts, false), "packet-up");
+        assert_eq!(effective_mode(&opts, false).unwrap(), Mode::PacketUp);
         opts.has_reality = true;
-        assert_eq!(effective_mode(&opts, false), "stream-one");
-        assert_eq!(effective_mode(&opts, true), "stream-up");
+        assert_eq!(effective_mode(&opts, false).unwrap(), Mode::StreamOne);
+        assert_eq!(effective_mode(&opts, true).unwrap(), Mode::StreamUp);
         opts.mode = "packet-up".into();
-        assert_eq!(effective_mode(&opts, true), "packet-up");
+        assert_eq!(effective_mode(&opts, true).unwrap(), Mode::PacketUp);
     }
 
     #[test]

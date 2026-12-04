@@ -135,6 +135,15 @@ impl WriteControl {
     }
 }
 
+/// A waker a test hands to one poll, to see that very poll's wake.
+struct Woken(tokio::sync::Notify);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 struct ControlledWrite {
     inner: BoxWrite,
     ctrl: WriteControl,
@@ -675,6 +684,63 @@ async fn split_direct_write_mid_frame_drop_abandons_and_completes_wire_frame_for
     server.abort();
 }
 
+/// Another stream's frame stuck in the sink must not hold back a flush whose own frame is out.
+#[tokio::test]
+async fn split_direct_write_flush_returns_once_its_own_frame_is_out() {
+    let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server_io).await.unwrap();
+        let mut held = Vec::new();
+        while let Some(Ok((request, mut respond))) = conn.accept().await {
+            let send = respond.send_response(http::Response::new(()), false);
+            held.push((request, send.unwrap()));
+        }
+    });
+    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let mut conn = Box::pin(conn);
+    let open = async {
+        let mut open = Vec::new();
+        for _ in 0..2 {
+            let (response, send) = sender
+                .clone()
+                .ready()
+                .await
+                .unwrap()
+                .send_request(http::Request::new(()), false)
+                .unwrap();
+            let body = response.await.unwrap().into_body();
+            open.push(H2Body::new(send, Incoming::Body(body)));
+        }
+        <[H2Body; 2]>::try_from(open).ok().unwrap()
+    };
+    let [mut first, mut second] = tokio::select! {
+        res = &mut conn => panic!("connection ended: {res:?}"),
+        open = open => open,
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+
+    ctrl.set_flush_paused(true);
+    assert!(matches!(
+        Pin::new(&mut first).poll_write(&mut cx, b"first"),
+        Poll::Ready(Ok(5))
+    ));
+    assert!(Pin::new(&mut first).poll_flush(&mut cx).is_pending());
+    ctrl.set_flush_paused(false);
+    // The connection finishes the frame.
+    assert!(conn.as_mut().poll(&mut cx).is_pending());
+    ctrl.set_flush_paused(true);
+    assert!(matches!(
+        Pin::new(&mut second).poll_write(&mut cx, b"second"),
+        Poll::Ready(Ok(6))
+    ));
+    assert!(matches!(
+        Pin::new(&mut first).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+
+    server.abort();
+}
+
 #[tokio::test]
 async fn split_direct_write_dropped_while_its_flush_waits_leaves_the_connection_usable() {
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
@@ -1140,12 +1206,14 @@ async fn split_connection_drop_wakes_flow_control_window_waiter() {
         .unwrap();
     let mut body = H2Body::new(send, Incoming::Body(resp.await.unwrap().into_body()));
 
-    let write_task = tokio::spawn(async move { body.write(&[9u8; 1024]).await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let parked =
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut body).poll_write(cx, &[9u8; 1024])))
+            .await;
     assert!(
-        !write_task.is_finished(),
+        parked.is_pending(),
         "writer should wait while peer grants zero window"
     );
+    let write_task = tokio::spawn(async move { body.write(&[9u8; 1024]).await });
 
     activity.close();
 

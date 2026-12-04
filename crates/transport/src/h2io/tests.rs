@@ -26,6 +26,14 @@ pub(crate) fn panic_waker() -> Waker {
     Waker::from(Arc::new(PanicWake))
 }
 
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 #[tokio::test]
 async fn client_slot_reports_dead_for_poisoned_sender_even_before_activity_ends() {
     let (near, far) = duplex(1 << 20);
@@ -250,28 +258,7 @@ async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
 }
 
 #[tokio::test]
-async fn drop_hooks_set_one_after_another_all_run_in_order() {
-    use concord_common::sync::lock;
-
-    let (client, server) = tokio::io::duplex(1 << 16);
-    tokio::spawn(async move {
-        let mut conn = h2::server::handshake(server).await.unwrap();
-        while conn.accept().await.is_some() {}
-    });
-    let (mut sender, conn) = client_builder().handshake(client).await.unwrap();
-    tokio::spawn(conn);
-    let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let (first, second) = (order.clone(), order.clone());
-    let body = H2Body::new(send, Incoming::Response(response))
-        .on_drop(move || lock(&first).push(1))
-        .on_drop(move || lock(&second).push(2));
-    drop(body);
-    assert_eq!(*lock(&order), [1, 2]);
-}
-
-#[tokio::test]
-async fn the_drop_hook_runs_once_after_both_halves_are_gone() {
+async fn a_held_value_drops_once_after_both_halves_are_gone() {
     let (client, server) = tokio::io::duplex(1 << 16);
     tokio::spawn(async move {
         let mut conn = h2::server::handshake(server).await.unwrap();
@@ -284,9 +271,9 @@ async fn the_drop_hook_runs_once_after_both_halves_are_gone() {
     let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
     let runs = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&runs);
-    let body = H2Body::new(send, Incoming::Response(response)).on_drop(move || {
+    let body = H2Body::new(send, Incoming::Response(response)).holding(OnDrop(move || {
         counter.fetch_add(1, Ordering::SeqCst);
-    });
+    }));
     let (read, write) = Box::new(body).into_split();
     drop(read);
     assert_eq!(runs.load(Ordering::SeqCst), 0);

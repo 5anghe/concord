@@ -9,11 +9,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{MuxSession, SmuxSession};
 
-const FIRST_STREAM_ID: u32 = 3;
-
 /// One smux v1 stream, with keepalive disabled and a session lasting until both halves close.
 pub(crate) async fn smux_stream(io: BoxStream, tasks: &Tasks) -> io::Result<BoxStream> {
-    let session = Arc::new(SmuxSession::with_first_id(io, FIRST_STREAM_ID, tasks));
+    let session = Arc::new(SmuxSession::single(io, tasks));
     let stream = session.open().await?;
     Ok(Box::new(Layered::new(
         stream,

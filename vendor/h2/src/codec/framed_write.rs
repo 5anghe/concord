@@ -75,6 +75,11 @@ const CHAIN_THRESHOLD: usize = 256;
 /// A larger value in this scenario will reduce the number of small and
 /// fragmented data being sent, and hereby improve the throughput.
 const CHAIN_THRESHOLD_WITHOUT_VECTORED_IO: usize = 1024;
+// Concord: split direct writes rely on an empty encoder having capacity.
+const _: () = {
+    assert!(DEFAULT_BUFFER_CAPACITY >= frame::HEADER_LEN + CHAIN_THRESHOLD);
+    assert!(DEFAULT_BUFFER_CAPACITY >= frame::HEADER_LEN + CHAIN_THRESHOLD_WITHOUT_VECTORED_IO);
+};
 
 // TODO: Make generic
 impl<T, B> FramedWrite<T, B>

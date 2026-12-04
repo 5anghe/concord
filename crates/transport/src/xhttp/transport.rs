@@ -12,7 +12,7 @@ use h2::client::SendRequest;
 use http::{Method, Request};
 use tokio::io::AsyncReadExt;
 
-use super::config::{Range, XhttpReuse, parse_range};
+use super::config::{Draw, Range, XhttpReuse};
 use super::h1::H1Transport;
 use super::h3::{H3Transport, QuicDialFn};
 use super::request::Built;
@@ -231,20 +231,24 @@ impl Entry {
         }
     }
 
+    /// Takes no new lease; the ones already out go on.
+    fn spent(&self) -> bool {
+        self.left_requests.load(Ordering::SeqCst) <= 0
+            || (self.max_reuse_times > 0
+                && self.reuse_count.load(Ordering::SeqCst) >= self.max_reuse_times)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.unreusable_at.is_some_and(|t| now > t)
+    }
+
     fn release(&self) {
         let remaining = self.open_usage.fetch_sub(1, Ordering::SeqCst) - 1;
         if remaining < 0 {
             self.open_usage.store(0, Ordering::SeqCst);
         }
-        if remaining <= 0 {
-            let expired = self.unreusable_at.is_some_and(|t| Instant::now() > t);
-            if self.left_requests.load(Ordering::SeqCst) <= 0
-                || (self.max_reuse_times > 0
-                    && self.reuse_count.load(Ordering::SeqCst) >= self.max_reuse_times)
-                || expired
-            {
-                self.close();
-            }
+        if remaining <= 0 && (self.spent() || self.expired(Instant::now())) {
+            self.close();
         }
     }
 }
@@ -303,7 +307,8 @@ pub(crate) struct ReuseManager {
 impl ReuseManager {
     pub fn new(cfg: &XhttpReuse, maker: Maker) -> io::Result<ReuseManager> {
         let parse = |name: &str, value: &str| {
-            parse_range(value, "0").map_err(|e| invalid(format!("invalid {name}: {e}")))
+            Range::parse(value, Range::fixed(0))
+                .map_err(|e| invalid(format!("invalid {name}: {e}")))
         };
         Ok(ReuseManager {
             max_concurrency: parse("max-concurrency", &cfg.max_concurrency)?.rand(),
@@ -327,13 +332,11 @@ impl ReuseManager {
             if entry.closed.load(Ordering::SeqCst) {
                 return false;
             }
-            if entry.transport.is_dead() {
-                entry.close();
-                return false;
-            }
+            // Not `spent`: one out of reuses is left for its last lease to close, as in mihomo's
+            // `reuse.go`, and until then it still counts toward `max-connections`.
             let idle = entry.open_usage.load(Ordering::SeqCst) == 0;
-            if (entry.left_requests.load(Ordering::SeqCst) <= 0 && idle)
-                || (idle && entry.unreusable_at.is_some_and(|t| now > t))
+            if entry.transport.is_dead()
+                || (idle && (entry.left_requests.load(Ordering::SeqCst) <= 0 || entry.expired(now)))
             {
                 entry.close();
                 return false;
@@ -347,9 +350,7 @@ impl ReuseManager {
         for entry in entries {
             if entry.closed.load(Ordering::SeqCst)
                 || entry.transport.is_dead()
-                || entry.left_requests.load(Ordering::SeqCst) <= 0
-                || (entry.max_reuse_times > 0
-                    && entry.reuse_count.load(Ordering::SeqCst) >= entry.max_reuse_times)
+                || entry.spent()
                 || (self.max_concurrency > 0
                     && usize::try_from(entry.open_usage.load(Ordering::SeqCst))
                         .is_ok_and(|n| n >= self.max_concurrency))
@@ -382,18 +383,18 @@ impl ReuseManager {
             let entry = Arc::new(Entry {
                 transport: (self.maker)(),
                 open_usage: AtomicI32::new(0),
-                left_requests: AtomicI32::new(if self.h_max_request_times.max > 0 {
+                left_requests: AtomicI32::new(if self.h_max_request_times.max() > 0 {
                     i32::try_from(self.h_max_request_times.rand()).unwrap_or(i32::MAX)
                 } else {
                     (1 << 30) - 1
                 }),
                 reuse_count: AtomicI32::new(0),
-                max_reuse_times: if self.c_max_reuse_times.max > 0 {
+                max_reuse_times: if self.c_max_reuse_times.max() > 0 {
                     i32::try_from(self.c_max_reuse_times.rand()).unwrap_or(i32::MAX)
                 } else {
                     0
                 },
-                unreusable_at: (self.h_max_reusable_secs.max > 0)
+                unreusable_at: (self.h_max_reusable_secs.max() > 0)
                     .then(|| now + Duration::from_secs(self.h_max_reusable_secs.rand() as u64)),
                 closed: AtomicBool::new(false),
             });
@@ -419,6 +420,8 @@ impl ReuseManager {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
+
+    use tokio::sync::mpsc;
 
     use super::*;
 
@@ -494,6 +497,119 @@ mod tests {
         assert_eq!(made.load(Ordering::SeqCst), 1);
         let _c = m.lease(1);
         assert_eq!(made.load(Ordering::SeqCst), 2);
+    }
+
+    fn closing_peer(reuse: XhttpReuse) -> (ReuseManager, mpsc::UnboundedReceiver<()>) {
+        let (closed, ends) = mpsc::unbounded_channel();
+        let dial: DialFn = Arc::new(move || {
+            let closed = closed.clone();
+            Box::pin(async move {
+                let (near, far) = tokio::io::duplex(1 << 16);
+                tokio::spawn(async move {
+                    let mut conn = h2::server::handshake(far).await.unwrap();
+                    while let Some(Ok((_request, mut respond))) = conn.accept().await {
+                        let ok = http::Response::builder().status(200).body(()).unwrap();
+                        respond.send_response(ok, true).unwrap();
+                    }
+                    let _ = closed.send(());
+                });
+                Ok(Box::new(near) as concord_common::BoxStream)
+            })
+        });
+        let maker: Maker = Arc::new(move || {
+            Transport::new(
+                false,
+                dial.clone(),
+                0,
+                concord_common::Tasks::current(Default::default(), Default::default()),
+            )
+        });
+        (ReuseManager::new(&reuse, maker).unwrap(), ends)
+    }
+
+    async fn post(lease: &Lease) {
+        let req = Built::test_new(
+            "POST",
+            "example.com",
+            "/x",
+            crate::http1::HeaderMap::default(),
+        );
+        let status = lease
+            .fixed(&req, Vec::new(), &crate::DialScope::default())
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+    }
+
+    async fn expect_end(ends: &mut mpsc::UnboundedReceiver<()>) {
+        tokio::time::timeout(Duration::from_secs(2), ends.recv())
+            .await
+            .expect("the transport was not closed")
+            .unwrap();
+    }
+
+    /// The transport is held past its lease, so only a close can end the connection.
+    #[tokio::test]
+    async fn a_retired_transport_closes_with_its_last_lease() {
+        for manager_goes_first in [false, true] {
+            let (manager, mut ends) = closing_peer(XhttpReuse {
+                h_max_request_times: "1".into(),
+                ..XhttpReuse::default()
+            });
+            let lease = manager.lease(1);
+            post(&lease).await;
+            let manager = (!manager_goes_first).then_some(manager);
+            let held = lease.shared();
+            post(&lease).await;
+            assert!(ends.try_recv().is_err());
+            drop(lease);
+            expect_end(&mut ends).await;
+            drop((held, manager));
+        }
+    }
+
+    fn idle_entry(manager: &ReuseManager) -> Entry {
+        Entry {
+            transport: (manager.maker)(),
+            open_usage: AtomicI32::new(0),
+            left_requests: AtomicI32::new(2),
+            reuse_count: AtomicI32::new(0),
+            max_reuse_times: 0,
+            unreusable_at: None,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_transport_out_of_reuses_stays_pooled_and_is_passed_over() {
+        let (manager, made) = manager(XhttpReuse {
+            max_connections: "2".into(),
+            ..XhttpReuse::default()
+        });
+        let used_up = Arc::new(Entry {
+            reuse_count: AtomicI32::new(1),
+            max_reuse_times: 1,
+            ..idle_entry(&manager)
+        });
+        let other = Arc::new(idle_entry(&manager));
+        lock(&manager.entries).extend([used_up.clone(), other.clone()]);
+        let lease = manager.lease(1);
+        assert!(Arc::ptr_eq(&lease.shared(), &other.transport));
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+        assert!(Arc::ptr_eq(&lock(&manager.entries)[0], &used_up));
+    }
+
+    #[tokio::test]
+    async fn an_expired_transport_still_on_loan_takes_another_lease() {
+        let (manager, _) = manager(XhttpReuse::default());
+        let expired = Arc::new(Entry {
+            open_usage: AtomicI32::new(1),
+            unreusable_at: Instant::now().checked_sub(Duration::from_secs(1)),
+            ..idle_entry(&manager)
+        });
+        lock(&manager.entries).push(expired.clone());
+        let lease = manager.lease(1);
+        assert!(Arc::ptr_eq(&lease.shared(), &expired.transport));
     }
 
     #[tokio::test]

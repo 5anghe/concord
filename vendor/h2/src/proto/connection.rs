@@ -1,4 +1,4 @@
-use crate::codec::{CodecRead, SplitRead, UserError};
+use crate::codec::{CodecRead, FrameSink, SplitRead, UserError};
 use crate::frame::{Reason, StreamId};
 use crate::{client, server};
 
@@ -160,27 +160,11 @@ where
     /// Returns `Error` as this may raise errors that are caused by delayed
     /// processing of received frames.
     fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
-        let _e = self.inner.span.enter();
+        let span = self.inner.span.clone();
+        let _e = span.enter();
         let span = tracing::trace_span!("poll_ready");
         let _e = span.enter();
-        // The order of these calls don't really matter too much
-        ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
-        ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
-        ready!(self
-            .inner
-            .settings
-            .poll_send(cx, &mut self.codec, &mut self.inner.streams))?;
-        if let Some(id) = self.inner.pending_refusal {
-            // Keep the refusal pending if making room requires socket progress.
-            ready!(self.codec.poll_ready(cx))?;
-            self.inner.streams.count_pending_refusal()?;
-            self.codec
-                .buffer(frame::Reset::new(id, Reason::REFUSED_STREAM).into())
-                .expect("invalid RST_STREAM frame");
-            self.inner.pending_refusal = None;
-        }
-
-        Poll::Ready(Ok(()))
+        self.inner.poll_send_control(cx, &mut self.codec)
     }
 
     /// Send any pending GOAWAY frames.
@@ -226,11 +210,7 @@ where
                             // This will also handle flushing `self.codec`
                             ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
 
-                            if (self.inner.error.is_some()
-                                || self.inner.go_away.should_close_on_idle())
-                                && !self.inner.streams.has_streams()
-                            {
-                                self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
+                            if self.inner.go_away_if_idle() {
                                 continue;
                             }
 
@@ -268,21 +248,9 @@ where
             // - poll_go_away may buffer a graceful shutdown GOAWAY frame
             // - If it has, we've also added a PING to be sent in poll_ready
             if let Some(reason) = ready!(self.poll_go_away(cx)?) {
-                if self.inner.go_away.should_close_now() {
-                    if self.inner.go_away.is_user_initiated() {
-                        // A user initiated abrupt shutdown shouldn't return
-                        // the same error back to the user.
-                        return Poll::Ready(Ok(()));
-                    } else {
-                        return Poll::Ready(Err(Error::library_go_away(reason)));
-                    }
+                if let Some(outcome) = self.inner.close_after_go_away(reason) {
+                    return Poll::Ready(outcome);
                 }
-                // Only NO_ERROR should be waiting for idle
-                debug_assert_eq!(
-                    reason,
-                    Reason::NO_ERROR,
-                    "graceful GOAWAY should be NO_ERROR"
-                );
             }
             ready!(self.poll_ready(cx))?;
 
@@ -338,6 +306,55 @@ where
             span,
             _phantom: PhantomData,
         }
+    }
+
+    /// Buffers the pending PING, PONG, SETTINGS and refusal frames into `dst`.
+    fn poll_send_control<D>(&mut self, cx: &mut Context, dst: &mut D) -> Poll<Result<(), Error>>
+    where
+        D: CodecWrite<Prioritized<B>> + ?Sized,
+    {
+        // The order of these calls don't really matter too much
+        ready!(self.ping_pong.send_pending_pong(cx, dst))?;
+        ready!(self.ping_pong.send_pending_ping(cx, dst))?;
+        ready!(self.settings.poll_send(cx, dst, &mut self.streams))?;
+        if let Some(id) = self.pending_refusal {
+            // Keep the refusal pending if making room requires socket progress.
+            ready!(dst.poll_ready(cx))?;
+            self.streams.count_pending_refusal()?;
+            dst.buffer(frame::Reset::new(id, Reason::REFUSED_STREAM).into())
+                .expect("invalid RST_STREAM frame");
+            self.pending_refusal = None;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// The connection's outcome if the GOAWAY just buffered closes it at once.
+    fn close_after_go_away(&self, reason: Reason) -> Option<Result<(), Error>> {
+        if !self.go_away.should_close_now() {
+            // Only NO_ERROR should be waiting for idle
+            debug_assert_eq!(
+                reason,
+                Reason::NO_ERROR,
+                "graceful GOAWAY should be NO_ERROR"
+            );
+            return None;
+        }
+        // A user initiated abrupt shutdown shouldn't return the same error back to the user.
+        Some(if self.go_away.is_user_initiated() {
+            Ok(())
+        } else {
+            Err(Error::library_go_away(reason))
+        })
+    }
+
+    /// Sends GOAWAY if the connection waits only for its streams to end and none is left.
+    fn go_away_if_idle(&mut self) -> bool {
+        let idle = (self.error.is_some() || self.go_away.should_close_on_idle())
+            && !self.streams.has_streams();
+        if idle {
+            self.as_dyn().go_away_now(Reason::NO_ERROR);
+        }
+        idle
     }
 
     /// connection flow control
@@ -516,51 +533,74 @@ where
             // TODO: Are I/O errors recoverable?
             Err(Error::Io(kind, inner)) => {
                 tracing::debug!(error = ?kind, "Connection::poll; IO error");
-                let e = Error::Io(kind, inner);
-
                 // Reset all active streams
-                self.streams.handle_error(e.clone());
-
-                // Some client implementations drop the connections without notifying its peer
-                // Attempting to read after the client dropped the connection results in UnexpectedEof
-                // If as a server, we don't have anything more to send, just close the connection
-                // without error
-                //
-                // See https://github.com/hyperium/hyper/issues/3427
-                if self.streams.is_buffer_empty()
-                    && matches!(kind, io::ErrorKind::UnexpectedEof)
-                    && (self.streams.is_server()
-                        || self.error.as_ref().map(|f| f.reason() == Reason::NO_ERROR)
-                            == Some(true))
-                {
-                    *self.state = State::Closed(Reason::NO_ERROR, Initiator::Library);
-                    return Ok(());
-                }
-
-                // Return the error
-                Err(e)
+                self.streams.handle_error(Error::Io(kind, inner.clone()));
+                self.end_after_io_error(kind, inner)
             }
         }
+    }
+
+    /// [`Self::handle_poll2_result`] for an error the streams already have.
+    // Concord: the split connection records its write errors before it releases the writer.
+    fn handle_published_error(&mut self, error: Error) -> Result<(), Error> {
+        match error {
+            Error::GoAway(debug_data, reason, initiator) => {
+                self.close_with_go_away(reason, debug_data, initiator);
+                Ok(())
+            }
+            Error::Io(kind, inner) => self.end_after_io_error(kind, inner),
+            reset => self.handle_poll2_result(Err(reset)),
+        }
+    }
+
+    fn end_after_io_error(
+        &mut self,
+        kind: io::ErrorKind,
+        inner: Option<String>,
+    ) -> Result<(), Error> {
+        // Some client implementations drop the connections without notifying its peer
+        // Attempting to read after the client dropped the connection results in UnexpectedEof
+        // If as a server, we don't have anything more to send, just close the connection
+        // without error
+        //
+        // See https://github.com/hyperium/hyper/issues/3427
+        if self.streams.is_buffer_empty()
+            && matches!(kind, io::ErrorKind::UnexpectedEof)
+            && (self.streams.is_server()
+                || self.error.as_ref().map(|f| f.reason() == Reason::NO_ERROR) == Some(true))
+        {
+            *self.state = State::Closed(Reason::NO_ERROR, Initiator::Library);
+            return Ok(());
+        }
+
+        // Return the error
+        Err(Error::Io(kind, inner))
     }
 
     fn handle_go_away(&mut self, reason: Reason, debug_data: Bytes, initiator: Initiator) {
         let e = Error::GoAway(debug_data.clone(), reason, initiator);
         tracing::debug!(error = ?e, "Connection::poll; connection error");
+        if !self.is_going_away_for(reason) {
+            // Reset all active streams
+            self.streams.handle_error(e);
+        }
+        self.close_with_go_away(reason, debug_data, initiator);
+    }
 
-        // We may have already sent a GOAWAY for this error,
-        // if so, don't send another, just flush and close up.
-        if self
-            .go_away
+    fn is_going_away_for(&self, reason: Reason) -> bool {
+        self.go_away
             .going_away()
             .map_or(false, |frame| frame.reason() == reason)
-        {
+    }
+
+    fn close_with_go_away(&mut self, reason: Reason, debug_data: Bytes, initiator: Initiator) {
+        // We may have already sent a GOAWAY for this error,
+        // if so, don't send another, just flush and close up.
+        if self.is_going_away_for(reason) {
             tracing::trace!("    -> already going away");
             *self.state = State::Closing(reason, initiator);
             return;
         }
-
-        // Reset all active streams
-        self.streams.handle_error(e);
         self.go_away_now_data(reason, debug_data);
     }
 
@@ -724,10 +764,10 @@ where
 {
     pub(crate) fn new(
         read: SplitRead<R>,
-        writer: Arc<DirectWriter<B>>,
+        sink: Box<dyn FrameSink<Prioritized<B>>>,
         config: Config,
     ) -> SplitConnection<R, B> {
-        let streams = Streams::new_with_direct_writer(streams_config(&config), writer.clone());
+        let (streams, writer) = Streams::new_split(streams_config(&config), sink);
         let span =
             tracing::debug_span!(parent: None, "SplitConnection", peer = %client::Peer::NAME);
         span.follows_from(tracing::Span::current());
@@ -736,6 +776,10 @@ where
             writer,
             inner: ConnectionInner::new(config.settings, streams, span),
         }
+    }
+
+    pub(crate) fn writer(&self) -> &DirectWriter<B> {
+        &self.writer
     }
 
     fn has_pending_control(&self) -> bool {
@@ -747,26 +791,11 @@ where
 
     /// Finish any residual frame buffered in `sink` without blocking inbound reads.
     fn poll_finish_in_flight(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
-        let mut state = self.writer.lock();
+        let state = self.writer.lock();
         if !state.needs_flush() {
             return Poll::Ready(Ok(()));
         }
-        let streams = &self.inner.streams;
-        match state.poll_flush_sink(cx, true, |sink| {
-            streams.reclaim_written_frame_for_split(sink);
-        }) {
-            Poll::Pending => {
-                DirectWriterState::unlock_pending(state);
-                Poll::Pending
-            }
-            Poll::Ready(Err(io_err)) => {
-                Poll::Ready(Err(fail_split_io(state, &self.inner.streams, io_err)))
-            }
-            Poll::Ready(Ok(())) => {
-                DirectWriterState::release(state);
-                Poll::Ready(Ok(()))
-            }
-        }
+        finish_split(state, &self.inner.streams, cx).map_ok(|_| ())
     }
 
     fn poll_control_frames(&mut self, cx: &mut Context) -> Poll<Result<Option<()>, Error>> {
@@ -791,52 +820,16 @@ where
         };
 
         if let Some(reason) = go_away_res {
-            if self.inner.go_away.should_close_now() {
+            if let Some(outcome) = self.inner.close_after_go_away(reason) {
                 // Flush the buffered GOAWAY frame before transitioning to Closing/Closed.
-                let streams = &self.inner.streams;
-                match state.poll_flush_sink(cx, true, |sink| {
-                    streams.reclaim_written_frame_for_split(sink);
-                }) {
-                    Poll::Pending => {
-                        DirectWriterState::unlock_pending(state);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Err(io_err)) => {
-                        return Poll::Ready(Err(fail_split_io(state, &self.inner.streams, io_err)));
-                    }
-                    Poll::Ready(Ok(())) => {
-                        DirectWriterState::release(state);
-                    }
-                }
-                if self.inner.go_away.is_user_initiated() {
-                    return Poll::Ready(Ok(Some(())));
-                } else {
-                    return Poll::Ready(Err(Error::library_go_away(reason)));
-                }
+                ready!(finish_split(state, &self.inner.streams, cx))?;
+                return Poll::Ready(outcome.map(Some));
             }
-            debug_assert_eq!(
-                reason,
-                Reason::NO_ERROR,
-                "graceful GOAWAY should be NO_ERROR"
-            );
         }
 
-        let ready_res: Poll<Result<(), Error>> = match state.poll_with_sink(cx, |io_cx, sink| {
-            ready!(self.inner.ping_pong.send_pending_pong(io_cx, sink))?;
-            ready!(self.inner.ping_pong.send_pending_ping(io_cx, sink))?;
-            ready!(self
-                .inner
-                .settings
-                .poll_send(io_cx, sink, &mut self.inner.streams))?;
-            if let Some(id) = self.inner.pending_refusal {
-                ready!(sink.poll_ready(io_cx))?;
-                self.inner.streams.count_pending_refusal()?;
-                sink.buffer(frame::Reset::new(id, Reason::REFUSED_STREAM).into())
-                    .expect("invalid RST_STREAM frame");
-                self.inner.pending_refusal = None;
-            }
-            Poll::Ready(Ok(()))
-        }) {
+        let ready_res: Poll<Result<(), Error>> = match state
+            .poll_with_sink(cx, |io_cx, sink| self.inner.poll_send_control(io_cx, sink))
+        {
             Ok(poll) => poll,
             Err(io_err) => Poll::Ready(Err(io_err.into())),
         };
@@ -852,33 +845,18 @@ where
                 // of BrokenPipe.
                 self.inner.streams.as_dyn().handle_error(err.clone());
                 if matches!(err, Error::Io(..)) {
-                    DirectWriterState::fail(state);
+                    DirectWriterState::drop_sink(state);
                 } else {
                     // Concord: protocol errors keep the sink so already-buffered control
                     // frames, GOAWAY, and shutdown can still flush before closing.
-                    DirectWriterState::fail_keep_sink(state);
+                    DirectWriterState::shut_out_streams(state);
                 }
                 return Poll::Ready(Err(err));
             }
             Poll::Ready(Ok(())) => {}
         }
 
-        if state.needs_flush() {
-            let streams = &self.inner.streams;
-            match state.poll_flush_sink(cx, true, |sink| {
-                streams.reclaim_written_frame_for_split(sink);
-            }) {
-                Poll::Pending => {
-                    DirectWriterState::unlock_pending(state);
-                    return Poll::Pending;
-                }
-                Poll::Ready(Err(io_err)) => {
-                    return Poll::Ready(Err(fail_split_io(state, &self.inner.streams, io_err)));
-                }
-                Poll::Ready(Ok(())) => {}
-            }
-        }
-        DirectWriterState::release(state);
+        ready!(finish_split(state, &self.inner.streams, cx))?;
         Poll::Ready(Ok(None))
     }
 
@@ -899,24 +877,7 @@ where
                 }
             };
 
-            let mut reclaimed = false;
-            if state.needs_flush() {
-                let streams = &self.inner.streams;
-                match state.poll_flush_sink(cx, true, |sink| {
-                    reclaimed = streams.reclaim_written_frame_for_split(sink);
-                }) {
-                    Poll::Pending => {
-                        DirectWriterState::unlock_pending(state);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Err(io_err)) => {
-                        return Poll::Ready(Err(fail_split_io(state, &self.inner.streams, io_err)));
-                    }
-                    Poll::Ready(Ok(())) => {}
-                }
-            }
-
-            DirectWriterState::release(state);
+            let reclaimed = ready!(finish_split(state, &self.inner.streams, cx))?;
 
             if codec_full || reclaimed {
                 continue;
@@ -925,25 +886,36 @@ where
         }
     }
 
-    fn poll2(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+    fn poll2(&mut self, cx: &mut Context) -> Poll<Result<(), Failure>> {
         self.inner.streams.clear_expired_reset_streams();
 
         loop {
             self.inner.ping_pong.register_user_ping_waker(cx);
             if self.has_pending_control() {
-                if let Some(()) = ready!(self.poll_control_frames(cx)?) {
+                let closed = ready!(self.poll_control_frames(cx)).map_err(Failure::Published)?;
+                if closed.is_some() {
                     return Poll::Ready(Ok(()));
                 }
             }
 
-            let frame = ready!(Pin::new(&mut self.read).poll_next(cx)?);
-            if self.inner.handle_received(frame, &mut self.read)? {
+            let frame = ready!(Pin::new(&mut self.read)
+                .poll_next(cx)
+                .map_err(Failure::Read)?);
+            let received = self.inner.handle_received(frame, &mut self.read);
+            if received.map_err(Failure::Read)? {
                 return Poll::Ready(Ok(()));
             }
         }
     }
 
     pub(crate) fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+        let result = ready!(self.poll_state(cx));
+        // Every outcome ends the connection, so the write half closes with it.
+        DirectWriterState::drop_sink(self.writer.lock());
+        Poll::Ready(result)
+    }
+
+    fn poll_state(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
         let span = self.inner.span.clone();
         let _e = span.enter();
 
@@ -952,7 +924,6 @@ where
                 State::Open => {
                     // Propagate fatal write I/O errors observed on a direct-writing stream.
                     if let Some(err @ Error::Io(_, _)) = self.inner.streams.conn_error() {
-                        self.writer.wake_all_on_close();
                         return Poll::Ready(Err(err));
                     }
 
@@ -960,7 +931,7 @@ where
                     // the connection) without blocking inbound reads if no control frame is pending.
                     let flush_res = self.poll_finish_in_flight(cx);
                     if let Poll::Ready(Err(err)) = flush_res {
-                        self.inner.as_dyn().handle_poll2_result(Err(err))?;
+                        self.inner.as_dyn().handle_published_error(err)?;
                         continue;
                     }
 
@@ -973,17 +944,13 @@ where
                             match self.poll_streams_complete(cx) {
                                 Poll::Pending => return Poll::Pending,
                                 Poll::Ready(Err(err)) => {
-                                    self.inner.as_dyn().handle_poll2_result(Err(err))?;
+                                    self.inner.as_dyn().handle_published_error(err)?;
                                     continue;
                                 }
                                 Poll::Ready(Ok(())) => {}
                             }
 
-                            if (self.inner.error.is_some()
-                                || self.inner.go_away.should_close_on_idle())
-                                && !self.inner.streams.has_streams()
-                            {
-                                self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
+                            if self.inner.go_away_if_idle() {
                                 continue;
                             }
 
@@ -1000,69 +967,59 @@ where
                         }
                     };
 
-                    self.inner.as_dyn().handle_poll2_result(result)?;
+                    let mut conn = self.inner.as_dyn();
+                    match result {
+                        Ok(()) => conn.handle_poll2_result(Ok(()))?,
+                        Err(Failure::Read(err)) => conn.handle_poll2_result(Err(err))?,
+                        Err(Failure::Published(err)) => conn.handle_published_error(err)?,
+                    }
                 }
                 State::Closing(reason, initiator) => {
                     let mut state = self.writer.lock();
                     // Concord: reject new direct writes while finishing any already-buffered
                     // frame (such as an EOS in `poll_shutdown`) so `flush_seq` advances before
-                    // `broken` is set and `sink.shutdown` runs.
-                    state.closing = true;
-                    if state.needs_flush() {
-                        let streams = &self.inner.streams;
-                        match state.poll_flush_sink(cx, true, |sink| {
-                            streams.reclaim_written_frame_for_split(sink);
-                        }) {
-                            Poll::Pending => {
-                                let wakers = state.drain_write_waiters();
-                                drop(state);
-                                crate::proto::direct_writer::wake_all(wakers);
-                                return Poll::Pending;
-                            }
-                            Poll::Ready(Err(io_err)) => {
-                                return Poll::Ready(Err(fail_split_io(
-                                    state,
-                                    &self.inner.streams,
-                                    io_err,
-                                )));
-                            }
-                            Poll::Ready(Ok(())) => {}
-                        }
+                    // the streams are shut out and `sink.shutdown` runs.
+                    state.begin_closing();
+                    let (mut state, flushed) = flush_split(state, &self.inner.streams, cx)?;
+                    if flushed.is_pending() {
+                        let wakers = state.drain_write_waiters();
+                        drop(state);
+                        crate::proto::direct_writer::wake_all(wakers);
+                        return Poll::Pending;
                     }
-                    let wakers = if !state.broken {
-                        state.fail_and_take_wakers()
-                    } else {
-                        Vec::new()
-                    };
-                    let shutdown_res = match state.sink.as_deref_mut() {
-                        Some(sink) => sink.shutdown(cx),
-                        None => Poll::Ready(Ok(())),
+                    let shutdown_res = match state.sink_mut() {
+                        Ok(sink) => sink.shutdown(cx),
+                        Err(_) => Poll::Ready(Ok(())),
                     };
                     match shutdown_res {
                         Poll::Pending => {
-                            drop(state);
-                            crate::proto::direct_writer::wake_all(wakers);
+                            DirectWriterState::shut_out_streams(state);
                             return Poll::Pending;
                         }
                         Poll::Ready(Err(io_err)) => {
-                            let err = fail_split_io(state, &self.inner.streams, io_err);
-                            crate::proto::direct_writer::wake_all(wakers);
-                            return Poll::Ready(Err(err));
+                            return Poll::Ready(Err(fail_split_io(
+                                state,
+                                &self.inner.streams,
+                                io_err,
+                            )));
                         }
-                        Poll::Ready(Ok(())) => {
-                            DirectWriterState::fail(state);
-                            crate::proto::direct_writer::wake_all(wakers);
-                        }
+                        // `poll` drops the writer and wakes whoever still waits on it.
+                        Poll::Ready(Ok(())) => drop(state),
                     }
                     self.inner.state = State::Closed(reason, initiator);
                 }
                 State::Closed(reason, initiator) => {
-                    self.writer.wake_all_on_close();
                     return Poll::Ready(self.inner.take_error(reason, initiator));
                 }
             }
         }
     }
+}
+
+/// What ends a split connection's receive step: a read error, or one the streams already have.
+enum Failure {
+    Read(Error),
+    Published(Error),
 }
 
 /// Records an outbound I/O error under `writer -> streams` lock order and fails the writer.
@@ -1073,8 +1030,40 @@ fn fail_split_io<B: Buf>(
 ) -> Error {
     let err = Error::Io(io_err.kind(), Some(io_err.to_string()));
     streams.as_dyn().handle_error(err);
-    DirectWriterState::fail(state);
+    DirectWriterState::drop_sink(state);
     io_err.into()
+}
+
+/// Flushes what `sink` still buffers for the connection task, handing the writer back with whether
+/// a stream's frame was reclaimed. A write error fails the connection here.
+fn flush_split<'a, B: Buf>(
+    mut state: MutexGuard<'a, DirectWriterState<B>>,
+    streams: &Streams<B, client::Peer>,
+    cx: &mut Context,
+) -> Result<(MutexGuard<'a, DirectWriterState<B>>, Poll<bool>), Error> {
+    let mut reclaimed = false;
+    match state.poll_flush_sink_for_conn(cx, |sink| {
+        reclaimed = streams.reclaim_written_frame_for_split(sink);
+    }) {
+        Poll::Pending => Ok((state, Poll::Pending)),
+        Poll::Ready(Ok(())) => Ok((state, Poll::Ready(reclaimed))),
+        Poll::Ready(Err(io_err)) => Err(fail_split_io(state, streams, io_err)),
+    }
+}
+
+/// [`flush_split`] for a connection that keeps running: hands the writer on to the streams.
+fn finish_split<B: Buf>(
+    state: MutexGuard<'_, DirectWriterState<B>>,
+    streams: &Streams<B, client::Peer>,
+    cx: &mut Context,
+) -> Poll<Result<bool, Error>> {
+    let (state, flushed) = flush_split(state, streams, cx)?;
+    let Poll::Ready(reclaimed) = flushed else {
+        DirectWriterState::unlock_pending(state);
+        return Poll::Pending;
+    };
+    DirectWriterState::release(state);
+    Poll::Ready(Ok(reclaimed))
 }
 
 /// Takes the shared writer for the split connection's own frames, finishing any residual frame
@@ -1117,9 +1106,9 @@ where
     B: Buf,
 {
     fn drop(&mut self) {
-        // Concord: drop the write half and mark broken before recv_eof so woken
+        // Concord: drop the write half before recv_eof so woken
         // direct writers immediately take the lost_writer_error fast path.
-        self.writer.wake_all_on_close();
+        DirectWriterState::drop_sink(self.writer.lock());
         let _ = self.inner.streams.recv_eof(true);
     }
 }

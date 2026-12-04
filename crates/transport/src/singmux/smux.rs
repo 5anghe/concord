@@ -12,6 +12,7 @@ use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, Tasks};
 use futures_util::future::BoxFuture;
+use scopeguard::ScopeGuard;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -25,9 +26,9 @@ use crate::http1::invalid;
 
 const VERSION: u8 = 1;
 const FIRST_STREAM_ID: u32 = 3;
-/// xtaci/smux numbers a server's own streams from 2; a sing-mux server never opens one.
+/// sagernet/smux numbers a server's own streams from 2; a sing-mux server never opens one.
 const FIRST_SERVER_STREAM_ID: u32 = 2;
-/// xtaci/smux's `defaultAcceptBacklog`: a SYN past it waits for the server to accept.
+/// sagernet/smux's `defaultAcceptBacklog`: a SYN past it waits for the server to accept.
 const ACCEPT_BACKLOG: usize = 1024;
 const CMD_SYN: u8 = 0;
 const CMD_FIN: u8 = 1;
@@ -45,7 +46,6 @@ async fn send_frame(writer: &Arc<FrameWriter>, cmd: u8, sid: u32) -> io::Result<
 
 struct Entry {
     inbox: Inbox,
-    remote_fin: AtomicBool,
     unclaimed: Mutex<Option<OwnedQuotaGuard>>,
 }
 
@@ -53,7 +53,6 @@ impl Entry {
     fn new(unclaimed: Option<OwnedQuotaGuard>) -> Arc<Self> {
         Arc::new(Entry {
             inbox: Inbox::default(),
-            remote_fin: AtomicBool::new(false),
             unclaimed: Mutex::new(unclaimed),
         })
     }
@@ -103,7 +102,6 @@ struct Core {
     bucket: AtomicI64,
     bucket_notify: Notify,
     accept_notify: Notify,
-    first_id: u32,
     tasks: Tasks,
 }
 
@@ -117,12 +115,6 @@ enum DropDrain {
     Done,
     DrainOnly,
     SendFinThenDrain,
-}
-
-#[derive(Clone, Copy)]
-enum StreamClose {
-    Unclaimed,
-    Ordered,
 }
 
 impl Core {
@@ -160,7 +152,6 @@ impl Core {
         };
         wakers.into_iter().for_each(Waker::wake);
         for entry in streams.values() {
-            entry.release_unclaimed();
             entry
                 .inbox
                 .fail(io::ErrorKind::BrokenPipe, "smux session closed");
@@ -178,6 +169,14 @@ impl Core {
             return Err(err());
         }
         Ok(())
+    }
+
+    /// Closes the session before returning a failed write's error.
+    fn close_on_err<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if result.is_err() {
+            self.close(CloseReason::Shutdown);
+        }
+        result
     }
 
     fn is_closed(&self) -> bool {
@@ -200,23 +199,33 @@ impl Drop for CloseOnDrop {
 }
 
 /// An accepted smux stream holding an unclaimed-backlog slot until `claim()` succeeds.
-pub(super) struct AcceptedSmux(SmuxStream);
+pub(super) struct AcceptedSmux(ScopeGuard<SmuxStream, fn(SmuxStream)>);
+
+fn reject(stream: SmuxStream) {
+    let shared = &stream.write.shared;
+    shared.closed.store(true, Ordering::Relaxed);
+    let _ = shared.core.queue_rejection_fin(shared.id);
+    shared.release();
+}
 
 impl AcceptedSmux {
+    fn new(stream: SmuxStream) -> Self {
+        AcceptedSmux(scopeguard::guard(stream, reject))
+    }
+
     fn id(&self) -> u32 {
         self.0.write.shared.id
     }
 
     /// Confirms dispatch once the stream request header is parsed, releasing the unclaimed
     /// quota before returning `Some(stream)` or returning `None` if the session closed first.
-    pub(super) fn claim(mut self) -> Option<BoxStream> {
+    pub(super) fn claim(self) -> Option<BoxStream> {
         let shared = &self.0.write.shared;
         if shared.core.is_closed() {
             return None;
         }
-        self.0.write.on_drop = StreamClose::Ordered;
         shared.entry.release_unclaimed();
-        Some(Box::new(self.0))
+        Some(Box::new(ScopeGuard::into_inner(self.0)))
     }
 }
 
@@ -226,7 +235,7 @@ impl AsyncRead for AcceptedSmux {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        Pin::new(&mut *self.get_mut().0).poll_read(cx, buf)
     }
 }
 
@@ -237,7 +246,7 @@ pub(super) struct SmuxSession {
 
 impl SmuxSession {
     pub fn new(io: BoxStream, tasks: &Tasks) -> Self {
-        Self::start(io, FIRST_STREAM_ID, Role::ClientShared, tasks)
+        Self::start(io, Role::ClientShared, tasks)
     }
 
     /// A session that takes the streams its peer opens, as `smux.Server`, bounding
@@ -247,7 +256,7 @@ impl SmuxSession {
             queue: VecDeque::new(),
             unclaimed: Arc::new(Quota::new(ACCEPT_BACKLOG as u64)),
         };
-        Self::start(io, FIRST_SERVER_STREAM_ID, Role::Server(accept), tasks)
+        Self::start(io, Role::Server(accept), tasks)
     }
 
     pub(super) async fn accept(&self) -> Option<AcceptedSmux> {
@@ -267,11 +276,16 @@ impl SmuxSession {
         }
     }
 
-    pub(super) fn with_first_id(io: BoxStream, first_id: u32, tasks: &Tasks) -> Self {
-        Self::start(io, first_id, Role::ClientSingle { fin_sent: false }, tasks)
+    /// A session for one stream, which it ends itself when dropped.
+    pub(super) fn single(io: BoxStream, tasks: &Tasks) -> Self {
+        Self::start(io, Role::ClientSingle { fin_sent: false }, tasks)
     }
 
-    fn start(io: BoxStream, first_id: u32, role: Role, tasks: &Tasks) -> Self {
+    fn start(io: BoxStream, role: Role, tasks: &Tasks) -> Self {
+        let first_id = match role {
+            Role::Server(_) => FIRST_SERVER_STREAM_ID,
+            Role::ClientShared | Role::ClientSingle { .. } => FIRST_STREAM_ID,
+        };
         let (read, write) = Box::new(io).into_split();
         let core = Arc::new(Core {
             state: Mutex::new(SessionState {
@@ -283,7 +297,6 @@ impl SmuxSession {
             bucket: AtomicI64::new(MAX_RECEIVE_BUFFER),
             bucket_notify: Notify::new(),
             accept_notify: Notify::new(),
-            first_id,
             tasks: tasks.clone(),
         });
         let reader = {
@@ -350,16 +363,15 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
             CMD_SYN => accept(core, sid)?,
             CMD_FIN => {
                 let entry = lock(&core.state).streams.get(&sid).cloned();
-                if let Some(entry) = entry {
-                    entry.remote_fin.store(true, Ordering::Relaxed);
-                    if entry.inbox.fin() {
-                        let queued = match &mut lock(&core.state).phase {
-                            SessionPhase::Open(Role::Server(server)) => server.remove(sid),
-                            _ => None,
-                        };
-                        entry.release_unclaimed();
-                        drop(queued);
-                    }
+                if let Some(entry) = entry
+                    && entry.inbox.fin()
+                {
+                    let queued = match &mut lock(&core.state).phase {
+                        SessionPhase::Open(Role::Server(server)) => server.remove(sid),
+                        _ => None,
+                    };
+                    entry.release_unclaimed();
+                    drop(queued);
                 }
             }
             CMD_PSH => {
@@ -368,8 +380,10 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
                 }
                 let mut payload = vec![0u8; len];
                 io.read_exact(&mut payload).await?;
-                let entry = lock(&core.state).streams.get(&sid).cloned();
-                if let Some(entry) = entry {
+                // Held through the push: a close takes this lock before it fails the inboxes,
+                // so a frame whose stream was found is queued ahead of the close's error.
+                let state = lock(&core.state);
+                if let Some(entry) = state.streams.get(&sid) {
                     core.bucket
                         .fetch_sub(i64::try_from(len).unwrap_or(i64::MAX), Ordering::Relaxed);
                     if !entry.inbox.push(Bytes::from(payload)) {
@@ -404,10 +418,9 @@ fn accept(core: &Arc<Core>, sid: u32) -> io::Result<()> {
                     return core.queue_rejection_fin(sid);
                 };
                 let entry = Entry::new(Some(guard));
-                let mut stream = SmuxStream::new(sid, core.clone(), entry.clone());
-                stream.write.on_drop = StreamClose::Unclaimed;
+                let stream = SmuxStream::new(sid, core.clone(), entry.clone());
                 slot.insert(entry);
-                server.queue.push_back(AcceptedSmux(stream));
+                server.queue.push_back(AcceptedSmux::new(stream));
             }
         }
     }
@@ -424,23 +437,19 @@ impl Drop for SmuxSession {
         if matches!(action, DropDrain::Done) {
             return;
         }
-        let writer = self.core.writer.clone();
-        let id = self.core.first_id;
+        let id = FIRST_STREAM_ID;
         let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
-        let drain = writer.clone();
-        let spawned = self.core.tasks.spawn_detached(async move {
+        let writer = self.core.writer.clone();
+        self.core.tasks.spawn_detached(async move {
             let _ = tokio::time::timeout_at(deadline, async {
                 if matches!(action, DropDrain::SendFinThenDrain) {
-                    send_frame(&drain, CMD_FIN, id).await?;
+                    send_frame(&writer, CMD_FIN, id).await?;
                 }
-                poll_fn(|cx| drain.poll_shutdown(cx)).await
+                poll_fn(|cx| writer.poll_shutdown(cx)).await
             })
             .await;
-            drain.close();
-        });
-        if !spawned {
             writer.close();
-        }
+        });
     }
 }
 
@@ -464,10 +473,8 @@ impl MuxSession for SmuxSession {
                 (id, entry)
             };
             let stream = SmuxStream::new(id, self.core.clone(), entry);
-            if let Err(err) = send_frame(&self.core.writer, CMD_SYN, id).await {
-                self.core.close(CloseReason::Shutdown);
-                return Err(err);
-            }
+            let sent = send_frame(&self.core.writer, CMD_SYN, id).await;
+            self.core.close_on_err(sent)?;
             Ok(Box::new(stream) as BoxStream)
         })
     }
@@ -526,7 +533,6 @@ struct SmuxRead {
 struct SmuxWrite {
     shared: Arc<Shared>,
     turn: Turn,
-    on_drop: StreamClose,
 }
 
 pub(super) struct SmuxStream {
@@ -547,7 +553,6 @@ impl SmuxStream {
             write: SmuxWrite {
                 shared: shared.clone(),
                 turn,
-                on_drop: StreamClose::Ordered,
             },
             read: SmuxRead { shared },
         }
@@ -578,20 +583,6 @@ impl Drop for SmuxRead {
     }
 }
 
-impl SmuxWrite {
-    fn poll_frame(
-        &mut self,
-        cx: &mut Context<'_>,
-        make: impl FnOnce(&mut Vec<u8>),
-    ) -> Poll<io::Result<()>> {
-        let sent = ready!(self.turn.poll_send(cx, make));
-        if sent.is_err() {
-            self.shared.core.close(CloseReason::Shutdown);
-        }
-        Poll::Ready(sent)
-    }
-}
-
 impl AsyncWrite for SmuxWrite {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -600,8 +591,7 @@ impl AsyncWrite for SmuxWrite {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let shared = &*this.shared;
-        if shared.closed.load(Ordering::Relaxed) || shared.entry.remote_fin.load(Ordering::Relaxed)
-        {
+        if shared.closed.load(Ordering::Relaxed) || shared.entry.inbox.finned() {
             this.turn.leave();
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -610,16 +600,17 @@ impl AsyncWrite for SmuxWrite {
             return Poll::Ready(Ok(0));
         };
         let id = shared.id;
-        ready!(this.poll_frame(cx, |out| put_frame(out, CMD_PSH, id, chunk)))?;
+        let sent = ready!(
+            this.turn
+                .poll_send(cx, |out| put_frame(out, CMD_PSH, id, chunk))
+        );
+        shared.core.close_on_err(sent)?;
         Poll::Ready(Ok(take))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let res = ready!(self.shared.core.writer.poll_flush(cx));
-        if res.is_err() {
-            self.shared.core.close(CloseReason::Shutdown);
-        }
-        Poll::Ready(res)
+        let flushed = ready!(self.shared.core.writer.poll_flush(cx));
+        Poll::Ready(self.shared.core.close_on_err(flushed))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -628,8 +619,12 @@ impl AsyncWrite for SmuxWrite {
             return Poll::Ready(Ok(()));
         }
         let id = this.shared.id;
-        ready!(this.poll_frame(cx, |out| put_frame(out, CMD_FIN, id, &[])))?;
+        let sent = ready!(
+            this.turn
+                .poll_send(cx, |out| put_frame(out, CMD_FIN, id, &[]))
+        );
         let shared = &*this.shared;
+        shared.core.close_on_err(sent)?;
         shared.closed.store(true, Ordering::Relaxed);
         if let SessionPhase::Open(Role::ClientSingle { fin_sent }) =
             &mut lock(&shared.core.state).phase
@@ -642,18 +637,13 @@ impl AsyncWrite for SmuxWrite {
 }
 
 /// Smux has no half-close, so like `poll_shutdown` this ends the whole stream.
-/// Unclaimed server streams queue FIN onto the bounded control queue without spawning;
-/// claimed server streams and shared client streams send FIN in order via the session writer.
+/// Claimed server streams and shared client streams send FIN in order via the session writer;
+/// [`reject`] has already closed an unclaimed one.
 impl Drop for SmuxWrite {
     fn drop(&mut self) {
         self.turn.leave();
         let shared = &*self.shared;
         if shared.closed.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        if matches!(self.on_drop, StreamClose::Unclaimed) {
-            let _ = shared.core.queue_rejection_fin(shared.id);
-            shared.release();
             return;
         }
         if !matches!(
@@ -674,20 +664,15 @@ impl Drop for SmuxWrite {
             shared.core.writer.leave(ticket);
         }
         match sent {
-            Poll::Ready(Ok(())) => shared.release(),
-            Poll::Ready(Err(_)) => {
-                shared.core.close(CloseReason::Shutdown);
+            Poll::Ready(sent) => {
+                let _ = shared.core.close_on_err(sent);
                 shared.release();
             }
             Poll::Pending => {
                 let owned = self.shared.clone();
                 shared.core.tasks.spawn_detached(async move {
-                    if send_frame(&owned.core.writer, CMD_FIN, owned.id)
-                        .await
-                        .is_err()
-                    {
-                        owned.core.close(CloseReason::Shutdown);
-                    }
+                    let sent = send_frame(&owned.core.writer, CMD_FIN, owned.id).await;
+                    let _ = owned.core.close_on_err(sent);
                     owned.release();
                 });
             }
@@ -798,6 +783,21 @@ mod tests {
         }
         assert_eq!(session.streams(), 1);
         assert!(!session.can_take_new_request());
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_peer_has_ended_takes_no_more_writes() {
+        let (near, mut far) = duplex(128);
+        let session = SmuxSession::new(
+            Box::new(near),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
+        let mut stream = session.open().await.unwrap();
+        assert_eq!(next_frame(&mut far).await, (CMD_SYN, 3));
+        far.write_all(&frame(CMD_FIN, 3, &[])).await.unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        let err = stream.write(b"x").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 
     async fn psh_frames(far: &mut (impl AsyncRead + Unpin), count: usize) -> Vec<u32> {
@@ -1284,6 +1284,101 @@ mod tests {
                 .poll_drive(&mut Context::from_waker(&driver_waker))
                 .is_pending()
         );
+    }
+
+    #[tokio::test]
+    async fn data_after_peer_fin_is_dropped_and_its_tokens_returned() {
+        let (near, mut far) = duplex(1 << 10);
+        let session = SmuxSession::server(
+            Box::new(near),
+            &Tasks::current(Default::default(), Default::default()),
+        );
+        far.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
+        let mut stream = session.accept().await.unwrap().claim().unwrap();
+        for wire in [
+            frame(CMD_PSH, 3, b"a"),
+            frame(CMD_FIN, 3, &[]),
+            frame(CMD_PSH, 3, b"late"),
+            frame(CMD_SYN, 5, &[]),
+        ] {
+            far.write_all(&wire).await.unwrap();
+        }
+        session.accept().await.unwrap();
+
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"a");
+        assert_eq!(stream.read(&mut [0; 4]).await.unwrap(), 0);
+        assert_eq!(
+            session.core.bucket.load(Ordering::Relaxed),
+            MAX_RECEIVE_BUFFER
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_cannot_overtake_a_frame_whose_stream_was_found() {
+        /// A chunk whose drop, which the inbox runs under its own lock, waits for `release`.
+        struct Held {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl AsRef<[u8]> for Held {
+            fn as_ref(&self) -> &[u8] {
+                b"x"
+            }
+        }
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+            }
+        }
+
+        let (near, mut far) = duplex(1 << 10);
+        let session = SmuxSession::server(
+            Box::new(near),
+            &Tasks::current(Default::default(), Default::default()),
+        );
+        far.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
+        let mut stream = session.accept().await.unwrap().claim().unwrap();
+        let entry = lock(&session.core.state).streams.get(&3).cloned().unwrap();
+
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        assert!(entry.inbox.push(Bytes::from_owner(Held {
+            entered: entered_tx,
+            release: release_rx,
+        })));
+        let holder = std::thread::spawn({
+            let entry = entry.clone();
+            move || {
+                let mut byte = [0u8; 1];
+                let mut cx = Context::from_waker(Waker::noop());
+                let _ = entry.inbox.poll_read(&mut cx, &mut ReadBuf::new(&mut byte));
+            }
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        far.write_all(&frame(CMD_PSH, 3, b"data")).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.core.bucket.load(Ordering::Relaxed) == MAX_RECEIVE_BUFFER {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(session.core.state.try_lock().is_err());
+        let closer = std::thread::spawn({
+            let core = session.core.clone();
+            move || core.close_on_err::<()>(Err(io::ErrorKind::BrokenPipe.into()))
+        });
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(closer.join().unwrap().is_err());
+
+        let mut got = [0u8; 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"data");
+        let end = stream.read(&mut got).await.unwrap_err();
+        assert_eq!(end.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[tokio::test]

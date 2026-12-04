@@ -149,10 +149,6 @@ pub struct SingMuxClient {
     dial_gate: tokio::sync::Mutex<()>,
     pool: Mutex<SessionPool>,
     tasks: Tasks,
-    #[cfg(test)]
-    pool_locks: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    dial_gate_locks: std::sync::atomic::AtomicUsize,
 }
 
 impl SingMuxClient {
@@ -169,10 +165,6 @@ impl SingMuxClient {
             dial_gate: tokio::sync::Mutex::new(()),
             pool: Mutex::new(SessionPool::default()),
             tasks,
-            #[cfg(test)]
-            pool_locks: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            dial_gate_locks: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -225,11 +217,6 @@ impl SingMuxClient {
             &destination,
             keep,
         )?))
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn pooled_sessions(&self) -> usize {
-        lock(&self.pool).sessions.len()
     }
 
     /// Synchronously advances the pool generation and closes every currently pooled session
@@ -306,41 +293,29 @@ impl SingMuxClient {
     }
 
     fn try_pick_reusable(&self) -> PoolPick {
-        #[cfg(test)]
-        self.pool_locks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (pick, closed) = {
-            let mut pool = lock(&self.pool);
-            let mut closed = Vec::new();
-            pool.sessions.retain(|session| {
-                if session.is_closed() {
-                    closed.push(session.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            let chosen = if self.opts.brutal.is_some() {
-                pool.sessions
-                    .iter()
-                    .find(|session| session.can_take_new_request())
-                    .cloned()
-            } else {
-                self.pick_reusable_locked(&pool.sessions)
-            };
-            let pick = match chosen {
-                Some(session) => {
-                    let guard = session.reserve();
-                    PoolPick::Reuse(session, guard)
-                }
-                None => PoolPick::NeedDial(pool.epoch),
-            };
-            (pick, closed)
+        let mut pool = lock(&self.pool);
+        pool.sessions.retain(|session| {
+            let closed = session.is_closed();
+            if closed {
+                session.close();
+            }
+            !closed
+        });
+        let chosen = if self.opts.brutal.is_some() {
+            pool.sessions
+                .iter()
+                .find(|session| session.can_take_new_request())
+                .cloned()
+        } else {
+            self.pick_reusable_locked(&pool.sessions)
         };
-        for session in closed {
-            session.close();
+        match chosen {
+            Some(session) => {
+                let guard = session.reserve();
+                PoolPick::Reuse(session, guard)
+            }
+            None => PoolPick::NeedDial(pool.epoch),
         }
-        pick
     }
 
     async fn offer(
@@ -350,9 +325,6 @@ impl SingMuxClient {
         if let PoolPick::Reuse(session, guard) = self.try_pick_reusable() {
             return Ok((session, guard));
         }
-        #[cfg(test)]
-        self.dial_gate_locks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _dial = self.dial_gate.lock().await;
         let dial_epoch = match self.try_pick_reusable() {
             PoolPick::Reuse(session, guard) => return Ok((session, guard)),
@@ -361,9 +333,6 @@ impl SingMuxClient {
         let session = tokio::time::timeout(self.opts.tcp_timeout, self.new_session(scope))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        #[cfg(test)]
-        self.pool_locks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut pool = lock(&self.pool);
         if pool.epoch != dial_epoch {
             drop(pool);
@@ -406,7 +375,7 @@ impl SingMuxClient {
     }
 }
 
-const BRUTAL_EXCHANGE_DOMAIN: &str = "_BrutalBwExchange";
+pub const BRUTAL_EXCHANGE_DOMAIN: &str = "_BrutalBwExchange";
 
 async fn brutal_exchange(session: &dyn MuxSession, receive_bps: u64) -> io::Result<u64> {
     let stream = session.open().await?;

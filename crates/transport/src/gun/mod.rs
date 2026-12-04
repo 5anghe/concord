@@ -149,7 +149,7 @@ impl GunClient {
         let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
         let body = H2Body::new(send, Incoming::Response(response))
             .with_activity(activity)
-            .on_drop(move || drop(guard));
+            .holding(guard);
         Ok(gun_framed(body))
     }
 }

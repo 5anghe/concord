@@ -139,7 +139,7 @@
 use crate::codec::{new_framed_write, Codec, CodecRead, CodecWrite, SendError, SplitRead, UserError};
 use crate::ext::Protocol;
 use crate::frame::{Headers, Pseudo, Reason, Settings, StreamId};
-use crate::proto::{self, DirectWriter, Error};
+use crate::proto::{self, Error};
 use crate::{FlowControl, PingPong, RecvStream, SendStream};
 
 use bytes::{Buf, Bytes};
@@ -147,7 +147,6 @@ use http::{uri, HeaderMap, Method, Request, Response, Version};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -1512,24 +1511,34 @@ where
     type Output = Result<(), crate::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Snapshot before checking for shutdown: the last reference may be
-        // dropped after the shutdown check, before inner.poll registers a
-        // waker. A snapshot taken after that drop would be false and skip the
-        // self-wake below, leaving the connection pending without closing.
-        let had_streams_or_refs = self.inner.has_streams_or_other_references();
-        self.inner.maybe_close_connection_if_no_streams();
-        let result = self.inner.poll(cx).map_err(Into::into);
-        // if we had streams/refs, and don't anymore, wake up one more time to
-        // ensure proper shutdown
-        if result.is_pending()
-            && had_streams_or_refs
-            && !self.inner.has_streams_or_other_references()
-        {
-            tracing::trace!("last stream closed during poll, wake again");
-            cx.waker().wake_by_ref();
-        }
-        result
+        poll_closing_unused(&mut self.inner, cx, proto::Connection::poll).map_err(Into::into)
     }
+}
+
+/// Polls a client connection, closing it once nothing refers to it any more.
+fn poll_closing_unused<C, B>(
+    conn: &mut C,
+    cx: &mut Context<'_>,
+    poll: fn(&mut C, &mut Context<'_>) -> Poll<Result<(), proto::Error>>,
+) -> Poll<Result<(), proto::Error>>
+where
+    C: std::ops::DerefMut<Target = proto::ConnectionInner<Peer, B>>,
+    B: Buf,
+{
+    // Snapshot before checking for shutdown: the last reference may be
+    // dropped after the shutdown check, before the poll registers a
+    // waker. A snapshot taken after that drop would be false and skip the
+    // self-wake below, leaving the connection pending without closing.
+    let had_streams_or_refs = conn.has_streams_or_other_references();
+    conn.maybe_close_connection_if_no_streams();
+    let result = poll(conn, cx);
+    // if we had streams/refs, and don't anymore, wake up one more time to
+    // ensure proper shutdown
+    if result.is_pending() && had_streams_or_refs && !conn.has_streams_or_other_references() {
+        tracing::trace!("last stream closed during poll, wake again");
+        cx.waker().wake_by_ref();
+    }
+    result
 }
 
 impl<T, B> fmt::Debug for Connection<T, B>
@@ -1569,19 +1578,19 @@ where
         sink.buffer(builder.settings.clone().into())
             .expect("invalid SETTINGS frame");
 
-        let writer = Arc::new(DirectWriter::new(sink));
         let target_window = builder.initial_target_connection_window_size;
         let mut inner =
-            proto::SplitConnection::new(split_read, writer.clone(), builder.proto_config());
+            proto::SplitConnection::new(split_read, sink, builder.proto_config());
         if let Some(sz) = target_window {
             inner.set_target_window_size(sz);
-            let mut state = writer.lock();
+            let mut state = inner.writer().lock();
             let sink = state.sink_mut().map_err(crate::Error::from_io)?;
             inner
                 .streams()
                 .buffer_connection_window_update(sink)
                 .map_err(crate::Error::from_io)?;
         }
+        let writer = inner.writer();
         crate::poll_fn(|cx| {
             let mut state = writer.lock();
             match state.sink_mut() {
@@ -1599,13 +1608,15 @@ where
     }
 
     /// Sets the target window size for the whole connection.
-    // Concord: parity with `Connection` accessors so client suites run under `handshake_split`.
+    // Concord: these `unstable` accessors let the upstream suites run under `handshake_split`.
+    #[cfg(feature = "unstable")]
     pub fn set_target_window_size(&mut self, size: u32) {
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.set_target_window_size(size);
     }
 
     /// Sets a new `INITIAL_WINDOW_SIZE` setting for stream-level receive flow control.
+    #[cfg(feature = "unstable")]
     pub fn set_initial_window_size(&mut self, size: u32) -> Result<(), crate::Error> {
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.set_initial_window_size(size)?;
@@ -1618,15 +1629,9 @@ where
     }
 
     /// Returns the maximum number of concurrent streams that may be initiated by this client.
-    // Concord: parity with `Connection::max_concurrent_send_streams` for split-client suites.
+    #[cfg(feature = "unstable")]
     pub fn max_concurrent_send_streams(&self) -> usize {
         self.inner.max_send_streams()
-    }
-
-    /// Returns the maximum number of concurrent streams that may be initiated by the server.
-    // Concord: parity with `Connection::max_concurrent_recv_streams` for split-client suites.
-    pub fn max_concurrent_recv_streams(&self) -> usize {
-        self.inner.max_recv_streams()
     }
 }
 
@@ -1638,16 +1643,7 @@ where
     type Output = Result<(), crate::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let had_streams_or_refs = self.inner.has_streams_or_other_references();
-        self.inner.maybe_close_connection_if_no_streams();
-        let result = self.inner.poll(cx).map_err(Into::into);
-        if result.is_pending()
-            && had_streams_or_refs
-            && !self.inner.has_streams_or_other_references()
-        {
-            cx.waker().wake_by_ref();
-        }
-        result
+        poll_closing_unused(&mut self.inner, cx, proto::SplitConnection::poll).map_err(Into::into)
     }
 }
 

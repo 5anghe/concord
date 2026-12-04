@@ -9,145 +9,58 @@ pub(crate) mod upload_queue;
 #[cfg(test)]
 mod tests;
 
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::Tasks;
+use concord_common::xhttp::XhttpServerOptions;
 
-use super::config::{
-    PLACEMENT_BODY, PLACEMENT_PATH, nonzero, normalize_key, normalize_path, parse_range,
-};
-use crate::http1::invalid;
+use super::config::{PlacementRole, normalize_path};
 use crate::server::AuthHandle;
-use parse::{Mode, ResolvedConfig};
 pub(crate) use session::{
     ChargeError, ConnectError, HttpSession, PacketPushError, PacketUpload, SessionStore,
 };
 pub(crate) use stream::XhttpServerStream;
 
+/// A client's session id, the bytes it sent.
+pub(crate) type SessionId = Arc<[u8]>;
+
 pub(crate) const ORPHAN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_PRE_AUTH_BYTES: usize = 32 << 20;
 pub(crate) const PRE_AUTH_SESSION_OVERHEAD: usize = 2048;
-pub(crate) const MAX_PRE_AUTH_SESSIONS: usize = MAX_PRE_AUTH_BYTES / PRE_AUTH_SESSION_OVERHEAD;
-
-/// Configuration for one xhttp server listener (`listener/inbound/vless.go` `XHTTPConfig`).
-#[derive(Clone, Debug, Default)]
-pub struct XhttpServerOptions {
-    pub path: String,
-    pub host: String,
-    pub mode: String,
-    pub x_padding_bytes: String,
-    pub x_padding_obfs_mode: bool,
-    pub x_padding_key: String,
-    pub x_padding_header: String,
-    pub x_padding_placement: String,
-    pub x_padding_method: String,
-    pub uplink_http_method: String,
-    pub session_placement: String,
-    pub session_key: String,
-    pub seq_placement: String,
-    pub seq_key: String,
-    pub uplink_data_placement: String,
-    pub uplink_data_key: String,
-    pub uplink_chunk_size: String,
-    pub no_sse_header: bool,
-    pub sc_stream_up_server_secs: String,
-    pub sc_max_buffered_posts: String,
-    pub sc_max_each_post_bytes: String,
-}
 
 /// Shared xhttp server state for one listener: resolved options and active/pre-auth sessions.
 pub struct XhttpServer {
-    pub(crate) config: ResolvedConfig,
+    pub(crate) config: XhttpServerOptions,
     store: Arc<SessionStore>,
 }
 
 impl XhttpServer {
-    pub fn new(opts: XhttpServerOptions) -> io::Result<Arc<Self>> {
-        Self::with_pre_auth_limits(opts, MAX_PRE_AUTH_BYTES, MAX_PRE_AUTH_SESSIONS)
+    pub fn new(opts: XhttpServerOptions) -> Arc<Self> {
+        Self::with_pre_auth_limit(opts, MAX_PRE_AUTH_BYTES)
     }
 
-    pub(crate) fn with_pre_auth_limits(
-        opts: XhttpServerOptions,
+    pub(crate) fn with_pre_auth_limit(
+        mut config: XhttpServerOptions,
         max_pre_auth_bytes: usize,
-        max_pre_auth_sessions: usize,
-    ) -> io::Result<Arc<Self>> {
-        let mode = match opts.mode.as_str() {
-            "" | "auto" => Mode::Auto,
-            "stream-up" => Mode::StreamUp,
-            "stream-one" => Mode::StreamOne,
-            "packet-up" => Mode::PacketUp,
-            _ => return Err(invalid("unsupported xhttp mode")),
-        };
-        let x_padding_bytes = parse_range(&opts.x_padding_bytes, "100-1000")
-            .map_err(|e| invalid(format!("invalid x-padding-bytes: {e}")))?;
-        let sc_max_each_post_bytes = nonzero(
-            parse_range(&opts.sc_max_each_post_bytes, "1000000")
-                .map_err(|e| invalid(format!("invalid sc-max-each-post-bytes: {e}")))?,
-            "sc-max-each-post-bytes",
-        )?;
-        let sc_stream_up_server_secs = parse_range(&opts.sc_stream_up_server_secs, "20-80")
-            .map_err(|e| invalid(format!("invalid sc-stream-up-server-secs: {e}")))?;
-        let sc_max_buffered_posts = nonzero(
-            parse_range(&opts.sc_max_buffered_posts, "30")
-                .map_err(|e| invalid(format!("invalid sc-max-buffered-posts: {e}")))?,
-            "sc-max-buffered-posts",
-        )?;
-        let or = |v: &str, fallback: &str| if v.is_empty() { fallback } else { v }.to_string();
-        let session_placement = or(&opts.session_placement, PLACEMENT_PATH);
-        let seq_placement = or(&opts.seq_placement, PLACEMENT_PATH);
-        let uplink_data_placement = or(&opts.uplink_data_placement, PLACEMENT_BODY);
-        let session_key = normalize_key(&opts.session_key, &session_placement, "X-Session");
-        let seq_key = normalize_key(&opts.seq_key, &seq_placement, "X-Seq");
-        let path = normalize_path(&opts.path, &session_placement, &seq_placement);
-        let config = ResolvedConfig {
-            host: opts.host,
-            path,
-            mode,
-            x_padding_bytes,
-            x_padding_obfs_mode: opts.x_padding_obfs_mode,
-            x_padding_key: opts.x_padding_key,
-            x_padding_header: opts.x_padding_header,
-            x_padding_placement: opts.x_padding_placement,
-            x_padding_method: opts.x_padding_method,
-            session_placement,
-            session_key,
-            seq_placement,
-            seq_key,
-            uplink_data_placement,
-            uplink_data_key: opts.uplink_data_key,
-            no_sse_header: opts.no_sse_header,
-            sc_stream_up_server_secs,
-            sc_max_each_post_bytes,
-        };
-        let store = SessionStore::new(
-            sc_max_buffered_posts.max,
-            max_pre_auth_bytes,
-            max_pre_auth_sessions,
+    ) -> Arc<Self> {
+        config.session_placement = PlacementRole::Session.or_default(&config.session_placement);
+        config.seq_placement = PlacementRole::Seq.or_default(&config.seq_placement);
+        config.uplink_data_placement =
+            PlacementRole::UplinkData.or_default(&config.uplink_data_placement);
+        config.session_key =
+            PlacementRole::Session.key(&config.session_key, &config.session_placement);
+        config.seq_key = PlacementRole::Seq.key(&config.seq_key, &config.seq_placement);
+        config.path = normalize_path(
+            &config.path,
+            &config.session_placement,
+            &config.seq_placement,
         );
-        Ok(Arc::new(XhttpServer { config, store }))
+        let store = SessionStore::new(config.sc_max_buffered_posts.max(), max_pre_auth_bytes);
+        Arc::new(XhttpServer { config, store })
     }
 
-    pub(crate) fn matches_path(&self, decoded_path: &str) -> bool {
-        decoded_path.starts_with(&self.config.path)
-    }
-
-    pub(crate) fn upsert_for_upload(
-        &self,
-        session_id: Arc<str>,
-        head_bytes: usize,
-        tasks: &Tasks,
-    ) -> Option<(Arc<HttpSession>, usize)> {
-        self.store.upsert_for_upload(session_id, head_bytes, tasks)
-    }
-
-    pub(crate) fn connect_session(
-        &self,
-        session_id: Arc<str>,
-        head_bytes: usize,
-    ) -> Result<Arc<HttpSession>, ConnectError> {
-        self.store.connect(session_id, head_bytes)
+    pub(crate) fn under_path<'a>(&self, decoded_path: &'a [u8]) -> Option<&'a [u8]> {
+        decoded_path.strip_prefix(self.config.path.as_bytes())
     }
 
     pub(crate) fn auth_handle(&self, session: &Arc<HttpSession>) -> AuthHandle {
@@ -158,25 +71,6 @@ impl XhttpServer {
                 store.mark_authenticated(&session);
             }
         })
-    }
-
-    pub(crate) fn begin_packet_up(
-        &self,
-        session_id: Arc<str>,
-        initial_bytes: usize,
-        prepaid: usize,
-        tasks: &Tasks,
-    ) -> Option<PacketUpload<'_>> {
-        self.store
-            .begin_packet_up(session_id, initial_bytes, prepaid, tasks)
-    }
-
-    pub(crate) fn reserve_response_head(&self, session: &Arc<HttpSession>, bytes: usize) -> bool {
-        self.store.reserve_response_head(session, bytes)
-    }
-
-    pub(crate) fn delete_session_if_same(&self, session: &Arc<HttpSession>) {
-        self.store.delete_if_same(session);
     }
 
     #[cfg(test)]

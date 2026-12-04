@@ -25,15 +25,6 @@ pub(super) fn mux_destination() -> Address {
     Address::Domain(SING_MUX_HOST.into(), SING_MUX_PORT)
 }
 
-pub(super) fn put_address(out: &mut Vec<u8>, address: &Address) -> io::Result<()> {
-    if let Address::Domain(host, _) = address
-        && u8::try_from(host.len()).is_err()
-    {
-        return Err(invalid("domain name too long"));
-    }
-    SOCKS.write(address, out)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuxStreamKind {
     Tcp,
@@ -57,7 +48,7 @@ pub(super) fn encode_stream_request(
         MuxStreamKind::UdpAddr => FLAG_UDP | FLAG_ADDR,
     };
     let mut out = flags.to_be_bytes().to_vec();
-    put_address(&mut out, destination)?;
+    SOCKS.write(destination, &mut out)?;
     Ok(out)
 }
 
@@ -358,29 +349,5 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         assert_eq!(io.written, b"HDR:FIRST-LONGHI");
-    }
-
-    #[test]
-    fn put_address_rejects_oversized_domain_before_allocating() {
-        let mut out = Vec::new();
-        let err = put_address(&mut out, &Address::Domain("a".repeat(256).into(), 443)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(err.to_string(), "domain name too long");
-        assert_eq!(out.capacity(), 0);
-        assert!(out.is_empty());
-
-        let mut prefixed = Vec::with_capacity(4);
-        prefixed.extend_from_slice(b"HDR");
-        let cap_before = prefixed.capacity();
-        let err =
-            put_address(&mut prefixed, &Address::Domain("a".repeat(256).into(), 443)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(err.to_string(), "domain name too long");
-        assert_eq!(prefixed, b"HDR");
-        assert_eq!(prefixed.capacity(), cap_before);
-
-        let mut ok = Vec::new();
-        put_address(&mut ok, &Address::new("1.2.3.4", 80)).unwrap();
-        assert_eq!(ok, [1, 1, 2, 3, 4, 0, 80]);
     }
 }

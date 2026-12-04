@@ -2,80 +2,38 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use concord_common::xhttp::XhttpServerOptions;
 
 use super::super::config::{
-    PLACEMENT_AUTO, PLACEMENT_BODY, PLACEMENT_COOKIE, PLACEMENT_HEADER, PLACEMENT_PATH,
-    PLACEMENT_QUERY, PLACEMENT_QUERY_IN_HEADER, Range,
+    Draw, PLACEMENT_AUTO, PLACEMENT_BODY, PLACEMENT_COOKIE, PLACEMENT_HEADER, PLACEMENT_PATH,
+    PLACEMENT_QUERY, PLACEMENT_QUERY_IN_HEADER,
 };
 use super::super::h1::RequestFraming;
 use super::super::padding;
-use crate::http1::{percent_decode, query_unescape};
+use crate::http1::RequestPath;
+use crate::http1::query_unescape;
+use crate::request_target::split_request_target;
 
-#[derive(Clone, Debug)]
-pub(crate) struct ResolvedConfig {
-    pub host: String,
-    pub path: String,
-    pub mode: Mode,
-    pub x_padding_bytes: Range,
-    pub x_padding_obfs_mode: bool,
-    pub x_padding_key: String,
-    pub x_padding_header: String,
-    pub x_padding_placement: String,
-    pub x_padding_method: String,
-    pub session_placement: String,
-    pub session_key: String,
-    pub seq_placement: String,
-    pub seq_key: String,
-    pub uplink_data_placement: String,
-    pub uplink_data_key: String,
-    pub no_sse_header: bool,
-    pub sc_stream_up_server_secs: Range,
-    pub sc_max_each_post_bytes: Range,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Auto,
-    StreamUp,
-    StreamOne,
-    PacketUp,
-}
-
-impl Mode {
-    pub(crate) fn allow_stream_one(self) -> bool {
-        matches!(self, Mode::Auto | Mode::StreamOne | Mode::StreamUp)
-    }
-
-    pub(crate) fn allow_session_download(self) -> bool {
-        matches!(self, Mode::Auto | Mode::StreamUp | Mode::PacketUp)
-    }
-
-    pub(crate) fn allow_stream_up_upload(self) -> bool {
-        matches!(self, Mode::Auto | Mode::StreamUp)
-    }
-
-    pub(crate) fn allow_packet_up_upload(self) -> bool {
-        matches!(self, Mode::Auto | Mode::PacketUp)
-    }
-}
+/// Header values are the bytes received: Go compares and echoes them without decoding.
+pub(crate) type Headers = Vec<(String, Vec<u8>)>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedHead {
     pub method: String,
-    pub decoded_path: String,
-    pub raw_query: String,
-    pub host: String,
-    pub headers: Vec<(String, String)>,
+    pub path: RequestPath,
+    pub raw_query: Vec<u8>,
+    pub host: Vec<u8>,
+    pub headers: Headers,
     pub framing: RequestFraming,
     pub expect_continue: bool,
     pub keep_alive: bool,
 }
 
 impl ParsedHead {
-    pub(crate) fn view(&self) -> RequestView<'_> {
+    pub(crate) fn view<'a>(&'a self, rest: &'a [u8]) -> RequestView<'a> {
         RequestView {
             method: &self.method,
-            decoded_path: &self.decoded_path,
+            rest,
             raw_query: &self.raw_query,
             host: &self.host,
             headers: &self.headers,
@@ -86,151 +44,177 @@ impl ParsedHead {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RequestView<'a> {
     pub method: &'a str,
-    pub decoded_path: &'a str,
-    pub raw_query: &'a str,
-    pub host: &'a str,
-    pub headers: &'a [(String, String)],
+    /// The decoded path past the carrier's own.
+    pub rest: &'a [u8],
+    pub raw_query: &'a [u8],
+    pub host: &'a [u8],
+    pub headers: &'a [(String, Vec<u8>)],
 }
 
 impl<'a> RequestView<'a> {
-    pub(crate) fn header(&self, name: &str) -> Option<&'a str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&'a [u8]> {
         header_first(self.headers, name)
     }
 
-    pub(crate) fn cookie(&self, name: &str) -> Option<&'a str> {
+    pub(crate) fn cookie(&self, name: &str) -> Option<&'a [u8]> {
         cookie_value(self.headers, name)
     }
 }
 
+/// Why a head is refused, answered in the bytes of Go's server (`server.go:2015-2040`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeadError {
     BadRequest,
-    NotImplemented,
+    MissingHost,
+    MalformedHost,
+    UnsupportedTransferEncoding,
+    UnsupportedVersion,
+}
+
+impl HeadError {
+    pub(crate) fn response(self) -> String {
+        let status = match self {
+            Self::BadRequest => "400 Bad Request",
+            Self::MissingHost => "400 Bad Request: missing required Host header",
+            Self::MalformedHost => "400 Bad Request: malformed Host header",
+            Self::UnsupportedTransferEncoding => "501 Not Implemented",
+            Self::UnsupportedVersion => {
+                "505 HTTP Version Not Supported: unsupported protocol version"
+            }
+        };
+        let body = match self {
+            Self::UnsupportedTransferEncoding => "Unsupported transfer encoding",
+            _ => status,
+        };
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Connection: close\r\n\r\n{body}"
+        )
+    }
 }
 
 struct HeaderSummary {
-    headers: Vec<(String, String)>,
-    host: Option<String>,
+    headers: Headers,
+    host: Option<Vec<u8>>,
     framing: RequestFraming,
     expect_continue: bool,
     keep_alive: bool,
 }
 
+/// `readRequest` and `readTransfer`: the protocol fields are consumed in Go's order and
+/// leave the table the handlers see (`request.go:1133`, `transfer.go:632-721`,
+/// `server.go:1039`).
 fn parse_header_lines<'a>(
-    lines: impl Iterator<Item = &'a str>,
+    lines: impl Iterator<Item = &'a [u8]>,
     http10: bool,
 ) -> Result<HeaderSummary, HeadError> {
-    let mut headers = Vec::new();
-    let mut host: Option<String> = None;
-    let mut host_count = 0usize;
-    let mut content_length: Option<u64> = None;
-    let mut chunked = false;
-    let mut has_te = false;
-    let mut expect_continue = false;
-    let mut conn_close = false;
-    let mut conn_keep_alive = false;
-
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if line.starts_with([' ', '\t']) {
+    let mut headers = Headers::new();
+    for line in lines.take_while(|line| !line.is_empty()) {
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
             return Err(HeadError::BadRequest);
         }
-        let (name, value) = line.split_once(':').ok_or(HeadError::BadRequest)?;
-        if !is_token(name) {
-            return Err(HeadError::BadRequest);
-        }
-        let value = value.trim_matches([' ', '\t']);
+        let colon = line.iter().position(|&b| b == b':');
+        let (name, value) = colon
+            .and_then(|at| Some((line.get(..at)?, line.get(at + 1..)?)))
+            .ok_or(HeadError::BadRequest)?;
+        let name = std::str::from_utf8(name)
+            .ok()
+            .filter(|name| is_token(name))
+            .ok_or(HeadError::BadRequest)?;
+        let value = trim_ows(value);
         if has_invalid_header_chars(value) {
             return Err(HeadError::BadRequest);
         }
-        if name.eq_ignore_ascii_case("host") {
-            host_count += 1;
-            if host_count > 1 && !http10 {
-                return Err(HeadError::BadRequest);
-            }
-            host = Some(value.to_string());
-        } else if name.eq_ignore_ascii_case("content-length") {
-            content_length = parse_content_length(content_length, value)?;
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            chunked = parse_transfer_encoding(has_te, value)?;
-            has_te = true;
-        } else if name.eq_ignore_ascii_case("connection") {
-            for token in value.split(',').map(str::trim) {
-                if token.eq_ignore_ascii_case("close") {
-                    conn_close = true;
-                } else if token.eq_ignore_ascii_case("keep-alive") {
-                    conn_keep_alive = true;
-                }
-            }
-        } else if name.eq_ignore_ascii_case("expect") && value.eq_ignore_ascii_case("100-continue")
-        {
-            expect_continue = true;
-        }
-        headers.push((name.to_string(), value.to_string()));
+        headers.push((name.to_string(), value.to_vec()));
     }
-
-    if has_te && content_length.is_some() {
+    let mut hosts = take(&mut headers, "host");
+    if hosts.len() > 1 {
         return Err(HeadError::BadRequest);
     }
-    let framing = if chunked {
-        RequestFraming::Chunked
-    } else if let Some(len) = content_length {
-        RequestFraming::Length(len)
-    } else {
-        RequestFraming::Empty
+    let encodings = take(&mut headers, "transfer-encoding");
+    let chunked = match encodings.as_slice() {
+        _ if http10 => false,
+        [] => false,
+        [one] if one.eq_ignore_ascii_case(b"chunked") => true,
+        _ => return Err(HeadError::UnsupportedTransferEncoding),
     };
+    let lengths = take(&mut headers, "content-length");
+    let length = lengths
+        .first()
+        .map(|first| {
+            std::str::from_utf8(first)
+                .ok()
+                .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<i64>().ok())
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|_| lengths.iter().all(|other| other == first))
+                .map(|length| (length, first))
+                .ok_or(HeadError::BadRequest)
+        })
+        .transpose()?;
+    let framing = match length {
+        _ if chunked => RequestFraming::Chunked,
+        Some((length, text)) => {
+            headers.push(("Content-Length".to_string(), text.clone()));
+            RequestFraming::Length(length)
+        }
+        None => RequestFraming::Empty,
+    };
+    let mut connection = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(|&b| b == b',').map(trim_ows));
     let keep_alive = if http10 {
-        conn_keep_alive && !conn_close
+        let tokens: Vec<_> = connection.collect();
+        let has = |token: &[u8]| tokens.iter().any(|t| t.eq_ignore_ascii_case(token));
+        has(b"keep-alive") && !has(b"close")
     } else {
-        !conn_close
+        !connection.any(|token| token.eq_ignore_ascii_case(b"close"))
     };
+    let expect_continue = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("expect") && value.eq_ignore_ascii_case(b"100-continue")
+    });
     Ok(HeaderSummary {
         headers,
-        host,
+        host: hosts.pop(),
         framing,
         expect_continue,
         keep_alive,
     })
 }
 
-fn parse_content_length(current: Option<u64>, value: &str) -> Result<Option<u64>, HeadError> {
-    let item = value.trim();
-    if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(HeadError::BadRequest);
-    }
-    let parsed = item.parse::<u64>().map_err(|_| HeadError::BadRequest)?;
-    if let Some(prev) = current
-        && prev != parsed
-    {
-        return Err(HeadError::BadRequest);
-    }
-    Ok(Some(parsed))
+fn take(headers: &mut Headers, name: &str) -> Vec<Vec<u8>> {
+    headers
+        .extract_if(.., |(other, _)| other.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+        .collect()
 }
 
-fn parse_transfer_encoding(has_prev: bool, value: &str) -> Result<bool, HeadError> {
-    if has_prev {
-        return Err(HeadError::NotImplemented);
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = value {
+        value = rest;
     }
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(HeadError::BadRequest);
+    while let [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
     }
-    if trimmed.eq_ignore_ascii_case("chunked") {
-        Ok(true)
-    } else {
-        Err(HeadError::NotImplemented)
-    }
+    value
+}
+
+/// `httpguts.ValidHostHeader`.
+fn valid_host(host: &[u8]) -> bool {
+    host.iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&b))
 }
 
 pub(crate) fn parse_h1_head(raw: &[u8]) -> Result<ParsedHead, HeadError> {
-    let text = std::str::from_utf8(raw).map_err(|_| HeadError::BadRequest)?;
-    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let mut lines = raw
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let request_line = lines.next().ok_or(HeadError::BadRequest)?;
-    let mut parts = request_line.split(' ');
+    let mut parts = request_line.split(|&b| b == b' ');
     let method = parts
         .next()
+        .and_then(|m| std::str::from_utf8(m).ok())
         .filter(|m| is_token(m))
         .ok_or(HeadError::BadRequest)?;
     let target = parts
@@ -241,88 +225,41 @@ pub(crate) fn parse_h1_head(raw: &[u8]) -> Result<ParsedHead, HeadError> {
     if parts.next().is_some() {
         return Err(HeadError::BadRequest);
     }
-    let http10 = match version {
-        "HTTP/1.1" => false,
-        "HTTP/1.0" => true,
+    // `ParseHTTPVersion` (`request.go:812-840`).
+    let (major, minor) = match version {
+        [b'H', b'T', b'T', b'P', b'/', major, b'.', minor]
+            if major.is_ascii_digit() && minor.is_ascii_digit() =>
+        {
+            (*major, *minor)
+        }
         _ => return Err(HeadError::BadRequest),
     };
-    let (target_host, raw_path, raw_query) = split_request_target(target)?;
-    let decoded_bytes = percent_decode(raw_path).map_err(|_| HeadError::BadRequest)?;
-    let decoded_path = String::from_utf8_lossy(&decoded_bytes).into_owned();
+    let http10 = (major, minor) < (b'1', b'1');
+    let (target_host, raw_path, raw_query) =
+        split_request_target(method.as_bytes(), target).ok_or(HeadError::BadRequest)?;
+    let path = RequestPath::parse(raw_path).map_err(|_| HeadError::BadRequest)?;
     let summary = parse_header_lines(lines, http10)?;
-    if !http10 && summary.host.is_none() {
-        return Err(HeadError::BadRequest);
+    // `server.go:1014-1027`.
+    if major != b'1' {
+        return Err(HeadError::UnsupportedVersion);
+    }
+    if !http10 && summary.host.is_none() && method != "CONNECT" {
+        return Err(HeadError::MissingHost);
+    }
+    if summary.host.as_deref().is_some_and(|h| !valid_host(h)) {
+        return Err(HeadError::MalformedHost);
     }
     let host = target_host.or(summary.host).unwrap_or_default();
     Ok(ParsedHead {
         method: method.to_string(),
-        decoded_path,
-        raw_query: raw_query.to_string(),
+        path,
+        raw_query: raw_query.to_vec(),
         host,
         headers: summary.headers,
         framing: summary.framing,
         expect_continue: summary.expect_continue,
         keep_alive: summary.keep_alive,
     })
-}
-
-fn strip_http_scheme(target: &str) -> Option<&str> {
-    if target
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-    {
-        return target.get(7..);
-    }
-    if target
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-    {
-        return target.get(8..);
-    }
-    None
-}
-
-fn split_request_target(target: &str) -> Result<(Option<String>, &str, &str), HeadError> {
-    if has_ctl(target) {
-        return Err(HeadError::BadRequest);
-    }
-    let target = target.split('#').next().unwrap_or(target);
-    if target == "*" {
-        return Ok((None, "*", ""));
-    }
-    let (host, rest) = if let Some(after) = strip_http_scheme(target) {
-        match after.find('/') {
-            Some(pos) => {
-                let (h, p) = after.split_at_checked(pos).ok_or(HeadError::BadRequest)?;
-                if h.is_empty() {
-                    return Err(HeadError::BadRequest);
-                }
-                (Some(h.to_string()), p)
-            }
-            None => match after.find('?') {
-                Some(pos) => {
-                    let (h, q) = after.split_at_checked(pos).ok_or(HeadError::BadRequest)?;
-                    if h.is_empty() {
-                        return Err(HeadError::BadRequest);
-                    }
-                    return Ok((Some(h.to_string()), "/", q.strip_prefix('?').unwrap_or("")));
-                }
-                None => {
-                    if after.is_empty() {
-                        return Err(HeadError::BadRequest);
-                    }
-                    return Ok((Some(after.to_string()), "/", ""));
-                }
-            },
-        }
-    } else {
-        if !target.starts_with('/') {
-            return Err(HeadError::BadRequest);
-        }
-        (None, target)
-    };
-    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    Ok((host, path, query))
 }
 
 fn is_token(s: &str) -> bool {
@@ -336,54 +273,55 @@ fn is_token(s: &str) -> bool {
         })
 }
 
-fn has_ctl(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+fn has_invalid_header_chars(s: &[u8]) -> bool {
+    s.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
-fn has_invalid_header_chars(s: &str) -> bool {
-    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-}
-
-pub(crate) fn header_first<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn header_first<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.as_slice())
 }
 
-pub(crate) fn cookie_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+fn cookie_pairs(value: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    value.split(|&b| b == b';').filter_map(|part| {
+        let part = part.trim_ascii();
+        let at = part.iter().position(|&b| b == b'=')?;
+        Some((
+            part.get(..at)?.trim_ascii(),
+            part.get(at + 1..)?.trim_ascii(),
+        ))
+    })
+}
+
+pub(crate) fn cookie_value<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
     if name.is_empty() {
         return None;
     }
-    for (k, v) in headers {
-        if !k.eq_ignore_ascii_case("cookie") {
-            continue;
-        }
-        for part in v.split(';') {
-            let part = part.trim();
-            if let Some((ck, cv)) = part.split_once('=')
-                && ck.trim() == name
-            {
-                let mut val = cv.trim();
-                if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-                    val = val.get(1..val.len() - 1).unwrap_or(val);
-                }
-                return Some(val);
-            }
-        }
-    }
-    None
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, v)| cookie_pairs(v))
+        .find(|(k, _)| *k == name.as_bytes())
+        .map(|(_, val)| {
+            val.strip_prefix(b"\"")
+                .and_then(|v| v.strip_suffix(b"\""))
+                .unwrap_or(val)
+        })
 }
 
-pub(crate) fn query_get(raw_query: &str, key: &str) -> Option<String> {
+pub(crate) fn query_get(raw_query: &[u8], key: &str) -> Vec<u8> {
     if raw_query.is_empty() || key.is_empty() {
-        return None;
+        return Vec::new();
     }
-    for pair in raw_query.split('&') {
+    for pair in raw_query.split(|&b| b == b'&') {
         if pair.is_empty() {
             continue;
         }
-        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let mut parts = pair.splitn(2, |&b| b == b'=');
+        let raw_k = parts.next().unwrap_or_default();
+        let raw_v = parts.next().unwrap_or_default();
         let Ok(k_bytes) = query_unescape(raw_k) else {
             continue;
         };
@@ -393,24 +331,25 @@ pub(crate) fn query_get(raw_query: &str, key: &str) -> Option<String> {
         let Ok(v_bytes) = query_unescape(raw_v) else {
             continue;
         };
-        return Some(String::from_utf8_lossy(&v_bytes).into_owned());
+        return v_bytes;
     }
-    None
+    Vec::new()
 }
 
 /// Returns `None` if `raw_url` is malformed (contains ASCII control chars), `Some(val)`
 /// with the query parameter when the URL parses cleanly.
-fn url_query_get(raw_url: &str, key: &str) -> Option<String> {
-    if has_ctl(raw_url) {
+fn url_query_get(raw_url: &[u8], key: &str) -> Option<Vec<u8>> {
+    if raw_url.iter().any(u8::is_ascii_control) {
         return None;
     }
-    let without_frag = raw_url.split('#').next().unwrap_or(raw_url);
-    let (_, query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
-    Some(query_get(query, key).unwrap_or_default())
+    let without_frag = raw_url.split(|&b| b == b'#').next().unwrap_or(raw_url);
+    let mut parts = without_frag.splitn(2, |&b| b == b'?');
+    let query = parts.nth(1).unwrap_or_default();
+    Some(query_get(query, key))
 }
 
-pub(crate) fn equal_host(a: &str, b: &str) -> bool {
-    let a = a.to_ascii_lowercase();
+pub(crate) fn equal_host(a: &[u8], b: &str) -> bool {
+    let a = String::from_utf8_lossy(a).to_ascii_lowercase();
     let b = b.to_ascii_lowercase();
     let ah = strip_host_port(&a);
     let bh = strip_host_port(&b);
@@ -436,62 +375,55 @@ fn strip_host_port(hostport: &str) -> &str {
     hostport
 }
 
-pub(crate) fn extract_x_padding(req: &RequestView<'_>, cfg: &ResolvedConfig) -> String {
+pub(crate) fn extract_x_padding(req: &RequestView<'_>, cfg: &XhttpServerOptions) -> Vec<u8> {
     if !cfg.x_padding_obfs_mode {
         if let Some(referer) = req.header("Referer").filter(|r| !r.is_empty()) {
             if let Some(val) = url_query_get(referer, "x_padding") {
                 return val;
             }
         } else {
-            return query_get(req.raw_query, "x_padding").unwrap_or_default();
+            return query_get(req.raw_query, "x_padding");
         }
     }
     let key = &cfg.x_padding_key;
     let header = &cfg.x_padding_header;
     if let Some(val) = req.cookie(key).filter(|v| !v.is_empty()) {
-        return val.to_string();
+        return val.to_vec();
     }
     if let Some(hv) = req.header(header).filter(|v| !v.is_empty()) {
         if cfg.x_padding_placement == PLACEMENT_HEADER {
-            return hv.to_string();
+            return hv.to_vec();
         }
         if let Some(val) = url_query_get(hv, key) {
             return val;
         }
     }
-    query_get(req.raw_query, key).unwrap_or_default()
+    query_get(req.raw_query, key)
 }
 
-pub(crate) fn extract_meta(req: &RequestView<'_>, cfg: &ResolvedConfig) -> (String, String) {
-    let rest = req.decoded_path.strip_prefix(&cfg.path).unwrap_or_default();
-    let subpath: Vec<&str> =
+pub(crate) fn extract_meta(req: &RequestView<'_>, cfg: &XhttpServerOptions) -> (Vec<u8>, Vec<u8>) {
+    let rest = req.rest;
+    let subpath: Vec<&[u8]> =
         if cfg.session_placement == PLACEMENT_PATH || cfg.seq_placement == PLACEMENT_PATH {
-            rest.split('/').collect()
+            rest.split(|&b| b == b'/').collect()
         } else {
             Vec::new()
         };
     let mut part = 0usize;
-    let session_id = match cfg.session_placement.as_str() {
+    let mut placed = |placement: &str, key: &str| match placement {
         PLACEMENT_PATH => {
-            let v = subpath.get(part).copied().unwrap_or_default().to_string();
-            if subpath.len() > part {
-                part += 1;
-            }
+            let v = subpath.get(part).copied().unwrap_or_default().to_vec();
+            part += 1;
             v
         }
-        PLACEMENT_QUERY => query_get(req.raw_query, &cfg.session_key).unwrap_or_default(),
-        PLACEMENT_HEADER => req.header(&cfg.session_key).unwrap_or_default().to_string(),
-        PLACEMENT_COOKIE => req.cookie(&cfg.session_key).unwrap_or_default().to_string(),
-        _ => String::new(),
+        PLACEMENT_QUERY => query_get(req.raw_query, key),
+        PLACEMENT_HEADER => req.header(key).unwrap_or_default().to_vec(),
+        PLACEMENT_COOKIE => req.cookie(key).unwrap_or_default().to_vec(),
+        _ => Vec::new(),
     };
-    let seq_str = match cfg.seq_placement.as_str() {
-        PLACEMENT_PATH => subpath.get(part).copied().unwrap_or_default().to_string(),
-        PLACEMENT_QUERY => query_get(req.raw_query, &cfg.seq_key).unwrap_or_default(),
-        PLACEMENT_HEADER => req.header(&cfg.seq_key).unwrap_or_default().to_string(),
-        PLACEMENT_COOKIE => req.cookie(&cfg.seq_key).unwrap_or_default().to_string(),
-        _ => String::new(),
-    };
-    (session_id, seq_str)
+    let session_id = placed(&cfg.session_placement, &cfg.session_key);
+    let seq = placed(&cfg.seq_placement, &cfg.seq_key);
+    (session_id, seq)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,12 +444,12 @@ fn parse_canonical_index(suffix: &str) -> Option<usize> {
 }
 
 fn decode_indexed_chunks(
-    chunks: &HashMap<usize, &str>,
+    chunks: &HashMap<usize, &[u8]>,
     max_b64: usize,
     stop_on_empty: bool,
     bad_err: PayloadError,
 ) -> Result<Vec<u8>, PayloadError> {
-    let mut encoded = String::new();
+    let mut encoded = Vec::new();
     for idx in 0usize.. {
         let Some(&chunk) = chunks.get(&idx) else {
             break;
@@ -528,20 +460,18 @@ fn decode_indexed_chunks(
         if encoded.len().saturating_add(chunk.len()) > max_b64 {
             return Err(PayloadError::TooLarge);
         }
-        encoded.push_str(chunk);
+        encoded.extend_from_slice(chunk);
     }
-    URL_SAFE_NO_PAD
-        .decode(encoded.as_bytes())
-        .map_err(|_| bad_err)
+    URL_SAFE_NO_PAD.decode(&encoded).map_err(|_| bad_err)
 }
 
 fn extract_indexed_header_payload(
-    headers: &[(String, String)],
+    headers: &[(String, Vec<u8>)],
     key: &str,
     max_b64: usize,
 ) -> Result<Vec<u8>, PayloadError> {
     let prefix_len = key.len();
-    let mut chunks: HashMap<usize, &str> = HashMap::new();
+    let mut chunks: HashMap<usize, &[u8]> = HashMap::new();
     for (name, val) in headers {
         let Some(head) = name.get(..prefix_len) else {
             continue;
@@ -556,35 +486,32 @@ fn extract_indexed_header_payload(
             continue;
         };
         if let Some(idx) = parse_canonical_index(suffix) {
-            chunks.entry(idx).or_insert(val.as_str());
+            chunks.entry(idx).or_insert(val.as_slice());
         }
     }
     decode_indexed_chunks(&chunks, max_b64, true, PayloadError::BadHeaderBase64)
 }
 
 fn extract_indexed_cookie_payload(
-    headers: &[(String, String)],
+    headers: &[(String, Vec<u8>)],
     key: &str,
     max_b64: usize,
 ) -> Result<Vec<u8>, PayloadError> {
-    let mut chunks: HashMap<usize, &str> = HashMap::new();
+    let mut chunks: HashMap<usize, &[u8]> = HashMap::new();
     for (name, val) in headers {
         if !name.eq_ignore_ascii_case("cookie") {
             continue;
         }
-        for pair in val.split(';') {
-            let Some((k, v)) = pair.trim().split_once('=') else {
-                continue;
-            };
-            let k = k.trim();
-            let Some(rest) = k.strip_prefix(key) else {
-                continue;
-            };
-            let Some(suffix) = rest.strip_prefix('_') else {
+        for (k, v) in cookie_pairs(val) {
+            let Some(suffix) = k
+                .strip_prefix(key.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"_"))
+                .and_then(|suffix| std::str::from_utf8(suffix).ok())
+            else {
                 continue;
             };
             if let Some(idx) = parse_canonical_index(suffix) {
-                chunks.entry(idx).or_insert(v.trim());
+                chunks.entry(idx).or_insert(v);
             }
         }
     }
@@ -593,9 +520,9 @@ fn extract_indexed_cookie_payload(
 
 pub(crate) fn extract_header_cookie_payload(
     req: &RequestView<'_>,
-    cfg: &ResolvedConfig,
+    cfg: &XhttpServerOptions,
 ) -> Result<(Vec<u8>, Vec<u8>), PayloadError> {
-    let max_bytes = cfg.sc_max_each_post_bytes.max;
+    let max_bytes = cfg.sc_max_each_post_bytes.max();
     let max_b64 = max_bytes.saturating_mul(4) / 3 + 4;
     let placement = cfg.uplink_data_placement.as_str();
     let key = &cfg.uplink_data_key;
@@ -620,19 +547,13 @@ pub(crate) fn extract_header_cookie_payload(
 
 pub(crate) const MAX_CORS_ECHO: usize = 512;
 
-pub(crate) fn base_response_headers(
-    req: &RequestView<'_>,
-    cfg: &ResolvedConfig,
-) -> Vec<(String, String)> {
+pub(crate) fn base_response_headers(req: &RequestView<'_>, cfg: &XhttpServerOptions) -> Headers {
     let mut out = Vec::with_capacity(6);
     let origin = req
         .header("Origin")
         .filter(|v| !v.is_empty() && v.len() <= MAX_CORS_ECHO)
-        .unwrap_or("*");
-    out.push((
-        "Access-Control-Allow-Origin".to_string(),
-        origin.to_string(),
-    ));
+        .unwrap_or(b"*");
+    out.push(("Access-Control-Allow-Origin".to_string(), origin.to_vec()));
     if cfg.session_placement == PLACEMENT_COOKIE
         || cfg.seq_placement == PLACEMENT_COOKIE
         || cfg.x_padding_placement == PLACEMENT_COOKIE
@@ -640,59 +561,59 @@ pub(crate) fn base_response_headers(
     {
         out.push((
             "Access-Control-Allow-Credentials".to_string(),
-            "true".to_string(),
+            "true".into(),
         ));
     }
     if req.method == "OPTIONS" {
         let allow_methods = req
             .header("Access-Control-Request-Method")
             .filter(|v| !v.is_empty() && v.len() <= MAX_CORS_ECHO)
-            .unwrap_or("*");
+            .unwrap_or(b"*");
         out.push((
             "Access-Control-Allow-Methods".to_string(),
-            allow_methods.to_string(),
+            allow_methods.to_vec(),
         ));
         let allow_headers = req
             .header("Access-Control-Request-Headers")
             .filter(|v| !v.is_empty() && v.len() <= MAX_CORS_ECHO)
-            .unwrap_or("*");
+            .unwrap_or(b"*");
         out.push((
             "Access-Control-Allow-Headers".to_string(),
-            allow_headers.to_string(),
+            allow_headers.to_vec(),
         ));
     }
     out
 }
 
-pub(crate) fn append_response_padding(out: &mut Vec<(String, String)>, cfg: &ResolvedConfig) {
+pub(crate) fn append_response_padding(out: &mut Headers, cfg: &XhttpServerOptions) {
     let length = cfg.x_padding_bytes.rand();
     if cfg.x_padding_obfs_mode {
         let val = padding::generate(&cfg.x_padding_method, length);
         match cfg.x_padding_placement.as_str() {
             PLACEMENT_HEADER if !cfg.x_padding_header.is_empty() => {
-                out.push((cfg.x_padding_header.clone(), val));
+                out.push((cfg.x_padding_header.clone(), val.into()));
             }
             PLACEMENT_QUERY_IN_HEADER if !cfg.x_padding_header.is_empty() => {
                 out.push((
                     cfg.x_padding_header.clone(),
-                    format!("?{}={val}", cfg.x_padding_key),
+                    format!("?{}={val}", cfg.x_padding_key).into(),
                 ));
             }
             PLACEMENT_COOKIE if !cfg.x_padding_key.is_empty() && !val.is_empty() => {
                 out.push((
                     "Set-Cookie".to_string(),
-                    format!("{}={val}; Path=/", cfg.x_padding_key),
+                    format!("{}={val}; Path=/", cfg.x_padding_key).into(),
                 ));
             }
             _ => {}
         }
     } else {
         let val = padding::generate("", length);
-        out.push(("X-Padding".to_string(), val));
+        out.push(("X-Padding".to_string(), val.into()));
     }
 }
 
-pub(crate) fn needs_body_payload(cfg: &ResolvedConfig) -> bool {
+pub(crate) fn needs_body_payload(cfg: &XhttpServerOptions) -> bool {
     matches!(
         cfg.uplink_data_placement.as_str(),
         PLACEMENT_AUTO | PLACEMENT_BODY
@@ -701,6 +622,8 @@ pub(crate) fn needs_body_payload(cfg: &ResolvedConfig) -> bool {
 
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_parse(data: &[u8]) {
+    use concord_common::xhttp::{Range, XhttpMode};
+
     let Some((&flags, raw)) = data.split_first() else {
         return;
     };
@@ -722,15 +645,15 @@ pub fn fuzz_parse(data: &[u8]) {
         PLACEMENT_COOKIE,
         PLACEMENT_QUERY,
     ];
-    let cfg = ResolvedConfig {
+    let cfg = XhttpServerOptions {
         host: if flags & 1 != 0 {
             "example.com".to_string()
         } else {
             String::new()
         },
         path: "/xh/".to_string(),
-        mode: Mode::Auto,
-        x_padding_bytes: Range { min: 10, max: 100 },
+        mode: XhttpMode::Auto,
+        x_padding_bytes: Range::new(10, 100),
         x_padding_obfs_mode: flags & 2 != 0,
         x_padding_key: "pad".to_string(),
         x_padding_header: "X-Pad".to_string(),
@@ -763,24 +686,25 @@ pub fn fuzz_parse(data: &[u8]) {
             .to_string(),
         uplink_data_key: "X-Data".to_string(),
         no_sse_header: flags & 128 != 0,
-        sc_stream_up_server_secs: Range { min: 20, max: 80 },
-        sc_max_each_post_bytes: Range {
-            min: 65_536,
-            max: 65_536,
-        },
+        sc_stream_up_server_secs: Range::new(20, 80),
+        ..XhttpServerOptions::default()
     };
-    if let Ok(head) = parse_h1_head(raw) {
-        let view = head.view();
+    let server = super::XhttpServer::new(cfg);
+    let cfg = &server.config;
+    if let Ok(head) = parse_h1_head(raw)
+        && let Some(rest) = server.under_path(head.path.decoded())
+    {
+        let view = head.view(rest);
         let _ = equal_host(view.host, &cfg.host);
-        let pad = extract_x_padding(&view, &cfg);
+        let pad = extract_x_padding(&view, cfg);
         let _ = padding::is_valid(
             &pad,
-            cfg.x_padding_bytes.min,
-            cfg.x_padding_bytes.max,
+            cfg.x_padding_bytes.min(),
+            cfg.x_padding_bytes.max(),
             &cfg.x_padding_method,
         );
-        let _ = extract_meta(&view, &cfg);
-        let _ = extract_header_cookie_payload(&view, &cfg);
-        append_response_padding(&mut base_response_headers(&view, &cfg), &cfg);
+        let _ = extract_meta(&view, cfg);
+        let _ = extract_header_cookie_payload(&view, cfg);
+        append_response_padding(&mut base_response_headers(&view, cfg), cfg);
     }
 }

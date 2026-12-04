@@ -10,6 +10,8 @@ use tokio::io::AsyncWrite;
 
 use super::VERSION;
 
+const FIN_QUEUE: usize = super::ACCEPT_BACKLOG;
+
 pub(super) fn put_frame(out: &mut Vec<u8>, cmd: u8, sid: u32, payload: &[u8]) {
     let len = u16::try_from(payload.len())
         .unwrap_or(u16::MAX)
@@ -96,7 +98,7 @@ impl Drop for Turn {
     }
 }
 
-struct WakeAll(Vec<Waker>);
+struct WakeAll([Waker; 2]);
 
 impl Wake for WakeAll {
     fn wake(self: Arc<Self>) {
@@ -108,6 +110,11 @@ impl Wake for WakeAll {
             waker.wake_by_ref();
         }
     }
+}
+
+/// One waker that wakes both, for a connection that keeps only its last poller's.
+fn both(first: Waker, second: Waker) -> Waker {
+    Waker::from(Arc::new(WakeAll([first, second])))
 }
 
 impl WriterState {
@@ -130,8 +137,8 @@ impl WriterState {
         let Some(head) = head else {
             return self.write_rest(cx);
         };
-        let both = Waker::from(Arc::new(WakeAll(vec![cx.waker().clone(), head])));
-        self.write_rest(&mut Context::from_waker(&both))
+        let waker = both(cx.waker().clone(), head);
+        self.write_rest(&mut Context::from_waker(&waker))
     }
 
     fn write_rest(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -182,10 +189,7 @@ impl WriterState {
             .then(|| self.driver.as_ref().filter(|w| !w.will_wake(cx.waker())))
             .flatten()?
             .clone();
-        Some(Waker::from(Arc::new(WakeAll(vec![
-            cx.waker().clone(),
-            driver,
-        ]))))
+        Some(both(cx.waker().clone(), driver))
     }
 
     fn head(&self) -> Option<u64> {
@@ -249,7 +253,7 @@ impl FrameWriter {
         let driver = {
             let mut state = lock(&self.0);
             state.io.as_mut()?;
-            if state.fins.len() >= super::ACCEPT_BACKLOG {
+            if state.fins.len() >= FIN_QUEUE {
                 return Ok(false);
             }
             state.fins.push_back(sid);

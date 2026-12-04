@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use super::browser::Browser;
 use super::config::{
-    PLACEMENT_AUTO, PLACEMENT_BODY, PLACEMENT_COOKIE, PLACEMENT_HEADER, PLACEMENT_PATH,
+    Draw, PLACEMENT_AUTO, PLACEMENT_BODY, PLACEMENT_COOKIE, PLACEMENT_HEADER, PLACEMENT_PATH,
     PLACEMENT_QUERY, PLACEMENT_QUERY_IN_HEADER, Settings, XhttpOptions, normalized_path,
 };
 use super::padding;

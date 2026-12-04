@@ -41,6 +41,12 @@ struct QueueState {
     reader_waker: Option<Waker>,
 }
 
+impl QueueState {
+    fn past_window(&self) -> bool {
+        self.packets.len() > self.max_packets
+    }
+}
+
 struct Inner {
     state: Mutex<QueueState>,
     popped: Notify,
@@ -81,20 +87,20 @@ impl UploadQueue {
         &self.inner.closed
     }
 
-    pub(crate) fn push_reader(&self, reader: BoxRead) -> Result<(), PushError> {
-        let waker = {
-            let mut state = lock(&self.inner.state);
-            if self.inner.closed.is_cancelled() {
-                return Err(PushError::Closed);
-            }
-            if !matches!(state.reader, StreamReader::Unset) {
-                return Err(PushError::ReaderExists);
-            }
-            state.reader = StreamReader::Installed(Some(reader));
-            state.reader_waker.take()
-        };
-        if let Some(w) = waker {
-            w.wake();
+    /// Hands back the waiting reader's waker for the caller to wake once it holds no lock.
+    pub(super) fn install_reader(&self, reader: BoxRead) -> Result<Option<Waker>, PushError> {
+        let mut state = lock(&self.inner.state);
+        self.check_upload(&state)?;
+        state.reader = StreamReader::Installed(Some(reader));
+        Ok(state.reader_waker.take())
+    }
+
+    fn check_upload(&self, state: &QueueState) -> Result<(), PushError> {
+        if self.inner.closed.is_cancelled() {
+            return Err(PushError::Closed);
+        }
+        if !matches!(state.reader, StreamReader::Unset) {
+            return Err(PushError::ReaderExists);
         }
         Ok(())
     }
@@ -104,18 +110,10 @@ impl UploadQueue {
         loop {
             let notified = self.inner.popped.notified();
             tokio::pin!(notified);
-            let must_wait = {
+            {
                 let mut state = lock(&self.inner.state);
-                if self.inner.closed.is_cancelled() {
-                    return Err(PushError::Closed);
-                }
-                if !matches!(state.reader, StreamReader::Unset) {
-                    return Err(PushError::ReaderExists);
-                }
-                if state.packets.len() > state.max_packets {
-                    notified.as_mut().enable();
-                    true
-                } else {
+                self.check_upload(&state)?;
+                if !state.past_window() {
                     let prev = state.packets.insert(seq, payload).map_or(0, |b| b.len());
                     let waker = state.reader_waker.take();
                     drop(state);
@@ -124,10 +122,9 @@ impl UploadQueue {
                     }
                     return Ok(prev);
                 }
-            };
-            if must_wait {
-                notified.await;
+                notified.as_mut().enable();
             }
+            notified.await;
         }
     }
 
@@ -240,7 +237,7 @@ impl AsyncRead for UploadQueueReader {
                 this.stream_reader = Some(reader);
                 return this.poll_stream_reader(cx, buf);
             }
-            if state.packets.len() > state.max_packets {
+            if state.past_window() {
                 return Poll::Ready(Err(io::Error::other("packet queue is too large")));
             }
             state.reader_waker = Some(cx.waker().clone());
