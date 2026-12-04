@@ -1,5 +1,3 @@
-use std::marker::PhantomData;
-
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, UnparsedPublicKey, X25519};
 
@@ -12,17 +10,8 @@ pub(crate) const CLIENT_VERSION: [u8; 3] = [1, 8, 2];
 const SALT_LEN: usize = 20;
 const NONCE_LEN: usize = 12;
 const PLAINTEXT_LEN: usize = 16;
-const TAG_LEN: usize = SESSION_ID_LEN - PLAINTEXT_LEN;
 
-/// Non-allocating initialization failure stages for `SessionIdAuth::derive`, preserving
-/// separate outbound error diagnostics while letting inbound return `None` directly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AuthInitError {
-    KeyAgreement,
-    KeyRejected,
-}
-
-/// X25519 agreement rejecting the all-zero low-order shared secret without allocating an `io::Error`.
+/// X25519 agreement rejecting the all-zero low-order shared secret.
 pub(crate) fn x25519_agree(private: &agreement::PrivateKey, peer: &[u8]) -> Option<[u8; 32]> {
     let secret: [u8; 32] =
         agreement::agree(private, UnparsedPublicKey::new(&X25519, peer), (), |s| {
@@ -73,113 +62,28 @@ impl AuthPayload {
     }
 }
 
-/// Zero-sized cryptographic provider seam for `SessionIdAuth`, monomorphized to `AwsLcAuth` in
-/// production and allowing deterministic fault-injection tests for provider error paths.
-pub(super) trait AuthCrypto {
-    type Aead;
-
-    fn new_aead(key: &[u8; AUTH_KEY_LEN]) -> Option<Self::Aead>;
-
-    fn seal(
-        aead: &Self::Aead,
-        nonce: [u8; NONCE_LEN],
-        aad: &[u8],
-        plain: &mut [u8; PLAINTEXT_LEN],
-    ) -> Option<[u8; TAG_LEN]>;
-
-    fn open(
-        aead: &Self::Aead,
-        nonce: [u8; NONCE_LEN],
-        aad: &[u8],
-        tag: &[u8],
-        buf: &mut [u8; PLAINTEXT_LEN],
-    ) -> Option<()>;
-}
-
-pub(super) struct AwsLcAuth;
-
-impl AuthCrypto for AwsLcAuth {
-    type Aead = LessSafeKey;
-
-    fn new_aead(key: &[u8; AUTH_KEY_LEN]) -> Option<Self::Aead> {
-        UnboundKey::new(&AES_256_GCM, key)
-            .map(LessSafeKey::new)
-            .ok()
-    }
-
-    fn seal(
-        aead: &Self::Aead,
-        nonce: [u8; NONCE_LEN],
-        aad: &[u8],
-        plain: &mut [u8; PLAINTEXT_LEN],
-    ) -> Option<[u8; TAG_LEN]> {
-        let tag = aead
-            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), plain)
-            .ok()?;
-        let mut out = [0u8; TAG_LEN];
-        out.copy_from_slice(tag.as_ref());
-        Some(out)
-    }
-
-    fn open(
-        aead: &Self::Aead,
-        nonce: [u8; NONCE_LEN],
-        aad: &[u8],
-        tag: &[u8],
-        buf: &mut [u8; PLAINTEXT_LEN],
-    ) -> Option<()> {
-        aead.open_in_place_separate_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad),
-            tag,
-            buf,
-        )
-        .ok()?;
-        Some(())
-    }
-}
-
 /// Single-owner REALITY SessionID key derivation and AES-256-GCM sealing/opening.
-/// Uses fixed stack buffers in Concord (without adding Concord-side heap allocations on
-/// success or failure; AWS-LC allocates its own internal crypto contexts as before).
-pub(super) struct SessionIdAuth<C: AuthCrypto = AwsLcAuth> {
+pub(super) struct SessionIdAuth {
     key: [u8; AUTH_KEY_LEN],
     nonce: [u8; NONCE_LEN],
-    aead: C::Aead,
-    _provider: PhantomData<C>,
+    aead: LessSafeKey,
 }
 
-#[cfg(test)]
-impl SessionIdAuth<AwsLcAuth> {
+impl SessionIdAuth {
     pub(super) fn derive(
         private: &agreement::PrivateKey,
         peer_public: &[u8],
         random: &[u8; 32],
-    ) -> Result<Self, AuthInitError> {
-        Self::derive_with(private, peer_public, random)
-    }
-}
-
-impl<C: AuthCrypto> SessionIdAuth<C> {
-    pub(super) fn derive_with(
-        private: &agreement::PrivateKey,
-        peer_public: &[u8],
-        random: &[u8; 32],
-    ) -> Result<Self, AuthInitError> {
-        let secret = x25519_agree(private, peer_public).ok_or(AuthInitError::KeyAgreement)?;
+    ) -> Option<Self> {
+        let secret = x25519_agree(private, peer_public)?;
         let (salt, nonce_src) = random.split_at(SALT_LEN);
         let mut nonce = [0u8; NONCE_LEN];
         nonce.copy_from_slice(nonce_src);
         let prk = extract(Hash::Sha256, salt, &secret);
         let mut key = [0u8; AUTH_KEY_LEN];
         expand_into(&prk, b"REALITY", &mut key);
-        let aead = C::new_aead(&key).ok_or(AuthInitError::KeyRejected)?;
-        Ok(Self {
-            key,
-            nonce,
-            aead,
-            _provider: PhantomData,
-        })
+        let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).ok()?);
+        Some(Self { key, nonce, aead })
     }
 
     pub(crate) fn auth_key(&self) -> [u8; AUTH_KEY_LEN] {
@@ -192,11 +96,18 @@ impl<C: AuthCrypto> SessionIdAuth<C> {
         hello_zeroed: &[u8],
     ) -> Option<[u8; SESSION_ID_LEN]> {
         let mut sealed = payload.encode();
-        let tag = C::seal(&self.aead, self.nonce, hello_zeroed, &mut sealed)?;
+        let tag = self
+            .aead
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(self.nonce),
+                Aad::from(hello_zeroed),
+                &mut sealed,
+            )
+            .ok()?;
         let mut session_id = [0u8; SESSION_ID_LEN];
         let (sealed_part, tag_part) = session_id.split_at_mut(PLAINTEXT_LEN);
         sealed_part.copy_from_slice(&sealed);
-        tag_part.copy_from_slice(&tag);
+        tag_part.copy_from_slice(tag.as_ref());
         Some(session_id)
     }
 
@@ -208,7 +119,14 @@ impl<C: AuthCrypto> SessionIdAuth<C> {
         let (cipher_src, tag) = session_id.split_at(PLAINTEXT_LEN);
         let mut plain = [0u8; PLAINTEXT_LEN];
         plain.copy_from_slice(cipher_src);
-        C::open(&self.aead, self.nonce, hello_zeroed, tag, &mut plain)?;
+        self.aead
+            .open_in_place_separate_tag(
+                Nonce::assume_unique_for_key(self.nonce),
+                Aad::from(hello_zeroed),
+                tag,
+                &mut plain,
+            )
+            .ok()?;
         Some(AuthPayload::decode(plain))
     }
 }

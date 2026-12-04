@@ -1,5 +1,5 @@
 use super::{Flight, HandshakeCore};
-use crate::error::invalid_data;
+use crate::error::refused;
 use crate::tls13::wire::certificate_verify_message;
 use rustls_pki_types::{CertificateDer, ServerName};
 use std::io;
@@ -8,7 +8,6 @@ impl HandshakeCore {
     pub(super) fn verify_fallback_chain(
         &self,
         flight: &Flight,
-        transcript_hash: &[u8],
         name: &ServerName<'static>,
     ) -> io::Result<()> {
         let chain: Vec<CertificateDer<'_>> = flight
@@ -17,22 +16,18 @@ impl HandshakeCore {
             .map(|der| CertificateDer::from(der.as_slice()))
             .collect();
         self.policy.verify(&chain, name, self.policy.now())?;
-        self.verify_signature(flight, transcript_hash)
+        self.verify_signature(flight)
     }
 
-    pub(super) fn verify_signature(
-        &self,
-        flight: &Flight,
-        transcript_hash: &[u8],
-    ) -> io::Result<()> {
+    pub(super) fn verify_signature(&self, flight: &Flight) -> io::Result<()> {
         let leaf = flight
             .chain
             .first()
-            .ok_or_else(|| invalid_data("REALITY: server sent no certificate"))?;
+            .ok_or_else(|| refused("server sent no certificate"))?;
         let der = CertificateDer::from(leaf.as_slice());
-        let end_entity = webpki::EndEntityCert::try_from(&der)
-            .map_err(|_| invalid_data("REALITY: unparsable certificate"))?;
-        let message = certificate_verify_message(transcript_hash);
+        let end_entity =
+            webpki::EndEntityCert::try_from(&der).map_err(|_| refused("unparsable certificate"))?;
+        let message = certificate_verify_message(&flight.certificate_verify_hash);
         let verified = self
             .policy
             .algorithms()
@@ -48,9 +43,7 @@ impl HandshakeCore {
         if verified {
             Ok(())
         } else {
-            Err(invalid_data(
-                "REALITY: CertificateVerify signature mismatch",
-            ))
+            Err(refused("CertificateVerify signature mismatch"))
         }
     }
 }

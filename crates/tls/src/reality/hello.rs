@@ -5,6 +5,14 @@ use rand::{Rng, RngExt};
 use crate::TlsError;
 use crate::fingerprints::{
     Ext, FingerprintSpec, GREASE, GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768, KeyShareKind,
+    Tls13Fingerprint,
+};
+use crate::tls13::wire::{
+    EXT_ALPN, EXT_COMPRESS_CERTIFICATE, EXT_DELEGATED_CREDENTIALS, EXT_EC_POINT_FORMATS, EXT_ECH,
+    EXT_EXTENDED_MASTER_SECRET, EXT_KEY_SHARE, EXT_PADDING, EXT_PSK_KEY_EXCHANGE_MODES,
+    EXT_RECORD_SIZE_LIMIT, EXT_RENEGOTIATION_INFO, EXT_SCT, EXT_SERVER_NAME, EXT_SESSION_TICKET,
+    EXT_SIGNATURE_ALGORITHMS, EXT_SIGNATURE_ALGORITHMS_CERT, EXT_STATUS_REQUEST,
+    EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS, TLS12,
 };
 
 pub(crate) const SESSION_ID_OFFSET: usize = 39;
@@ -277,10 +285,10 @@ impl<R: Rng, F: FnMut() -> Result<Vec<u8>, TlsError>> ExtEncoder<'_, R, F> {
                 let Some(name) = self.params.server_name else {
                     return Ok(EncodedExt::Skip);
                 };
-                (0, encode_server_name(name)?)
+                (EXT_SERVER_NAME, encode_server_name(name)?)
             }
-            Ext::ExtendedMasterSecret => (23, Vec::new()),
-            Ext::RenegotiationInfo => (0xff01, vec![0]),
+            Ext::ExtendedMasterSecret => (EXT_EXTENDED_MASTER_SECRET, Vec::new()),
+            Ext::RenegotiationInfo => (EXT_RENEGOTIATION_INFO, vec![0]),
             Ext::SupportedGroups => {
                 let groups: Vec<u16> = self
                     .spec
@@ -289,34 +297,42 @@ impl<R: Rng, F: FnMut() -> Result<Vec<u8>, TlsError>> ExtEncoder<'_, R, F> {
                     .copied()
                     .filter(|group| wanted_group(*group, mlkem))
                     .collect();
-                (10, encode_u16_vec(&groups, self.grease.group)?)
+                (
+                    EXT_SUPPORTED_GROUPS,
+                    encode_u16_vec(&groups, self.grease.group)?,
+                )
             }
-            Ext::PointFormats => (11, vec![1, 0]),
-            Ext::SessionTicket => (35, Vec::new()),
+            Ext::PointFormats => (EXT_EC_POINT_FORMATS, vec![1, 0]),
+            Ext::SessionTicket => (EXT_SESSION_TICKET, Vec::new()),
             Ext::Alpn => {
                 if self.protocols.is_empty() {
                     return Ok(EncodedExt::Skip);
                 }
-                (16, alpn_data(self.protocols)?)
+                (EXT_ALPN, alpn_data(self.protocols)?)
             }
-            Ext::StatusRequest => (5, vec![1, 0, 0, 0, 0]),
-            Ext::SignatureAlgorithms => {
-                (13, encode_u16_vec(self.spec.signature_algorithms, GREASE)?)
-            }
-            Ext::SignatureAlgorithmsCert(algorithms) => (50, encode_u16_vec(algorithms, GREASE)?),
-            Ext::Sct => (18, Vec::new()),
+            Ext::StatusRequest => (EXT_STATUS_REQUEST, vec![1, 0, 0, 0, 0]),
+            Ext::SignatureAlgorithms => (
+                EXT_SIGNATURE_ALGORITHMS,
+                encode_u16_vec(self.spec.signature_algorithms, GREASE)?,
+            ),
+            Ext::SignatureAlgorithmsCert(algorithms) => (
+                EXT_SIGNATURE_ALGORITHMS_CERT,
+                encode_u16_vec(algorithms, GREASE)?,
+            ),
+            Ext::Sct => (EXT_SCT, Vec::new()),
             Ext::KeyShare => (
-                51,
+                EXT_KEY_SHARE,
                 encode_key_share(self.spec, self.params, self.grease.group, self.p256)?,
             ),
-            Ext::PskModes => (45, vec![1, 1]),
+            Ext::PskModes => (EXT_PSK_KEY_EXCHANGE_MODES, vec![1, 1]),
             Ext::SupportedVersions => (
-                43,
+                EXT_SUPPORTED_VERSIONS,
                 encode_u8_u16_list(self.spec.versions, self.grease.version),
             ),
-            Ext::CompressCertificate => {
-                (27, encode_u8_u16_list(self.spec.cert_compression, GREASE))
-            }
+            Ext::CompressCertificate => (
+                EXT_COMPRESS_CERTIFICATE,
+                encode_u8_u16_list(self.spec.cert_compression, GREASE),
+            ),
             Ext::Alps(codepoint) => {
                 if !self.params.alpn.allows_alps(self.protocols) {
                     return Ok(EncodedExt::Skip);
@@ -327,14 +343,19 @@ impl<R: Rng, F: FnMut() -> Result<Vec<u8>, TlsError>> ExtEncoder<'_, R, F> {
                 let Some(ech) = self.spec.ech_grease else {
                     return Ok(EncodedExt::Skip);
                 };
-                (0xfe0d, grease_ech(ech.aeads, ech.payload_lens, self.rng))
+                (EXT_ECH, grease_ech(ech.aeads, ech.payload_lens, self.rng))
             }
-            Ext::DelegatedCredentials => {
-                (34, encode_u16_vec(self.spec.delegated_credentials, GREASE)?)
+            Ext::DelegatedCredentials => (
+                EXT_DELEGATED_CREDENTIALS,
+                encode_u16_vec(self.spec.delegated_credentials, GREASE)?,
+            ),
+            Ext::RecordSizeLimit => (
+                EXT_RECORD_SIZE_LIMIT,
+                self.spec.record_size_limit.to_be_bytes().to_vec(),
+            ),
+            Ext::NextProtocolNegotiation | Ext::ChannelId => {
+                unreachable!("validated TLS 1.3 fingerprint")
             }
-            Ext::RecordSizeLimit => (28, self.spec.record_size_limit.to_be_bytes().to_vec()),
-            Ext::NextProtocolNegotiation => (13172, Vec::new()),
-            Ext::ChannelId => (30032, Vec::new()),
             Ext::Padding => return Ok(EncodedExt::Padding),
         };
         Ok(EncodedExt::Value(kind, data))
@@ -347,7 +368,7 @@ fn append_padding(body_len: usize, exts: &mut Vec<u8>) -> Result<(), TlsError> {
     if unpadded > 0xff && unpadded < 0x200 {
         let mut pad = 0x200 - unpadded;
         pad = if pad >= 5 { pad - 4 } else { 1 };
-        put_u16(exts, 21);
+        put_u16(exts, EXT_PADDING);
         put_len16(exts, pad)?;
         exts.resize(exts.len() + pad, 0);
     }
@@ -359,23 +380,24 @@ fn append_padding(body_len: usize, exts: &mut Vec<u8>) -> Result<(), TlsError> {
 /// [`SESSION_ID_OFFSET`] for the REALITY seal. `mlkem` keeps the hybrid
 /// X25519MLKEM768 group when the spec offers it.
 pub(crate) fn build_client_hello(
-    spec: &FingerprintSpec,
+    spec: Tls13Fingerprint,
     params: &HelloParams<'_>,
 ) -> Result<Vec<u8>, TlsError> {
     build_client_hello_with(spec, params, &mut rand::rng(), &mut p256_decoy)
 }
 
 fn build_client_hello_with(
-    spec: &FingerprintSpec,
+    spec: Tls13Fingerprint,
     params: &HelloParams<'_>,
     rng: &mut impl Rng,
     p256: &mut impl FnMut() -> Result<Vec<u8>, TlsError>,
 ) -> Result<Vec<u8>, TlsError> {
+    let spec = spec.spec();
     let grease = Grease::from_rng(rng);
     let order = permute_extensions(spec, rng);
 
     let mut body = Vec::with_capacity(1024);
-    body.extend_from_slice(&[0x03, 0x03]);
+    put_u16(&mut body, TLS12);
     body.extend_from_slice(params.random);
     body.push(SESSION_ID_LEN as u8);
     body.extend_from_slice(&[0u8; SESSION_ID_LEN]);
@@ -447,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_client_hello_vectors_across_all_profiles() {
+    fn deterministic_client_hello_vectors_for_tls13_profiles() {
         let ek = vec![0x42u8; 1184];
         let random = [0x11u8; 32];
         let x25519 = [0x22u8; 32];
@@ -568,30 +590,8 @@ mod tests {
                 },
             ),
             (
-                "android",
-                ClientFingerprint::Android.spec().unwrap(),
-                HelloParams {
-                    server_name: Some("example.com"),
-                    alpn: HelloAlpn::Standard(&[]),
-                    random: &random,
-                    x25519_public: &x25519,
-                    mlkem_encapsulation_key: None,
-                },
-            ),
-            (
                 "edge",
                 ClientFingerprint::Edge.spec().unwrap(),
-                HelloParams {
-                    server_name: Some("example.com"),
-                    alpn: HelloAlpn::Standard(&[]),
-                    random: &random,
-                    x25519_public: &x25519,
-                    mlkem_encapsulation_key: None,
-                },
-            ),
-            (
-                "360",
-                ClientFingerprint::Qihoo360.spec().unwrap(),
                 HelloParams {
                     server_name: Some("example.com"),
                     alpn: HelloAlpn::Standard(&[]),
@@ -622,20 +622,9 @@ mod tests {
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
-            (
-                "jls-native-no-mlkem",
-                &crate::jls::NATIVE,
-                HelloParams {
-                    server_name: Some("jls.test"),
-                    alpn: HelloAlpn::Jls(&[]),
-                    random: &random,
-                    x25519_public: &x25519,
-                    mlkem_encapsulation_key: None,
-                },
-            ),
         ];
 
-        let expected: [(&str, usize, &str); 16] = [
+        let expected: [(&str, usize, &str); 13] = [
             (
                 "chrome-mlkem",
                 1716,
@@ -687,19 +676,9 @@ mod tests {
                 "3c9c7b4e6974f8352447e141063479bf322f23dcf8b25c2348ca5e9ca0c4ec70",
             ),
             (
-                "android",
-                181,
-                "df747aec38282e8b25bb5250909efaca0c09b94b2413f1953a090df79b18d9e4",
-            ),
-            (
                 "edge",
                 512,
                 "1ada1be2eed69c3e5ac5f323162cd8b7aff4823560f089fb228d61f95b3d79cf",
-            ),
-            (
-                "360",
-                241,
-                "98f02586e73b75562549f83176b0573a1a9d1f22278d3f28af36ed086f1b8d63",
             ),
             (
                 "qq",
@@ -711,20 +690,22 @@ mod tests {
                 1513,
                 "d38493f988ca1373c43dd2207381449f7f127a2f1565072fda8e8f984c686918",
             ),
-            (
-                "jls-native-no-mlkem",
-                273,
-                "e91c0fcc35d75190acfb955dc795d873b50b956c8ae325e41111e0d34802e04c",
-            ),
         ];
 
         assert_eq!(cases.len(), expected.len());
-        for (idx, ((name, spec, params), (exp_name, exp_len, exp_sha))) in
-            cases.iter().zip(expected.iter()).enumerate()
+        let seeds = (0..16).filter(|index| ![10, 12, 15].contains(index));
+        for (seed, ((name, spec, params), (exp_name, exp_len, exp_sha))) in
+            seeds.zip(cases.iter().zip(expected.iter()))
         {
             assert_eq!(name, exp_name);
-            let mut rng = StdRng::seed_from_u64(0x57c4_4b00 + idx as u64);
-            let bytes = build_client_hello_with(spec, params, &mut rng, &mut fixed_p256).unwrap();
+            let mut rng = StdRng::seed_from_u64(0x57c4_4b00 + seed);
+            let bytes = build_client_hello_with(
+                Tls13Fingerprint::new(spec).unwrap(),
+                params,
+                &mut rng,
+                &mut fixed_p256,
+            )
+            .unwrap();
             assert_eq!(bytes[0], 1, "{name}");
             assert_eq!(
                 &bytes[SESSION_ID_OFFSET..SESSION_ID_OFFSET + SESSION_ID_LEN],
@@ -741,7 +722,7 @@ mod tests {
         for bad in [&empty, &too_long] {
             let mut rng = StdRng::seed_from_u64(1);
             let err = build_client_hello_with(
-                ClientFingerprint::Chrome.spec().unwrap(),
+                Tls13Fingerprint::new(ClientFingerprint::Chrome.spec().unwrap()).unwrap(),
                 &HelloParams {
                     server_name: Some("example.com"),
                     alpn: HelloAlpn::Standard(bad),

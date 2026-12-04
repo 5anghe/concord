@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, timeout};
 
 use super::support::{Ca, ServerSpec, server_config};
+use crate::server::ServeOutcome;
 use crate::server::{JlsServer, JlsServerOptions};
 use crate::tls13::schedule::{
     CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, RecordKey, Suite,
@@ -211,7 +212,7 @@ async fn start_concord_direct(dest: SocketAddr, rate_limit_bps: u64) -> SocketAd
         while let Ok((client, _)) = listener.accept().await {
             let server = server.clone();
             tokio::spawn(async move {
-                if let Ok(mut accepted) = server
+                if let Ok(ServeOutcome::Established(mut accepted)) = server
                     .serve(Box::new(client), move || async move {
                         let d = TcpStream::connect(dest).await?;
                         Ok(Box::new(d) as BoxStream)

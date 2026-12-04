@@ -2,7 +2,7 @@ use std::io;
 use std::time::Duration;
 
 use concord_common::BoxStream;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use tokio::time::{Instant, sleep_until};
 
 /// `mihomo/transport/jls/jls.go:22-25`.
@@ -74,43 +74,39 @@ pub(crate) async fn relay_fallback(
     let (mut dest_r, mut dest_w) = split(dest);
     let chunk = burst_bytes(rate_limit_bps);
 
-    let upload = async {
-        let mut limiter = BitRateLimiter::new(rate_limit_bps);
-        if !prefix.is_empty() {
-            write_paced(&mut dest_w, &prefix, chunk, &mut limiter).await?;
+    let upload = copy_paced(&mut client_r, &mut dest_w, &prefix, chunk, rate_limit_bps);
+    let download = copy_paced(&mut dest_r, &mut client_w, &[], chunk, rate_limit_bps);
+    if let Err(err) = tokio::try_join!(upload, download) {
+        // Give both writers a chance to send EOF. A blocked shutdown must not delay dropping
+        // the streams or returning the original error.
+        tokio::select! {
+            biased;
+            _ = async { tokio::join!(dest_w.shutdown(), client_w.shutdown()) } => {}
+            () = std::future::ready(()) => {}
         }
-        let mut buf = vec![0u8; chunk];
-        loop {
-            let n = client_r.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            let slice = buf.get(..n).unwrap_or_default();
-            write_paced(&mut dest_w, slice, chunk, &mut limiter).await?;
-        }
-        let _ = dest_w.shutdown().await;
-        io::Result::Ok(())
-    };
+        return Err(err);
+    }
+    Ok(())
+}
 
-    let download = async {
-        let mut limiter = BitRateLimiter::new(rate_limit_bps);
-        let mut buf = vec![0u8; chunk];
-        loop {
-            let n = dest_r.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            limiter.wait_n(n).await;
-            let slice = buf.get(..n).unwrap_or_default();
-            client_w.write_all(slice).await?;
-            client_w.flush().await?;
-        }
-        let _ = client_w.shutdown().await;
-        io::Result::Ok(())
-    };
-
-    let (up, down) = tokio::join!(upload, download);
-    up.and(down)
+async fn copy_paced(
+    reader: &mut ReadHalf<BoxStream>,
+    writer: &mut WriteHalf<BoxStream>,
+    prefix: &[u8],
+    chunk: usize,
+    rate: u64,
+) -> io::Result<()> {
+    let mut limiter = BitRateLimiter::new(rate);
+    if !prefix.is_empty() {
+        write_paced(writer, prefix, chunk, &mut limiter).await?;
+    }
+    let mut buf = vec![0u8; chunk];
+    while let n @ 1.. = reader.read(&mut buf).await? {
+        let bytes = buf.get(..n).unwrap_or_default();
+        write_paced(writer, bytes, chunk, &mut limiter).await?;
+    }
+    let _ = writer.shutdown().await;
+    Ok(())
 }
 
 async fn write_paced<W: AsyncWrite + Unpin>(

@@ -8,6 +8,7 @@ use crate::fingerprints::{GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768};
 
 pub(crate) const X25519_KEY: usize = 32;
 pub(crate) const MLKEM768_KEY: usize = 1184;
+pub(crate) const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 const MLKEM1024_KEY: usize = 1568;
 pub(crate) const GROUP_SECP384R1: u16 = 0x0018;
 pub(crate) const GROUP_SECP521R1: u16 = 0x0019;

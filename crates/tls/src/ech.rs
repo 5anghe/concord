@@ -6,32 +6,23 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use boring::error::ErrorStack;
 use boring::hpke::HpkeKey;
-use boring::pkey::{Id, PKey};
 use boring::ssl::SslEchKeys;
 use concord_common::sync::lock;
 use rustls::PeerIncompatible;
 use rustls::internal::msgs::codec::Codec;
 
 use crate::TlsError;
+use crate::tls13::wire::EXT_ECH;
 
-const ECH_VERSION: u16 = 0xfe0d;
 const KEM_X25519_HKDF_SHA256: u16 = 0x0020;
-const KDF_HKDF_SHA256: u16 = 0x0001;
-const AEAD_AES_128_GCM: u16 = 0x0001;
-const AEAD_AES_256_GCM: u16 = 0x0002;
-const AEAD_CHACHA20_POLY1305: u16 = 0x0003;
 const ECH_CONFIG_HEADER_LEN: usize = 7;
-const PEM_LINE_LEN: usize = 64;
-const X25519_KEY_LEN: usize = 32;
 const PEM_BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
 const PEM_END_PREFIX: &[u8] = b"\n-----END ";
 const PEM_TRAILER: &[u8] = b"-----";
 const ECH_KEYS_TYPE: &[u8] = b"ECH KEYS";
-const PEM_BEGIN: &str = "-----BEGIN ECH KEYS-----";
-const PEM_END: &str = "-----END ECH KEYS-----";
 const GO_PEM_BASE64: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
     GeneralPurposeConfig::new()
@@ -78,7 +69,7 @@ fn parse_config_kem(config: &[u8]) -> Result<u16, EchKeyError> {
     let [v0, v1, l0, l1, _, k0, k1] = *header;
     let version = u16::from_be_bytes([v0, v1]);
     let body_len = usize::from(u16::from_be_bytes([l0, l1]));
-    if version != ECH_VERSION || body_len + 4 != config.len() {
+    if version != EXT_ECH || body_len + 4 != config.len() {
         return Err(EchKeyError::Malformed("error parsing config"));
     }
     Ok(u16::from_be_bytes([k0, k1]))
@@ -243,77 +234,6 @@ pub(crate) fn build_ssl_ech_keys(pem_bytes: &[u8]) -> Result<SslEchKeys, EchKeyE
         builder.add_key(true, &entry.config, key)?;
     }
     Ok(builder.build())
-}
-
-fn push_u16_prefixed(out: &mut Vec<u8>, body: &[u8]) -> Result<(), EchKeyError> {
-    let len = u16::try_from(body.len()).map_err(|_| EchKeyError::Malformed("length overflow"))?;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(body);
-    Ok(())
-}
-
-fn marshal_ech_config(
-    config_id: u8,
-    public_key: &[u8],
-    public_name: &str,
-) -> Result<Vec<u8>, EchKeyError> {
-    let name_len =
-        u8::try_from(public_name.len()).map_err(|_| EchKeyError::Malformed("public_name"))?;
-    let mut contents = Vec::new();
-    contents.push(config_id);
-    contents.extend_from_slice(&KEM_X25519_HKDF_SHA256.to_be_bytes());
-    push_u16_prefixed(&mut contents, public_key)?;
-    let mut suites = Vec::new();
-    for aead in [AEAD_AES_128_GCM, AEAD_AES_256_GCM, AEAD_CHACHA20_POLY1305] {
-        suites.extend_from_slice(&KDF_HKDF_SHA256.to_be_bytes());
-        suites.extend_from_slice(&aead.to_be_bytes());
-    }
-    push_u16_prefixed(&mut contents, &suites)?;
-    contents.push(0);
-    contents.push(name_len);
-    contents.extend_from_slice(public_name.as_bytes());
-    contents.extend_from_slice(&0u16.to_be_bytes());
-
-    let mut out = Vec::with_capacity(4 + contents.len());
-    out.extend_from_slice(&ECH_VERSION.to_be_bytes());
-    push_u16_prefixed(&mut out, &contents)?;
-    Ok(out)
-}
-
-/// Generates an X25519 ECH keypair in mihomo's format: `(ech_config_list_base64, ech_keys_pem)`.
-pub fn generate_ech_keypair(public_name: &str) -> Result<(String, String), EchKeyError> {
-    generate_ech_keypair_with_id(0, public_name)
-}
-
-pub fn generate_ech_keypair_with_id(
-    config_id: u8,
-    public_name: &str,
-) -> Result<(String, String), EchKeyError> {
-    let key = PKey::generate(Id::X25519)?;
-    let mut priv_buf = [0u8; X25519_KEY_LEN];
-    let mut pub_buf = [0u8; X25519_KEY_LEN];
-    let priv_key = key.raw_private_key(&mut priv_buf)?;
-    let pub_key = key.raw_public_key(&mut pub_buf)?;
-    let ech_config = marshal_ech_config(config_id, pub_key, public_name)?;
-
-    let mut config_list = Vec::new();
-    push_u16_prefixed(&mut config_list, &ech_config)?;
-    let mut key_raw = Vec::new();
-    push_u16_prefixed(&mut key_raw, priv_key)?;
-    push_u16_prefixed(&mut key_raw, &ech_config)?;
-
-    let mut pem = String::from(PEM_BEGIN);
-    pem.push('\n');
-    let encoded = STANDARD.encode(&key_raw);
-    for chunk in encoded.as_bytes().chunks(PEM_LINE_LEN) {
-        if let Ok(line) = std::str::from_utf8(chunk) {
-            pem.push_str(line);
-            pem.push('\n');
-        }
-    }
-    pem.push_str(PEM_END);
-    pem.push('\n');
-    Ok((STANDARD.encode(&config_list), pem))
 }
 
 /// Where the `ECHConfigList` of a server comes from when the node does not carry one.

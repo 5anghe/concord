@@ -3,16 +3,22 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use concord_common::BoxStream;
+
 use super::flight::{AwaitingFinished, TrafficSecrets};
 use super::schedule::{
     CT_ALERT, CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, MAX_PLAINTEXT, RecordKey,
-    TAG_LEN,
+    Suite, TAG_LEN,
 };
+use super::stream::Tls13Stream;
 use super::wire::{
-    CLOSE_NOTIFY, HS_CERTIFICATE, HS_FINISHED, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE,
+    CLOSE_NOTIFY, HS_CERTIFICATE, HS_FINISHED, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE, TLS12,
 };
+use crate::ciphers::tls13_keys;
 use crate::error::invalid_data;
+use crate::record::RecordStream;
 use crate::record_io::RECORD_HEADER_LEN as HEADER;
+use crate::record_io::RecordIo;
 
 /// How long the client has for its Finished once the server's flight is out.
 pub(crate) const FINISHED_TIMEOUT: Duration = Duration::from_secs(15);
@@ -43,6 +49,27 @@ pub(crate) struct Finished {
     /// What the client sent after the record that carried its Finished.
     pub(crate) leftover: Vec<u8>,
     pub(crate) server_key: RecordKey,
+}
+
+impl Finished {
+    pub(crate) fn into_stream(
+        self,
+        client: BoxStream,
+        suite: Suite,
+        group: u16,
+        alpn: Option<Vec<u8>>,
+    ) -> io::Result<Tls13Stream> {
+        let keys = tls13_keys(
+            suite,
+            self.secrets.server,
+            self.secrets.client,
+            self.server_key.next_sequence(),
+            0,
+        )?;
+        let records =
+            RecordStream::new(RecordIo::new(client), keys, alpn, self.leftover, Vec::new());
+        Ok(Tls13Stream::new(records.serving(), group))
+    }
 }
 
 /// Reads an authenticated TLS 1.3 client's Finished directly (no concurrent `dest`),
@@ -228,7 +255,7 @@ fn record_header(raw: &[u8]) -> Result<Option<([u8; HEADER], usize)>, Refusal> {
     };
     let [kind, major, minor, hi, lo] = header;
     let len = usize::from(u16::from_be_bytes([hi, lo]));
-    if kind == SSL2 || [major, minor] != [3, 3] {
+    if kind == SSL2 || [major, minor] != TLS12.to_be_bytes() {
         return Err(refused(PROTOCOL_VERSION, "TLS 1.3: client record version"));
     }
     if len > MAX_CIPHERTEXT {

@@ -11,10 +11,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::reality::server::testing::reality_cert;
-use crate::reality::server::{
-    ClientHello, RealityAuth, RealityCert, ServerFlight, mirror_client_hello, server_share,
-};
+use crate::reality::server::{ClientHello, RealityAuth, RealityCert, mirror_client_hello};
 use crate::reality::{CT_APPLICATION_DATA, CT_HANDSHAKE, RecordKey, Suite, put_u24};
+
+use crate::tls13::flight::ServerFlight;
+use crate::tls13::share::server_share;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -100,10 +101,9 @@ impl MockReality {
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S) -> io::Result<()> {
         let hello = mirror_client_hello(&mut io, &mut tokio::io::sink())
             .await?
-            .hello
             .ok_or_else(|| bad("not a ClientHello"))?
             .message;
-        let parsed = ClientHello::parse(&hello).map_err(|err| bad(&format!("{err:?}")))?;
+        let parsed = ClientHello::parse(&hello).ok_or_else(|| bad("unparsable ClientHello"))?;
 
         if self.fault == Fault::Garbage {
             io.write_all(&[0x99; 600]).await?;

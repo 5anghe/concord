@@ -1,23 +1,13 @@
+use crate::tls13::wire::{
+    EXT_ALPN, EXT_COOKIE, EXT_EC_POINT_FORMATS, EXT_ECH, EXT_EXTENDED_MASTER_SECRET, EXT_KEY_SHARE,
+    EXT_PRE_SHARED_KEY, EXT_RENEGOTIATION_INFO, EXT_SCT, EXT_SERVER_NAME, EXT_SESSION_TICKET,
+    EXT_STATUS_REQUEST, EXT_SUPPORTED_VERSIONS, HS_SERVER_HELLO, put_len16,
+};
+use std::collections::HashSet;
 use std::io;
 
-use super::super::handshake::HS_SERVER_HELLO;
-use super::super::hello::put_len16;
-use super::hello::{KEY_SHARE, SERVER_NAME, SUPPORTED_VERSIONS};
 use crate::error::invalid_data;
-use crate::tls13::wire::{
-    Cursor, Extensions, KeyShareEntry, SeenExtensions, ServerHelloView, parse_alpn_single, put_u24,
-};
-
-const STATUS_REQUEST: u16 = 5;
-const SUPPORTED_POINTS: u16 = 11;
-const ALPN: u16 = 16;
-const SCT: u16 = 18;
-const EXTENDED_MASTER_SECRET: u16 = 23;
-const SESSION_TICKET: u16 = 35;
-const PRE_SHARED_KEY: u16 = 41;
-const COOKIE: u16 = 44;
-const ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
-const RENEGOTIATION_INFO: u16 = 0xff01;
+use crate::tls13::wire::{Cursor, KeyShareEntry, ServerHelloView, parse_alpn_single, put_u24};
 
 /// Go's `serverHelloMsg` in metacubex/utls `v1.9.0-alpha.1`: the fields `unmarshal` reads
 /// (`handshake_messages.go:905-1037`), which `marshal` writes back in its own order
@@ -58,40 +48,29 @@ impl<'a> ServerHelloMsg<'a> {
             compression_method: view.compression_method,
             ..ServerHelloMsg::default()
         };
-        // Initialize the deduplication set lazily on the first parsed extension so absent
-        // or empty extension blocks return without touching `HashSet::new()`.
-        let mut seen = SeenExtensions::default();
-        hello.apply_extensions(view.extensions(), &mut seen)?;
-        Some(hello)
-    }
-
-    fn apply_extensions(
-        &mut self,
-        extensions: Extensions<'a>,
-        seen: &mut SeenExtensions,
-    ) -> Option<()> {
-        for ext in extensions {
+        let mut seen = HashSet::new();
+        for ext in view.extensions() {
             let (kind, data) = ext.ok()?;
             if !seen.insert(kind) {
                 return None;
             }
-            self.extension(kind, data)?;
+            hello.extension(kind, data)?;
         }
-        Some(())
+        Some(hello)
     }
 
     fn extension(&mut self, kind: u16, data: &'a [u8]) -> Option<()> {
         let mut ext = Cursor::new(data);
         match kind {
-            STATUS_REQUEST => self.ocsp_stapling = true,
-            SESSION_TICKET => self.ticket_supported = true,
-            RENEGOTIATION_INFO => self.secure_renegotiation = Some(ext.vec8().ok()?),
-            EXTENDED_MASTER_SECRET => self.extended_master_secret = true,
-            ALPN => {
+            EXT_STATUS_REQUEST => self.ocsp_stapling = true,
+            EXT_SESSION_TICKET => self.ticket_supported = true,
+            EXT_RENEGOTIATION_INFO => self.secure_renegotiation = Some(ext.vec8().ok()?),
+            EXT_EXTENDED_MASTER_SECRET => self.extended_master_secret = true,
+            EXT_ALPN => {
                 self.alpn_protocol = parse_alpn_single(data)?;
                 return Some(());
             }
-            SCT => {
+            EXT_SCT => {
                 let mut list = Cursor::new(ext.vec16().ok()?);
                 if list.is_empty() {
                     return None;
@@ -104,14 +83,14 @@ impl<'a> ServerHelloMsg<'a> {
                     self.scts.push(sct);
                 }
             }
-            SUPPORTED_VERSIONS => self.supported_version = ext.u16().ok()?,
-            COOKIE => {
+            EXT_SUPPORTED_VERSIONS => self.supported_version = ext.u16().ok()?,
+            EXT_COOKIE => {
                 self.cookie = ext.vec16().ok()?;
                 if self.cookie.is_empty() {
                     return None;
                 }
             }
-            KEY_SHARE => {
+            EXT_KEY_SHARE => {
                 if let &[hi, lo] = data {
                     self.selected_group = u16::from_be_bytes([hi, lo]);
                 } else {
@@ -121,16 +100,16 @@ impl<'a> ServerHelloMsg<'a> {
                 }
                 return Some(());
             }
-            PRE_SHARED_KEY => self.selected_identity = Some(ext.u16().ok()?),
-            SUPPORTED_POINTS => {
+            EXT_PRE_SHARED_KEY => self.selected_identity = Some(ext.u16().ok()?),
+            EXT_EC_POINT_FORMATS => {
                 self.supported_points = ext.vec8().ok()?;
                 if self.supported_points.is_empty() {
                     return None;
                 }
             }
-            ENCRYPTED_CLIENT_HELLO => self.encrypted_client_hello = ext.take(data.len()).ok()?,
-            SERVER_NAME if data.is_empty() => self.server_name_ack = true,
-            SERVER_NAME => return None,
+            EXT_ECH => self.encrypted_client_hello = ext.take(data.len()).ok()?,
+            EXT_SERVER_NAME if data.is_empty() => self.server_name_ack = true,
+            EXT_SERVER_NAME => return None,
             _ => return Some(()),
         }
         ext.is_empty().then_some(())
@@ -139,60 +118,60 @@ impl<'a> ServerHelloMsg<'a> {
     pub(super) fn marshal(&self) -> io::Result<Vec<u8>> {
         let mut exts = Vec::new();
         if self.ocsp_stapling {
-            add(&mut exts, STATUS_REQUEST, &[])?;
+            add(&mut exts, EXT_STATUS_REQUEST, &[])?;
         }
         if self.ticket_supported {
-            add(&mut exts, SESSION_TICKET, &[])?;
+            add(&mut exts, EXT_SESSION_TICKET, &[])?;
         }
         if let Some(renegotiation) = self.secure_renegotiation {
-            add(&mut exts, RENEGOTIATION_INFO, &vec8(renegotiation)?)?;
+            add(&mut exts, EXT_RENEGOTIATION_INFO, &vec8(renegotiation)?)?;
         }
         if self.extended_master_secret {
-            add(&mut exts, EXTENDED_MASTER_SECRET, &[])?;
+            add(&mut exts, EXT_EXTENDED_MASTER_SECRET, &[])?;
         }
         if !self.alpn_protocol.is_empty() {
-            add(&mut exts, ALPN, &vec16(&vec8(self.alpn_protocol)?)?)?;
+            add(&mut exts, EXT_ALPN, &vec16(&vec8(self.alpn_protocol)?)?)?;
         }
         if !self.scts.is_empty() {
             let mut list = Vec::new();
             for sct in &self.scts {
                 list.extend_from_slice(&vec16(sct)?);
             }
-            add(&mut exts, SCT, &vec16(&list)?)?;
+            add(&mut exts, EXT_SCT, &vec16(&list)?)?;
         }
         if self.supported_version != 0 {
             add(
                 &mut exts,
-                SUPPORTED_VERSIONS,
+                EXT_SUPPORTED_VERSIONS,
                 &self.supported_version.to_be_bytes(),
             )?;
         }
         if self.share_group != 0 {
             let mut share = self.share_group.to_be_bytes().to_vec();
             share.extend_from_slice(&vec16(self.share)?);
-            add(&mut exts, KEY_SHARE, &share)?;
+            add(&mut exts, EXT_KEY_SHARE, &share)?;
         }
         if let Some(identity) = self.selected_identity {
-            add(&mut exts, PRE_SHARED_KEY, &identity.to_be_bytes())?;
+            add(&mut exts, EXT_PRE_SHARED_KEY, &identity.to_be_bytes())?;
         }
         if !self.cookie.is_empty() {
-            add(&mut exts, COOKIE, &vec16(self.cookie)?)?;
+            add(&mut exts, EXT_COOKIE, &vec16(self.cookie)?)?;
         }
         if self.selected_group != 0 {
-            add(&mut exts, KEY_SHARE, &self.selected_group.to_be_bytes())?;
+            add(&mut exts, EXT_KEY_SHARE, &self.selected_group.to_be_bytes())?;
         }
         if !self.supported_points.is_empty() {
-            add(&mut exts, SUPPORTED_POINTS, &vec8(self.supported_points)?)?;
-        }
-        if !self.encrypted_client_hello.is_empty() {
             add(
                 &mut exts,
-                ENCRYPTED_CLIENT_HELLO,
-                self.encrypted_client_hello,
+                EXT_EC_POINT_FORMATS,
+                &vec8(self.supported_points)?,
             )?;
         }
+        if !self.encrypted_client_hello.is_empty() {
+            add(&mut exts, EXT_ECH, self.encrypted_client_hello)?;
+        }
         if self.server_name_ack {
-            add(&mut exts, SERVER_NAME, &[])?;
+            add(&mut exts, EXT_SERVER_NAME, &[])?;
         }
         if self.random.len() != 32 {
             return Err(invalid_data("REALITY: ServerHello random"));
@@ -244,19 +223,19 @@ mod tests {
 
     fn every_extension_in_gos_order() -> Vec<Vec<u8>> {
         vec![
-            extension(STATUS_REQUEST, &[]),
-            extension(SESSION_TICKET, &[]),
-            extension(RENEGOTIATION_INFO, &[2, 7, 7]),
-            extension(EXTENDED_MASTER_SECRET, &[]),
-            extension(ALPN, &[0, 3, 2, b'h', b'2']),
-            extension(SCT, &[0, 7, 0, 2, 1, 2, 0, 1, 3]),
-            extension(SUPPORTED_VERSIONS, &[3, 4]),
-            extension(KEY_SHARE, &[0, 29, 0, 2, 8, 8]),
-            extension(PRE_SHARED_KEY, &[0, 1]),
-            extension(COOKIE, &[0, 1, 6]),
-            extension(SUPPORTED_POINTS, &[1, 0]),
-            extension(ENCRYPTED_CLIENT_HELLO, &[4, 4]),
-            extension(SERVER_NAME, &[]),
+            extension(EXT_STATUS_REQUEST, &[]),
+            extension(35, &[]),
+            extension(EXT_RENEGOTIATION_INFO, &[2, 7, 7]),
+            extension(EXT_EXTENDED_MASTER_SECRET, &[]),
+            extension(EXT_ALPN, &[0, 3, 2, b'h', b'2']),
+            extension(EXT_SCT, &[0, 7, 0, 2, 1, 2, 0, 1, 3]),
+            extension(EXT_SUPPORTED_VERSIONS, &[3, 4]),
+            extension(EXT_KEY_SHARE, &[0, 29, 0, 2, 8, 8]),
+            extension(EXT_PRE_SHARED_KEY, &[0, 1]),
+            extension(EXT_COOKIE, &[0, 1, 6]),
+            extension(EXT_EC_POINT_FORMATS, &[1, 0]),
+            extension(0xfe0d, &[4, 4]),
+            extension(EXT_SERVER_NAME, &[]),
         ]
     }
 
@@ -264,7 +243,7 @@ mod tests {
     fn a_hello_in_gos_order_is_written_back_byte_for_byte() {
         for message in [
             with(&every_extension_in_gos_order()),
-            with(&[extension(KEY_SHARE, &[0, 29])]),
+            with(&[extension(EXT_KEY_SHARE, &[0, 29])]),
             server_hello_with(0x1301, None),
         ] {
             let hello = ServerHelloMsg::unmarshal(&message).unwrap();
@@ -279,17 +258,17 @@ mod tests {
     #[test]
     fn dests_order_gives_way_to_gos_and_unknown_extensions_are_dropped() {
         let message = with(&[
-            extension(KEY_SHARE, &[0, 29, 0, 2, 8, 8]),
+            extension(EXT_KEY_SHARE, &[0, 29, 0, 2, 8, 8]),
             extension(0x1234, &[1, 2, 3]),
-            extension(SUPPORTED_VERSIONS, &[3, 4]),
+            extension(EXT_SUPPORTED_VERSIONS, &[3, 4]),
         ]);
         let written = ServerHelloMsg::unmarshal(&message)
             .unwrap()
             .marshal()
             .unwrap();
         let wanted = with(&[
-            extension(SUPPORTED_VERSIONS, &[3, 4]),
-            extension(KEY_SHARE, &[0, 29, 0, 2, 8, 8]),
+            extension(EXT_SUPPORTED_VERSIONS, &[3, 4]),
+            extension(EXT_KEY_SHARE, &[0, 29, 0, 2, 8, 8]),
         ]);
         assert_eq!(written, wanted);
     }
@@ -297,27 +276,24 @@ mod tests {
     #[test]
     fn a_hello_go_would_not_unmarshal_is_refused() {
         let refused = [
-            with(&[
-                extension(SESSION_TICKET, &[]),
-                extension(SESSION_TICKET, &[]),
-            ]),
-            with(&[extension(SUPPORTED_VERSIONS, &[3, 4, 0])]),
-            with(&[extension(ALPN, &[0, 0])]),
-            with(&[extension(ALPN, &[0, 1, 0])]),
-            with(&[extension(ALPN, &[0, 4, 1, b'a', 1, b'b'])]),
-            with(&[extension(SCT, &[0, 0])]),
-            with(&[extension(SCT, &[0, 2, 0, 0])]),
-            with(&[extension(COOKIE, &[0, 0])]),
-            with(&[extension(SUPPORTED_POINTS, &[0])]),
-            with(&[extension(SERVER_NAME, &[0])]),
-            with(&[extension(KEY_SHARE, &[0, 29, 0, 2, 8])]),
-            with(&[extension(KEY_SHARE, &[0, 29, 0, 2, 8, 9, 0xff])]),
+            with(&[extension(35, &[]), extension(35, &[])]),
+            with(&[extension(EXT_SUPPORTED_VERSIONS, &[3, 4, 0])]),
+            with(&[extension(EXT_ALPN, &[0, 0])]),
+            with(&[extension(EXT_ALPN, &[0, 1, 0])]),
+            with(&[extension(EXT_ALPN, &[0, 4, 1, b'a', 1, b'b'])]),
+            with(&[extension(EXT_SCT, &[0, 0])]),
+            with(&[extension(EXT_SCT, &[0, 2, 0, 0])]),
+            with(&[extension(EXT_COOKIE, &[0, 0])]),
+            with(&[extension(EXT_EC_POINT_FORMATS, &[0])]),
+            with(&[extension(EXT_SERVER_NAME, &[0])]),
+            with(&[extension(EXT_KEY_SHARE, &[0, 29, 0, 2, 8])]),
+            with(&[extension(EXT_KEY_SHARE, &[0, 29, 0, 2, 8, 9, 0xff])]),
             with(&[extension(0x1234, &[1]), extension(0x1234, &[2])]),
-            with(&[extension(STATUS_REQUEST, &[0])]),
-            with(&[extension(SESSION_TICKET, &[0])]),
-            with(&[extension(EXTENDED_MASTER_SECRET, &[0])]),
-            with(&[extension(RENEGOTIATION_INFO, &[1, 7, 0])]),
-            with(&[extension(PRE_SHARED_KEY, &[0, 1, 0])]),
+            with(&[extension(EXT_STATUS_REQUEST, &[0])]),
+            with(&[extension(35, &[0])]),
+            with(&[extension(EXT_EXTENDED_MASTER_SECRET, &[0])]),
+            with(&[extension(EXT_RENEGOTIATION_INFO, &[1, 7, 0])]),
+            with(&[extension(EXT_PRE_SHARED_KEY, &[0, 1, 0])]),
             server_hello_with(0x1301, Some(&[0])),
             [server_hello_with(0x1301, Some(&[])), vec![0]].concat(),
             server_hello_with(0x1301, None)[..40].to_vec(),
@@ -327,40 +303,5 @@ mod tests {
         }
         let unknown_with_trailing = with(&[extension(0x1234, &[0, 9, 9])]);
         assert!(ServerHelloMsg::unmarshal(&unknown_with_trailing).is_some());
-    }
-
-    #[test]
-    fn empty_extension_paths_skip_dedup_set_initialization() {
-        for message in [
-            server_hello_with(0x1301, None),
-            server_hello_with(0x1301, Some(&[])),
-        ] {
-            let view = ServerHelloView::parse_go_unmarshal(&message).unwrap();
-            let mut hello = ServerHelloMsg::default();
-            let mut seen = SeenExtensions::default();
-            assert_eq!(
-                hello.apply_extensions(view.extensions(), &mut seen),
-                Some(())
-            );
-            assert_eq!(seen.len(), None);
-            assert!(ServerHelloMsg::unmarshal(&message).is_some());
-        }
-
-        let truncated_first = server_hello_with(0x1301, Some(&[0]));
-        let view = ServerHelloView::parse_go_unmarshal(&truncated_first).unwrap();
-        let mut hello = ServerHelloMsg::default();
-        let mut seen = SeenExtensions::default();
-        assert_eq!(hello.apply_extensions(view.extensions(), &mut seen), None);
-        assert_eq!(seen.len(), None);
-
-        let with_ext = with(&[extension(KEY_SHARE, &[0, 29])]);
-        let view = ServerHelloView::parse_go_unmarshal(&with_ext).unwrap();
-        let mut hello = ServerHelloMsg::default();
-        let mut seen = SeenExtensions::default();
-        assert_eq!(
-            hello.apply_extensions(view.extensions(), &mut seen),
-            Some(())
-        );
-        assert_eq!(seen.len(), Some(1));
     }
 }

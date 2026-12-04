@@ -11,27 +11,32 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
+use super::ech_server_records::ech_connector;
 use super::support::{Ca, Sealer, key_pem_of, pem_of};
-use crate::ech::{EchKeyError, build_ssl_ech_keys, parse_ech_keys_pem};
+use crate::ech::{EchKeyError, build_ssl_ech_keys, parse_ech_keys_pem, retry_list};
 use crate::policy::provider;
-use crate::server::{
-    Certs, ClientAuth, EchKeys, ServerOptions, TlsServer, generate_ech_keypair,
-    generate_ech_keypair_with_id,
-};
+use crate::server::{Certs, ClientAuth, EchCerts, EchKeys, ServerOptions, TcpCerts, TlsServer};
 use crate::{ClientFingerprint, TlsConn, TlsConnector, TlsOptions};
 
 const PUBLIC_NAME: &str = "public.ech.test";
 const INNER_NAME: &str = "inner.ech.test";
 
-fn certs_of(ca: &Ca, names: &[&str]) -> Arc<Certs> {
-    let leaf = ca.leaf(names);
-    Arc::new(
-        Certs::new(
-            pem_of(leaf.leaf_der()).as_bytes(),
-            key_pem_of(&leaf.key_der).as_bytes(),
+fn certs_for(
+    kind: ServerKind,
+    leaf: &super::support::Leaf,
+    ech_keys: Option<Arc<EchKeys>>,
+) -> TcpCerts {
+    let cert_pem = pem_of(leaf.leaf_der());
+    let key_pem = key_pem_of(&leaf.key_der);
+    match kind {
+        ServerKind::Rustls => {
+            Arc::new(Certs::new(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap()).into()
+        }
+        ServerKind::BoringEch => Arc::new(
+            EchCerts::new(cert_pem.as_bytes(), key_pem.as_bytes(), ech_keys.unwrap()).unwrap(),
         )
-        .unwrap(),
-    )
+        .into(),
+    }
 }
 
 fn decode_list(b64: &str) -> Vec<u8> {
@@ -60,17 +65,17 @@ fn concat_ech_pems(pems: &[&str]) -> String {
 
 #[test]
 fn ech_key_pem_parser_validates_format_and_rejects_non_x25519_kem() {
-    let (cfg_b64, pem) = generate_ech_keypair(PUBLIC_NAME).unwrap();
+    let (cfg_b64, pem) = concord_test_support::ech::FIRST;
     let parsed = parse_ech_keys_pem(pem.as_bytes()).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].kem_id, 0x0020);
     assert_eq!(parsed[0].private_key.len(), 32);
-    let list = decode_list(&cfg_b64);
+    let list = decode_list(cfg_b64);
     assert_eq!(&list[2..], parsed[0].config.as_slice());
     assert!(build_ssl_ech_keys(pem.as_bytes()).is_ok());
 
-    let (_, pem2) = generate_ech_keypair_with_id(2, PUBLIC_NAME).unwrap();
-    let multi = concat_ech_pems(&[&pem, &pem2]);
+    let (_, pem2) = concord_test_support::ech::SECOND;
+    let multi = concat_ech_pems(&[pem, pem2]);
     assert_eq!(parse_ech_keys_pem(multi.as_bytes()).unwrap().len(), 2);
     assert!(build_ssl_ech_keys(multi.as_bytes()).is_ok());
 
@@ -143,17 +148,7 @@ fn ech_key_pem_parser_validates_format_and_rejects_non_x25519_kem() {
     raw_for_padding.extend_from_slice(&parsed[0].private_key);
     raw_for_padding.extend_from_slice(&(parsed[0].config.len() as u16).to_be_bytes());
     raw_for_padding.extend_from_slice(&parsed[0].config);
-    let mut padded_b64 = STANDARD.encode(&raw_for_padding);
-    if !padded_b64.ends_with('=') {
-        let (_, padded_pem) = generate_ech_keypair_with_id(7, "p.ech.test").unwrap();
-        let parsed_p = parse_ech_keys_pem(padded_pem.as_bytes()).unwrap();
-        raw_for_padding.clear();
-        raw_for_padding.extend_from_slice(&(parsed_p[0].private_key.len() as u16).to_be_bytes());
-        raw_for_padding.extend_from_slice(&parsed_p[0].private_key);
-        raw_for_padding.extend_from_slice(&(parsed_p[0].config.len() as u16).to_be_bytes());
-        raw_for_padding.extend_from_slice(&parsed_p[0].config);
-        padded_b64 = STANDARD.encode(&raw_for_padding);
-    }
+    let padded_b64 = STANDARD.encode(&raw_for_padding);
     assert!(
         padded_b64.ends_with('='),
         "fixture must carry base64 padding"
@@ -230,7 +225,6 @@ fn ech_key_pem_parser_validates_format_and_rejects_non_x25519_kem() {
 #[derive(Clone, Copy, Debug)]
 enum ServerKind {
     Rustls,
-    BoringPlain,
     BoringEch,
 }
 
@@ -238,31 +232,28 @@ type BuiltServer = (TlsServer, Option<(Vec<u8>, Arc<EchKeys>)>);
 
 fn build_server(
     kind: ServerKind,
-    certs: Arc<Certs>,
+    leaf: &super::support::Leaf,
     client_auth: ClientAuth,
     client_ca_pem: Option<&[u8]>,
     alpn: Vec<Vec<u8>>,
-) -> Result<BuiltServer, crate::server::ServerTlsError> {
+) -> Result<(BuiltServer, TcpCerts), crate::server::ServerTlsError> {
     let ech = match kind {
         ServerKind::BoringEch => {
-            let (list_b64, pem) = generate_ech_keypair(PUBLIC_NAME).unwrap();
+            let (list_b64, pem) = concord_test_support::ech::FIRST;
             let keys = Arc::new(EchKeys::new(pem.as_bytes())?);
-            Some((decode_list(&list_b64), keys))
+            Some((decode_list(list_b64), keys))
         }
-        ServerKind::Rustls | ServerKind::BoringPlain => None,
+        ServerKind::Rustls => None,
     };
+    let certs = certs_for(kind, leaf, ech.as_ref().map(|(_, keys)| keys.clone()));
     let options = ServerOptions {
-        certs,
+        certs: certs.clone(),
         client_auth,
         client_ca_pem,
         alpn,
-        ech_keys: ech.as_ref().map(|(_, keys)| keys.clone()),
     };
-    let server = match kind {
-        ServerKind::Rustls | ServerKind::BoringEch => TlsServer::new(&options)?,
-        ServerKind::BoringPlain => TlsServer::new_boring(&options)?,
-    };
-    Ok((server, ech))
+    let server = TlsServer::new(&options)?;
+    Ok(((server, ech), certs))
 }
 
 /// Full-handshake parity client; session resumption is disabled because the BoringSSL ECH
@@ -329,14 +320,9 @@ async fn roundtrip_pair(
 #[tokio::test]
 async fn rustls_and_boring_agree_on_alpn_negotiation() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[INNER_NAME]);
-    for kind in [
-        ServerKind::Rustls,
-        ServerKind::BoringPlain,
-        ServerKind::BoringEch,
-    ] {
-        let (server, _) =
-            build_server(kind, certs.clone(), ClientAuth::None, None, vec![]).unwrap();
+    let leaf = ca.leaf(&[INNER_NAME]);
+    for kind in [ServerKind::Rustls, ServerKind::BoringEch] {
+        let ((server, _), _) = build_server(kind, &leaf, ClientAuth::None, None, vec![]).unwrap();
         let client = rustls_client(
             &ca,
             &[&rustls::version::TLS13],
@@ -346,9 +332,9 @@ async fn rustls_and_boring_agree_on_alpn_negotiation() {
         let (c_alpn, s_alpn) = roundtrip_pair(&server, &client, INNER_NAME).await.unwrap();
         assert_eq!((c_alpn, s_alpn), (None, None), "{kind:?} empty server alpn");
 
-        let (server, _) = build_server(
+        let ((server, _), _) = build_server(
             kind,
-            certs.clone(),
+            &leaf,
             ClientAuth::None,
             None,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -390,14 +376,9 @@ async fn rustls_and_boring_agree_on_alpn_negotiation() {
 #[tokio::test]
 async fn rustls_and_boring_agree_on_tls12_and_tls13() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[INNER_NAME]);
-    for kind in [
-        ServerKind::Rustls,
-        ServerKind::BoringPlain,
-        ServerKind::BoringEch,
-    ] {
-        let (server, _) =
-            build_server(kind, certs.clone(), ClientAuth::None, None, vec![]).unwrap();
+    let leaf = ca.leaf(&[INNER_NAME]);
+    for kind in [ServerKind::Rustls, ServerKind::BoringEch] {
+        let ((server, _), _) = build_server(kind, &leaf, ClientAuth::None, None, vec![]).unwrap();
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
             let client = rustls_client(&ca, &[version], vec![], None);
             roundtrip_pair(&server, &client, INNER_NAME)
@@ -413,7 +394,7 @@ async fn rustls_and_boring_agree_on_all_five_client_auth_modes() {
     let server_ca = Ca::new();
     let client_ca = Ca::new();
     let rogue_ca = Ca::new();
-    let certs = certs_of(&server_ca, &[INNER_NAME]);
+    let leaf = server_ca.leaf(&[INNER_NAME]);
     let client_ca_pem = pem_of(&client_ca.der);
     let trusted_leaf = client_ca.leaf(&["client.test"]);
     let rogue_leaf = rogue_ca.leaf(&["rogue.test"]);
@@ -426,20 +407,16 @@ async fn rustls_and_boring_agree_on_all_five_client_auth_modes() {
         (ClientAuth::RequireAndVerify, true, false, true, false),
     ];
 
-    for kind in [
-        ServerKind::Rustls,
-        ServerKind::BoringPlain,
-        ServerKind::BoringEch,
-    ] {
+    for kind in [ServerKind::Rustls, ServerKind::BoringEch] {
         for (mode, needs_ca, expect_none, expect_trusted, expect_rogue) in matrix {
             if needs_ca {
                 assert!(
-                    build_server(kind, certs.clone(), mode, None, vec![]).is_err(),
+                    build_server(kind, &leaf, mode, None, vec![]).is_err(),
                     "{kind:?} {mode:?} without CA must fail"
                 );
             }
             let ca_bytes = needs_ca.then_some(client_ca_pem.as_bytes());
-            let (server, _) = build_server(kind, certs.clone(), mode, ca_bytes, vec![]).unwrap();
+            let ((server, _), _) = build_server(kind, &leaf, mode, ca_bytes, vec![]).unwrap();
             for (label, cert, expected) in [
                 ("no-cert", None, expect_none),
                 ("trusted", Some(&trusted_leaf), expect_trusted),
@@ -467,20 +444,9 @@ async fn rustls_and_boring_agree_on_certificate_hot_reload() {
     let leaf1 = ca1.leaf(&[INNER_NAME]);
     let leaf2 = ca2.leaf(&[INNER_NAME]);
 
-    for kind in [
-        ServerKind::Rustls,
-        ServerKind::BoringPlain,
-        ServerKind::BoringEch,
-    ] {
-        let certs = Arc::new(
-            Certs::new(
-                pem_of(leaf1.leaf_der()).as_bytes(),
-                key_pem_of(&leaf1.key_der).as_bytes(),
-            )
-            .unwrap(),
-        );
-        let (server, _) =
-            build_server(kind, certs.clone(), ClientAuth::None, None, vec![]).unwrap();
+    for kind in [ServerKind::Rustls, ServerKind::BoringEch] {
+        let ((server, _), certs) =
+            build_server(kind, &leaf1, ClientAuth::None, None, vec![]).unwrap();
         let c1 = rustls_client(&ca1, &[&rustls::version::TLS13], vec![], None);
         let c2 = rustls_client(&ca2, &[&rustls::version::TLS13], vec![], None);
 
@@ -493,12 +459,15 @@ async fn rustls_and_boring_agree_on_certificate_hot_reload() {
             "{kind:?}"
         );
 
-        certs
-            .replace(
-                pem_of(leaf2.leaf_der()).as_bytes(),
-                key_pem_of(&leaf2.key_der).as_bytes(),
-            )
-            .unwrap();
+        let replace = |cert: &[u8], key: &[u8]| match &certs {
+            TcpCerts::Rustls(certs) => certs.replace(cert, key),
+            TcpCerts::Ech(certs) => certs.replace(cert, key),
+        };
+        replace(
+            pem_of(leaf2.leaf_der()).as_bytes(),
+            key_pem_of(&leaf2.key_der).as_bytes(),
+        )
+        .unwrap();
         assert!(
             roundtrip_pair(&server, &c2, INNER_NAME).await.is_ok(),
             "{kind:?}"
@@ -508,25 +477,24 @@ async fn rustls_and_boring_agree_on_certificate_hot_reload() {
             "{kind:?}"
         );
 
-        assert!(certs.replace(b"broken", b"broken").is_err());
+        assert!(replace(b"broken", b"broken").is_err());
         assert!(
             roundtrip_pair(&server, &c2, INNER_NAME).await.is_ok(),
             "{kind:?}"
         );
 
-        if matches!(kind, ServerKind::BoringPlain | ServerKind::BoringEch) {
+        if matches!(kind, ServerKind::BoringEch) {
             let bad_intermediate = format!(
                 "{}-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
                 pem_of(leaf1.leaf_der()),
                 STANDARD.encode(b"not-valid-x509-der")
             );
             assert!(
-                certs
-                    .replace(
-                        bad_intermediate.as_bytes(),
-                        key_pem_of(&leaf1.key_der).as_bytes(),
-                    )
-                    .is_err(),
+                replace(
+                    bad_intermediate.as_bytes(),
+                    key_pem_of(&leaf1.key_der).as_bytes(),
+                )
+                .is_err(),
                 "{kind:?}: BoringSSL-unparseable intermediate must fail replace"
             );
             assert!(
@@ -602,20 +570,20 @@ async fn ech_roundtrip(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ech_server_accepts_retries_and_reloads_keys() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[PUBLIC_NAME, INNER_NAME]);
-    let (list1_b64, pem1) = generate_ech_keypair_with_id(1, PUBLIC_NAME).unwrap();
-    let (list2_b64, pem2) = generate_ech_keypair_with_id(2, PUBLIC_NAME).unwrap();
-    let list1 = decode_list(&list1_b64);
-    let list2 = decode_list(&list2_b64);
+    let leaf = ca.leaf(&[PUBLIC_NAME, INNER_NAME]);
+    let (list1_b64, pem1) = concord_test_support::ech::FIRST;
+    let (list2_b64, pem2) = concord_test_support::ech::SECOND;
+    let list1 = decode_list(list1_b64);
+    let list2 = decode_list(list2_b64);
 
     let ech_keys = Arc::new(EchKeys::new(pem1.as_bytes()).unwrap());
+    let certs = certs_for(ServerKind::BoringEch, &leaf, Some(ech_keys.clone()));
     let server = Arc::new(
         TlsServer::new(&ServerOptions {
             certs,
             client_auth: ClientAuth::None,
             client_ca_pem: None,
             alpn: vec![],
-            ech_keys: Some(ech_keys.clone()),
         })
         .unwrap(),
     );
@@ -634,6 +602,38 @@ async fn ech_server_accepts_retries_and_reloads_keys() {
     ech_keys.replace(pem2.as_bytes()).unwrap();
     assert!(ech_keys.replace(b"broken pem").is_err());
 
+    let config = &parse_ech_keys_pem(pem2.as_bytes()).unwrap()[0].config;
+    let mut mismatched = Vec::new();
+    mismatched.extend_from_slice(&32u16.to_be_bytes());
+    mismatched.extend_from_slice(&parse_ech_keys_pem(pem1.as_bytes()).unwrap()[0].private_key);
+    mismatched.extend_from_slice(&u16::try_from(config.len()).unwrap().to_be_bytes());
+    mismatched.extend_from_slice(config);
+    let mismatched_pem = format!(
+        "-----BEGIN ECH KEYS-----\n{}\n-----END ECH KEYS-----\n",
+        STANDARD.encode(mismatched)
+    );
+    assert!(parse_ech_keys_pem(mismatched_pem.as_bytes()).is_ok());
+    assert!(ech_keys.replace(mismatched_pem.as_bytes()).is_err());
+
+    for (list, active) in [(&list2, true), (&list1, false)] {
+        let (client, incoming) = tokio::io::duplex(64 * 1024);
+        let server = server.clone();
+        let accepted = tokio::spawn(async move { server.accept(incoming).await });
+        let attempt = ech_connector(&ca, list.clone(), false)
+            .connect(ServerName::try_from(INNER_NAME).unwrap(), client)
+            .await;
+        if active {
+            assert!(attempt.is_ok(), "key2 must connect on the first attempt");
+            assert!(accepted.await.unwrap().is_ok());
+        } else {
+            assert_eq!(
+                retry_list(&attempt.unwrap_err()).as_deref(),
+                Some(list2.as_slice())
+            );
+            let _ = accepted.await;
+        }
+    }
+
     for fp in [None, Some(ClientFingerprint::Chrome)] {
         ech_roundtrip(server.clone(), &ca, list2.clone(), fp, false)
             .await
@@ -650,22 +650,22 @@ async fn ech_server_accepts_retries_and_reloads_keys() {
 #[tokio::test]
 async fn boring_accept_records_hands_off_to_record_layer() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[PUBLIC_NAME, INNER_NAME]);
-    let (list_b64, pem) = generate_ech_keypair(PUBLIC_NAME).unwrap();
+    let leaf = ca.leaf(&[PUBLIC_NAME, INNER_NAME]);
+    let (list_b64, pem) = concord_test_support::ech::FIRST;
     let ech_keys = Arc::new(EchKeys::new(pem.as_bytes()).unwrap());
+    let certs = certs_for(ServerKind::BoringEch, &leaf, Some(ech_keys));
     let server = TlsServer::new(&ServerOptions {
         certs,
         client_auth: ClientAuth::None,
         client_ca_pem: None,
         alpn: vec![b"h2".to_vec()],
-        ech_keys: Some(ech_keys),
     })
     .unwrap();
 
     let mut roots = RootCertStore::empty();
     roots.add(ca.der.clone()).unwrap();
     let ech_cfg = rustls::client::EchConfig::new(
-        rustls_pki_types::EchConfigListBytes::from(decode_list(&list_b64)),
+        rustls_pki_types::EchConfigListBytes::from(decode_list(list_b64)),
         rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
     )
     .unwrap();

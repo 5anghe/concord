@@ -1,8 +1,14 @@
+use crate::tls13::wire::{
+    EXT_ALPN, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY, EXT_PSK_KEY_EXCHANGE_MODES,
+    EXT_QUIC_TRANSPORT_PARAMETERS, EXT_RENEGOTIATION_INFO, EXT_SERVER_NAME,
+    EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS, TLS13,
+};
+use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
 
 use concord_common::tls_wire::{
-    ClientHelloView, EXT_SERVER_NAME, HANDSHAKE_HEADER_LEN as MESSAGE_HEADER,
+    ClientHelloView, HANDSHAKE_HEADER_LEN as MESSAGE_HEADER,
     HANDSHAKE_TYPE_CLIENT_HELLO as CLIENT_HELLO, HandshakeHeader,
     MAX_HANDSHAKE_MESSAGE as MAX_HANDSHAKE, MAX_SESSION_ID_LEN, MAX_TLS_PLAINTEXT as MAX_PLAINTEXT,
     RECORD_HEADER_LEN as HEADER, RECORD_TYPE_ALERT as CT_ALERT,
@@ -11,9 +17,7 @@ use concord_common::tls_wire::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::tls13::wire::{
-    CLOSE_NOTIFY, Cursor, SeenExtensions, parse_alpn_list, parse_psk_offer, u16_list_chunks,
-};
+use crate::tls13::wire::{CLOSE_NOTIFY, Cursor, parse_alpn_list, parse_psk_offer, u16_list_chunks};
 
 /// `jls-tls` `common.go:68` `maxUselessRecords = 16`.
 pub(super) const MAX_USELESS: usize = 16;
@@ -22,20 +26,9 @@ const FIRST_IMPOSSIBLE_VERSION: u16 = 0x1000;
 const WARNING: u8 = 1;
 const READ_CHUNK: usize = 16_384;
 
-const EXT_SUPPORTED_GROUPS: u16 = 10;
-const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
-const EXT_ALPN: u16 = 16;
-const EXT_PRE_SHARED_KEY: u16 = 41;
-const EXT_EARLY_DATA: u16 = 42;
-const EXT_SUPPORTED_VERSIONS: u16 = 43;
-const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
-const EXT_KEY_SHARE: u16 = 51;
-const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 57;
-const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 const PSK_MODE_DHE: u8 = 1;
 /// RFC 8446 §4.2.11 `opaque PskBinderEntry<32..255>`.
 const MIN_PSK_BINDER: usize = 32;
-pub(super) const TLS13: u16 = 0x0304;
 
 pub(super) enum ReadHello {
     /// A complete TLS ClientHello handshake message, plus every raw byte read from the
@@ -211,7 +204,7 @@ impl<'a> ParsedClientHello<'a> {
 
         let base_ptr = message.as_ptr() as usize;
         let mut exts = view.extensions();
-        let mut seen = SeenExtensions::default();
+        let mut seen = HashSet::new();
         while let Some(ext) = exts.next() {
             let (kind, data) = ext.ok()?;
             if !seen.insert(kind) {

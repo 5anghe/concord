@@ -1,3 +1,4 @@
+use crate::tls13::share::MLKEM768_CIPHERTEXT_LEN;
 use std::io;
 use std::sync::Arc;
 
@@ -12,11 +13,11 @@ use super::super::hello::{
     HelloAlpn, HelloParams, SESSION_ID_LEN, SESSION_ID_OFFSET, build_client_hello,
 };
 use super::{
-    HS_FINISHED, HandshakeCore, HybridShare, MLKEM768_CIPHERTEXT_LEN, SessionIdSealer,
-    parse_server_hello, read_server_hello, seal_reality,
+    HS_FINISHED, HandshakeCore, HybridShare, SessionIdSealer, parse_server_hello,
+    read_server_hello, seal_reality,
 };
 use crate::RealityOptions;
-use crate::error::invalid_data;
+use crate::error::refused;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::record_io::RecordIo;
 use crate::tls13::schedule::{
@@ -58,13 +59,13 @@ pub(super) enum HelloMode<'a> {
 }
 
 fn agree_x25519(private: &agreement::PrivateKey, peer: &[u8]) -> io::Result<[u8; 32]> {
-    x25519_agree(private, peer).ok_or_else(|| invalid_data("REALITY: x25519 agreement failed"))
+    x25519_agree(private, peer).ok_or_else(|| refused("x25519 agreement failed"))
 }
 
 fn write_session_id(message: &mut [u8], session_id: &[u8; SESSION_ID_LEN]) -> io::Result<()> {
     message
         .get_mut(SESSION_ID_OFFSET..SESSION_ID_OFFSET + SESSION_ID_LEN)
-        .ok_or_else(|| invalid_data("REALITY: hello layout"))?
+        .ok_or_else(|| refused("hello layout"))?
         .copy_from_slice(session_id);
     Ok(())
 }
@@ -88,18 +89,17 @@ impl HandshakeCore {
             HelloMode::Decoy { hybrid, .. } => (*hybrid, HelloAlpn::Standard(&self.alpn)),
         };
 
-        let x25519 = agreement::PrivateKey::generate(&X25519)
-            .map_err(|_| invalid_data("REALITY: x25519 keygen"))?;
+        let x25519 =
+            agreement::PrivateKey::generate(&X25519).map_err(|_| refused("x25519 keygen"))?;
         let x25519_public: [u8; 32] = x25519
             .compute_public_key()
-            .map_err(|_| invalid_data("REALITY: x25519 public key"))?
+            .map_err(|_| refused("x25519 public key"))?
             .as_ref()
             .try_into()
-            .map_err(|_| invalid_data("REALITY: x25519 public key length"))?;
+            .map_err(|_| refused("x25519 public key length"))?;
         let mlkem = match hybrid {
-            HybridShare::Enabled if self.spec.offers_mlkem() => Some(
-                DecapsulationKey::generate(&ML_KEM_768)
-                    .map_err(|_| invalid_data("REALITY: ml-kem keygen"))?,
+            HybridShare::Enabled if self.spec.spec().offers_mlkem() => Some(
+                DecapsulationKey::generate(&ML_KEM_768).map_err(|_| refused("ml-kem keygen"))?,
             ),
             HybridShare::Enabled | HybridShare::Disabled => None,
         };
@@ -107,12 +107,12 @@ impl HandshakeCore {
             Some(key) => Some(
                 key.encapsulation_key()
                     .and_then(|ek| ek.key_bytes())
-                    .map_err(|_| invalid_data("REALITY: ml-kem public key"))?,
+                    .map_err(|_| refused("ml-kem public key"))?,
             ),
             None => None,
         };
         let mut random = [0u8; 32];
-        aws_lc_rs::rand::fill(&mut random).map_err(|_| invalid_data("REALITY: random"))?;
+        aws_lc_rs::rand::fill(&mut random).map_err(|_| refused("random"))?;
 
         let mut message = build_client_hello(
             self.spec,
@@ -183,16 +183,11 @@ impl<'a> Hello<'a> {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn into_auth(self) -> ClientHelloAuth {
-        self.auth
-    }
-
     pub(crate) fn record(&self) -> io::Result<Vec<u8>> {
         let mut record = vec![22, 3, 1];
         record.extend_from_slice(
             &u16::try_from(self.message.len())
-                .map_err(|_| invalid_data("REALITY: hello too large"))?
+                .map_err(|_| refused("hello too large"))?
                 .to_be_bytes(),
         );
         record.extend_from_slice(&self.message);
@@ -214,10 +209,10 @@ impl<'a> Hello<'a> {
         let server_hello_raw = read_server_hello(&mut io).await?;
         let server_hello = parse_server_hello(&server_hello_raw)?;
         if server_hello.session_id != session_id {
-            return Err(invalid_data("REALITY: server did not echo the session id"));
+            return Err(refused("server did not echo the session id"));
         }
         let suite = Suite::from_id(server_hello.cipher)
-            .ok_or_else(|| invalid_data("REALITY: unsupported cipher suite"))?;
+            .ok_or_else(|| refused("unsupported cipher suite"))?;
         let hash = suite.hash();
 
         let shared = match (server_hello.group, &mlkem) {
@@ -227,10 +222,10 @@ impl<'a> Hello<'a> {
                     .key_share
                     .split_at_checked(MLKEM768_CIPHERTEXT_LEN)
                     .filter(|(_, x)| x.len() == 32)
-                    .ok_or_else(|| invalid_data("REALITY: bad hybrid key share"))?;
+                    .ok_or_else(|| refused("bad hybrid key share"))?;
                 let mut shared = key
                     .decapsulate(ciphertext.into())
-                    .map_err(|_| invalid_data("REALITY: ml-kem decapsulation failed"))?
+                    .map_err(|_| refused("ml-kem decapsulation failed"))?
                     .as_ref()
                     .to_vec();
                 let x_secret = agree_x25519(&x25519, x_share)?;
@@ -238,9 +233,7 @@ impl<'a> Hello<'a> {
                 shared
             }
             _ => {
-                return Err(invalid_data(
-                    "REALITY: server selected an unoffered key share",
-                ));
+                return Err(refused("server selected an unoffered key share"));
             }
         };
 

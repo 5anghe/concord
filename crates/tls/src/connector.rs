@@ -11,6 +11,7 @@ use crate::boring_backend::BoringConnector;
 use crate::client_auth::load_client_auth;
 use crate::conn::TlsConn;
 use crate::ech::{ByList, retry_list};
+use crate::error::relabel;
 use crate::fingerprints::ClientFingerprint;
 use crate::policy::CertPolicy;
 use crate::reality::{DecoyClient, HybridShare, RealityClient, SessionIdSealer};
@@ -453,11 +454,9 @@ impl DecoyHandshake {
         let text = text.trim_matches(['[', ']']);
         let name = ServerName::try_from(text.to_owned())
             .map_err(|_| TlsError::Config(format!("invalid TLS server name {text:?}")))?;
-        self.client.connect(io, &name, sealer).await.map_err(|err| {
-            match err.to_string().strip_prefix("REALITY: ") {
-                Some(rest) => io::Error::new(err.kind(), format!("shadow-tls: {rest}")),
-                None => err,
-            }
-        })
+        self.client
+            .connect(io, &name, sealer)
+            .await
+            .map_err(|err| relabel(err, "shadow-tls"))
     }
 }

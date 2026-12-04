@@ -176,7 +176,7 @@ pub fn reality_hello(fp: ClientFingerprint, mlkem: bool) -> Vec<u8> {
     let spec = fp.spec().unwrap();
     let ek = vec![0x42u8; 1184];
     build_client_hello(
-        spec,
+        crate::fingerprints::Tls13Fingerprint::new(spec).unwrap(),
         &HelloParams {
             server_name: Some("example.com"),
             alpn: HelloAlpn::Standard(&[]),

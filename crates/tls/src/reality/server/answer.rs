@@ -1,8 +1,9 @@
+use crate::tls13::wire::{EXT_SERVER_NAME, handshake_record};
 use std::io;
 
 use super::cert::RealityCert;
 use super::dest::DestReader;
-use super::hello::{ClientHello, SERVER_NAME};
+use super::hello::ClientHello;
 use super::server_hello::ServerHelloMsg;
 use crate::error::invalid_data;
 use crate::tls13::finish::FinishedDue;
@@ -45,7 +46,7 @@ pub(crate) fn answer(
     let (messages, awaiting) =
         flight.messages(&extensions(hello), &cert.for_client(auth_key), cert)?;
     let [_, _, flight_len, certificate_len, rest @ .., ticket_len] = dest.lengths();
-    let mut wire = record(CT_HANDSHAKE, &server_hello)?;
+    let mut wire = handshake_record(&server_hello, "REALITY: record too large")?;
     wire.extend_from_slice(&CHANGE_CIPHER_SPEC);
     if dest.coalesced() {
         wire.extend_from_slice(&server_key.seal_to(
@@ -80,19 +81,10 @@ pub(crate) fn answer(
 /// No ALPN: Go sets it only in `processClientHello` (`handshake_server_tls13.go:279`).
 fn extensions(hello: &ClientHello<'_>) -> Vec<u8> {
     if hello.names_a_server() {
-        [SERVER_NAME.to_be_bytes(), [0, 0]].concat()
+        [EXT_SERVER_NAME.to_be_bytes(), [0, 0]].concat()
     } else {
         Vec::new()
     }
-}
-
-fn record(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
-    let len =
-        u16::try_from(payload.len()).map_err(|_| invalid_data("REALITY: record too large"))?;
-    let mut out = vec![kind, 3, 3];
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -100,13 +92,13 @@ mod tests {
     use aws_lc_rs::agreement::{self, X25519};
 
     use super::super::dest::DestRead;
-    use super::super::hello::{KEY_SHARE, SUPPORTED_VERSIONS, TLS13};
     use super::super::testing::{
         extension, hello, key_share, reality_cert, record as dest_record, server_hello_with,
         server_name, supported_versions,
     };
     use super::*;
     use crate::fingerprints::GROUP_X25519;
+    use crate::tls13::wire::{EXT_KEY_SHARE, EXT_SUPPORTED_VERSIONS, TLS13};
 
     fn client_hello() -> Vec<u8> {
         let client = agreement::PrivateKey::generate(&X25519).unwrap();
@@ -121,7 +113,7 @@ mod tests {
         let mut data = GROUP_X25519.to_be_bytes().to_vec();
         data.extend_from_slice(&u16::try_from(share.len()).unwrap().to_be_bytes());
         data.extend_from_slice(share);
-        extension(KEY_SHARE, &data)
+        extension(EXT_KEY_SHARE, &data)
     }
 
     /// `dest`'s ServerHello, out of Go's order and with an extension Go does not know.
@@ -129,7 +121,7 @@ mod tests {
         let extensions = [
             share_extension(&[1; 32]),
             extension(0x1234, &[1]),
-            extension(SUPPORTED_VERSIONS, &[3, 4]),
+            extension(EXT_SUPPORTED_VERSIONS, &[3, 4]),
         ];
         server_hello_with(0x1301, Some(&extensions.concat()))
     }
@@ -227,7 +219,7 @@ mod tests {
         let share = ServerHelloMsg::unmarshal(sent).unwrap().share;
         assert_ne!(share, [1; 32]);
         let extensions = [
-            extension(SUPPORTED_VERSIONS, &[3, 4]),
+            extension(EXT_SUPPORTED_VERSIONS, &[3, 4]),
             share_extension(share),
         ];
         assert_eq!(sent, server_hello_with(0x1301, Some(&extensions.concat())));
@@ -284,8 +276,8 @@ mod tests {
             0x1301,
             Some(
                 &[
-                    extension(SUPPORTED_VERSIONS, &[3, 4]),
-                    extension(KEY_SHARE, &ks_data),
+                    extension(EXT_SUPPORTED_VERSIONS, &[3, 4]),
+                    extension(EXT_KEY_SHARE, &ks_data),
                 ]
                 .concat(),
             ),
@@ -296,7 +288,7 @@ mod tests {
             wire.extend_from_slice(&dest_record(CT_APPLICATION_DATA, &vec![0; len]));
         }
         let mut dest = DestReader::default();
-        assert_eq!(dest.push(&wire), DestRead::Refused);
+        assert_eq!(dest.push(&wire), DestRead::Refused(Some(wire)));
         let parsed = ClientHello::parse(&ch).unwrap();
         assert!(answer(&parsed, &dest, &[3; 32], &reality_cert()).is_err());
 

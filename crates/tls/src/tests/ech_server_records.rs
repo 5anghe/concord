@@ -1,6 +1,5 @@
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -20,8 +19,10 @@ use super::support::{Ca, Sealer, key_pem_of, pem_of};
 use crate::policy::provider;
 use crate::record::{test_decrypter, test_encrypter};
 use crate::server::{
-    Certs, ClientAuth, EchKeys, ServerOptions, ServerTls, TlsServer, generate_ech_keypair,
+    Certs, ClientAuth, EchCerts, EchKeys, ServerOptions, ServerTls, TcpCerts, TlsServer,
 };
+
+use crate::server::testing::{accept_boring_fallback, accept_flushing_preface_to_records};
 
 const PUBLIC_NAME: &str = "public.ech.test";
 const INNER_NAME: &str = "inner.ech.test";
@@ -29,45 +30,33 @@ const INNER_NAME: &str = "inner.ech.test";
 #[derive(Clone, Copy, Debug)]
 enum ServerKind {
     Rustls,
-    BoringPlain,
     BoringEch,
     BoringEchFallback,
 }
 
-fn certs_of(ca: &Ca, names: &[&str]) -> Arc<Certs> {
-    let leaf = ca.leaf(names);
-    Arc::new(
-        Certs::new(
-            pem_of(leaf.leaf_der()).as_bytes(),
-            key_pem_of(&leaf.key_der).as_bytes(),
-        )
-        .unwrap(),
-    )
-}
-
-fn build_server(kind: ServerKind, certs: Arc<Certs>) -> (TlsServer, Option<Vec<u8>>) {
-    let ech = match kind {
+fn build_server(kind: ServerKind, leaf: &super::support::Leaf) -> (TlsServer, Option<Vec<u8>>) {
+    let cert_pem = pem_of(leaf.leaf_der());
+    let key_pem = key_pem_of(&leaf.key_der);
+    let (certs, ech_list): (TcpCerts, _) = match kind {
+        ServerKind::Rustls => (
+            Arc::new(Certs::new(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap()).into(),
+            None,
+        ),
         ServerKind::BoringEch | ServerKind::BoringEchFallback => {
-            let (list_b64, pem) = generate_ech_keypair(PUBLIC_NAME).unwrap();
+            let (list_b64, pem) = concord_test_support::ech::FIRST;
             let keys = Arc::new(EchKeys::new(pem.as_bytes()).unwrap());
-            Some((STANDARD.decode(list_b64).unwrap(), keys))
+            let certs =
+                Arc::new(EchCerts::new(cert_pem.as_bytes(), key_pem.as_bytes(), keys).unwrap());
+            (certs.into(), Some(STANDARD.decode(list_b64).unwrap()))
         }
-        ServerKind::Rustls | ServerKind::BoringPlain => None,
     };
     let options = ServerOptions {
         certs,
         client_auth: ClientAuth::None,
         client_ca_pem: None,
         alpn: vec![],
-        ech_keys: ech.as_ref().map(|(_, keys)| keys.clone()),
     };
-    let server = match kind {
-        ServerKind::Rustls | ServerKind::BoringEch | ServerKind::BoringEchFallback => {
-            TlsServer::new(&options).unwrap()
-        }
-        ServerKind::BoringPlain => TlsServer::new_boring(&options).unwrap(),
-    };
-    (server, ech.map(|(list, _)| list))
+    (TlsServer::new(&options).unwrap(), ech_list)
 }
 
 async fn accept_kind(
@@ -76,7 +65,7 @@ async fn accept_kind(
     tcp: TcpStream,
 ) -> io::Result<ServerTls<TcpStream>> {
     match kind {
-        ServerKind::BoringEchFallback => server.accept_boring_fallback(tcp).await,
+        ServerKind::BoringEchFallback => accept_boring_fallback(server, tcp).await,
         _ => server.accept(tcp).await,
     }
 }
@@ -110,7 +99,11 @@ impl Opener {
     }
 }
 
-fn ech_connector(ca: &Ca, ech_list: Vec<u8>, resumption: bool) -> tokio_rustls::TlsConnector {
+pub(super) fn ech_connector(
+    ca: &Ca,
+    ech_list: Vec<u8>,
+    resumption: bool,
+) -> tokio_rustls::TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(ca.der.clone()).unwrap();
     let ech_cfg = rustls::client::EchConfig::new(
@@ -182,8 +175,8 @@ async fn send_key_update(
 #[tokio::test]
 async fn ordinary_ech_accept_replies_to_key_update_before_rekeying() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[PUBLIC_NAME, INNER_NAME]);
-    let (server, ech_list) = build_server(ServerKind::BoringEch, certs);
+    let leaf = ca.leaf(&[PUBLIC_NAME, INNER_NAME]);
+    let (server, ech_list) = build_server(ServerKind::BoringEch, &leaf);
     let connector = ech_connector(&ca, ech_list.unwrap(), false);
     let (mut tcp, mut sealer, mut opener, mut kernel, suite, mut served) =
         open_raw_ech_session(&server, &connector).await;
@@ -215,8 +208,8 @@ async fn ordinary_ech_accept_replies_to_key_update_before_rekeying() {
 #[tokio::test]
 async fn ordinary_ech_accept_caps_consecutive_key_updates_and_ignores_empty_appdata() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[PUBLIC_NAME, INNER_NAME]);
-    let (server, ech_list) = build_server(ServerKind::BoringEch, certs);
+    let leaf = ca.leaf(&[PUBLIC_NAME, INNER_NAME]);
+    let (server, ech_list) = build_server(ServerKind::BoringEch, &leaf);
     let connector = ech_connector(&ca, ech_list.unwrap(), false);
     let (mut tcp, mut sealer, _, mut kernel, suite, mut served) =
         open_raw_ech_session(&server, &connector).await;
@@ -269,8 +262,8 @@ async fn ordinary_ech_accept_caps_consecutive_key_updates_and_ignores_empty_appd
 #[tokio::test]
 async fn ordinary_ech_accept_rejects_record_interleaved_with_incomplete_handshake() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[PUBLIC_NAME, INNER_NAME]);
-    let (server, ech_list) = build_server(ServerKind::BoringEch, certs);
+    let leaf = ca.leaf(&[PUBLIC_NAME, INNER_NAME]);
+    let (server, ech_list) = build_server(ServerKind::BoringEch, &leaf);
     let connector = ech_connector(&ca, ech_list.unwrap(), false);
     let (mut tcp, mut sealer, _, _, _, mut served) =
         open_raw_ech_session(&server, &connector).await;
@@ -294,16 +287,15 @@ async fn ordinary_ech_accept_rejects_record_interleaved_with_incomplete_handshak
 #[tokio::test]
 async fn rustls_and_boring_accept_agree_on_close_notify_and_truncation_eof() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[PUBLIC_NAME, INNER_NAME]);
+    let leaf = ca.leaf(&[PUBLIC_NAME, INNER_NAME]);
     for kind in [
         ServerKind::Rustls,
-        ServerKind::BoringPlain,
         ServerKind::BoringEch,
         ServerKind::BoringEchFallback,
     ] {
-        let (server, _) = build_server(kind, certs.clone());
+        let (server, _) = build_server(kind, &leaf);
         let assert_handoff = |s: &ServerTls<TcpStream>| match kind {
-            ServerKind::BoringPlain | ServerKind::BoringEch => {
+            ServerKind::BoringEch => {
                 assert!(s.is_record(), "{kind:?} must hand off to RecordStream")
             }
             ServerKind::BoringEchFallback => {
@@ -312,6 +304,11 @@ async fn rustls_and_boring_accept_agree_on_close_notify_and_truncation_eof() {
             ServerKind::Rustls => {}
         };
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            // The forced fallback has no TLS 1.3 traffic secrets. TLS 1.2 AEAD exports its
+            // key block directly, and is covered by the real RecordStream handoff above.
+            if matches!(kind, ServerKind::BoringEchFallback) && version == &rustls::version::TLS12 {
+                continue;
+            }
             let mut roots = RootCertStore::empty();
             roots.add(ca.der.clone()).unwrap();
             let mut cfg = ClientConfig::builder_with_provider(provider())
@@ -399,7 +396,7 @@ async fn rustls_and_boring_accept_agree_on_close_notify_and_truncation_eof() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn certs_enable_boring_and_replace_serialize_deterministically() {
+async fn certs_rejects_bad_boring_cert_on_init_and_replace() {
     let ca = Ca::new();
     let leaf = ca.leaf(&[INNER_NAME]);
     let good_cert = pem_of(leaf.leaf_der());
@@ -418,75 +415,37 @@ async fn certs_enable_boring_and_replace_serialize_deterministically() {
     cfg.resumption = rustls::client::Resumption::disabled();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum EnableEvent {
-        Contended,
-        Entered,
-    }
-
-    let certs = Arc::new(Certs::new(good_cert.as_bytes(), key_pem.as_bytes()).unwrap());
-    let (at_boundary_tx, at_boundary_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let (event_tx, event_rx) = mpsc::channel();
-
-    let certs_r = certs.clone();
-    let bad = bad_intermediate.clone();
-    let key = key_pem.clone();
-    let replacer = std::thread::spawn(move || {
-        certs_r.replace_with_hook(bad.as_bytes(), key.as_bytes(), || {
-            at_boundary_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        })
-    });
-
-    at_boundary_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let certs_s = certs.clone();
-    let tx_contended = event_tx.clone();
-    let tx_entered = event_tx;
-    let starter = std::thread::spawn(move || {
-        TlsServer::new_boring_with_cert_hooks(
-            &ServerOptions {
-                certs: certs_s,
-                client_auth: ClientAuth::None,
-                client_ca_pem: None,
-                alpn: vec![],
-                ech_keys: None,
-            },
-            move || {
-                let _ = tx_contended.send(EnableEvent::Contended);
-            },
-            move || {
-                let _ = tx_entered.send(EnableEvent::Entered);
-            },
+    // BoringSSL-enabled Certs rejects a broken intermediate upfront at construction.
+    let (_, ech_pem) = concord_test_support::ech::FIRST;
+    let ech_keys = Arc::new(EchKeys::new(ech_pem.as_bytes()).unwrap());
+    assert!(
+        EchCerts::new(
+            bad_intermediate.as_bytes(),
+            key_pem.as_bytes(),
+            ech_keys.clone(),
         )
-    });
-
-    assert_eq!(
-        event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        EnableEvent::Contended,
-        "enable_boring must contend on the lock held by replace"
-    );
-    release_tx.send(()).unwrap();
-    assert_eq!(
-        event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        EnableEvent::Entered
+        .is_err()
     );
 
-    assert!(replacer.join().unwrap().is_ok());
-    assert!(starter.join().unwrap().is_err());
-
-    let certs = Arc::new(Certs::new(good_cert.as_bytes(), key_pem.as_bytes()).unwrap());
-    let server = TlsServer::new_boring(&ServerOptions {
+    // A failed BoringSSL cert reload keeps the previously loaded certificate serving handshakes.
+    let certs =
+        Arc::new(EchCerts::new(good_cert.as_bytes(), key_pem.as_bytes(), ech_keys).unwrap());
+    let server = TlsServer::new(&ServerOptions {
         certs: certs.clone(),
         client_auth: ClientAuth::None,
         client_ca_pem: None,
         alpn: vec![],
-        ech_keys: None,
     })
     .unwrap();
     assert!(
         certs
             .replace(bad_intermediate.as_bytes(), key_pem.as_bytes())
+            .is_err()
+    );
+    let unrelated_key = key_pem_of(&ca.leaf(&[INNER_NAME]).key_der);
+    assert!(
+        certs
+            .replace(good_cert.as_bytes(), unrelated_key.as_bytes())
             .is_err()
     );
     let (c_tcp, s_tcp) = tcp_pair().await;
@@ -532,13 +491,12 @@ async fn probe_handshake_kind(
                 s
             }
             ProbeMode::BoringFallback => {
-                let s = server.accept_boring_fallback(s_tcp).await.unwrap();
+                let s = accept_boring_fallback(server, s_tcp).await.unwrap();
                 assert!(!s.is_record());
                 s
             }
             ProbeMode::FlushingPrefaceToRecords => {
-                let s = server
-                    .accept_flushing_preface_to_records(s_tcp, b"p")
+                let s = accept_flushing_preface_to_records(server, s_tcp, b"p")
                     .await
                     .unwrap();
                 assert!(s.is_record());
@@ -576,7 +534,7 @@ async fn assert_handshake_pair(
 #[tokio::test]
 async fn ech_server_disables_session_resumption_while_rustls_resumes() {
     let ca = Ca::new();
-    let certs = certs_of(&ca, &[PUBLIC_NAME, INNER_NAME]);
+    let leaf = ca.leaf(&[PUBLIC_NAME, INNER_NAME]);
     let plain_resuming = || {
         let mut roots = RootCertStore::empty();
         roots.add(ca.der.clone()).unwrap();
@@ -588,7 +546,7 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
         tokio_rustls::TlsConnector::from(Arc::new(cfg))
     };
 
-    let (rustls_srv, _) = build_server(ServerKind::Rustls, certs.clone());
+    let (rustls_srv, _) = build_server(ServerKind::Rustls, &leaf);
     assert_handshake_pair(
         &rustls_srv,
         &plain_resuming(),
@@ -599,17 +557,23 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
     )
     .await;
 
-    let (list_b64, pem) = generate_ech_keypair(PUBLIC_NAME).unwrap();
+    let (list_b64, pem) = concord_test_support::ech::FIRST;
     let ticket_ech_list = STANDARD.decode(list_b64).unwrap();
     let ticket_ech_keys = Arc::new(EchKeys::new(pem.as_bytes()).unwrap());
-    let boring_with_tickets = TlsServer::new_boring_with_tickets(&ServerOptions {
-        certs: certs.clone(),
+    let ticket_certs = Arc::new(
+        EchCerts::new(
+            pem_of(leaf.leaf_der()).as_bytes(),
+            key_pem_of(&leaf.key_der).as_bytes(),
+            ticket_ech_keys,
+        )
+        .unwrap(),
+    );
+    let boring_with_tickets = crate::server::testing::boring_with_tickets(&ServerOptions {
+        certs: ticket_certs,
         client_auth: ClientAuth::None,
         client_ca_pem: None,
         alpn: vec![],
-        ech_keys: Some(ticket_ech_keys),
-    })
-    .unwrap();
+    });
 
     for mode in [
         ProbeMode::BoringFallback,
@@ -624,7 +588,7 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
     let name = ServerName::try_from(INNER_NAME).unwrap();
     let (c, s) = tokio::join!(
         raw_ticket_client.connect(name, c_tcp),
-        boring_with_tickets.accept_flushing_preface_to_records(s_tcp, b"p")
+        accept_flushing_preface_to_records(&boring_with_tickets, s_tcp, b"p")
     );
     let (c, mut s) = (c.unwrap(), s.unwrap());
     assert!(s.is_record());
@@ -652,18 +616,7 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
     }
     assert_eq!(app_data, b"pok");
 
-    let (boring_plain, _) = build_server(ServerKind::BoringPlain, certs.clone());
-    assert_handshake_pair(
-        &boring_plain,
-        &plain_resuming(),
-        ProbeMode::Accept {
-            expect_record: true,
-        },
-        HandshakeKind::Full,
-    )
-    .await;
-
-    let (boring_ech, ech_list) = build_server(ServerKind::BoringEch, certs);
+    let (boring_ech, ech_list) = build_server(ServerKind::BoringEch, &leaf);
     let ech_list = ech_list.unwrap();
     assert_handshake_pair(
         &boring_ech,
@@ -704,11 +657,11 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
             }
             ProbeMode::FlushingPrefaceToRecords => tokio::join!(
                 raw_ech_client.connect(name, c_tcp),
-                boring_ech.accept_flushing_preface_to_records(s_tcp, b"p")
+                accept_flushing_preface_to_records(&boring_ech, s_tcp, b"p")
             ),
             ProbeMode::BoringFallback => tokio::join!(
                 raw_ech_client.connect(name, c_tcp),
-                boring_ech.accept_boring_fallback(s_tcp)
+                accept_boring_fallback(&boring_ech, s_tcp)
             ),
         };
         let (c, mut s) = (c.unwrap(), s.unwrap());

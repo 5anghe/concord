@@ -88,7 +88,7 @@ async fn jls_tcp_keeps_certificate_verify_finished_and_session_echo_checks() {
         .await
         .unwrap();
         let err = result.err().unwrap();
-        assert!(!err.to_string().starts_with("REALITY:"), "{fault:?}: {err}");
+        assert!(err.to_string().starts_with("JLS: "), "{fault:?}: {err}");
         server.await.unwrap();
     }
 }
@@ -266,7 +266,7 @@ fn jls_native_hello_matches_the_go_capture() {
     // writes into a net.Pipe, with the random, session ID and every key share zeroed.
     let alpn = ["h2".to_owned(), "http/1.1".to_owned()];
     let got = crate::reality::build_client_hello(
-        &crate::jls::NATIVE,
+        crate::fingerprints::Tls13Fingerprint::new(&crate::jls::NATIVE).unwrap(),
         &crate::reality::HelloParams {
             server_name: Some("example.com"),
             alpn: crate::reality::HelloAlpn::Jls(&alpn),

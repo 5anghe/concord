@@ -6,7 +6,7 @@ use boring::ex_data::Index;
 use boring::pkey::{PKey, Private};
 use boring::ssl::{
     AlpnError, Ssl, SslAlert, SslContext, SslContextBuilder, SslEchKeys, SslMethod, SslMode,
-    SslOptions, SslRef, SslSessionCacheMode, SslVerifyError, SslVerifyMode,
+    SslOptions, SslRef, SslSessionCacheMode, SslVerifyError, SslVerifyMode, SslVersion,
 };
 use boring::x509::X509;
 use concord_common::BoxStream;
@@ -15,9 +15,9 @@ use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::ClientCertVerifier;
 use tokio::io::AsyncWriteExt;
 
-use super::{Certs, ServerPolicy, ServerTlsError, select_alpn};
+use super::{EchCerts, ServerPolicy, ServerTlsError, select_alpn};
 use crate::TlsConn;
-use crate::boring_backend::{self, LogSlot};
+use crate::boring_backend::{self, BoringStream, LogSlot};
 use crate::ech::build_ssl_ech_keys;
 use crate::record::RecordStream;
 use crate::record_io::RecordIo;
@@ -29,7 +29,7 @@ pub(super) struct BoringCert {
 }
 
 impl BoringCert {
-    pub(super) fn from_der(chain_der: &[Vec<u8>], key_der: &[u8]) -> Result<Self, ErrorStack> {
+    pub(super) fn from_der(chain_der: &[&[u8]], key_der: &[u8]) -> Result<Self, ErrorStack> {
         let mut iter = chain_der.iter();
         let leaf = match iter.next() {
             Some(der) => X509::from_der(der)?,
@@ -47,6 +47,12 @@ impl BoringCert {
 struct EchState {
     keys: SslEchKeys,
     contexts: Vec<Weak<SslContext>>,
+}
+
+impl EchState {
+    fn prune_contexts(&mut self) {
+        self.contexts.retain(|weak| weak.strong_count() > 0);
+    }
 }
 
 /// Server-side ECH keys; [`EchKeys::replace`] swaps them in-place on live BoringSSL contexts.
@@ -71,25 +77,12 @@ impl EchKeys {
     pub fn replace(&self, pem_bytes: &[u8]) -> Result<(), ServerTlsError> {
         let keys = build_ssl_ech_keys(pem_bytes)?;
         let mut state = lock(&self.0);
-        let mut live = Vec::with_capacity(state.contexts.len());
-        for weak in &state.contexts {
-            if let Some(ctx) = weak.upgrade() {
-                live.push(ctx);
-            }
+        // SSL_CTX_set1_ech_keys checks the bundle's retry config before touching a context.
+        // build_ssl_ech_keys supplies one, so there is no context-specific failure to undo.
+        for ctx in state.contexts.iter().filter_map(Weak::upgrade) {
+            ctx.set_ech_keys(&keys).map_err(boring_err("ech-key"))?;
         }
-        for (applied, ctx) in live.iter().enumerate() {
-            if let Err(err) = ctx.set_ech_keys(&keys) {
-                for prev in live.iter().take(applied) {
-                    if let Err(rollback_err) = prev.set_ech_keys(&state.keys) {
-                        tracing::error!(
-                            "failed to restore previous ECH keys after partial update: {rollback_err}"
-                        );
-                    }
-                }
-                return Err(boring_err("ech-key")(err));
-            }
-        }
-        state.contexts.retain(|weak| weak.strong_count() > 0);
+        state.prune_contexts();
         state.keys = keys;
         Ok(())
     }
@@ -98,7 +91,7 @@ impl EchKeys {
         let mut state = lock(&self.0);
         ctx.set_ech_keys(&state.keys)
             .map_err(boring_err("ech-key"))?;
-        state.contexts.retain(|weak| weak.strong_count() > 0);
+        state.prune_contexts();
         state.contexts.push(Arc::downgrade(ctx));
         Ok(())
     }
@@ -107,20 +100,12 @@ impl EchKeys {
 #[derive(Clone)]
 pub(super) struct BoringServer {
     ctx: Arc<SslContext>,
-    certs: Arc<Certs>,
+    certs: Arc<EchCerts>,
     log: Index<Ssl, LogSlot>,
-    _ech_keys: Option<Arc<EchKeys>>,
 }
 
 fn boring_err(field: &'static str) -> impl FnOnce(ErrorStack) -> ServerTlsError {
     move |source| ServerTlsError::Boring { field, source }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum TicketPolicy {
-    Disabled,
-    #[cfg(test)]
-    Enabled,
 }
 
 #[derive(Clone, Copy)]
@@ -129,73 +114,26 @@ enum ReadMode {
     Aligned,
 }
 
-#[derive(Clone, Copy)]
-enum HandoffMode {
-    RecordStream,
-    #[cfg(test)]
-    BoringFallback,
-    #[cfg(test)]
-    FlushPrefaceThenRecordStream(&'static [u8]),
-}
-
 impl BoringServer {
-    pub(super) fn new(
-        policy: &ServerPolicy,
-        certs: Arc<Certs>,
-        ech_keys: Option<Arc<EchKeys>>,
-    ) -> Result<Self, ServerTlsError> {
-        let _ = certs.enable_boring()?;
-        Self::build(policy, certs, ech_keys, TicketPolicy::Disabled)
+    pub(super) fn new(policy: &ServerPolicy, certs: Arc<EchCerts>) -> Result<Self, ServerTlsError> {
+        let (mut builder, log) = Self::context(policy)?;
+        builder.set_options(SslOptions::NO_TICKET);
+        builder.set_session_cache_mode(SslSessionCacheMode::OFF);
+        Self::with_context(builder, log, certs)
     }
 
-    #[cfg(test)]
-    pub(super) fn new_with_tickets(
+    fn context(
         policy: &ServerPolicy,
-        certs: Arc<Certs>,
-        ech_keys: Option<Arc<EchKeys>>,
-        tickets: TicketPolicy,
-    ) -> Result<Self, ServerTlsError> {
-        let _ = certs.enable_boring()?;
-        Self::build(policy, certs, ech_keys, tickets)
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_with_cert_hooks(
-        policy: &ServerPolicy,
-        certs: Arc<Certs>,
-        ech_keys: Option<Arc<EchKeys>>,
-        on_contention: impl FnOnce(),
-        on_entered: impl FnOnce(),
-    ) -> Result<Self, ServerTlsError> {
-        let _ = certs.enable_boring_with_hooks(on_contention, on_entered)?;
-        Self::build(policy, certs, ech_keys, TicketPolicy::Disabled)
-    }
-
-    fn build(
-        policy: &ServerPolicy,
-        certs: Arc<Certs>,
-        ech_keys: Option<Arc<EchKeys>>,
-        tickets: TicketPolicy,
-    ) -> Result<Self, ServerTlsError> {
+    ) -> Result<(SslContextBuilder, Index<Ssl, LogSlot>), ServerTlsError> {
         let mut builder =
             SslContextBuilder::new(SslMethod::tls()).map_err(boring_err("context"))?;
         builder.set_mode(SslMode::ENABLE_PARTIAL_WRITE | SslMode::ACCEPT_MOVING_WRITE_BUFFER);
-        match tickets {
-            TicketPolicy::Disabled => {
-                builder.set_options(SslOptions::NO_COMPRESSION | SslOptions::NO_TICKET);
-                builder.set_session_cache_mode(SslSessionCacheMode::OFF);
-            }
-            #[cfg(test)]
-            TicketPolicy::Enabled => {
-                builder.set_options(SslOptions::NO_COMPRESSION);
-            }
-        }
-        let (min_ver, max_ver) = policy.boring_versions();
+        builder.set_options(SslOptions::NO_COMPRESSION);
         builder
-            .set_min_proto_version(Some(min_ver))
+            .set_min_proto_version(Some(SslVersion::TLS1_2))
             .map_err(boring_err("min version"))?;
         builder
-            .set_max_proto_version(Some(max_ver))
+            .set_max_proto_version(Some(SslVersion::TLS1_3))
             .map_err(boring_err("max version"))?;
 
         let ciphers = boring_backend::joined(
@@ -242,21 +180,22 @@ impl BoringServer {
             }
         });
 
+        Ok((builder, log))
+    }
+
+    fn with_context(
+        builder: SslContextBuilder,
+        log: Index<Ssl, LogSlot>,
+        certs: Arc<EchCerts>,
+    ) -> Result<Self, ServerTlsError> {
         let ctx = Arc::new(builder.build());
-        if let Some(ech_keys) = ech_keys.as_deref() {
-            ech_keys.attach(&ctx)?;
-        }
-        Ok(BoringServer {
-            ctx,
-            certs,
-            log,
-            _ech_keys: ech_keys,
-        })
+        certs.keys.attach(&ctx)?;
+        Ok(BoringServer { ctx, certs, log })
     }
 
     fn prepare_ssl(&self, log: LogSlot) -> io::Result<Ssl> {
         let mut ssl = Ssl::new(&self.ctx).map_err(io::Error::other)?;
-        let cert = self.certs.current_boring().map_err(io::Error::other)?;
+        let cert = self.certs.cert.load();
         ssl.set_certificate(&cert.leaf).map_err(io::Error::other)?;
         for extra in &cert.chain {
             ssl.add_chain_cert(extra).map_err(io::Error::other)?;
@@ -266,28 +205,22 @@ impl BoringServer {
         Ok(ssl)
     }
 
-    async fn handshake(
-        &self,
-        stream: BoxStream,
-        read_mode: ReadMode,
-        handoff: HandoffMode,
-    ) -> io::Result<TlsConn> {
+    async fn handshake(&self, stream: BoxStream) -> io::Result<(BoringStream, LogSlot)> {
         let slot = LogSlot::default();
         let ssl = self.prepare_ssl(slot.clone())?;
-        let mut stream = tokio_boring::SslStreamBuilder::new(ssl, RecordIo::new(stream))
+        let stream = tokio_boring::SslStreamBuilder::new(ssl, RecordIo::new(stream))
             .accept()
             .await
             .map_err(|err| io::Error::other(err.to_string()))?;
-        #[cfg(test)]
-        if let HandoffMode::FlushPrefaceThenRecordStream(preface) = handoff {
-            stream.write_all(preface).await?;
-        }
-        stream.flush().await?;
-        let handed_off = match handoff {
-            #[cfg(test)]
-            HandoffMode::BoringFallback => None,
-            _ => boring_backend::handoff_for(stream.ssl(), &slot, true)?,
-        };
+        Ok((stream, slot))
+    }
+
+    fn handoff(
+        mut stream: BoringStream,
+        slot: &LogSlot,
+        read_mode: ReadMode,
+    ) -> io::Result<TlsConn> {
+        let handed_off = boring_backend::handoff_for(stream.ssl(), slot, true)?;
         let Some((keys, alpn)) = handed_off else {
             if matches!(read_mode, ReadMode::Unaligned) {
                 stream.get_mut().set_unaligned();
@@ -304,34 +237,18 @@ impl BoringServer {
         Ok(TlsConn::Record(Box::new(record)))
     }
 
+    async fn accept_mode(&self, stream: BoxStream, read_mode: ReadMode) -> io::Result<TlsConn> {
+        let (mut stream, slot) = self.handshake(stream).await?;
+        stream.flush().await?;
+        Self::handoff(stream, &slot, read_mode)
+    }
+
     pub(super) async fn accept(&self, stream: BoxStream) -> io::Result<TlsConn> {
-        self.handshake(stream, ReadMode::Unaligned, HandoffMode::RecordStream)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn accept_fallback(&self, stream: BoxStream) -> io::Result<TlsConn> {
-        self.handshake(stream, ReadMode::Unaligned, HandoffMode::BoringFallback)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn accept_flushing_preface_to_records(
-        &self,
-        stream: BoxStream,
-        preface: &'static [u8],
-    ) -> io::Result<TlsConn> {
-        self.handshake(
-            stream,
-            ReadMode::Unaligned,
-            HandoffMode::FlushPrefaceThenRecordStream(preface),
-        )
-        .await
+        self.accept_mode(stream, ReadMode::Unaligned).await
     }
 
     pub(super) async fn accept_records(&self, stream: BoxStream) -> io::Result<TlsConn> {
-        self.handshake(stream, ReadMode::Aligned, HandoffMode::RecordStream)
-            .await
+        self.accept_mode(stream, ReadMode::Aligned).await
     }
 }
 
@@ -351,4 +268,45 @@ fn verify_client(
         .verify_client_cert(leaf, intermediates, UnixTime::now())
         .map(|_| ())
         .map_err(|_| SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
+}
+
+#[cfg(test)]
+pub(super) mod testing {
+    use super::*;
+
+    pub(in crate::server) async fn fallback(
+        server: &BoringServer,
+        stream: BoxStream,
+    ) -> io::Result<TlsConn> {
+        let (mut stream, _) = server.handshake(stream).await?;
+        stream.flush().await?;
+        // Without exported traffic keys, the production handoff keeps BoringSSL.
+        let conn = BoringServer::handoff(stream, &LogSlot::default(), ReadMode::Unaligned)?;
+        assert!(matches!(&conn, TlsConn::Boring(stream) if !stream.get_ref().is_aligned()));
+        Ok(conn)
+    }
+
+    pub(in crate::server) async fn preface_then_records(
+        server: &BoringServer,
+        stream: BoxStream,
+        preface: &[u8],
+    ) -> io::Result<TlsConn> {
+        let (mut stream, slot) = server.handshake(stream).await?;
+        stream.write_all(preface).await?;
+        stream.flush().await?;
+        BoringServer::handoff(stream, &slot, ReadMode::Unaligned)
+    }
+
+    pub(crate) fn boring_with_tickets(
+        options: &super::super::ServerOptions<'_, Arc<EchCerts>>,
+    ) -> super::super::TlsServer {
+        use super::super::{ServerBackend, TlsServer};
+
+        let policy = ServerPolicy::new(options, rustls::DEFAULT_VERSIONS).unwrap();
+        let (builder, log) = BoringServer::context(&policy).unwrap();
+        let server = BoringServer::with_context(builder, log, options.certs.clone()).unwrap();
+        TlsServer {
+            backend: ServerBackend::Boring(server),
+        }
+    }
 }

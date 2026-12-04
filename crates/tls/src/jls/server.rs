@@ -8,28 +8,23 @@ use concord_common::serve::HANDSHAKE_TIMEOUT;
 use tokio::io::AsyncWriteExt;
 
 use super::cert::JlsCert;
-use super::hello::{ParsedClientHello, ReadHello, TLS13, read_client_hello};
+use super::hello::{ParsedClientHello, ReadHello, read_client_hello};
 use super::rate_limit::relay_fallback;
 use super::replay::JlsReplays;
 use super::{DEFAULT_GROUPS, JlsAuth};
-use crate::ciphers::{aes_gcm_hardware, tls13_keys};
+use crate::ciphers::aes_gcm_hardware;
 use crate::error::invalid_data;
-use crate::record::RecordStream;
-use crate::record_io::RecordIo;
-use crate::tls13::finish::{Finished, FinishedDue, client_finished_direct};
+use crate::server::ServeOutcome;
+use crate::tls13::finish::{FinishedDue, client_finished_direct};
 use crate::tls13::flight::ServerFlight;
 use crate::tls13::schedule::{CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
 use crate::tls13::share::{hybrid, server_share};
 use crate::tls13::stream::Tls13Stream;
-use crate::tls13::wire::{HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, put_len16, put_u24};
+use crate::tls13::wire::{
+    HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, handshake_record, put_len16, put_u24,
+};
 
-const EXT_SERVER_NAME: u16 = 0;
-const EXT_ALPN: u16 = 16;
-const EXT_SUPPORTED_VERSIONS: u16 = 43;
-const EXT_KEY_SHARE: u16 = 51;
 pub(super) const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
-const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
-const TLS_LEGACY_VERSION: u16 = 0x0303;
 const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 /// TLS alert descriptions matching `jls-tls` `alert.go`, RFC 8446 §6.2, and RFC 9001 §4.8.
 const ALERT_HANDSHAKE_FAILURE: u8 = 40;
@@ -68,7 +63,6 @@ pub struct JlsServerOptions {
 pub struct JlsAccepted {
     pub stream: Tls13Stream,
     pub user: Arc<str>,
-    pub alpn: Option<Vec<u8>>,
 }
 
 /// Transport context for shared JLS ClientHello admission (`jls-tls` `c.quic != nil`).
@@ -300,7 +294,7 @@ impl JlsServer {
         &self,
         mut client: BoxStream,
         dial_dest: F,
-    ) -> io::Result<JlsAccepted>
+    ) -> io::Result<ServeOutcome<JlsAccepted>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = io::Result<BoxStream>>,
@@ -346,7 +340,7 @@ impl JlsServer {
         let (messages, awaiting) = flight.messages(&ee, cert.der(), cert)?;
         let mut server_app_key = awaiting.server_application_key()?;
 
-        let mut wire = record(CT_HANDSHAKE, &server_hello)?;
+        let mut wire = handshake_record(&server_hello, "JLS: record too large")?;
         wire.extend_from_slice(&CHANGE_CIPHER_SPEC);
         for msg in &messages {
             wire.extend_from_slice(&server_key.seal(CT_HANDSHAKE, msg)?);
@@ -366,18 +360,11 @@ impl JlsServer {
         let finished =
             client_finished_direct(&mut client, rest, due, super::hello::MAX_USELESS).await?;
         let alpn = prepared.alpn.map(String::into_bytes);
-        let stream = established(
-            client,
-            prepared.suite,
-            prepared.group,
-            alpn.clone(),
-            finished,
-        )?;
-        Ok(JlsAccepted {
+        let stream = finished.into_stream(client, prepared.suite, prepared.group, alpn)?;
+        Ok(ServeOutcome::Established(JlsAccepted {
             stream,
             user: prepared.user,
-            alpn,
-        })
+        }))
     }
 
     async fn fall_back<F, Fut>(
@@ -385,14 +372,14 @@ impl JlsServer {
         client: BoxStream,
         recorded: Vec<u8>,
         dial_dest: F,
-    ) -> io::Result<JlsAccepted>
+    ) -> io::Result<ServeOutcome<JlsAccepted>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = io::Result<BoxStream>>,
     {
         let dest = dial_dest().await?;
-        let _ = relay_fallback(client, dest, recorded, self.rate_limit_bps).await;
-        Err(io::Error::other("JLS: connection relayed to fallback"))
+        relay_fallback(client, dest, recorded, self.rate_limit_bps).await?;
+        Ok(ServeOutcome::Relayed)
     }
 }
 
@@ -434,6 +421,10 @@ fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, Option<&'a [u8]
     let selected = *groups.first()?;
     Some((selected, hello.key_share(selected)))
 }
+use crate::tls13::wire::{
+    EXT_ALPN, EXT_KEY_SHARE, EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME,
+    EXT_SUPPORTED_VERSIONS, TLS12, TLS13,
+};
 
 const fn post_auth(alert: u8, reason: &'static str) -> AdmitReject {
     AdmitReject::PostAuth { alert, reason }
@@ -488,7 +479,7 @@ pub(super) fn build_server_hello(
 
     let sid_len = u8::try_from(session_id.len()).map_err(|_| invalid_data("JLS: session id"))?;
     let mut body = Vec::with_capacity(2 + 32 + 1 + session_id.len() + 2 + 1 + 2 + exts.len());
-    body.extend_from_slice(&TLS_LEGACY_VERSION.to_be_bytes());
+    body.extend_from_slice(&TLS12.to_be_bytes());
     body.extend_from_slice(&[0u8; 32]);
     body.push(sid_len);
     body.extend_from_slice(session_id);
@@ -569,40 +560,10 @@ pub(super) fn build_new_session_ticket_with_extra(
     Ok(message)
 }
 
-fn record(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
-    let len = u16::try_from(payload.len()).map_err(|_| invalid_data("JLS: record too large"))?;
-    let mut out = Vec::with_capacity(5 + payload.len());
-    out.extend_from_slice(&[kind, 3, 3]);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
-}
-
-fn established(
-    client: BoxStream,
-    suite: Suite,
-    group: u16,
-    alpn: Option<Vec<u8>>,
-    finished: Finished,
-) -> io::Result<Tls13Stream> {
-    let Finished {
-        secrets,
-        leftover,
-        server_key,
-    } = finished;
-    let keys = tls13_keys(
-        suite,
-        secrets.server,
-        secrets.client,
-        server_key.next_sequence(),
-        0,
-    )?;
-    let records = RecordStream::new(RecordIo::new(client), keys, alpn, leftover, Vec::new());
-    Ok(Tls13Stream::new(records.serving(), group))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use rcgen::{
         CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
     };
@@ -672,9 +633,10 @@ mod tests {
             .await
             .unwrap();
 
-        let mut accepted = srv.await.unwrap().unwrap();
+        let ServeOutcome::Established(mut accepted) = srv.await.unwrap().unwrap() else {
+            panic!("expected established JLS connection");
+        };
         assert_eq!(&*accepted.user, "alice");
-        assert_eq!(accepted.alpn.as_deref(), Some(b"h2".as_slice()));
         assert_eq!(accepted.stream.negotiated_alpn(), Some(b"h2".as_slice()));
 
         client.write_all(b"ping-jls").await.unwrap();
@@ -729,7 +691,122 @@ mod tests {
         let mut resp = Vec::new();
         client_io.read_to_end(&mut resp).await.unwrap();
         assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\n");
-        assert!(srv.await.unwrap().is_err());
+        assert!(matches!(srv.await.unwrap(), Ok(ServeOutcome::Relayed)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fallback_upload_error_releases_the_waiting_download() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+        struct FailedUpload(DuplexStream);
+
+        impl AsyncRead for FailedUpload {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for FailedUpload {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        impl concord_common::Stream for FailedUpload {
+            concord_common::stream_policy!(default: all);
+        }
+
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = server_with(vec![auth], "jls.test", 0);
+        let (mut client, incoming) = duplex(64);
+        let (dest, mut far) = duplex(64);
+        client.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+
+        // dest stays open until it sees EOF from JLS. The old join would wait for dest first.
+        let timeout = tokio::time::timeout(Duration::from_secs(1), async {
+            let served = server.serve(Box::new(incoming), || async {
+                Ok(Box::new(FailedUpload(dest)) as BoxStream)
+            });
+            let mut byte = [0];
+            let (result, eof) = tokio::join!(served, far.read(&mut byte));
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(eof.unwrap(), 0);
+        });
+        timeout.await.unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_paces_upload_and_download_independently() {
+        use tokio::time::{Instant, timeout};
+
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = server_with(vec![auth], "jls.test", 16_000);
+        let (mut client, incoming) = duplex(1024);
+        let (dest, mut far) = duplex(1024);
+        let served = tokio::spawn(async move {
+            server
+                .serve(Box::new(incoming), || async {
+                    Ok(Box::new(dest) as BoxStream)
+                })
+                .await
+        });
+
+        timeout(Duration::from_secs(3), async {
+            // 400 B at 2,000 B/s, in 20 B bursts with only the first burst free.
+            let mut got = [0; 400];
+            let started = Instant::now();
+            client.write_all(&[b'Q'; 400]).await.unwrap();
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, [b'Q'; 400]);
+            assert!(
+                started.elapsed() >= Duration::from_millis(190),
+                "upload was not paced"
+            );
+            client.shutdown().await.unwrap();
+            assert_eq!(far.read(&mut [0]).await.unwrap(), 0);
+
+            let started = Instant::now();
+            far.write_all(&[b'R'; 400]).await.unwrap();
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, [b'R'; 400]);
+            assert!(
+                started.elapsed() >= Duration::from_millis(190),
+                "download was not paced"
+            );
+            far.shutdown().await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        assert!(matches!(served.await.unwrap(), Ok(ServeOutcome::Relayed)));
     }
 
     fn raw_client_hello(
@@ -777,7 +854,7 @@ mod tests {
         exts.extend_from_slice(share);
 
         let mut body = Vec::new();
-        body.extend_from_slice(&TLS_LEGACY_VERSION.to_be_bytes());
+        body.extend_from_slice(&0x0303u16.to_be_bytes());
         body.extend_from_slice(&[0u8; 32]);
         body.push(32);
         body.extend_from_slice(&[0x33u8; 32]);
@@ -864,7 +941,7 @@ mod tests {
             true,
         );
         auth.seal(&mut ch).unwrap();
-        let rec = record(CT_HANDSHAKE, &ch).unwrap();
+        let rec = handshake_record(&ch, "test ClientHello exceeds record size").unwrap();
 
         let (mut client_io, server_io) = duplex(1 << 16);
         let mut srv = tokio::spawn(async move {
@@ -939,7 +1016,7 @@ mod tests {
         let mut got_at_client = Vec::new();
         c.read_to_end(&mut got_at_client).await.unwrap();
         assert_eq!(got_at_client, b"DEST-ONLY");
-        assert!(srv.await.unwrap().is_err());
+        assert!(matches!(srv.await.unwrap(), Ok(ServeOutcome::Relayed)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -977,7 +1054,7 @@ mod tests {
                 false,
             );
             auth.seal(&mut ch).unwrap();
-            record(CT_HANDSHAKE, &ch).unwrap()
+            handshake_record(&ch, "test ClientHello exceeds record size").unwrap()
         };
 
         let captured = make_ch();
@@ -1026,16 +1103,19 @@ mod tests {
                 offer_psk_dhe,
             );
             auth.seal(&mut ch).unwrap();
-            let ch_rec = record(CT_HANDSHAKE, &ch).unwrap();
+            let ch_rec = handshake_record(&ch, "test ClientHello exceeds record size").unwrap();
 
             let (mut c, s) = duplex(1 << 16);
             let srv = tokio::spawn({
                 let server = server.clone();
                 async move {
-                    let mut accepted = server
+                    let ServeOutcome::Established(mut accepted) = server
                         .serve(Box::new(s), || async { panic!("must not dial dest") })
                         .await
-                        .unwrap();
+                        .unwrap()
+                    else {
+                        panic!("expected established JLS connection");
+                    };
                     accepted.stream.write_all(b"app-ok").await.unwrap();
                     accepted.stream.flush().await.unwrap();
                 }
@@ -1145,7 +1225,7 @@ mod tests {
         let (share, complete) = client(group);
         let mut ch = raw_client_hello("jls.test", (group, &share), &[SIG_ECDSA_P256_SHA256], false);
         auth.seal(&mut ch).unwrap();
-        let wire = record(CT_HANDSHAKE, &ch).unwrap();
+        let wire = handshake_record(&ch, "test ClientHello exceeds record size").unwrap();
 
         let mut unsealed = wire.clone();
         unsealed[5 + 6] ^= 1;
@@ -1183,7 +1263,9 @@ mod tests {
         c.write_all(&client_key.seal(CT_HANDSHAKE, &client_fin).unwrap())
             .await
             .unwrap();
-        let accepted = srv.await.unwrap().unwrap();
+        let ServeOutcome::Established(accepted) = srv.await.unwrap().unwrap() else {
+            panic!("expected established JLS connection");
+        };
         assert_eq!(accepted.stream.key_exchange_group(), group);
     }
 
@@ -1207,7 +1289,7 @@ mod tests {
             true,
         );
         auth.seal(&mut ch).unwrap();
-        let wire = record(CT_HANDSHAKE, &ch).unwrap();
+        let wire = handshake_record(&ch, "test ClientHello exceeds record size").unwrap();
 
         let (mut c, s) = duplex(1 << 16);
         let (dn, mut df) = duplex(1 << 16);
@@ -1225,7 +1307,7 @@ mod tests {
         df.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, wire);
         drop(df);
-        assert!(srv.await.unwrap().is_err());
+        assert!(matches!(srv.await.unwrap(), Ok(ServeOutcome::Relayed)));
     }
 
     #[test]

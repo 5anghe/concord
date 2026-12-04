@@ -29,12 +29,11 @@ use tokio::time::{Instant, timeout};
 
 use super::support::{Ca, ServerSpec, server_config};
 use crate::fingerprints::ClientFingerprint;
-use crate::reality::server::RealityAuth;
-use crate::reality::server::limit::FallbackLimit;
-use crate::reality::server::serve::{RealityServer, serve};
-use crate::reality::server::testing::reality_cert;
+use crate::reality::server::testing::reality_cert_der;
+use crate::reality::server::{FallbackLimit, RealityServer, RealityServerOptions};
 use crate::reality::{CT_APPLICATION_DATA, CT_HANDSHAKE, RealityClient, RecordKey};
 use crate::record_io::RecordIo;
+use crate::server::ServeOutcome;
 use crate::tls13::schedule::application_secrets;
 use crate::{RealityOptions, TlsConnector, TlsOptions, TrustStore};
 
@@ -195,21 +194,24 @@ async fn dest(ca: &Ca) -> SocketAddr {
 
 /// What the REALITY listener will do per connection: dial dest, `serve`, then echo.
 async fn concord(keys: &Keys, dest: SocketAddr, limit: FallbackLimit) -> SocketAddr {
-    let auth = RealityAuth::new(
-        &keys.private,
-        HashSet::from([NAME.to_owned()]),
-        HashSet::from([SHORT_ID]),
-        MAX_TIME_DIFF,
-        Arc::default(),
-    )
-    .unwrap();
-    let server = Arc::new(RealityServer {
-        auth,
-        cert: reality_cert(),
-        upload: limit,
-        download: limit,
-        clock: Arc::default(),
-    });
+    let (cert_der, cert_key) = reality_cert_der();
+    let server = Arc::new(
+        RealityServer::new(
+            RealityServerOptions {
+                private_key: keys.private,
+                server_names: HashSet::from([NAME.to_owned()]),
+                short_ids: HashSet::from([SHORT_ID]),
+                max_time_diff: MAX_TIME_DIFF,
+                upload: limit,
+                download: limit,
+                cert_der,
+                cert_key,
+            },
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap(),
+    );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -219,8 +221,8 @@ async fn concord(keys: &Keys, dest: SocketAddr, limit: FallbackLimit) -> SocketA
                 let Ok(dest) = TcpStream::connect(dest).await else {
                     return;
                 };
-                match serve(Box::new(client), Box::new(dest), &server).await {
-                    Ok(mut stream) => {
+                match server.serve(Box::new(client), Box::new(dest)).await {
+                    Ok(ServeOutcome::Established(mut stream)) => {
                         let mut buf = [0; 4096];
                         while let Ok(read @ 1..) = stream.read(&mut buf).await {
                             if stream.write_all(&buf[..read]).await.is_err() {
@@ -228,6 +230,7 @@ async fn concord(keys: &Keys, dest: SocketAddr, limit: FallbackLimit) -> SocketA
                             }
                         }
                     }
+                    Ok(ServeOutcome::Relayed) => {}
                     Err(err) => eprintln!("concord: {err}"),
                 }
             });

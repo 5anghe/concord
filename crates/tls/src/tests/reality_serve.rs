@@ -8,9 +8,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use super::support::{Ca, ServerSpec, echo_server, server_config};
 use crate::fingerprints::ClientFingerprint;
-use crate::reality::server::RealityAuth;
-use crate::reality::server::serve::{RealityServer, serve};
-use crate::reality::server::testing::reality_cert;
+use crate::reality::server::testing::reality_cert_der;
+use crate::reality::server::{RealityServer, RealityServerOptions};
+use crate::server::ServeOutcome;
 use crate::{RealityOptions, TlsConnector, TlsOptions, TrustStore};
 
 const SHORT_ID: [u8; 8] = [0x5e, 0x77, 0, 0, 0, 0, 0, 0];
@@ -32,21 +32,24 @@ fn setup() -> Setup {
         .as_ref()
         .try_into()
         .unwrap();
-    let auth = RealityAuth::new(
-        &private_key,
-        HashSet::from([NAME.to_owned()]),
-        HashSet::from([SHORT_ID]),
-        Duration::ZERO,
-        Arc::default(),
-    )
-    .unwrap();
-    let server = Arc::new(RealityServer {
-        auth,
-        cert: reality_cert(),
-        upload: Default::default(),
-        download: Default::default(),
-        clock: Arc::default(),
-    });
+    let (cert_der, cert_key) = reality_cert_der();
+    let server = Arc::new(
+        RealityServer::new(
+            RealityServerOptions {
+                private_key,
+                server_names: HashSet::from([NAME.to_owned()]),
+                short_ids: HashSet::from([SHORT_ID]),
+                max_time_diff: Duration::ZERO,
+                upload: Default::default(),
+                download: Default::default(),
+                cert_der,
+                cert_key,
+            },
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap(),
+    );
     Setup {
         server,
         public_key,
@@ -85,7 +88,9 @@ async fn a_reality_client_is_served_past_the_handshake() {
     let (near, far) = duplex(1 << 20);
     let dest = dest(&ca);
     let served = tokio::spawn(async move {
-        let mut stream = serve(Box::new(far), dest, &server).await?;
+        let ServeOutcome::Established(mut stream) = server.serve(Box::new(far), dest).await? else {
+            panic!("expected established REALITY connection");
+        };
         let mut buf = [0; 64];
         let read = stream.read(&mut buf).await?;
         stream.write_all(&buf[..read]).await?;
@@ -120,7 +125,7 @@ async fn a_stranger_reaches_dest_through_the_fallback() {
     let Setup { server, ca, .. } = setup();
     let (near, far) = duplex(1 << 20);
     let dest = dest(&ca);
-    let served = tokio::spawn(async move { serve(Box::new(far), dest, &server).await });
+    let served = tokio::spawn(async move { server.serve(Box::new(far), dest).await });
     let connector = TlsConnector::new(
         TlsOptions {
             server_name: Some(NAME.into()),

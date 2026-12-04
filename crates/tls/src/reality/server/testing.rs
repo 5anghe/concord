@@ -3,10 +3,17 @@ use aws_lc_rs::agreement::{self, X25519};
 use super::super::auth::AUTH_KEY_LEN;
 use super::super::handshake::seal_reality;
 use super::super::hello::{SESSION_ID_LEN, SESSION_ID_OFFSET};
-use super::cert::RealityCert;
-use super::hello::{CLIENT_HELLO, KEY_SHARE, SERVER_NAME, SUPPORTED_VERSIONS, TLS13};
+pub(crate) use super::answer::answer;
+pub(crate) use super::auth::RealityAuth;
+pub(crate) use super::cert::RealityCert;
+pub(crate) use super::dest::{DestRead, DestReader};
+use super::hello::CLIENT_HELLO;
+pub(crate) use super::hello::ClientHello;
+pub(crate) use super::mirror::mirror_client_hello;
+pub(crate) use super::serve::client_finished;
 use crate::RealityOptions;
 use crate::fingerprints::GROUP_X25519;
+use crate::tls13::wire::{EXT_KEY_SHARE, EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS, TLS13};
 
 pub(super) fn u16_bytes(n: usize) -> [u8; 2] {
     u16::try_from(n).unwrap().to_be_bytes()
@@ -26,7 +33,7 @@ pub(super) fn key_share(shares: &[(u16, &[u8])]) -> Vec<u8> {
     }
     let mut data = u16_bytes(list.len()).to_vec();
     data.extend_from_slice(&list);
-    extension(KEY_SHARE, &data)
+    extension(EXT_KEY_SHARE, &data)
 }
 
 pub(super) fn server_name(names: &[(u8, &[u8])]) -> Vec<u8> {
@@ -38,7 +45,7 @@ pub(super) fn server_name(names: &[(u8, &[u8])]) -> Vec<u8> {
     }
     let mut data = u16_bytes(list.len()).to_vec();
     data.extend_from_slice(&list);
-    extension(SERVER_NAME, &data)
+    extension(EXT_SERVER_NAME, &data)
 }
 
 pub(super) fn supported_versions(versions: &[u16]) -> Vec<u8> {
@@ -46,7 +53,7 @@ pub(super) fn supported_versions(versions: &[u16]) -> Vec<u8> {
     for version in versions {
         data.extend_from_slice(&version.to_be_bytes());
     }
-    extension(SUPPORTED_VERSIONS, &data)
+    extension(EXT_SUPPORTED_VERSIONS, &data)
 }
 
 pub(super) fn hello(random: [u8; 32], extensions: Option<&[u8]>) -> Vec<u8> {
@@ -119,12 +126,12 @@ pub(crate) fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
 pub(super) fn server_hello(cipher: u16, group: u16, share_len: usize, tls13: bool) -> Vec<u8> {
     let mut extensions = Vec::new();
     if tls13 {
-        extensions.extend_from_slice(&extension(SUPPORTED_VERSIONS, &[3, 4]));
+        extensions.extend_from_slice(&extension(EXT_SUPPORTED_VERSIONS, &[3, 4]));
     }
     let mut share = group.to_be_bytes().to_vec();
     share.extend_from_slice(&u16_bytes(share_len));
     share.extend(std::iter::repeat_n(1, share_len));
-    extensions.extend_from_slice(&extension(KEY_SHARE, &share));
+    extensions.extend_from_slice(&extension(EXT_KEY_SHARE, &share));
     server_hello_with(cipher, Some(&extensions))
 }
 
@@ -146,8 +153,13 @@ pub(super) fn server_hello_with(cipher: u16, extensions: Option<&[u8]>) -> Vec<u
 }
 
 pub(crate) fn reality_cert() -> RealityCert {
+    let (der, key) = reality_cert_der();
+    RealityCert::new(der, &key).unwrap()
+}
+
+pub(crate) fn reality_cert_der() -> (Vec<u8>, Vec<u8>) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
     let params = rcgen::CertificateParams::new(vec!["reality.test".into()]).unwrap();
     let der = params.self_signed(&key).unwrap().der().to_vec();
-    RealityCert::new(der, &key.serialize_der()).unwrap()
+    (der, key.serialize_der())
 }

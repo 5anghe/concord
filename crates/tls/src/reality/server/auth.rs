@@ -182,10 +182,10 @@ impl Seen {
 mod tests {
     use aws_lc_rs::rand::fill;
 
-    use super::super::hello::TLS13;
     use super::super::testing::*;
     use super::*;
     use crate::fingerprints::GROUP_X25519;
+    use crate::tls13::wire::TLS13;
 
     const NOW: u64 = 1_700_000_000;
     const SHORT_ID: [u8; 8] = [0xab, 0xcd, 0, 0, 0, 0, 0, 0];

@@ -4,7 +4,7 @@
 
 mod boring;
 
-pub use crate::ech::{EchKeyError, generate_ech_keypair, generate_ech_keypair_with_id};
+pub use crate::ech::EchKeyError;
 pub use crate::jls::quic::{
     JlsQuicError, JlsQuicFlight, JlsQuicHandshake, JlsQuicOptions, JlsQuicServer, JlsQuicSuite,
 };
@@ -15,11 +15,10 @@ pub use crate::reality::server::{
 };
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arc_swap::ArcSwap;
-use concord_common::sync::lock;
 use concord_common::{BoxStream, Stream};
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
@@ -37,11 +36,16 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::TlsAcceptor;
 
 pub use self::boring::EchKeys;
-#[cfg(test)]
-use self::boring::TicketPolicy;
 use self::boring::{BoringCert, BoringServer};
 use crate::TlsConn;
 use crate::policy::provider;
+
+/// A TCP security front either hands an authenticated connection to its caller or
+/// finishes relaying the connection to its fallback destination.
+pub enum ServeOutcome<T> {
+    Established(T),
+    Relayed,
+}
 
 /// Go's `tls.ClientAuthType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,13 +57,12 @@ pub enum ClientAuth {
     RequireAndVerify,
 }
 
-pub struct ServerOptions<'a> {
-    pub certs: Arc<Certs>,
+pub struct ServerOptions<'a, C = Arc<Certs>> {
+    pub certs: C,
     pub client_auth: ClientAuth,
     /// The CAs a client certificate is verified against, for the verifying modes.
     pub client_ca_pem: Option<&'a [u8]>,
     pub alpn: Vec<Vec<u8>>,
-    pub ech_keys: Option<Arc<EchKeys>>,
 }
 
 /// Why a listener's TLS could not be built, named by the profile field at fault.
@@ -96,123 +99,77 @@ fn rustls_error(field: &'static str) -> impl FnOnce(rustls::Error) -> ServerTlsE
     move |source| ServerTlsError::Rustls { field, source }
 }
 
-struct CertBundle {
-    certified: Arc<CertifiedKey>,
-    chain_der: Vec<Vec<u8>>,
-    key_der: Vec<u8>,
-    boring: OnceLock<Result<Arc<BoringCert>, ::boring::error::ErrorStack>>,
-}
-
-impl std::fmt::Debug for CertBundle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CertBundle")
-            .field("certified", &self.certified)
-            .finish()
-    }
-}
-
-impl CertBundle {
-    fn boring(&self) -> Result<Arc<BoringCert>, ServerTlsError> {
-        self.boring
-            .get_or_init(|| BoringCert::from_der(&self.chain_der, &self.key_der).map(Arc::new))
-            .clone()
-            .map_err(|source| ServerTlsError::Boring {
-                field: "certificate",
-                source,
-            })
-    }
-}
-
-/// The certificate a listener presents, which every new handshake reads, so replacing it
-/// leaves established connections alone.
+/// The certificate a rustls listener presents on each new handshake.
 #[derive(Debug)]
-pub struct Certs {
-    bundle: ArcSwap<CertBundle>,
-    update: Mutex<bool>,
-}
+pub struct Certs(ArcSwap<CertifiedKey>);
 
 impl Certs {
     pub fn new(certificate_pem: &[u8], private_key_pem: &[u8]) -> Result<Self, ServerTlsError> {
-        Ok(Certs {
-            bundle: ArcSwap::from_pointee(certified(certificate_pem, private_key_pem)?),
-            update: Mutex::new(false),
-        })
+        Ok(Self(ArcSwap::from_pointee(parse_rustls(
+            certificate_pem,
+            private_key_pem,
+        )?)))
     }
 
-    /// Leaves the certificate as it was when the new one does not load.
     pub fn replace(
         &self,
         certificate_pem: &[u8],
         private_key_pem: &[u8],
     ) -> Result<(), ServerTlsError> {
-        self.replace_inner(certificate_pem, private_key_pem, || {})
-    }
-
-    #[cfg(test)]
-    pub(crate) fn replace_with_hook(
-        &self,
-        certificate_pem: &[u8],
-        private_key_pem: &[u8],
-        after_check: impl FnOnce(),
-    ) -> Result<(), ServerTlsError> {
-        self.replace_inner(certificate_pem, private_key_pem, after_check)
-    }
-
-    fn replace_inner(
-        &self,
-        certificate_pem: &[u8],
-        private_key_pem: &[u8],
-        after_check: impl FnOnce(),
-    ) -> Result<(), ServerTlsError> {
-        let bundle = certified(certificate_pem, private_key_pem)?;
-        let boring_enabled = lock(&self.update);
-        if *boring_enabled && let Err(err) = bundle.boring() {
-            tracing::warn!("rejected replacement certificate for BoringSSL backend: {err}");
-            return Err(err);
-        }
-        after_check();
-        self.bundle.store(Arc::new(bundle));
+        self.0
+            .store(Arc::new(parse_rustls(certificate_pem, private_key_pem)?));
         Ok(())
     }
 
     pub fn current(&self) -> Arc<CertifiedKey> {
-        self.bundle.load().certified.clone()
+        self.0.load_full()
+    }
+}
+
+/// A BoringSSL certificate slot with the ECH keys used by its live contexts.
+pub struct EchCerts {
+    cert: ArcSwap<BoringCert>,
+    keys: Arc<EchKeys>,
+}
+
+impl EchCerts {
+    pub fn new(
+        certificate_pem: &[u8],
+        private_key_pem: &[u8],
+        keys: Arc<EchKeys>,
+    ) -> Result<Self, ServerTlsError> {
+        Ok(Self {
+            cert: ArcSwap::from_pointee(parse_boring(certificate_pem, private_key_pem)?),
+            keys,
+        })
     }
 
-    fn enable_boring(&self) -> Result<Arc<BoringCert>, ServerTlsError> {
-        let mut boring_enabled = lock(&self.update);
-        self.finish_enable_boring(&mut boring_enabled)
-    }
-
-    #[cfg(test)]
-    fn enable_boring_with_hooks(
+    pub fn replace(
         &self,
-        on_contention: impl FnOnce(),
-        on_entered: impl FnOnce(),
-    ) -> Result<Arc<BoringCert>, ServerTlsError> {
-        let mut boring_enabled = match self.update.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                on_contention();
-                lock(&self.update)
-            }
-            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-        };
-        on_entered();
-        self.finish_enable_boring(&mut boring_enabled)
+        certificate_pem: &[u8],
+        private_key_pem: &[u8],
+    ) -> Result<(), ServerTlsError> {
+        self.cert
+            .store(Arc::new(parse_boring(certificate_pem, private_key_pem)?));
+        Ok(())
     }
+}
 
-    fn finish_enable_boring(
-        &self,
-        boring_enabled: &mut bool,
-    ) -> Result<Arc<BoringCert>, ServerTlsError> {
-        let cert = self.bundle.load().boring()?;
-        *boring_enabled = true;
-        Ok(cert)
+#[derive(Clone)]
+pub enum TcpCerts {
+    Rustls(Arc<Certs>),
+    Ech(Arc<EchCerts>),
+}
+
+impl From<Arc<Certs>> for TcpCerts {
+    fn from(certs: Arc<Certs>) -> Self {
+        Self::Rustls(certs)
     }
+}
 
-    fn current_boring(&self) -> Result<Arc<BoringCert>, ServerTlsError> {
-        self.bundle.load().boring()
+impl From<Arc<EchCerts>> for TcpCerts {
+    fn from(certs: Arc<EchCerts>) -> Self {
+        Self::Ech(certs)
     }
 }
 
@@ -222,7 +179,10 @@ impl ResolvesServerCert for Certs {
     }
 }
 
-fn certified(certificate_pem: &[u8], private_key_pem: &[u8]) -> Result<CertBundle, ServerTlsError> {
+fn parse_pem_pair(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), ServerTlsError> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(certificate_pem)
         .collect::<Result<_, _>>()
         .map_err(pem_error("certificate"))?;
@@ -230,16 +190,32 @@ fn certified(certificate_pem: &[u8], private_key_pem: &[u8]) -> Result<CertBundl
         return Err(ServerTlsError::NoCertificate);
     }
     let key = PrivateKeyDer::from_pem_slice(private_key_pem).map_err(pem_error("private-key"))?;
-    let chain_der: Vec<Vec<u8>> = chain.iter().map(|cert| cert.as_ref().to_vec()).collect();
-    let key_der = key.secret_der().to_vec();
-    let certified =
-        CertifiedKey::from_der(chain, key, &provider()).map_err(rustls_error("private-key"))?;
-    Ok(CertBundle {
-        certified: Arc::new(certified),
-        chain_der,
-        key_der,
-        boring: OnceLock::new(),
-    })
+    Ok((chain, key))
+}
+
+fn parse_rustls(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+) -> Result<CertifiedKey, ServerTlsError> {
+    let (chain, key) = parse_pem_pair(certificate_pem, private_key_pem)?;
+    CertifiedKey::from_der(chain, key, &provider()).map_err(rustls_error("private-key"))
+}
+
+fn parse_boring(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+) -> Result<BoringCert, ServerTlsError> {
+    let (chain, key) = parse_pem_pair(certificate_pem, private_key_pem)?;
+    let chain_der: Vec<&[u8]> = chain.iter().map(AsRef::as_ref).collect();
+    let boring = BoringCert::from_der(&chain_der, key.secret_der()).map_err(|source| {
+        ServerTlsError::Boring {
+            field: "certificate",
+            source,
+        }
+    })?;
+    // Preserve the accepted key encodings and the leaf's SPKI check on each reload.
+    CertifiedKey::from_der(chain, key, &provider()).map_err(rustls_error("private-key"))?;
+    Ok(boring)
 }
 
 /// Shared TLS policy derived once from [`ServerOptions`] for both server backends.
@@ -253,7 +229,7 @@ pub(super) struct ServerPolicy {
 
 impl ServerPolicy {
     fn new(
-        options: &ServerOptions<'_>,
+        options: &ServerOptions<'_, impl Sized>,
         versions: &'static [&'static SupportedProtocolVersion],
     ) -> Result<Self, ServerTlsError> {
         let (verifier, client_cas) = client_verifier(options)?;
@@ -272,28 +248,6 @@ impl ServerPolicy {
             tls12_ciphers,
             versions,
         })
-    }
-
-    pub(super) fn boring_versions(&self) -> (::boring::ssl::SslVersion, ::boring::ssl::SslVersion) {
-        let has_12 = self
-            .versions
-            .iter()
-            .any(|v| v.version == rustls::ProtocolVersion::TLSv1_2);
-        let has_13 = self
-            .versions
-            .iter()
-            .any(|v| v.version == rustls::ProtocolVersion::TLSv1_3);
-        let min = if has_12 {
-            ::boring::ssl::SslVersion::TLS1_2
-        } else {
-            ::boring::ssl::SslVersion::TLS1_3
-        };
-        let max = if has_13 {
-            ::boring::ssl::SslVersion::TLS1_3
-        } else {
-            ::boring::ssl::SslVersion::TLS1_2
-        };
-        (min, max)
     }
 }
 
@@ -330,95 +284,28 @@ enum ServerBackend {
 }
 
 impl TlsServer {
-    pub fn new(options: &ServerOptions<'_>) -> Result<Self, ServerTlsError> {
-        let policy = ServerPolicy::new(options, rustls::DEFAULT_VERSIONS)?;
-        if let Some(ech_keys) = options.ech_keys.clone() {
-            let server = BoringServer::new(&policy, options.certs.clone(), Some(ech_keys))?;
-            return Ok(TlsServer {
-                backend: ServerBackend::Boring(server),
-            });
-        }
-        let config = rustls_server_config(options.certs.clone(), &policy)?;
-        let mut records = config.clone();
-        records.enable_secret_extraction = true;
-        Ok(TlsServer {
-            backend: ServerBackend::Rustls {
-                acceptor: TlsAcceptor::from(Arc::new(config)),
-                records: Arc::new(records),
-            },
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_boring(options: &ServerOptions<'_>) -> Result<Self, ServerTlsError> {
-        let policy = ServerPolicy::new(options, rustls::DEFAULT_VERSIONS)?;
-        let server = BoringServer::new(&policy, options.certs.clone(), options.ech_keys.clone())?;
-        Ok(TlsServer {
-            backend: ServerBackend::Boring(server),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_boring_with_cert_hooks(
-        options: &ServerOptions<'_>,
-        on_contention: impl FnOnce(),
-        on_entered: impl FnOnce(),
+    pub fn new(
+        options: &ServerOptions<'_, impl Clone + Into<TcpCerts>>,
     ) -> Result<Self, ServerTlsError> {
         let policy = ServerPolicy::new(options, rustls::DEFAULT_VERSIONS)?;
-        let server = BoringServer::new_with_cert_hooks(
-            &policy,
-            options.certs.clone(),
-            options.ech_keys.clone(),
-            on_contention,
-            on_entered,
-        )?;
-        Ok(TlsServer {
-            backend: ServerBackend::Boring(server),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_boring_with_tickets(
-        options: &ServerOptions<'_>,
-    ) -> Result<Self, ServerTlsError> {
-        let policy = ServerPolicy::new(options, rustls::DEFAULT_VERSIONS)?;
-        let server = BoringServer::new_with_tickets(
-            &policy,
-            options.certs.clone(),
-            options.ech_keys.clone(),
-            TicketPolicy::Enabled,
-        )?;
-        Ok(TlsServer {
-            backend: ServerBackend::Boring(server),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn accept_boring_fallback<S: Stream>(
-        &self,
-        stream: S,
-    ) -> io::Result<ServerTls<S>> {
-        match &self.backend {
-            ServerBackend::Boring(server) => Ok(ServerTls(ServerTlsInner::Boring(Box::new(
-                server.accept_fallback(Box::new(stream)).await?,
-            )))),
-            ServerBackend::Rustls { .. } => Err(io::Error::other("not a BoringSSL server")),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn accept_flushing_preface_to_records<S: Stream>(
-        &self,
-        stream: S,
-        preface: &'static [u8],
-    ) -> io::Result<ServerTls<S>> {
-        match &self.backend {
-            ServerBackend::Boring(server) => Ok(ServerTls(ServerTlsInner::Boring(Box::new(
-                server
-                    .accept_flushing_preface_to_records(Box::new(stream), preface)
-                    .await?,
-            )))),
-            ServerBackend::Rustls { .. } => Err(io::Error::other("not a BoringSSL server")),
+        match options.certs.clone().into() {
+            TcpCerts::Ech(certs) => {
+                let server = BoringServer::new(&policy, certs)?;
+                Ok(TlsServer {
+                    backend: ServerBackend::Boring(server),
+                })
+            }
+            TcpCerts::Rustls(certs) => {
+                let config = rustls_server_config(certs, &policy)?;
+                let mut records = config.clone();
+                records.enable_secret_extraction = true;
+                Ok(TlsServer {
+                    backend: ServerBackend::Rustls {
+                        acceptor: TlsAcceptor::from(Arc::new(config)),
+                        records: Arc::new(records),
+                    },
+                })
+            }
         }
     }
 
@@ -467,7 +354,7 @@ fn rustls_server_config(
 }
 
 fn client_verifier(
-    options: &ServerOptions<'_>,
+    options: &ServerOptions<'_, impl Sized>,
 ) -> Result<(Arc<dyn ClientCertVerifier>, Vec<CertificateDer<'static>>), ServerTlsError> {
     let verified = |optional: bool| -> Result<
         (Arc<dyn ClientCertVerifier>, Vec<CertificateDer<'static>>),
@@ -664,4 +551,37 @@ impl<S: Stream> AsyncWrite for ServerTls<S> {
 /// The records hide what the stream beneath could hand out: its socket carries ciphertext.
 impl<S: Stream> Stream for ServerTls<S> {
     concord_common::stream_policy!(default: all);
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    fn boring(server: &TlsServer) -> io::Result<&BoringServer> {
+        match &server.backend {
+            ServerBackend::Boring(server) => Ok(server),
+            ServerBackend::Rustls { .. } => Err(io::Error::other("not a BoringSSL server")),
+        }
+    }
+
+    pub(crate) async fn accept_boring_fallback<S: Stream>(
+        server: &TlsServer,
+        stream: S,
+    ) -> io::Result<ServerTls<S>> {
+        let conn = boring::testing::fallback(boring(server)?, Box::new(stream)).await?;
+        Ok(ServerTls(ServerTlsInner::Boring(Box::new(conn))))
+    }
+
+    pub(crate) async fn accept_flushing_preface_to_records<S: Stream>(
+        server: &TlsServer,
+        stream: S,
+        preface: &[u8],
+    ) -> io::Result<ServerTls<S>> {
+        let conn =
+            boring::testing::preface_then_records(boring(server)?, Box::new(stream), preface)
+                .await?;
+        Ok(ServerTls(ServerTlsInner::Boring(Box::new(conn))))
+    }
+
+    pub(crate) use super::boring::testing::boring_with_tickets;
 }

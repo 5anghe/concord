@@ -2,14 +2,6 @@ pub(crate) mod auth;
 mod cert;
 pub(crate) mod handshake;
 pub(crate) mod hello;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        unused_imports,
-        reason = "the REALITY listener takes it in a later commit"
-    )
-)]
 pub(crate) mod server;
 mod spider;
 

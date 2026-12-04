@@ -1,11 +1,13 @@
-use super::super::handshake::{HS_SERVER_HELLO, MLKEM768_CIPHERTEXT_LEN};
-use super::hello::TLS13;
+use std::io;
+
 use super::server_hello::ServerHelloMsg;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::record_io::RECORD_HEADER_LEN as HEADER;
 use crate::tls13::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
+use crate::tls13::share::MLKEM768_CIPHERTEXT_LEN;
 use crate::tls13::share::X25519_KEY;
 use crate::tls13::wire::Cursor;
+use crate::tls13::wire::{HS_SERVER_HELLO, TLS12, TLS13};
 
 /// `reality.go:72`: the most of `dest`'s answer kept before it is measured, the longest
 /// record taken from it, and what Go reads of it at a time.
@@ -29,7 +31,7 @@ pub(crate) struct DestReader {
 pub(crate) enum DestRead {
     More,
     Ready,
-    Refused,
+    Refused(Option<Vec<u8>>),
 }
 
 impl DestReader {
@@ -37,7 +39,7 @@ impl DestReader {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> DestRead {
         self.saved.extend_from_slice(bytes);
         if self.unparsed().len() > REALITY_SIZE {
-            return DestRead::Refused;
+            return self.refuse();
         }
         for index in 0..RECORDS {
             if self.lengths.get(index).is_some_and(|len| *len != 0) {
@@ -49,13 +51,13 @@ impl DestReader {
             }
             if self.pending == 0 && rest.len() > HEADER {
                 let Some(len) = record_len(index, rest) else {
-                    return DestRead::Refused;
+                    return self.refuse();
                 };
                 self.pending = HEADER + len;
             }
             let pending = self.pending;
             if pending > REALITY_SIZE || (index == 1 && pending != 0 && pending != CCS_RECORD) {
-                return DestRead::Refused;
+                return self.refuse();
             }
             if (index == 2 && pending > COALESCED) || (index == RECORDS - 1 && pending != 0) {
                 self.set(index, pending);
@@ -66,7 +68,7 @@ impl DestReader {
             }
             if index == 0 {
                 let Some(message) = rest.get(HEADER..pending).filter(|m| usable(m)) else {
-                    return DestRead::Refused;
+                    return self.refuse();
                 };
                 self.server_hello = Some(message.to_vec());
             }
@@ -87,10 +89,15 @@ impl DestReader {
         }
     }
 
-    /// Everything `dest` sent, for the client to have when the server steps aside; only
-    /// before a ServerHello is taken, as `reality.go:563-572` writes it.
-    pub(crate) fn saved(&self) -> Option<&[u8]> {
-        self.server_hello.is_none().then_some(self.saved.as_slice())
+    fn refuse(&mut self) -> DestRead {
+        DestRead::Refused(self.saved())
+    }
+
+    /// Takes the bytes to replay when no ServerHello was accepted (`reality.go:563-572`).
+    fn saved(&mut self) -> Option<Vec<u8>> {
+        self.server_hello
+            .is_none()
+            .then(|| std::mem::take(&mut self.saved))
     }
 
     pub(crate) fn server_hello(&self) -> Option<&[u8]> {
@@ -125,7 +132,7 @@ fn record_len(index: usize, rest: &[u8]) -> Option<usize> {
         1 => kind == CT_CHANGE_CIPHER_SPEC && first == 1,
         _ => kind == CT_APPLICATION_DATA,
     };
-    (version == 0x0303 && expected).then_some(len)
+    (version == TLS12 && expected).then_some(len)
 }
 
 /// `reality.go:517-525`.
@@ -138,10 +145,14 @@ fn usable(message: &[u8]) -> bool {
         GROUP_X25519_MLKEM768 => MLKEM768_CIPHERTEXT_LEN + X25519_KEY,
         _ => return false,
     };
-    hello.vers == 0x0303
+    hello.vers == TLS12
         && hello.supported_version == TLS13
         && Suite::from_id(hello.cipher_suite).is_some()
         && hello.share.len() == share
+}
+
+pub(super) fn dest_gone() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "REALITY: dest closed")
 }
 
 #[cfg(test)]
@@ -188,7 +199,6 @@ mod tests {
         );
         assert_eq!(reader.owed(), 0);
         assert_eq!(reader.server_hello(), Some(hello.as_slice()));
-        assert_eq!(reader.saved(), None);
     }
 
     #[test]
@@ -240,8 +250,7 @@ mod tests {
         ];
         for wire in before_hello {
             let mut reader = DestReader::default();
-            assert_eq!(reader.push(&wire), DestRead::Refused, "{wire:?}");
-            assert_eq!(reader.saved(), Some(wire.as_slice()));
+            assert_eq!(reader.push(&wire), DestRead::Refused(Some(wire)));
         }
         let after_hello = [
             record(CT_CHANGE_CIPHER_SPEC, &[1, 1]),
@@ -254,8 +263,7 @@ mod tests {
         for tail in after_hello {
             let mut reader = DestReader::default();
             let wire = [record(CT_HANDSHAKE, &good_hello()), tail].concat();
-            assert_eq!(reader.push(&wire), DestRead::Refused);
-            assert_eq!(reader.saved(), None);
+            assert_eq!(reader.push(&wire), DestRead::Refused(None));
         }
     }
 
@@ -271,7 +279,7 @@ mod tests {
         for (len, wanted) in [
             (508, DestRead::Ready),
             (16379, DestRead::Ready),
-            (16380, DestRead::Refused),
+            (16380, DestRead::Refused(None)),
         ] {
             let mut reader = DestReader::default();
             assert_eq!(
@@ -300,8 +308,8 @@ mod tests {
         let mut old = good_hello();
         old[4..6].copy_from_slice(&[3, 1]);
         let mut reader = DestReader::default();
-        assert_eq!(reader.push(&record(CT_HANDSHAKE, &old)), DestRead::Refused);
-        assert!(reader.saved().is_some());
+        let wire = record(CT_HANDSHAKE, &old);
+        assert_eq!(reader.push(&wire), DestRead::Refused(Some(wire)));
         let mut tls10 = encrypted(40);
         tls10[2] = 1;
         for tail in [
@@ -310,8 +318,7 @@ mod tests {
         ] {
             let mut reader = DestReader::default();
             let wire = [record(CT_HANDSHAKE, &good_hello()), tail].concat();
-            assert_eq!(reader.push(&wire), DestRead::Refused);
-            assert!(reader.saved().is_none());
+            assert_eq!(reader.push(&wire), DestRead::Refused(None));
         }
     }
 
@@ -330,6 +337,6 @@ mod tests {
         assert!(second.len() <= REALITY_SIZE);
         let mut reader = DestReader::default();
         assert_eq!(reader.push(&first), DestRead::More);
-        assert_eq!(reader.push(&second), DestRead::Refused);
+        assert_eq!(reader.push(&second), DestRead::Refused(None));
     }
 }

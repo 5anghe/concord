@@ -25,30 +25,9 @@ pub(crate) async fn relay<CR, CW, DR, DW>(
 {
     let (client_read, client_write) = client;
     let (dest_read, dest_write) = dest;
-    let answered = answer(dest_read, client_write, saved, download);
-    upload_beside(client_read, dest_write, upload, answered).await;
-}
-
-/// The client's half of [`relay`] beside `dest`'s, `answered`. mihomo dials `dest` through a
-/// pipe its tunnel closes whole when `dest` ends (`listener/inner/tcp.go:26`), so a write the
-/// client's copy starts after that, or is blocked in then, fails and ends the copy
-/// (`common/net/deadline/pipe_sing.go:115-140`).
-pub(crate) async fn upload_beside<CR, DW>(
-    client: &mut CR,
-    dest: &mut DW,
-    upload: &FallbackLimit,
-    answered: impl Future<Output = bool>,
-) where
-    CR: AsyncRead + Unpin + ?Sized,
-    DW: AsyncWrite + Unpin + ?Sized,
-{
     let ended = CancellationToken::new();
-    let down = async {
-        let spoke = answered.await;
-        ended.cancel();
-        spoke
-    };
-    let up = copy(client, dest, Limiter::new(upload), Some(&ended));
+    let down = answer(dest_read, client_write, saved, download, &ended);
+    let up = forward(client_read, dest_write, upload, &ended);
     tokio::pin!(up, down);
     tokio::select! {
         () = &mut up => {
@@ -63,11 +42,12 @@ pub(crate) async fn upload_beside<CR, DW>(
 }
 
 /// `dest`'s half of [`relay`]; `false` when `dest` ended before it sent anything.
-pub(crate) async fn answer<DR, CW>(
+async fn answer<DR, CW>(
     dest: &mut DR,
     client: &mut CW,
     mut saved: Vec<u8>,
     download: &FallbackLimit,
+    ended: &CancellationToken,
 ) -> bool
 where
     DR: AsyncRead + Unpin + ?Sized,
@@ -80,10 +60,38 @@ where
             _ => return false,
         }
     }
-    let _ = client.write_all(&saved).await;
+    answer_prefixed(dest, client, &saved, download, ended).await;
+    true
+}
+
+/// The tunnel closes mihomo's pipe when dest ends (`listener/inner/tcp.go:26`).
+/// End an in-flight or subsequent upload write at the same point here.
+pub(super) async fn answer_prefixed<DR, CW>(
+    dest: &mut DR,
+    client: &mut CW,
+    saved: &[u8],
+    download: &FallbackLimit,
+    ended: &CancellationToken,
+) where
+    DR: AsyncRead + Unpin + ?Sized,
+    CW: AsyncWrite + Unpin + ?Sized,
+{
+    let _ = client.write_all(saved).await;
     let _ = client.flush().await;
     copy(dest, client, Limiter::new(download), None).await;
-    true
+    ended.cancel();
+}
+
+pub(super) async fn forward<CR, DW>(
+    client: &mut CR,
+    dest: &mut DW,
+    upload: &FallbackLimit,
+    ended: &CancellationToken,
+) where
+    CR: AsyncRead + Unpin + ?Sized,
+    DW: AsyncWrite + Unpin + ?Sized,
+{
+    copy(client, dest, Limiter::new(upload), Some(ended)).await;
 }
 
 /// Go's `io.Copy` until `from` ends or a write fails, where a write fails once `ended`:

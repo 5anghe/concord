@@ -360,13 +360,13 @@ mod tests {
         CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
     };
 
-    use super::super::hello::TLS13;
     use super::super::server::SIG_ECDSA_P256_SHA256;
     use super::*;
     use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
     use crate::tls13::schedule::{finished_verify_data, handshake_secrets};
     use crate::tls13::share::GROUP_SECP256R1_MLKEM768;
     use crate::tls13::share::testing::client;
+    use crate::tls13::wire::TLS13;
     use crate::tls13::wire::put_u24;
 
     /// Valid RFC 9000 client QUIC transport parameters: `initial_max_data = 1` (0x04) and

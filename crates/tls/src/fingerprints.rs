@@ -2,6 +2,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::TlsError;
+use crate::tls13::wire::{TLS12, TLS13};
 
 pub const GREASE: u16 = 0x0a0a;
 pub const GROUP_X25519: u16 = 0x001d;
@@ -218,6 +219,22 @@ pub struct FingerprintSpec {
     pub ech_grease: Option<EchGrease>,
 }
 
+/// A public fingerprint description validated for the TLS 1.3 ClientHello encoder.
+#[derive(Clone, Copy)]
+pub(crate) struct Tls13Fingerprint(&'static FingerprintSpec);
+
+impl Tls13Fingerprint {
+    pub(crate) fn new(spec: &'static FingerprintSpec) -> Option<Self> {
+        let exts = spec.extensions;
+        let legacy = exts.contains(&Ext::NextProtocolNegotiation) || exts.contains(&Ext::ChannelId);
+        (spec.tls13 && !legacy).then_some(Self(spec))
+    }
+
+    pub(crate) fn spec(self) -> &'static FingerprintSpec {
+        self.0
+    }
+}
+
 impl FingerprintSpec {
     pub fn offers_mlkem(&self) -> bool {
         self.groups.contains(&GROUP_X25519_MLKEM768)
@@ -305,7 +322,7 @@ pub static CHROME: FingerprintSpec = FingerprintSpec {
     ],
     signature_algorithms: CHROME_SIGALGS,
     delegated_credentials: &[],
-    versions: &[GREASE, 0x0304, 0x0303],
+    versions: &[GREASE, TLS13, TLS12],
     alpn: &["h2", "http/1.1"],
     alps_protocols: &["h2"],
     cert_compression: &[CERT_BROTLI],
@@ -324,7 +341,7 @@ pub static CHROME_120: FingerprintSpec = FingerprintSpec {
     key_shares: &[KeyShareKind::Grease, KeyShareKind::X25519],
     signature_algorithms: CHROME_SIGALGS,
     delegated_credentials: &[],
-    versions: &[GREASE, 0x0304, 0x0303],
+    versions: &[GREASE, TLS13, TLS12],
     alpn: &["h2", "http/1.1"],
     alps_protocols: &["h2"],
     cert_compression: &[CERT_BROTLI],
@@ -361,7 +378,7 @@ pub static EDGE: FingerprintSpec = FingerprintSpec {
     key_shares: &[KeyShareKind::Grease, KeyShareKind::X25519],
     signature_algorithms: CHROME_SIGALGS,
     delegated_credentials: &[],
-    versions: &[GREASE, 0x0304, 0x0303, 0x0302, 0x0301],
+    versions: &[GREASE, TLS13, TLS12, 0x0302, 0x0301],
     alpn: &["h2", "http/1.1"],
     alps_protocols: &[],
     cert_compression: &[CERT_BROTLI],
@@ -399,7 +416,7 @@ pub static QQ: FingerprintSpec = FingerprintSpec {
     key_shares: &[KeyShareKind::Grease, KeyShareKind::X25519],
     signature_algorithms: CHROME_SIGALGS,
     delegated_credentials: &[],
-    versions: &[GREASE, 0x0304, 0x0303, 0x0302, 0x0301],
+    versions: &[GREASE, TLS13, TLS12, 0x0302, 0x0301],
     alpn: &["h2", "http/1.1"],
     alps_protocols: &["h2"],
     cert_compression: &[CERT_BROTLI],
@@ -439,7 +456,7 @@ pub static FIREFOX: FingerprintSpec = FingerprintSpec {
         0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
     ],
     delegated_credentials: &[0x0403, 0x0503, 0x0603, 0x0203],
-    versions: &[0x0304, 0x0303],
+    versions: &[TLS13, TLS12],
     alpn: &["h2", "http/1.1"],
     alps_protocols: &[],
     cert_compression: &[],
@@ -456,7 +473,7 @@ const APPLE_SIGALGS: &[u16] = &[
 
 const APPLE_GROUPS: &[u16] = &[GREASE, GROUP_X25519, GROUP_P256, 0x0018, 0x0019];
 
-const APPLE_VERSIONS: &[u16] = &[GREASE, 0x0304, 0x0303, 0x0302, 0x0301];
+const APPLE_VERSIONS: &[u16] = &[GREASE, TLS13, TLS12, 0x0302, 0x0301];
 
 pub static SAFARI: FingerprintSpec = FingerprintSpec {
     name: "safari",
@@ -569,7 +586,7 @@ pub static ANDROID: FingerprintSpec = FingerprintSpec {
     ech_grease: None,
 };
 
-/// TLS 1.2 only, with NPN and channel id.
+/// TLS 1.2 only, with NPN and Channel ID.
 pub static QIHOO_360: FingerprintSpec = FingerprintSpec {
     name: "360",
     grease: false,
@@ -619,6 +636,27 @@ mod tests {
             ClientFingerprint::None
         );
         assert!("netscape".parse::<ClientFingerprint>().is_err());
+    }
+
+    #[test]
+    fn qihoo360_keeps_legacy_npn_and_channel_id_in_public_spec() {
+        let spec = ClientFingerprint::Qihoo360.spec().unwrap();
+        assert!(!spec.tls13);
+        assert_eq!(
+            spec.extensions,
+            &[
+                Ext::ServerName,
+                Ext::RenegotiationInfo,
+                Ext::SupportedGroups,
+                Ext::PointFormats,
+                Ext::SessionTicket,
+                Ext::NextProtocolNegotiation,
+                Ext::Alpn,
+                Ext::ChannelId,
+                Ext::StatusRequest,
+                Ext::SignatureAlgorithms,
+            ]
+        );
     }
 
     #[test]

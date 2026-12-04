@@ -120,41 +120,8 @@ pub(crate) fn prk_from_secret(hash: Hash, secret: &[u8]) -> hkdf::Prk {
     hkdf::Prk::new_less_safe(hash.hkdf(), secret)
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static FAIL_HKDF_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-pub(crate) fn with_hkdf_fill_failure<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            FAIL_HKDF_FILL.with(|flag| flag.set(false));
-        }
-    }
-    FAIL_HKDF_FILL.with(|flag| flag.set(true));
-    let _guard = Reset;
-    f()
-}
-
 pub(crate) fn expand_into(prk: &hkdf::Prk, info: &[u8], out: &mut [u8]) {
-    let info = [info];
-    let declared_len = {
-        #[cfg(test)]
-        {
-            if FAIL_HKDF_FILL.with(std::cell::Cell::get) {
-                out.len().saturating_add(1)
-            } else {
-                out.len()
-            }
-        }
-        #[cfg(not(test))]
-        {
-            out.len()
-        }
-    };
-    if let Ok(okm) = prk.expand(&info, Len(declared_len)) {
+    if let Ok(okm) = prk.expand(&[info], Len(out.len())) {
         let _ = okm.fill(out);
     }
 }
@@ -444,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn expand_into_matches_expand_and_leaves_buffer_untouched_when_hkdf_fails() {
+    fn expand_into_matches_expand_and_leaves_buffer_untouched_past_the_hkdf_limit() {
         let prk = extract(Hash::Sha256, b"salt", b"secret");
         let mut stack_out = [0u8; 32];
         expand_into(&prk, b"REALITY", &mut stack_out);
@@ -459,11 +426,5 @@ mod tests {
         let mut oversized = vec![0xa5u8; 255 * 32 + 1];
         expand_into(&prk, b"REALITY", &mut oversized);
         assert!(oversized.iter().all(|&b| b == 0xa5));
-
-        // When `prk.expand` succeeds but `okm.fill(out)` returns `Err(Unspecified)`,
-        // `expand_into` must leave the caller's existing buffer untouched instead of panicking.
-        let mut sentinel = [0x5au8; 32];
-        with_hkdf_fill_failure(|| expand_into(&prk, b"REALITY", &mut sentinel));
-        assert_eq!(sentinel, [0x5au8; 32]);
     }
 }

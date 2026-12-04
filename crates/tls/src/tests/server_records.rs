@@ -25,7 +25,6 @@ fn server(ca: &Ca) -> TlsServer {
         client_auth: ClientAuth::None,
         client_ca_pem: None,
         alpn: vec![b"h2".to_vec()],
-        ech_keys: None,
     })
     .unwrap()
 }
