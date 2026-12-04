@@ -24,6 +24,16 @@ macro_rules! service_fn {
             async { Err(ApiError::unsupported_method($name)) }
         }
     };
+    (sized, $fun:ident, $name:literal, $params:ty, $result:ty, $event:ty) => {
+        fn $fun(
+            &self,
+            params: $params,
+            room: usize,
+        ) -> impl Future<Output = Result<$result, ApiError>> + Send {
+            let _ = (params, room);
+            async { Err(ApiError::unsupported_method($name)) }
+        }
+    };
     (stream, $fun:ident, $name:literal, $params:ty, $result:ty, $event:ty) => {
         fn $fun(
             &self,

@@ -518,3 +518,16 @@ proxy-groups: [{name: G, type: select, proxies: [DIRECT], use: [p]}]
     assert!(selected.seq > applied.seq);
     rig.engine.shutdown().await;
 }
+
+trait TestDelay {
+    async fn test_delay(&self, name: &str, url: &str, timeout: u64) -> concord_common::DelayResult;
+}
+
+impl TestDelay for Engine {
+    async fn test_delay(&self, name: &str, url: &str, timeout: u64) -> concord_common::DelayResult {
+        let (named, expected) = (concord_engine::DelayTarget::Named, Default::default());
+        self.prepare_delay(url, expected, timeout)
+            .run(&named, name)
+            .await
+    }
+}

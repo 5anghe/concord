@@ -139,12 +139,12 @@ impl Engine {
     }
 
     pub fn set_rule_stats_enabled(&self, enabled: bool) {
-        let mut flag = lock(&self.rule_stats_enabled);
-        *flag = enabled;
+        let mut settings = lock(&self.runtime_settings);
+        settings.rule_stats = enabled;
         let moved = self
             .runtime()
             .is_some_and(|runtime| runtime.program.set_stats_enabled(enabled));
-        drop(flag);
+        drop(settings);
         if moved {
             self.route.moved();
         }

@@ -1,6 +1,4 @@
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 
 use concord_common::sync::lock;
 use tokio::sync::watch;
@@ -138,17 +136,9 @@ impl PressureArbiter {
     }
 
     #[cfg(test)]
-    pub(crate) async fn begin_shutdown(self: &Arc<Self>) -> Option<ShutdownGuard> {
-        self.shutdown_of(self.request_shutdown()).await
-    }
-
-    #[cfg(test)]
     pub(crate) async fn wait_closed(&self) {
-        self.wait_phase(
-            |state| matches!(state.phase, Phase::Closed).then_some(()),
-            None,
-        )
-        .await
+        self.wait_phase(|state| matches!(state.phase, Phase::Closed).then_some(()))
+            .await
     }
 
     /// The guard of the teardown `request` leads to, if it is this one's: an init's lifetime is
@@ -189,24 +179,11 @@ impl PressureArbiter {
         epoch: u64,
         mut rx: watch::Receiver<ShutdownStatus>,
     ) -> Option<ShutdownGuard> {
-        #[cfg(test)]
-        {
-            self.hooks.last_joined_epoch.store(epoch, Ordering::SeqCst);
-            self.hooks.shutdown_joined.notify_waiters();
-        }
         let status = rx
             .wait_for(|status| *status != ShutdownStatus::InProgress)
             .await
             .ok()
             .map(|s| *s);
-        #[cfg(test)]
-        {
-            let hook = lock(&self.hooks.after_receipt_wait).take();
-            if let Some((entered, resume)) = hook {
-                let _ = entered.send(());
-                let _ = resume.await;
-            }
-        }
         match status {
             Some(ShutdownStatus::Cancelled) => {
                 self.try_takeover_cancelled_locked(&mut lock(&self.state), epoch)

@@ -1370,10 +1370,8 @@ async fn ech_listeners_serve_concord_clients_with_retry_vision_and_mtls() {
     .unwrap();
     let cert_pem = made.cert.pem();
     let key_pem = made.signing_key.serialize_pem();
-    let (ech_cfg, ech_pem) =
-        concord_tls::server::generate_ech_keypair_with_id(1, "public.ech.test").unwrap();
-    let (stale_cfg, _) =
-        concord_tls::server::generate_ech_keypair_with_id(2, "public.ech.test").unwrap();
+    let (ech_cfg, ech_pem) = concord_test_support::ech::FIRST;
+    let (stale_cfg, _) = concord_test_support::ech::SECOND;
     let tls_fields =
         format!("certificate: {cert_pem:?}, private-key: {key_pem:?}, ech-key: {ech_pem:?}");
 

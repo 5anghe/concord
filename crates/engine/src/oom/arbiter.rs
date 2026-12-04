@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -7,17 +5,12 @@ use concord_common::Tasks;
 use concord_common::pressure::{MemoryPressure, PressurePublisher};
 use concord_common::sync::lock;
 use tokio::sync::Notify;
-#[cfg(test)]
-use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::host::{ActionAdmission, ActionGuard};
 #[cfg(test)]
 use super::phase::PhaseKind;
-use super::phase::{ArbiterState, InitEnd, InitRollback, Phase, TimerAction};
-#[cfg(test)]
-use super::phase::{ShutdownEnd, ShutdownStatus};
+use super::phase::{ArbiterState, InitEnd, InitRollback, Phase};
 use crate::Failure;
 use crate::engine::MitmService;
 
@@ -25,43 +18,16 @@ mod shutdown;
 
 pub(crate) use shutdown::{ShutdownGuard, ShutdownRequest};
 
-const PRESSURE_HOLD: Duration = Duration::from_secs(60);
+pub(super) const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
-#[cfg(test)]
-type SyncPauseHook = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
-#[cfg(test)]
-type AsyncPauseHook = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-);
-
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct ArbiterTestHooks {
-    pub(crate) timer_spawns: AtomicUsize,
-    pub(crate) timer_wakes: Arc<AtomicUsize>,
-    pub(crate) timer_wake_seen: Arc<Notify>,
-    pub(crate) clear_count: AtomicUsize,
-    pub(crate) publish_count: AtomicUsize,
-    pub(crate) last_joined_epoch: AtomicU64,
-    pub(crate) timer_waiting: Arc<Notify>,
-    pub(crate) timer_exited: Arc<Notify>,
-    pub(crate) drain_waiting: Notify,
-    pub(crate) init_waiting: Notify,
-    pub(crate) shutdown_joined: Notify,
-    pub(crate) before_tail_end: Mutex<Option<SyncPauseHook>>,
-    pub(crate) after_receipt_wait: Mutex<Option<AsyncPauseHook>>,
-    pub(crate) hold_strong_across_select: AtomicBool,
+pub(super) enum ConfigAdmission {
+    Admitted(InFlightGuard),
+    DeferForOpenInit,
+    Rejected,
 }
 
-/// RAII guard for an admitted host signal, watchdog sample action, or watchdog configure commit.
-pub(crate) struct InFlightGuard(Arc<PressureArbiter>);
-
-impl InFlightGuard {
-    pub(super) fn belongs_to(&self, arbiter: &Arc<PressureArbiter>) -> bool {
-        Arc::ptr_eq(&self.0, arbiter)
-    }
-}
+/// Keeps drain from completing while an admitted host signal or config commit finishes.
+pub(super) struct InFlightGuard(Arc<PressureArbiter>);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
@@ -123,11 +89,6 @@ pub(crate) struct PressureArbiter {
     publisher: PressurePublisher,
     mitm: Arc<MitmService>,
     tasks: Tasks,
-    #[cfg(test)]
-    hold: Mutex<Duration>,
-    wake: Arc<Notify>,
-    #[cfg(test)]
-    pub(crate) hooks: Arc<ArbiterTestHooks>,
 }
 
 impl PressureArbiter {
@@ -139,11 +100,6 @@ impl PressureArbiter {
             publisher: PressurePublisher::new(),
             mitm,
             tasks,
-            #[cfg(test)]
-            hold: Mutex::new(PRESSURE_HOLD),
-            wake: Arc::new(Notify::new()),
-            #[cfg(test)]
-            hooks: Arc::new(ArbiterTestHooks::default()),
         }
     }
 
@@ -152,62 +108,12 @@ impl PressureArbiter {
         lock(&self.state).phase.kind()
     }
 
-    #[cfg(test)]
-    pub(crate) fn current_epoch(&self) -> Option<u64> {
-        lock(&self.state).phase.epoch()
-    }
-
-    #[cfg(test)]
-    pub(super) fn end_shutdown_for_test(&self, epoch: u64, end: ShutdownEnd) {
-        self.end_shutdown(epoch, end);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_hold_for_test(&self, hold: Duration) {
-        *lock(&self.hold) = hold;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn timer_spawns(&self) -> usize {
-        self.hooks.timer_spawns.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn timer_wakes(&self) -> usize {
-        self.hooks.timer_wakes.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(super) fn subscribe_active_receipt(
-        &self,
-    ) -> Option<(u64, watch::Receiver<ShutdownStatus>)> {
-        let state = lock(&self.state);
-        state
-            .phase
-            .current_receipt()
-            .map(|r| (r.epoch, r.subscribe()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_count(&self) -> usize {
-        self.hooks.clear_count.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn publish_count(&self) -> usize {
-        self.hooks.publish_count.load(Ordering::SeqCst)
-    }
-
     fn publish_locked(&self, state: &ArbiterState) {
-        #[cfg(test)]
-        self.hooks.publish_count.fetch_add(1, Ordering::SeqCst);
         self.publisher.set(state.effective_pool());
         self.mitm.apply_effective_pressure(state.effective_mitm());
     }
 
     fn clear_pressure_locked(&self, state: &mut ArbiterState) {
-        #[cfg(test)]
-        self.hooks.clear_count.fetch_add(1, Ordering::SeqCst);
         state.host_hold = None;
         if let Some(stop) = state.timer_stop.take() {
             stop.cancel();
@@ -240,21 +146,13 @@ impl PressureArbiter {
         }
     }
 
-    async fn wait_phase<T>(
-        &self,
-        mut step: impl FnMut(&mut ArbiterState) -> Option<T>,
-        #[cfg(test)] waiting_signal: Option<&Notify>,
-    ) -> T {
+    async fn wait_phase<T>(&self, mut step: impl FnMut(&mut ArbiterState) -> Option<T>) -> T {
         loop {
             let notified = self.phase_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(value) = step(&mut lock(&self.state)) {
                 return value;
-            }
-            #[cfg(test)]
-            if let Some(signal) = waiting_signal {
-                signal.notify_waiters();
             }
             notified.await;
         }
@@ -288,112 +186,46 @@ impl PressureArbiter {
         state.next_shutdown_epoch
     }
 
-    /// Admits a watchdog sample action or configure commit only while `Open`; reports
-    /// `DeferForOpenInit` during a same-lifecycle `Initializing { rollback: Open }`.
-    pub(crate) fn enter_action(self: &Arc<Self>) -> ActionAdmission {
+    pub(super) fn begin_watchdog_config(self: &Arc<Self>) -> ConfigAdmission {
         let mut state = lock(&self.state);
         if let Some(guard) = self.try_enter_open_locked(&mut state) {
-            return ActionAdmission::Admitted(ActionGuard::from_arbiter(guard));
-        }
-        match state.phase {
+            ConfigAdmission::Admitted(guard)
+        } else if matches!(
+            state.phase,
             Phase::Initializing {
                 rollback: InitRollback::Open,
                 ..
-            } => ActionAdmission::DeferForOpenInit,
-            Phase::Open { .. }
-            | Phase::Initializing {
-                rollback: InitRollback::Closed,
-                ..
             }
-            | Phase::Draining { .. }
-            | Phase::TearingDown { .. }
-            | Phase::TeardownOwed { .. }
-            | Phase::Closed => ActionAdmission::Rejected,
+        ) {
+            ConfigAdmission::DeferForOpenInit
+        } else {
+            ConfigAdmission::Rejected
         }
     }
 
-    pub(super) fn admit_host_signal(
-        self: &Arc<Self>,
-        level: u8,
-        hold: Duration,
-    ) -> Option<(InFlightGuard, TimerAction)> {
+    /// The token check and synchronous effects share the lock used by revocation and pressure clear.
+    pub(super) fn with_watchdog_action<T>(
+        &self,
+        stop: &CancellationToken,
+        action: impl FnOnce(&mut ArbiterState) -> T,
+    ) -> Option<T> {
         let mut state = lock(&self.state);
-        let guard = self.try_enter_open_locked(&mut state)?;
-        let action = state.apply_host(level, Instant::now(), hold);
-        self.publish_locked(&state);
-        Some((guard, action))
-    }
-
-    pub(super) fn enter_host_with_timer(
-        self: &Arc<Self>,
-        level: u8,
-        hold: Duration,
-    ) -> Option<InFlightGuard> {
-        let (guard, action) = self.admit_host_signal(level, hold)?;
-        match action {
-            TimerAction::Spawn(stop, timer_gen) => {
-                #[cfg(test)]
-                self.hooks.timer_spawns.fetch_add(1, Ordering::SeqCst);
-                if !self.tasks.spawn_to_end(run_host_hold_timer(
-                    Arc::downgrade(self),
-                    stop.clone(),
-                    Arc::clone(&self.wake),
-                    #[cfg(test)]
-                    Arc::clone(&self.hooks),
-                )) {
-                    let mut state = lock(&self.state);
-                    if state.timer_gen == timer_gen {
-                        state.timer_stop = None;
-                    }
-                }
-            }
-            TimerAction::Wake => self.wake.notify_one(),
-            TimerAction::None => {}
+        if stop.is_cancelled() || !matches!(state.phase, Phase::Open { .. }) {
+            return None;
         }
-        Some(guard)
+        Some(action(&mut state))
     }
 
-    pub(crate) fn set_host_with_actions(
-        self: &Arc<Self>,
-        level: i32,
-        on_high_pressure: impl FnOnce(),
-    ) {
-        let level = u8::try_from(level.clamp(0, 3)).unwrap_or(0);
-        #[cfg(test)]
-        let hold = *lock(&self.hold);
-        #[cfg(not(test))]
-        let hold = PRESSURE_HOLD;
-        let Some(_admit) = self.enter_host_with_timer(level, hold) else {
-            return;
-        };
-        if level >= 2 {
-            on_high_pressure();
-        }
-        #[cfg(test)]
-        if let Some((entered, resume)) = lock(&self.hooks.before_tail_end).take() {
-            let _ = entered.send(());
-            let _ = resume.recv();
-        }
+    pub(super) fn stop_watchdog(&self, stop: &CancellationToken) {
+        let _state = lock(&self.state);
+        stop.cancel();
     }
 
-    fn write_watchdog_locked(&self, state: &mut ArbiterState, level: MemoryPressure) {
-        state.expire_host(Instant::now());
-        state.watchdog_level = level;
-        self.publish_locked(state);
-    }
-
-    pub(crate) fn set_watchdog(&self, level: MemoryPressure) {
+    pub(super) fn clear_watchdog(&self, stop: Option<&CancellationToken>) {
         let mut state = lock(&self.state);
-        if matches!(state.phase, Phase::Open { .. }) {
-            self.write_watchdog_locked(&mut state, level);
+        if let Some(stop) = stop {
+            stop.cancel();
         }
-    }
-
-    pub(crate) fn clear_watchdog_with_permit(self: &Arc<Self>, permit: &ActionGuard) {
-        if !permit.belongs_to(self) {
-            return;
-        }
-        let mut state = lock(&self.state);
         if matches!(
             state.phase,
             Phase::Open { .. }
@@ -404,6 +236,46 @@ impl PressureArbiter {
         ) {
             self.write_watchdog_locked(&mut state, MemoryPressure::None);
         }
+    }
+
+    fn admit_host_signal(
+        self: &Arc<Self>,
+        level: u8,
+    ) -> Option<(InFlightGuard, Option<CancellationToken>)> {
+        let mut state = lock(&self.state);
+        let guard = self.try_enter_open_locked(&mut state)?;
+        let timer = state.apply_host(level, Instant::now());
+        self.publish_locked(&state);
+        Some((guard, timer))
+    }
+
+    pub(super) fn enter_host_with_timer(self: &Arc<Self>, level: u8) -> Option<InFlightGuard> {
+        let (guard, timer) = self.admit_host_signal(level)?;
+        if let Some(stop) = timer {
+            self.tasks
+                .spawn_to_end(run_host_hold_timer(Arc::downgrade(self), stop));
+        }
+        Some(guard)
+    }
+
+    pub(crate) fn set_host_with_actions(
+        self: &Arc<Self>,
+        level: i32,
+        on_high_pressure: impl FnOnce(),
+    ) {
+        let level = u8::try_from(level.clamp(0, 3)).unwrap_or(0);
+        let Some(_admit) = self.enter_host_with_timer(level) else {
+            return;
+        };
+        if level >= 2 {
+            on_high_pressure();
+        }
+    }
+
+    pub(super) fn write_watchdog_locked(&self, state: &mut ArbiterState, level: MemoryPressure) {
+        state.expire_host(Instant::now());
+        state.watchdog_level = level;
+        self.publish_locked(state);
     }
 
     /// Reads phase and epoch in one hold, so once shutdown has sealed a lifetime no ticket names
@@ -478,15 +350,11 @@ impl PressureArbiter {
     }
 
     pub(crate) async fn begin_init_async(self: &Arc<Self>) -> Result<InitGuard, Failure> {
-        self.wait_phase(
-            |state| match self.attempt_init_locked(state) {
-                InitAttempt::Acquired(guard) => Some(Ok(guard)),
-                InitAttempt::TeardownOwed => Some(Err(Failure::TeardownOwed)),
-                InitAttempt::Busy(_) => None,
-            },
-            #[cfg(test)]
-            Some(&self.hooks.init_waiting),
-        )
+        self.wait_phase(|state| match self.attempt_init_locked(state) {
+            InitAttempt::Acquired(guard) => Some(Ok(guard)),
+            InitAttempt::TeardownOwed => Some(Err(Failure::TeardownOwed)),
+            InitAttempt::Busy(_) => None,
+        })
         .await
     }
 
@@ -513,18 +381,14 @@ impl PressureArbiter {
     }
 
     pub(crate) async fn wait_drained(&self) {
-        self.wait_phase(
-            |state| match state.phase {
-                Phase::TearingDown { .. } => Some(()),
-                Phase::Open { .. }
-                | Phase::Initializing { .. }
-                | Phase::Draining { .. }
-                | Phase::TeardownOwed { .. }
-                | Phase::Closed => None,
-            },
-            #[cfg(test)]
-            Some(&self.hooks.drain_waiting),
-        )
+        self.wait_phase(|state| match state.phase {
+            Phase::TearingDown { .. } => Some(()),
+            Phase::Open { .. }
+            | Phase::Initializing { .. }
+            | Phase::Draining { .. }
+            | Phase::TeardownOwed { .. }
+            | Phase::Closed => None,
+        })
         .await
     }
 
@@ -567,26 +431,8 @@ impl Drop for PressureArbiter {
     }
 }
 
-async fn run_host_hold_timer(
-    weak: Weak<PressureArbiter>,
-    stop: CancellationToken,
-    wake: Arc<Notify>,
-    #[cfg(test)] hooks: Arc<ArbiterTestHooks>,
-) {
-    #[cfg(test)]
-    struct TimerExit(Arc<Notify>);
-    #[cfg(test)]
-    impl Drop for TimerExit {
-        fn drop(&mut self) {
-            self.0.notify_waiters();
-        }
-    }
-    #[cfg(test)]
-    let _exit = TimerExit(Arc::clone(&hooks.timer_exited));
-
+async fn run_host_hold_timer(weak: Weak<PressureArbiter>, stop: CancellationToken) {
     loop {
-        #[cfg(test)]
-        let mut _held: Option<Arc<PressureArbiter>> = None;
         let deadline = {
             let Some(arbiter) = weak.upgrade() else {
                 break;
@@ -602,28 +448,12 @@ async fn run_host_hold_timer(
                 state.timer_stop = None;
                 break;
             };
-            let until = hold.until;
-            drop(state);
-            #[cfg(test)]
-            if hooks.hold_strong_across_select.load(Ordering::Relaxed) {
-                _held = Some(arbiter);
-            }
-            until
+            hold.until
         };
-        #[cfg(test)]
-        hooks.timer_waiting.notify_waiters();
         tokio::select! {
             biased;
             () = stop.cancelled() => break,
-            () = wake.notified() => {
-                #[cfg(test)]
-                {
-                    hooks.timer_wakes.fetch_add(1, Ordering::SeqCst);
-                    hooks.timer_wake_seen.notify_waiters();
-                }
-                continue;
-            }
-            () = tokio::time::sleep_until(deadline) => continue,
+            () = tokio::time::sleep_until(deadline) => {}
         }
     }
 }

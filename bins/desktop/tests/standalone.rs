@@ -185,6 +185,69 @@ fn a_reload_whose_profile_cannot_build_keeps_the_listener_and_the_working_copy()
     assert!(listening, "the rejected profile replaced the running one");
 }
 
+fn controller(port: u16, method: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    write!(
+        stream,
+        "{method} /configs HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn every_kind_of_refusal_is_kept_out_by_put_and_by_sighup() {
+    let (mixed, api) = (port_to_bind_later(), port_to_bind_later());
+    let profiles = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = profiles.path().join("profile.yaml");
+    let base = format!("mixed-port: {mixed}\nexternal-controller: '127.0.0.1:{api}'\n");
+    let running = format!("{base}log-level: warning\n");
+    std::fs::write(&config, &running).unwrap();
+    let mut child = spawn_run(&config, home.path());
+    drop(connect_within(api, &mut child, Duration::from_secs(20)));
+    let (line_tx, lines) = std::sync::mpsc::channel();
+    let stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(stderr).map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+
+    let working = || std::fs::read_to_string(home.path().join("config.yaml")).unwrap_or_default();
+    let level = || controller(api, "GET", "").contains("\"log-level\":\"warning\"");
+    let mut seen = Vec::new();
+    for bad in [
+        "log-level: [",
+        "log-level: debug\ngeox-url: {mmdb: 'http://127.0.0.1:1/m'}\nrules: ['GEOIP,CN,DIRECT']",
+        "log-level: debug\nmitm: {enable: true, hostname: [a.test], limits: {memory-budget: 1024}}",
+    ] {
+        let candidate = format!("{base}{bad}\n");
+        let body = serde_json::json!({ "payload": candidate }).to_string();
+        let put = controller(api, "PUT", &body);
+        seen.push((
+            put.starts_with("HTTP/1.1 400"),
+            working() == running,
+            level(),
+        ));
+
+        std::fs::write(&config, &candidate).unwrap();
+        // SAFETY: the pid is of a child this test spawned and has not reaped.
+        #[allow(unsafe_code, reason = "kill has no safe std wrapper")]
+        let signalled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+        let refused = std::iter::from_fn(|| lines.recv_timeout(Duration::from_secs(20)).ok())
+            .any(|line| line.starts_with("[ERROR] reload"));
+        seen.push((signalled == 0 && refused, working() == running, level()));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(seen, [(true, true, true); 6]);
+}
+
 #[test]
 fn run_without_a_profile_file_reads_the_working_copy_and_leaves_it_as_it_was() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

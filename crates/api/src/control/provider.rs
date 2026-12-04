@@ -65,6 +65,17 @@ impl Control {
         Ok(Empty {})
     }
 
+    /// `provider_update` takes a name a rule provider shares as the rule provider's.
+    pub async fn proxy_provider_update(&self, name: &str) -> Result<(), ApiError> {
+        let updated = self.engine.providers().update_proxy(name).await;
+        updated.map_err(core_error)
+    }
+
+    pub async fn rule_provider_update(&self, name: &str) -> Result<(), ApiError> {
+        let updated = self.engine.providers().update_listed_rule(name).await;
+        updated.map_err(core_error)
+    }
+
     pub fn rule_views(&self) -> Vec<concord_engine::RuleView> {
         self.engine.rules()
     }

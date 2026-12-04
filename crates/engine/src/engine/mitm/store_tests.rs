@@ -12,35 +12,22 @@ use concord_config::mitm::modules::{
     AppliedModule, MANAGED_DIR, ModuleProblem, RESOURCES_DIR, stored_name,
 };
 use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
-use concord_mitm::{Mitm, MitmEnv, PrepareTarget};
+use concord_mitm::{Mitm, MitmEnv};
 use concord_net::LoopbackGuard;
 use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::super::disk::test_faults::{self, Fault};
 use super::super::index::{index_path, managed_path, managed_rel, marker_path, staging_dir};
-use super::super::lease::DIR_LEASE_WAIT;
 use super::*;
 use crate::engine::events::OrderedEvents;
 use crate::engine::mitm::DeviceClock;
+use crate::engine::tests::{block_index, unblock_index};
 use crate::error::ResourceError;
 
 impl ResourceStore {
-    pub(crate) fn open(handles: StoreHandles) -> Result<Arc<ResourceStore>, Failure> {
-        Self::open_for_test(handles, DIR_LEASE_WAIT)
-    }
-
-    pub(crate) fn open_for_test(
-        handles: StoreHandles,
-        lease_wait: Duration,
-    ) -> Result<Arc<ResourceStore>, Failure> {
-        let lease = Self::acquire_lease(&handles.home, lease_wait)?;
-        Ok(Self::open_with_lease(handles, lease))
-    }
-
-    pub(crate) fn has_active_gen(&self) -> bool {
+    pub(crate) fn has_active_profile(&self) -> bool {
         matches!(lock(&self.state).lifecycle, Lifecycle::Active(_))
     }
 
@@ -50,15 +37,6 @@ impl ResourceStore {
 
     pub(crate) fn pin_count(&self, file: &str) -> usize {
         lock(&self.state).pins.get(file).copied().unwrap_or(0)
-    }
-
-    pub(crate) fn hold_pin_for_test(self: &Arc<Self>, file: String) -> Arc<SnapshotPin> {
-        let mut state = lock(&self.state);
-        self.pin_files_locked(&mut state, vec![file])
-    }
-
-    pub(crate) fn index_rev(&self) -> u64 {
-        lock(&self.state).index_rev
     }
 }
 
@@ -164,13 +142,6 @@ impl Rig {
     }
 
     fn at(dir: tempfile::TempDir) -> Self {
-        Self::try_at_wait(dir, Duration::from_secs(5)).unwrap()
-    }
-
-    fn try_at_wait(
-        dir: tempfile::TempDir,
-        lease_wait: Duration,
-    ) -> Result<Self, (tempfile::TempDir, Failure)> {
         let answers = Arc::new(Answers::default());
         let home = Arc::new(HomeDir::new(dir.path()));
         let tracker = TaskTracker::new();
@@ -189,10 +160,7 @@ impl Rig {
             io_tasks: tasks.clone(),
             apply_gate,
         };
-        let store = match ResourceStore::open_for_test(handles, lease_wait) {
-            Ok(store) => store,
-            Err(err) => return Err((dir, err)),
-        };
+        let store = ResourceStore::open(handles);
         let env = MitmEnv {
             home,
             trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
@@ -204,7 +172,7 @@ impl Rig {
             android: false,
         };
         let mitm = Arc::new(Mitm::new(env));
-        Ok(Self {
+        Self {
             dir,
             answers,
             sink,
@@ -212,66 +180,28 @@ impl Rig {
             mitm,
             tracker,
             tasks,
-        })
+        }
+    }
+
+    async fn prepare(
+        &self,
+        section: MitmDef,
+        modules: Vec<AppliedModule>,
+    ) -> Result<PreparedApply, Failure> {
+        let applied = Arc::new(Applied {
+            section,
+            modules,
+            limits: concord_mitm::default_limits(false),
+            trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
+            tasks: self.tasks.clone(),
+        });
+        self.store.prepare_apply(self.mitm.clone(), applied).await
     }
 
     async fn try_apply_modules(&self, modules: Vec<AppliedModule>) -> Result<(), Failure> {
-        let section = MitmDef {
-            enable: true,
-            modules_listed: true,
-            ..Default::default()
-        };
         let _apply = self.store.apply_gate.lock().await;
-        let staged = self
-            .store
-            .stage_profile_prepare(section.clone(), modules.clone(), &self.tasks)
-            .await?;
-        let trust = TrustStore::from_parts(Vec::new(), &[], Vec::new());
-        let limits = concord_mitm::default_limits(false);
-        let prepared = self
-            .mitm
-            .prepare(
-                PrepareTarget::from_def(
-                    staged.composed,
-                    limits,
-                    trust.clone(),
-                    Arc::clone(&staged.pin),
-                    staged.inline_files,
-                ),
-                &self.tasks,
-            )
-            .await
-            .map_err(|err| Failure::core(err.to_string()))?;
-        let applied = Arc::new(Applied {
-            section: section.clone(),
-            modules: modules.clone(),
-            limits,
-            trust,
-            tasks: self.tasks.clone(),
-        });
-        let publish = self.store.publish_gate.clone().lock_owned().await;
-        let (publish, persisted) = self
-            .store
-            .persist_profile_candidate(
-                section,
-                modules,
-                staged.candidate_rev,
-                staged.adopted,
-                publish,
-            )
-            .await?;
-        let work = self.store.commit_profile_locked(
-            &self.mitm,
-            CommitInput {
-                prepared,
-                pin: staged.pin,
-                candidate_rev: staged.candidate_rev,
-                persisted,
-                applied,
-            },
-            publish,
-        );
-        ResourceStore::finish_post_commit(work).await;
+        let prepared = self.prepare(listing_modules(), modules).await?;
+        prepared.persist().await?.commit().finish().await;
         Ok(())
     }
 
@@ -314,6 +244,14 @@ impl Rig {
     }
 }
 
+fn listing_modules() -> MitmDef {
+    MitmDef {
+        enable: true,
+        modules_listed: true,
+        ..Default::default()
+    }
+}
+
 fn reading_named(name: &str, urls: &[&str], scripts: &[&str]) -> AppliedModule {
     let mut module = AppliedModule::default();
     module.spec.name = name.into();
@@ -340,6 +278,28 @@ fn reading(urls: &[&str], scripts: &[&str]) -> AppliedModule {
     reading_named("m", urls, scripts)
 }
 
+/// A module whose text runs one script from each URL.
+fn scripting(urls: &[&str]) -> AppliedModule {
+    let mut module = AppliedModule::default();
+    module.spec.name = "m".into();
+    module.spec.enabled = true;
+    module.text = "[Script]\n".into();
+    for (i, url) in urls.iter().enumerate() {
+        module.text += &format!("S{i} = type=generic, script-path={url}\n");
+    }
+    let empty = BTreeMap::new();
+    let env = concord_config::mitm::module::Environment::current("en".into());
+    module.def = concord_config::mitm::module::read_module(
+        &module.text,
+        &concord_config::mitm::module::ModuleInput {
+            arguments: &empty,
+            attachments: &empty,
+            environment: &env,
+        },
+    );
+    module
+}
+
 fn adopting(url: &str, file: &str) -> AppliedModule {
     let mut module = reading(&[url], &[]);
     module.spec.adopt_resources = BTreeMap::from([(url.to_string(), file.to_string())]);
@@ -363,26 +323,17 @@ async fn fresh_home_opens_twice_read_write_and_unknown_or_unclaimed_opens_read_o
     assert_eq!(rig2.store.access(), StoreAccess::ReadWrite);
     drop(rig2.shutdown_into_dir().await);
 
-    // 2. Parent dir sync failure on fresh init -> ReadOnly("dir_sync_failed"); reopening with
-    //    missing JSON and existing empty managed/ -> ReadOnly("index_missing_with_data").
+    // 2. Missing JSON with an existing empty managed/ -> ReadOnly("index_missing_with_data").
     let dir = tempfile::tempdir().unwrap();
-    test_faults::arm(dir.path(), Fault::ParentDirSync);
-    let rig_fail = Rig::try_at_wait(dir, TIMEOUT).unwrap();
+    std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
+    let rig_empty = Rig::at(dir);
     assert_eq!(
-        rig_fail.store.access(),
-        StoreAccess::ReadOnly("dir_sync_failed")
-    );
-    assert!(rig_fail.dir.path().join(MANAGED_DIR).is_dir());
-    assert!(!rig_fail.dir.path().join(marker_path()).exists());
-    let dir = rig_fail.shutdown_into_dir().await;
-    let rig_retry = Rig::try_at_wait(dir, TIMEOUT).unwrap();
-    assert_eq!(
-        rig_retry.store.access(),
+        rig_empty.store.access(),
         StoreAccess::ReadOnly("index_missing_with_data"),
         "missing JSON with existing empty managed/ must open ReadOnly"
     );
-    assert!(!rig_retry.dir.path().join(index_path()).exists());
-    drop(rig_retry.shutdown_into_dir().await);
+    assert!(!rig_empty.dir.path().join(index_path()).exists());
+    drop(rig_empty.shutdown_into_dir().await);
 
     // 2c. Missing JSON + valid regular .concord-managed marker + no legacy resources ->
     //     MUST open ReadOnly("index_missing_with_data"), without writing index or deleting staging.
@@ -408,34 +359,6 @@ async fn fresh_home_opens_twice_read_write_and_unknown_or_unclaimed_opens_read_o
         "ReadOnly open must not wipe .staging/"
     );
     drop(rig_marker_only.shutdown_into_dir().await);
-
-    // 2b. Valid v2 JSON + empty managed/ where marker IS written but managed/ dir sync fails:
-    // second open with same fault STILL fails (must re-verify durability), third without fault succeeds.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
-    std::fs::write(dir.path().join(index_path()), br#"{"version":2,"urls":{}}"#).unwrap();
-    test_faults::arm(dir.path(), Fault::ManagedDirSync);
-    let rig_m1 = Rig::try_at_wait(dir, TIMEOUT).unwrap();
-    assert_eq!(
-        rig_m1.store.access(),
-        StoreAccess::ReadOnly("dir_sync_failed")
-    );
-    assert!(
-        rig_m1.dir.path().join(marker_path()).is_file(),
-        "marker was written before managed/ sync failed"
-    );
-    let dir = rig_m1.shutdown_into_dir().await;
-    test_faults::arm(dir.path(), Fault::ManagedDirSync);
-    let rig_m2 = Rig::try_at_wait(dir, TIMEOUT).unwrap();
-    assert_eq!(
-        rig_m2.store.access(),
-        StoreAccess::ReadOnly("dir_sync_failed"),
-        "reopen with visible marker must still re-verify managed/ durability"
-    );
-    let dir = rig_m2.shutdown_into_dir().await;
-    let rig_m3 = Rig::try_at_wait(dir, TIMEOUT).unwrap();
-    assert_eq!(rig_m3.store.access(), StoreAccess::ReadWrite);
-    drop(rig_m3.shutdown_into_dir().await);
 
     // 3. Index missing with existing managed/ file -> ReadOnly, rejects at first admission with
     //    ZERO staging files and ZERO HTTP calls, preserves file.
@@ -568,7 +491,8 @@ async fn copy_only_v1_migration_preserves_legacy_files_and_inline_stays_in_memor
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_drop_no_sweep() {
+async fn fetched_file_persists_replacement_unlinks_after_a_failed_index_replace_and_pin_drop_no_sweep()
+ {
     let rig = Rig::new();
     assert_eq!(
         rig.store.state_of_for_module("m", URL),
@@ -592,14 +516,12 @@ async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_
     let external_pin = {
         let mut state = lock(&rig.store.state);
         rig.store
-            .pin_files_locked(&mut state, vec![first_bare.clone()])
+            .pin_files_locked(&mut state.pins, vec![first_bare.clone()])
     };
     assert!(rig.store.pin_count(&first_bare) >= 1);
 
     rig.answers.set(URL, 200, b"two");
-    let (generation, applied) = rig.store.applied().unwrap();
-    rig.store
-        .fill(rig.mitm.clone(), generation, applied, Refetch::All);
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
 
     let second_bare = stored_name(URL, b"two");
@@ -622,21 +544,7 @@ async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_
 
     // Verify composed script module pins its managed file inside the active MitmEngine and
     // releases it cleanly on profile replacement without deadlock.
-    let mut script_mod = AppliedModule::default();
-    script_mod.spec.name = "m".into();
-    script_mod.spec.enabled = true;
-    script_mod.text = format!("[Script]\nS = type=generic, script-path={URL}\n");
-    let empty_map = BTreeMap::new();
-    let env = concord_config::mitm::module::Environment::current("en".into());
-    script_mod.def = concord_config::mitm::module::read_module(
-        &script_mod.text,
-        &concord_config::mitm::module::ModuleInput {
-            arguments: &empty_map,
-            attachments: &empty_map,
-            environment: &env,
-        },
-    );
-    rig.apply_modules(vec![script_mod]).await;
+    rig.apply_modules(vec![scripting(&[URL])]).await;
     rig.wait_idle().await;
     assert!(
         rig.store.pin_count(&second_bare) >= 1,
@@ -651,20 +559,19 @@ async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_
     rig.apply_modules(vec![reading(&[URL], &[])]).await;
     rig.wait_idle().await;
 
-    // Simulate post-rename index dir sync failure (`ReplaceError::Unsynced`):
-    // new file `three` must remain in `managed/`, memory index keeps `two`, module gets `Failed`.
-    test_faults::arm(rig.dir.path(), Fault::IndexDirSync);
+    // The index cannot be written: new file `three` must remain in `managed/`, memory index
+    // keeps `two`, module gets `Failed`.
+    let index_file = rig.dir.path().join(index_path());
+    let index_aside = block_index(&index_file);
     rig.answers.set(URL, 200, b"three");
-    let (generation, applied) = rig.store.applied().unwrap();
-    rig.store
-        .fill(rig.mitm.clone(), generation, applied, Refetch::All);
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
 
     let third_bare = stored_name(URL, b"three");
     let third_rel = managed_rel(&third_bare);
     assert!(
         rig.resource_exists(&third_rel),
-        "uncertain index persist must NEVER delete renamed new file"
+        "a failed index persist must not delete the renamed new file"
     );
     assert_eq!(
         rig.store.stored(URL).as_deref(),
@@ -680,13 +587,15 @@ async fn fetched_file_persists_replacement_unlinks_after_index_unsynced_and_pin_
         rig.sink.module_phases("m")
     );
 
-    // Clean reopen sweeps unreferenced & unpinned `first_bare` (and sees `third_bare` from disk).
+    // Clean reopen sweeps the unreferenced & unpinned `first_bare` and `third_bare`.
+    unblock_index(&index_file, &index_aside);
     let dir = rig.shutdown_into_dir().await;
     let reopened = Rig::at(dir);
     assert!(!reopened.resource_exists(&first_rel));
+    assert!(!reopened.resource_exists(&third_rel));
     assert_eq!(
         reopened.store.stored(URL).as_deref(),
-        Some(third_rel.as_str())
+        Some(second_rel.as_str())
     );
     drop(reopened.shutdown_into_dir().await);
 }
@@ -724,59 +633,14 @@ async fn shutdown_revokes_in_flight_fetch_and_waits_for_held_publish_gate() {
     }
 
     // Case (b): shutdown while publish_gate is held waits until the holder releases, then closes.
-    // Also verify staged profile and prepared refresh candidates prepared before close cannot
-    // persist or reinstall after close_async finishes.
+    // A profile candidate staged before close cannot persist after close_async finishes.
     {
         let rig = Rig::new();
         rig.answers.set(URL, 200, b"v1");
         rig.apply_modules(vec![reading(&[URL], &[])]).await;
         rig.wait_idle().await;
-
-        let (generation, applied) = rig.store.applied().unwrap();
-        // Prepare a real refresh candidate while active (bump rev by holding apply_gate during refetch).
-        let apply_guard = rig.store.apply_gate.clone().lock_owned().await;
-        rig.answers.set(URL, 200, b"v2-before-close");
-        rig.store.fill(
-            Arc::clone(&rig.mitm),
-            generation,
-            Arc::clone(&applied),
-            Refetch::All,
-        );
-        let expected_v2 = managed_rel(&stored_name(URL, b"v2-before-close"));
-        tokio::time::timeout(TIMEOUT, async {
-            while rig.store.stored(URL).as_deref() != Some(expected_v2.as_str()) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("v2 published to index while apply_gate held");
-        let snap = rig
-            .store
-            .snapshot_for_refresh(generation, &applied)
-            .unwrap();
-        let prep_refresh = rig
-            .mitm
-            .prepare(
-                PrepareTarget::from_def(
-                    snap.composed,
-                    applied.limits,
-                    Arc::clone(&applied.trust),
-                    Arc::clone(&snap.pin),
-                    snap.inline_files,
-                ),
-                &applied.tasks,
-            )
-            .await
-            .unwrap();
-        drop(apply_guard);
-        // The index shows v2 before that refresh sweeps managed/ under publish_gate.
-        drop(rig.store.publish_gate.clone().lock_owned().await);
-        // Also stage a real profile candidate before close.
-        let staged_profile = rig
-            .store
-            .stage_profile_prepare(MitmDef::default(), vec![], &rig.tasks)
-            .await
-            .unwrap();
+        // Lists no module, so persisting it would prune the entry from the index.
+        let candidate = rig.prepare(listing_modules(), vec![]).await.unwrap();
         let canary_name = stored_name("https://canary.test/unreferenced.js", b"canary");
         let canary_path = rig.dir.path().join(MANAGED_DIR).join(&canary_name);
         std::fs::write(&canary_path, b"canary").unwrap();
@@ -796,34 +660,10 @@ async fn shutdown_revokes_in_flight_fetch_and_waits_for_held_publish_gate() {
         }
         assert!(rig.store.is_closed_for_test());
 
-        // Delivering the pre-close prepared refresh after close must not reinstall a live engine.
-        rig.store.commit_refresh(
-            &rig.mitm,
-            generation,
-            snap.rev,
-            prep_refresh,
-            snap.pin,
-            applied.tasks.clone(),
-        );
-        assert!(
-            rig.mitm.run_script("S").await.is_err(),
-            "post-close commit_refresh must not reinstall a live MITM engine"
-        );
-
-        // Delivering the pre-close staged profile after close must fail without touching disk.
-        let pub_guard = rig.store.publish_gate.clone().lock_owned().await;
-        let err = rig
-            .store
-            .persist_profile_candidate(
-                MitmDef::default(),
-                vec![],
-                staged_profile.candidate_rev,
-                staged_profile.adopted,
-                pub_guard,
-            )
-            .await
-            .err()
-            .expect("post-close persist_profile_candidate must fail");
+        // Persisting the candidate prepared before close must fail without touching disk.
+        let Err(err) = candidate.persist().await else {
+            panic!("post-close persist must fail");
+        };
         assert!(err.to_string().contains("closed"), "unexpected err: {err}");
         assert_eq!(
             std::fs::read(rig.dir.path().join(index_path())).unwrap(),
@@ -837,104 +677,197 @@ async fn shutdown_revokes_in_flight_fetch_and_waits_for_held_publish_gate() {
 
         drop(rig.shutdown_into_dir().await);
     }
+
+    // Case (c): shutdown after a refresh finished downloading and queued behind apply_gate -> it
+    // never takes the gates, so nothing reaches managed/ or the index.
+    {
+        let rig = Rig::new();
+        rig.answers.set(URL, 200, b"queued");
+        let (dl_in, dl_in_rx) = tokio::sync::oneshot::channel();
+        let (dl_rel, dl_rel_rx) = tokio::sync::oneshot::channel();
+        lock(&rig.answers.gate).push_back((dl_in, dl_rel_rx));
+
+        rig.apply_modules(vec![reading(&[URL], &[])]).await;
+        tokio::time::timeout(TIMEOUT, dl_in_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let apply = rig.store.apply_gate.clone().lock_owned().await;
+        let _ = dl_rel.send(());
+        wait_queued_on_apply(&rig).await;
+
+        rig.store.close_async(&rig.mitm).await;
+        drop(apply);
+        rig.wait_idle().await;
+
+        let target_rel = managed_rel(&stored_name(URL, b"queued"));
+        assert!(!rig.resource_exists(&target_rel));
+        assert_eq!(rig.store.stored(URL), None);
+        drop(rig.shutdown_into_dir().await);
+    }
+}
+
+/// Returns once a refresh waits on `apply_gate`, which the caller holds: the refresh's wait
+/// holds a clone of the gate.
+async fn wait_queued_on_apply(rig: &Rig) {
+    let held = Arc::strong_count(&rig.store.apply_gate);
+    tokio::time::timeout(TIMEOUT, async {
+        while Arc::strong_count(&rig.store.apply_gate) == held {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the refresh queued on apply_gate");
 }
 
 #[tokio::test]
-async fn repeated_refresh_while_publish_gate_held_bounds_staging_and_tasks() {
+async fn a_refresh_cancelled_before_it_takes_the_gates_never_publishes() {
     let rig = Rig::new();
-    rig.answers.set(URL, 200, b"initial");
+    rig.answers.set(URL, 200, b"v1");
     rig.apply_modules(vec![reading(&[URL], &[])]).await;
     rig.wait_idle().await;
+    let v1 = rig.store.stored(URL);
 
-    let staging = rig.dir.path().join(staging_dir());
-    let list_staging = || -> Vec<String> {
-        std::fs::read_dir(&staging)
-            .map(|it| {
-                it.filter_map(|e| e.ok())
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
-    let held_gate = rig.store.publish_gate.clone().lock_owned().await;
-    let (generation, applied) = rig.store.applied().unwrap();
-    let mut prev_staging_file: Option<String> = None;
-
-    for round in 1..=4usize {
-        let payload = format!("round-body-{round}");
-        rig.answers.set(URL, 200, payload.as_bytes());
-        let expected_calls = 1 + round;
-        rig.store.fill(
-            Arc::clone(&rig.mitm),
-            generation,
-            Arc::clone(&applied),
-            Refetch::All,
-        );
-        let current_file = tokio::time::timeout(TIMEOUT, async {
-            loop {
-                let files = list_staging();
-                if rig.answers.calls.load(Ordering::SeqCst) >= expected_calls
-                    && files.len() == 1
-                    && rig.tracker.len() == 1
-                    && prev_staging_file.as_deref() != Some(files[0].as_str())
-                {
-                    break files.into_iter().next().unwrap();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect(
-            "superseded refresh waiting on publish_gate must immediately drop its staging file and exit its tracked task",
-        );
-        prev_staging_file = Some(current_file);
-    }
-
-    drop(held_gate);
+    rig.answers.set(URL, 200, b"v2");
+    let apply = rig.store.apply_gate.clone().lock_owned().await;
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
+    wait_queued_on_apply(&rig).await;
+    // A newer profile cancels the refresh and releases apply_gate before the refresh runs
+    // again, so it finds both gates free and its token cancelled in the same poll.
+    rig.store.cancel_active_profile();
+    drop(apply);
     rig.wait_idle().await;
-    assert!(
-        list_staging().is_empty(),
-        "staging dir must be empty after publish_gate releases"
-    );
-    assert_eq!(rig.tracker.len(), 0);
-    let expected_final = managed_rel(&stored_name(URL, b"round-body-4"));
-    assert_eq!(
-        rig.store.stored(URL).as_deref(),
-        Some(expected_final.as_str()),
-        "latest refresh must publish after publish_gate releases"
-    );
+
+    assert_eq!(rig.store.stored(URL), v1);
+    assert!(!rig.resource_exists(&managed_rel(&stored_name(URL, b"v2"))));
     drop(rig.shutdown_into_dir().await);
 }
 
 #[tokio::test]
-async fn reopen_succeeds_after_shutdown_and_waits_for_external_pin_lease() {
+async fn module_refreshes_download_at_most_download_concurrency_at_once() {
     let rig = Rig::new();
-    rig.answers.set(URL, 200, b"pinned-body");
-    rig.apply_modules(vec![reading(&[URL], &[])]).await;
-    rig.wait_idle().await;
-    let bare = stored_name(URL, b"pinned-body");
-    let external_pin = {
-        let mut state = lock(&rig.store.state);
-        rig.store.pin_files_locked(&mut state, vec![bare])
-    };
+    let modules = DOWNLOAD_CONCURRENCY + 2;
+    let mut entered = Vec::new();
+    let mut releases = Vec::new();
+    for _ in 0..modules {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        lock(&rig.answers.gate).push_back((entered_tx, release_rx));
+        entered.push(entered_rx);
+        releases.push(release_tx);
+    }
+    let urls: Vec<String> = (0..modules)
+        .map(|i| format!("https://cap.test/{i}.js"))
+        .collect();
+    for url in &urls {
+        rig.answers.set(url, 200, url.as_bytes());
+    }
+    rig.apply_modules(
+        urls.iter()
+            .enumerate()
+            .map(|(i, url)| reading_named(&format!("m{i}"), &[url.as_str()], &[]))
+            .collect(),
+    )
+    .await;
 
-    let dir = rig.shutdown_into_dir().await;
-    // External SnapshotPin still holds DirLease -> reopen with short timeout fails.
-    let (dir, err) = match Rig::try_at_wait(dir, Duration::from_millis(80)) {
-        Ok(_) => panic!("reopen must fail while external SnapshotPin holds DirLease"),
-        Err(pair) => pair,
-    };
-    assert!(
-        err.to_string().contains("lease") || err.to_string().contains("busy"),
-        "unexpected lease error: {err}"
+    let mut entered = entered.into_iter();
+    let mut releases = releases.into_iter();
+    for rx in entered.by_ref().take(DOWNLOAD_CONCURRENCY) {
+        tokio::time::timeout(TIMEOUT, rx).await.unwrap().unwrap();
+    }
+    // The four in the fetcher hold every permit, so the others wait on the semaphore.
+    assert_eq!(rig.store.downloads.available_permits(), 0);
+    assert_eq!(
+        rig.answers.calls.load(Ordering::SeqCst),
+        DOWNLOAD_CONCURRENCY
     );
 
-    // Once external pin drops, DirLease releases and reopen succeeds immediately.
-    drop(external_pin);
-    let reopened = Rig::try_at_wait(dir, Duration::from_secs(2)).unwrap();
-    assert_eq!(reopened.store.access(), StoreAccess::ReadWrite);
-    drop(reopened.shutdown_into_dir().await);
+    let _ = releases.next().unwrap().send(());
+    tokio::time::timeout(TIMEOUT, entered.next().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rig.answers.calls.load(Ordering::SeqCst),
+        DOWNLOAD_CONCURRENCY + 1
+    );
+    for release in releases {
+        let _ = release.send(());
+    }
+    rig.wait_idle().await;
+    for url in &urls {
+        assert!(rig.store.stored(url).is_some(), "{url} fetched");
+    }
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn repeated_refresh_while_a_gate_is_held_bounds_staging_and_tasks() {
+    for hold_apply in [false, true] {
+        let rig = Rig::new();
+        rig.answers.set(URL, 200, b"initial");
+        rig.apply_modules(vec![reading(&[URL], &[])]).await;
+        rig.wait_idle().await;
+
+        let staging = rig.dir.path().join(staging_dir());
+        let list_staging = || -> Vec<String> {
+            std::fs::read_dir(&staging)
+                .map(|it| {
+                    it.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let gate = if hold_apply {
+            &rig.store.apply_gate
+        } else {
+            &rig.store.publish_gate
+        };
+        let held_gate = gate.clone().lock_owned().await;
+        let mut prev_staging_file: Option<String> = None;
+
+        for round in 1..=4usize {
+            let payload = format!("round-body-{round}");
+            rig.answers.set(URL, 200, payload.as_bytes());
+            let expected_calls = 1 + round;
+            rig.store.fill(Arc::clone(&rig.mitm), Refetch::All).unwrap();
+            let current_file = tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    let files = list_staging();
+                    if rig.answers.calls.load(Ordering::SeqCst) >= expected_calls
+                        && files.len() == 1
+                        && rig.tracker.len() == 1
+                        && prev_staging_file.as_deref() != Some(files[0].as_str())
+                    {
+                        break files.into_iter().next().unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "superseded refresh waiting on a gate must immediately drop its staging file and exit its tracked task",
+            );
+            prev_staging_file = Some(current_file);
+        }
+
+        drop(held_gate);
+        rig.wait_idle().await;
+        assert!(
+            list_staging().is_empty(),
+            "staging dir must be empty after the gate releases"
+        );
+        assert_eq!(rig.tracker.len(), 0);
+        let expected_final = managed_rel(&stored_name(URL, b"round-body-4"));
+        assert_eq!(
+            rig.store.stored(URL).as_deref(),
+            Some(expected_final.as_str()),
+            "latest refresh must publish after the gate releases"
+        );
+        drop(rig.shutdown_into_dir().await);
+    }
 }
 
 #[tokio::test]
@@ -955,13 +888,9 @@ async fn per_module_single_refresh_isolates_fetching_view_and_supersedes_old_ref
     lock(&rig.answers.gate).push_back((g2_in, g2_rel_rx));
 
     rig.answers.set(URL, 200, b"v2");
-    let (generation, applied) = rig.store.applied().unwrap();
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied.clone(),
-        Refetch::Module("M".into()),
-    );
+    rig.store
+        .fill(rig.mitm.clone(), Refetch::Module("M".into()))
+        .unwrap();
     tokio::time::timeout(TIMEOUT, g1_in_rx)
         .await
         .unwrap()
@@ -976,12 +905,9 @@ async fn per_module_single_refresh_isolates_fetching_view_and_supersedes_old_ref
 
     // Start a second refresh on M: cancels the first and keeps M in Fetching without old refresh
     // wiping the new refresh's view.
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied,
-        Refetch::Module("M".into()),
-    );
+    rig.store
+        .fill(rig.mitm.clone(), Refetch::Module("M".into()))
+        .unwrap();
     tokio::time::timeout(TIMEOUT, g2_in_rx)
         .await
         .unwrap()
@@ -1030,17 +956,13 @@ async fn failed_fetch_preserves_source_chain_and_keeps_existing_file_in_force() 
     );
 
     rig.answers.set(URL, 200, b"one");
-    let (generation, applied) = rig.store.applied().unwrap();
-    rig.store
-        .fill(rig.mitm.clone(), generation, applied, Refetch::All);
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
     let kept = managed_rel(&stored_name(URL, b"one"));
     assert_eq!(rig.store.stored(URL), Some(kept.clone()));
 
     rig.answers.set(URL, 404, b"");
-    let (generation, applied) = rig.store.applied().unwrap();
-    rig.store
-        .fill(rig.mitm.clone(), generation, applied, Refetch::All);
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
     let (stored, state, err) = rig.store.state_of_for_module("m", URL);
     assert_eq!(stored, Some(kept));
@@ -1095,102 +1017,18 @@ async fn adopt_copies_valid_legacy_file_ignores_traversal_and_broken_module_bloc
 }
 
 #[tokio::test]
-async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_prune_keep_safe_state()
- {
-    // 1. Download managed/ dir sync failure keeps renamed file & old memory index, no sweep, Failed.
+async fn persist_failures_across_profile_index_v1_migration_and_v2_prune_keep_safe_state() {
     let rig = Rig::new();
     rig.answers.set(URL, 200, b"v1");
     rig.apply_modules(vec![reading(&[URL], &[])]).await;
     rig.wait_idle().await;
     let v1_rel = managed_rel(&stored_name(URL, b"v1"));
     assert_eq!(rig.store.stored(URL).as_deref(), Some(v1_rel.as_str()));
-
-    let managed_fail_count = rig.sink.module_phases("m").len();
-    test_faults::arm(rig.dir.path(), Fault::ManagedDirSync);
-    rig.answers.set(URL, 200, b"v2-managed-sync");
-    let (generation, applied) = rig.store.applied().unwrap();
-    rig.store
-        .fill(rig.mitm.clone(), generation, applied, Refetch::All);
-    rig.wait_idle().await;
-    let v2_rel = managed_rel(&stored_name(URL, b"v2-managed-sync"));
-    assert!(
-        rig.resource_exists(&v2_rel),
-        "managed/ sync failure must keep newly renamed file"
-    );
-    assert!(
-        rig.resource_exists(&v1_rel),
-        "managed/ sync failure must not sweep old file"
-    );
-    assert_eq!(
-        rig.store.stored(URL).as_deref(),
-        Some(v1_rel.as_str()),
-        "managed/ sync failure must keep old memory index"
-    );
-    let managed_phases = &rig.sink.module_phases("m")[managed_fail_count..];
-    assert!(
-        matches!(
-            managed_phases,
-            [ResourcePhase::Updating, ResourcePhase::Failed(_)]
-        ),
-        "managed/ sync failure must emit exact [Updating, Failed]: {managed_phases:?}"
-    );
-
-    // 1b. Download staging sync_all failure aborts as transaction failure: keeps old memory index,
-    //     does NOT record entry.error or advance watermark, does NOT sweep, emits [Updating, Failed].
-    let sync_fail_count = rig.sink.module_phases("m").len();
-    let rev_before_sync = lock(&rig.store.state).index_rev;
-    test_faults::arm(rig.dir.path(), Fault::StagingSync);
-    rig.answers.set(URL, 200, b"v3-staging-sync-fail");
-    let (generation, applied) = rig.store.applied().unwrap();
-    rig.store
-        .fill(rig.mitm.clone(), generation, applied, Refetch::All);
-    rig.wait_idle().await;
-    assert_eq!(
-        rig.store.stored(URL).as_deref(),
-        Some(v1_rel.as_str()),
-        "staging sync_all failure must preserve old memory index"
-    );
-    assert_eq!(
-        rig.store.state_of_for_module("m", URL).1,
-        ResourceState::Ok,
-        "staging sync_all failure must NOT write URL error into memory index"
-    );
-    assert_eq!(
-        lock(&rig.store.state).index_rev,
-        rev_before_sync,
-        "staging sync_all failure must not bump index_rev"
-    );
-    assert!(
-        rig.resource_exists(&v1_rel) && rig.resource_exists(&v2_rel),
-        "staging sync_all failure must not sweep managed/ files"
-    );
-    let sync_phases = &rig.sink.module_phases("m")[sync_fail_count..];
-    assert!(
-        matches!(
-            sync_phases,
-            [ResourcePhase::Updating, ResourcePhase::Failed(_)]
-        ),
-        "staging sync_all failure must emit exact [Updating, Failed]: {sync_phases:?}"
-    );
-
-    // 2a. Adopt copy failure returns Err (never warns-and-continues), keeping old index & rev.
     std::fs::write(rig.dir.path().join(RESOURCES_DIR).join("adopt2.js"), b"ad2").unwrap();
     let adopt_url = "https://cdn.test/adopt2.js";
-    let rev_before_adopt = lock(&rig.store.state).index_rev;
-    test_faults::arm(rig.dir.path(), Fault::Copy);
-    let err = rig
-        .try_apply_modules(vec![adopting(adopt_url, "adopt2.js")])
-        .await
-        .expect_err("adopt copy failure must abort transaction with Err");
-    assert!(
-        err.to_string().contains("adopt"),
-        "unexpected adopt copy error: {err}"
-    );
-    assert_eq!(rig.store.stored(adopt_url), None);
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(v1_rel.as_str()));
-    assert_eq!(lock(&rig.store.state).index_rev, rev_before_adopt);
+    let index_before_adopt = lock(&rig.store.state).index.clone();
 
-    // Missing adopt source file (NotFound) also returns Err.
+    // 1. A missing adopt source file returns Err (never warns-and-continues).
     let err = rig
         .try_apply_modules(vec![adopting(adopt_url, "missing-adopt.js")])
         .await
@@ -1198,8 +1036,11 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
     assert!(err.to_string().contains("adopt"));
     assert_eq!(rig.store.stored(URL).as_deref(), Some(v1_rel.as_str()));
 
-    // 2b. Profile adopt index persist failure returns Err and keeps old memory index & rev.
-    test_faults::arm(rig.dir.path(), Fault::IndexDirSync);
+    assert_eq!(lock(&rig.store.state).index, index_before_adopt);
+
+    // 2. Profile adopt index persist failure returns Err and keeps the old memory index.
+    let index_file = rig.dir.path().join(index_path());
+    let index_aside = block_index(&index_file);
     let err = rig
         .try_apply_modules(vec![adopting(adopt_url, "adopt2.js")])
         .await
@@ -1215,46 +1056,17 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
         Some(v1_rel.as_str()),
         "profile index persist failure must preserve previous memory index"
     );
-    assert_eq!(lock(&rig.store.state).index_rev, rev_before_adopt);
+    assert_eq!(lock(&rig.store.state).index, index_before_adopt);
+    unblock_index(&index_file, &index_aside);
     drop(rig.shutdown_into_dir().await);
 
-    // 3a. v1 migration copy failure (real stream_copy_to_managed error) preserves v1 index on disk
-    //     and cleans up staging; retry succeeds.
+    // 3. A v1 migration whose source is missing keeps the v1 index untouched for retry (never
+    //    writes a degraded v2 index dropping the mapping); retry succeeds.
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(RESOURCES_DIR)).unwrap();
     let large_body = vec![b'L'; 300 * 1024];
-    std::fs::write(
-        dir.path().join(RESOURCES_DIR).join("large-v1.js"),
-        &large_body,
-    )
-    .unwrap();
     let v1_json = r#"{"urls":{"https://legacy.test/large.js":{"file":"large-v1.js"}}}"#;
     std::fs::write(dir.path().join(index_path()), v1_json).unwrap();
-    test_faults::arm(dir.path(), Fault::Copy);
-    let rig_fail = Rig::try_at_wait(dir, TIMEOUT).unwrap();
-    assert_eq!(
-        rig_fail.store.access(),
-        StoreAccess::ReadOnly("migration_copy_failed")
-    );
-    assert_eq!(
-        std::fs::read_to_string(rig_fail.dir.path().join(index_path())).unwrap(),
-        v1_json,
-        "failed v1 migration copy must leave v1 index untouched for retry"
-    );
-    let staging_left = std::fs::read_dir(rig_fail.dir.path().join(staging_dir()))
-        .map(|it| it.count())
-        .unwrap_or(0);
-    assert_eq!(
-        staging_left, 0,
-        "failed stream_copy_to_managed must unlink private staging file"
-    );
-
-    // 3b. v1 migration source NotFound ALSO preserves v1 index untouched for retry (never writes
-    //     a degraded v2 index dropping the mapping).
-    let dir = rig_fail.shutdown_into_dir().await;
-    let v1_missing_path = dir.path().join(RESOURCES_DIR).join("large-v1.js");
-    let v1_backup = dir.path().join("large-v1.js.bak");
-    std::fs::rename(&v1_missing_path, &v1_backup).unwrap();
     let rig_missing = Rig::at(dir);
     assert_eq!(
         rig_missing.store.access(),
@@ -1267,9 +1079,9 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
         "v1 migration NotFound must preserve v1 index untouched on disk"
     );
     let dir = rig_missing.shutdown_into_dir().await;
-    std::fs::rename(
-        dir.path().join("large-v1.js.bak"),
+    std::fs::write(
         dir.path().join(RESOURCES_DIR).join("large-v1.js"),
+        &large_body,
     )
     .unwrap();
     let rig_ok = Rig::at(dir);
@@ -1301,31 +1113,70 @@ async fn persist_faults_across_managed_sync_profile_index_v1_migration_and_v2_pr
         serde_json::to_vec(&v2).unwrap(),
     )
     .unwrap();
-    test_faults::arm(dir.path(), Fault::PrunePersist);
-    let rig_prune_fail = Rig::try_at_wait(dir, TIMEOUT).unwrap();
-    assert_eq!(
-        rig_prune_fail.store.access(),
-        StoreAccess::ReadOnly("prune_persist_failed")
-    );
-    assert_eq!(
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let index_dir = dir
+            .path()
+            .join(index_path())
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let writable = std::fs::metadata(&index_dir).unwrap().permissions();
+        std::fs::set_permissions(&index_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // A privileged user writes through the mode bits, and nothing fails to persist.
+        let probe = index_dir.join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            std::fs::remove_file(&probe).unwrap();
+            std::fs::set_permissions(&index_dir, writable).unwrap();
+            return;
+        }
+        let rig_prune_fail = Rig::at(dir);
+        std::fs::set_permissions(&index_dir, writable).unwrap();
+        assert_eq!(
+            rig_prune_fail.store.access(),
+            StoreAccess::ReadOnly("prune_persist_failed")
+        );
+        assert_eq!(
+            rig_prune_fail
+                .store
+                .stored("https://legacy.test/large.js")
+                .as_deref(),
+            Some(expected_large.as_str()),
+            "ReadOnly store after prune persist failure must preserve valid v2 entries"
+        );
+        assert_eq!(
+            rig_prune_fail.store.stored("https://invalid.test/bad.js"),
+            None,
+            "ReadOnly store after prune persist failure must continue to reject invalid paths"
+        );
+        assert!(rig_prune_fail.resource_exists(&expected_large));
+        assert!(
+            canary_path.is_file(),
+            "prune persist failure must skip sweep_managed_dir via production error branch"
+        );
+
+        // A profile that adopts a file and lists no module of the indexed one changes neither
+        // managed/ nor the index of a read-only store.
+        let root = rig_prune_fail.dir.path();
+        std::fs::write(root.join(RESOURCES_DIR).join("adopt3.js"), b"ad3").unwrap();
+        let on_disk = || {
+            let mut names: Vec<_> = std::fs::read_dir(root.join(MANAGED_DIR))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            (names, std::fs::read(root.join(index_path())).unwrap())
+        };
+        let before = on_disk();
         rig_prune_fail
-            .store
-            .stored("https://legacy.test/large.js")
-            .as_deref(),
-        Some(expected_large.as_str()),
-        "ReadOnly store after prune persist failure must preserve valid v2 entries"
-    );
-    assert_eq!(
-        rig_prune_fail.store.stored("https://invalid.test/bad.js"),
-        None,
-        "ReadOnly store after prune persist failure must continue to reject invalid paths"
-    );
-    assert!(rig_prune_fail.resource_exists(&expected_large));
-    assert!(
-        canary_path.is_file(),
-        "prune persist failure must skip sweep_managed_dir via production error branch"
-    );
-    drop(rig_prune_fail.shutdown_into_dir().await);
+            .apply_modules(vec![adopting("https://cdn.test/adopt3.js", "adopt3.js")])
+            .await;
+        rig_prune_fail.wait_idle().await;
+        assert_eq!(on_disk(), before);
+        drop(rig_prune_fail.shutdown_into_dir().await);
+    }
 }
 
 #[cfg(unix)]
@@ -1390,61 +1241,6 @@ async fn non_regular_marker_and_managed_symlinks_are_rejected_and_staging_is_pri
     drop(rig.shutdown_into_dir().await);
 }
 
-#[tokio::test]
-async fn staging_sync_failure_preserves_old_file_index_and_cleans_staging() {
-    let rig = Rig::new();
-    let m = reading_named("M", &[URL], &[]);
-    rig.answers.set(URL, 200, b"initial-good");
-    rig.apply_modules(vec![m]).await;
-    rig.wait_idle().await;
-
-    let old_rel = managed_rel(&stored_name(URL, b"initial-good"));
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(old_rel.as_str()));
-    let index_before = std::fs::read(rig.dir.path().join(index_path())).unwrap();
-    let rev_before = rig.store.index_rev();
-
-    let canary_name = stored_name("https://canary.test/staging-fault.js", b"canary");
-    let canary_path = rig.dir.path().join(managed_path(&canary_name));
-    std::fs::write(&canary_path, b"canary").unwrap();
-
-    let (generation, applied) = rig.store.applied().unwrap();
-    let phases_before = rig.sink.module_phases("M").len();
-    rig.answers.set(URL, 200, b"new-payload");
-    test_faults::arm(rig.dir.path(), Fault::StagingSync);
-    rig.store.fill(
-        rig.mitm.clone(),
-        generation,
-        applied,
-        Refetch::Module("M".into()),
-    );
-    rig.wait_idle().await;
-
-    let tail = &rig.sink.module_phases("M")[phases_before..];
-    assert_eq!(tail.len(), 2, "expected Updating + Failed: {tail:?}");
-    assert_eq!(tail[0], ResourcePhase::Updating);
-    assert!(matches!(&tail[1], ResourcePhase::Failed(_)));
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(old_rel.as_str()));
-    assert_eq!(
-        rig.store.state_of_for_module("M", URL),
-        (Some(old_rel), ResourceState::Ok, None)
-    );
-    assert_eq!(rig.store.index_rev(), rev_before);
-    assert_eq!(
-        std::fs::read(rig.dir.path().join(index_path())).unwrap(),
-        index_before
-    );
-    assert!(canary_path.is_file());
-    let staging_entries: Vec<_> = std::fs::read_dir(rig.dir.path().join(staging_dir()))
-        .map(|it| it.filter_map(|e| e.ok()).collect())
-        .unwrap_or_default();
-    assert!(
-        staging_entries.is_empty(),
-        "leftover staging: {staging_entries:?}"
-    );
-
-    drop(rig.shutdown_into_dir().await);
-}
-
 #[tokio::test(start_paused = true)]
 async fn shutdown_keeps_waiting_past_grace_warning_on_same_publish_gate_future() {
     let rig = Rig::new();
@@ -1467,5 +1263,109 @@ async fn shutdown_keeps_waiting_past_grace_warning_on_same_publish_gate_future()
 
     drop(held_publish);
     tokio::time::timeout(TIMEOUT, sd).await.unwrap().unwrap();
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_refresh_by_name_fails_for_an_unknown_name_and_skips_a_module_not_in_force() {
+    let rig = Rig::new();
+    rig.answers.set(URL, 200, b"v1");
+    let mut off = reading_named("off", &[URL], &[]);
+    off.spec.enabled = false;
+    rig.apply_modules(vec![off]).await;
+    rig.wait_idle().await;
+    let calls = rig.answers.calls.load(Ordering::SeqCst);
+    let phases = rig.sink.module_phases("off").len();
+
+    let unknown = rig
+        .store
+        .fill(rig.mitm.clone(), Refetch::Module("nope".into()));
+    assert!(matches!(
+        unknown,
+        Err(crate::error::Failure::InvalidArguments(_))
+    ));
+    rig.store
+        .fill(rig.mitm.clone(), Refetch::Module("off".into()))
+        .unwrap();
+    rig.wait_idle().await;
+    assert_eq!(rig.answers.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(rig.sink.module_phases("off").len(), phases);
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_refresh_installs_what_it_fetched_beside_a_failed_url_and_an_error_already_in_force() {
+    const KEPT: &str = "https://cdn.test/kept.js";
+    const NEVER: &str = "https://cdn.test/never.js";
+    let rig = Rig::new();
+    rig.answers.set(URL, 200, b"$done({ v: 1 });");
+    rig.answers.set(KEPT, 200, b"$done({});");
+    rig.apply_modules(vec![scripting(&[URL, KEPT, NEVER])])
+        .await;
+    rig.wait_idle().await;
+    let kept = rig.store.stored(KEPT);
+    assert!(kept.is_some());
+
+    rig.answers.set(URL, 200, b"$done({ v: 2 });");
+    rig.answers.set(KEPT, 404, b"");
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
+    rig.wait_idle().await;
+
+    let new = stored_name(URL, b"$done({ v: 2 });");
+    assert!(
+        rig.store.pin_count(&new) >= 1,
+        "the engine in force reads v2"
+    );
+    assert_eq!(rig.store.stored(KEPT), kept);
+    assert!(matches!(
+        rig.sink.module_phases("m").last(),
+        Some(ResourcePhase::Failed(_))
+    ));
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_staged_fails_the_refresh_and_records_nothing() {
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join(staging_dir()), b"not a directory").unwrap();
+    rig.answers.set(URL, 200, b"v1");
+    rig.apply_modules(vec![reading(&[URL], &[])]).await;
+    rig.wait_idle().await;
+
+    assert_eq!(
+        rig.store.state_of_for_module("m", URL),
+        (None, ResourceState::Missing, None)
+    );
+    assert!(matches!(
+        rig.sink.module_phases("m").last(),
+        Some(ResourcePhase::Failed(_))
+    ));
+    assert_eq!(rig.answers.calls.load(Ordering::SeqCst), 0);
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_profile_with_mitm_off_or_listing_no_modules_keeps_the_index() {
+    let rig = Rig::new();
+    rig.answers.set(URL, 200, b"v1");
+    rig.apply_modules(vec![reading(&[URL], &[])]).await;
+    rig.wait_idle().await;
+    let stored = rig.store.stored(URL);
+    assert!(stored.is_some());
+
+    let off = MitmDef {
+        enable: false,
+        ..listing_modules()
+    };
+    let unlisted = MitmDef {
+        modules_listed: false,
+        ..listing_modules()
+    };
+    for section in [off, unlisted] {
+        let _apply = rig.store.apply_gate.lock().await;
+        let prepared = rig.prepare(section, vec![]).await.unwrap();
+        prepared.persist().await.unwrap().commit().finish().await;
+        assert_eq!(rig.store.stored(URL), stored);
+    }
     drop(rig.shutdown_into_dir().await);
 }

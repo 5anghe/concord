@@ -293,6 +293,102 @@ async fn options_take_effect_before_the_profile_is_read() {
     rig.finish().await;
 }
 
+#[tokio::test]
+async fn padded_host_defaults_share_one_history_and_live_updates_wait_for_apply_to_rebind_groups() {
+    let rig = Rig::new().await;
+    let first = "http://127.0.0.1:1/first";
+    let second = "http://127.0.0.1:1/second";
+    rig.write_config("proxies: [{name: n, type: direct}]\nproxy-groups: [{name: G, type: url-test, proxies: [n]}]\n");
+    rig.apply_with(ConfigApplyParams {
+        options: Options {
+            test_url: format!("  {first}\t"),
+            ..Options::default()
+        },
+        ..ConfigApplyParams::default()
+    })
+    .await
+    .unwrap();
+
+    let delay = |url: Option<&str>| {
+        rig.control.delay_test(DelayTestParams {
+            proxy: "DIRECT".into(),
+            url: url.map(str::to_string),
+            timeout: Some(1000),
+            expected: None,
+        })
+    };
+    let patch = |test_url: String| {
+        rig.control.config_patch(ConfigPatchParams {
+            options: Some(Options {
+                test_url,
+                ..Options::default()
+            }),
+            ..ConfigPatchParams::default()
+        })
+    };
+    let group_url = || async {
+        rig.groups()
+            .await
+            .groups
+            .into_iter()
+            .find(|group| group.name == "G")
+            .unwrap()
+            .test_url
+    };
+    assert_eq!(group_url().await, first);
+    assert_eq!(delay(None).await.unwrap().url, first);
+    for blank in ["", " \t"] {
+        patch(blank.into()).await.unwrap();
+        for url in [None, Some(blank)] {
+            assert_eq!(delay(url).await.unwrap().url, first);
+        }
+    }
+    let states = rig
+        .control
+        .proxy_states(ProxyStatesParams {
+            names: Some(vec!["DIRECT".into()]),
+        })
+        .await
+        .unwrap();
+    let history = &states.proxies[0].extra;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].url, first);
+    assert_eq!(history[0].history.len(), 5);
+
+    patch(format!(" {second} ")).await.unwrap();
+    assert_eq!(delay(None).await.unwrap().url, second);
+    assert_eq!(group_url().await, first);
+    rig.apply().await.unwrap();
+    assert_eq!(group_url().await, second);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_apply_cancels_the_old_check_and_starts_the_new_plan() {
+    let rig = Rig::new().await;
+    let old = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let new = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let profile = |address| {
+        format!(
+            "proxies: [{{name: n, type: direct}}]\nproxy-groups: [{{name: G, type: url-test, proxies: [n], url: 'http://{address}/', timeout: 60000}}]\n"
+        )
+    };
+    rig.write_config(&profile(old.local_addr().unwrap()));
+    rig.apply().await.unwrap();
+    let (mut stale, _) = timeout(PATIENCE, old.accept()).await.unwrap().unwrap();
+
+    rig.write_config(&profile(new.local_addr().unwrap()));
+    rig.apply().await.unwrap();
+    let (current, _) = timeout(PATIENCE, new.accept()).await.unwrap().unwrap();
+    let mut request = Vec::new();
+    timeout(PATIENCE, stale.read_to_end(&mut request))
+        .await
+        .expect("the previous apply's check is still running")
+        .unwrap();
+    drop(current);
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_with_a_profile_and_a_json_overlay_leaves_a_config_that_loads_alone() {
     let rig = Rig::new().await;

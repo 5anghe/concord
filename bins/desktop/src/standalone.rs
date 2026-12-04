@@ -308,18 +308,14 @@ mod tests {
         assert_eq!(options.config, Some(PathBuf::from("a.yaml")));
     }
 
-    #[tokio::test]
-    async fn cli_watchdog_options_survive_sighup_and_controller_reload() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("profile.yaml");
-        std::fs::write(&config, "mixed-port: 0\n").unwrap();
+    async fn standalone_control(home: &Path) -> Arc<Control> {
         let bus = concord_api::EventBus::new();
         let engine = concord_engine::Engine::new(concord_engine::EngineConfig {
             sink: bus.clone(),
             android: false,
             platform: Arc::new(concord_platform::NativePlatform::new()),
         });
-        let control = Arc::new(Control::new(
+        let control = Control::new(
             engine,
             bus,
             concord_api::ControlOptions {
@@ -328,14 +324,84 @@ mod tests {
                 build: "test".to_owned(),
                 profile_controller: true,
             },
-        ));
+        );
         control
             .core_init(CoreInitParams {
-                home: dir.path().to_string_lossy().into_owned(),
+                home: home.to_string_lossy().into_owned(),
                 sdk_int: None,
             })
             .await
             .unwrap();
+        control
+    }
+
+    #[tokio::test]
+    async fn a_profile_refused_on_load_changes_neither_the_working_file_nor_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile.yaml");
+        let working = dir.path().join(CONFIG_FILE);
+        let good = "mixed-port: 0\nlog-level: warning\n";
+        let bad = "mixed-port: 0\nlog-level: debug\nproxy-providers:\n  \
+                   p: {type: file, path: p.yaml, payload: [{name: n, type: direct}]}\n\
+                   proxy-groups:\n  - {name: p, type: select, proxies: [DIRECT]}\n";
+        std::fs::write(&config, good).unwrap();
+        let control = standalone_control(dir.path()).await;
+        let options = Options {
+            config: Some(config.clone()),
+            home: dir.path().to_path_buf(),
+            memory_watchdog: None,
+            memory_limit: None,
+            memory_safety_margin: None,
+            memory_report_only: None,
+        };
+        load(&control, &options, dir.path()).await.unwrap();
+        let level = control
+            .engine()
+            .general()
+            .await
+            .map(|general| general.log_level);
+        assert!(level.is_some());
+
+        let put = control
+            .reload_profile_as(
+                concord_api::Origin::Controller,
+                concord_api::Reload::Text(bad.into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(put.message.contains("duplicate provider name"), "{put:?}");
+        assert_eq!(std::fs::read_to_string(&working).unwrap(), good);
+        assert_eq!(
+            control
+                .engine()
+                .general()
+                .await
+                .map(|general| general.log_level),
+            level
+        );
+
+        std::fs::write(&config, bad).unwrap();
+        let sighup = load(&control, &options, dir.path()).await.unwrap_err();
+        assert!(sighup.contains("duplicate provider name"), "{sighup}");
+        assert_eq!(std::fs::read_to_string(&working).unwrap(), good);
+        assert_eq!(
+            control
+                .engine()
+                .general()
+                .await
+                .map(|general| general.log_level),
+            level
+        );
+
+        control.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cli_watchdog_options_survive_sighup_and_controller_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile.yaml");
+        std::fs::write(&config, "mixed-port: 0\n").unwrap();
+        let control = standalone_control(dir.path()).await;
         let options = Options {
             config: Some(config.clone()),
             home: dir.path().to_path_buf(),

@@ -478,6 +478,39 @@
       }
     },
     {
+      "name": "usage.take",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/UsageBatch"
+      }
+    },
+    {
+      "name": "usage.ack",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/UsageAckParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "usage.stop",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
       "name": "connection.watch",
       "kind": "stream",
       "exec": "inline",
@@ -3244,6 +3277,87 @@
         "totalDown"
       ],
       "description": "Rates are bytes per second; totals count from the last `traffic.reset`."
+    },
+    "UsageBatch": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UsageEntry"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "entries"
+      ],
+      "description": "The first `usage.take` starts the recording. A batch is given again until\n`usage.ack` names its id; id 0 is the empty batch. A batch holds what fits the\nreply to the request that first took it, so a host takes and acks until id 0.\n`payload_too_large` means a reply to that request id has no room: nothing was\nlost, take again with a shorter id. `usage.stop` ends the recording.\n\nThere is one recording per Core: every session takes, acks and stops the same one,\nand it goes on when a session ends. It is kept in memory only, so a host collects\nbefore it ends the Core.\n\nWhen too much is left uncollected, new combinations are added up by direction\nalone: app, domain, host and node come empty, and slot is when the sum began.\nAn entry too large for a reply comes with those four empty too.\n\nSlots are aligned to the wall clock and sampled, not stamped per byte: bytes belong\nto the slot open at the last sample before they were counted. After a sleep or a\nclock set forward, slots may be skipped and one holds more than its 15 minutes; a\nclock set back gives a slot start again."
+    },
+    "UsageEntry": {
+      "type": "object",
+      "properties": {
+        "slot": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Unix milliseconds at which the slot starts."
+        },
+        "app": {
+          "type": "string",
+          "description": "The owning process, empty when none was looked up."
+        },
+        "domain": {
+          "type": "string",
+          "description": "The registrable domain of `host`, or `host` itself when it has none."
+        },
+        "host": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "direct": {
+          "type": "boolean",
+          "description": "Whether the exit dialed the destination itself."
+        },
+        "up": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "down": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "slot",
+        "app",
+        "domain",
+        "host",
+        "node",
+        "direct",
+        "up",
+        "down"
+      ],
+      "description": "What one app moved to one host through one node in one 15 minute slot."
+    },
+    "UsageAckParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id"
+      ]
     },
     "ConnectionWatchParams": {
       "type": "object",

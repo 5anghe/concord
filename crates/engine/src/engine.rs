@@ -59,7 +59,7 @@ mod reconcile;
 mod resource_ops;
 mod selected_file;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tun;
 #[cfg(all(test, unix))]
 mod tun_tests;
@@ -110,6 +110,13 @@ pub struct SetupRequest {
     pub options: CoreOptions,
 }
 
+type BuiltCandidate = (apply::Built, mitm::ResolvedLimits, Option<Vec<u8>>);
+
+enum BuiltProfile {
+    Candidate(BuiltCandidate),
+    Default(apply::Built, apply::ApplyError),
+}
+
 type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
 
 /// How a commit a request handed over ended.
@@ -128,6 +135,16 @@ pub enum Outcome<'a> {
 /// waits for the config guard never returns.
 pub type OnCommitted = Box<dyn FnOnce(Outcome<'_>) + Send>;
 
+/// What a host sets on whichever runtime is in force. The lock is held while a value is
+/// written there and while a committed config's runtime is installed, so that one misses no
+/// change.
+#[derive(Default)]
+struct RuntimeSettings {
+    system_dns: Option<Vec<SocketAddr>>,
+    /// True while the external controller is configured; gates per-rule stats allocation.
+    rule_stats: bool,
+}
+
 pub struct Engine {
     #[cfg(not(feature = "mitm"))]
     home: ArcSwapOption<HomeDir>,
@@ -144,26 +161,17 @@ pub struct Engine {
     state: Arc<AsyncMutex<Option<Applied>>>,
     /// Taken after `state`, never the other way round.
     tun: AsyncMutex<TunSlot>,
-    /// Read and closed under `tun`; init opens it again after a shutdown.
-    tun_open: AtomicBool,
     tun_config: StdMutex<Option<(TunConfig, Option<Prefix>, bool)>>,
     dns_server: AsyncMutex<Option<DnsServer>>,
     faults: Faults,
     warnings: ArcSwap<Vec<WarningView>>,
-    system_dns: StdMutex<Option<Vec<SocketAddr>>>,
+    runtime_settings: StdMutex<RuntimeSettings>,
     dns_update_seq: AtomicU64,
     pub(crate) mitm: Arc<MitmService>,
     pub(crate) ordered_events: events::OrderedEvents,
     pub(crate) pressure: Arc<PressureArbiter>,
     pub(crate) watchdog: MemoryWatchdog,
     pub(super) cli_watchdog: ArcSwap<CoreOptions>,
-    #[cfg(test)]
-    pub(crate) pause_after_apply_before_dns: StdMutex<
-        Option<(
-            tokio::sync::oneshot::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-    >,
     #[cfg(test)]
     pub(crate) pause_after_setup_read_before_prepare: StdMutex<
         Option<(
@@ -179,14 +187,12 @@ pub struct Engine {
     tasks: TaskTracker,
     /// The last change of state a host keeps. Taken after `state`; held only to
     /// set a value and publish its change, never across a probe or a load.
-    intent: Arc<AsyncMutex<u64>>,
+    pub(crate) intent: Arc<AsyncMutex<u64>>,
     /// Whether the profile's `external-controller` and `secret` count, as they do
     /// when the core runs on its own; a host sets them through `config.patch`.
     profile_controller: AtomicBool,
-    /// True while the external controller is configured; gates per-rule stats allocation
-    /// and serializes controller toggles against `tunnel.install` during reload.
-    rule_stats_enabled: StdMutex<bool>,
     selected_file: selected_file::SelectedFile,
+    usage: Arc<crate::usage::UsageStore>,
     /// The credential the host's own requests carry through the proxy listeners. A host
     /// sets it through `config.patch` and an apply keeps it, as with the controller.
     host_credential: StdMutex<Option<(String, String)>>,
@@ -194,10 +200,6 @@ pub struct Engine {
     /// provider's first load keeps its outcome to itself. Released when no
     /// apply holds it.
     answered: StdMutex<CancellationToken>,
-    #[cfg(test)]
-    pub(crate) test_hooks: crate::oom::EngineTestHooks,
-    #[cfg(test)]
-    before_install: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(crate) const NOT_INITIALIZED: &str = "not initialized";
@@ -327,12 +329,11 @@ impl Engine {
             listeners: Listeners::native(),
             state: Arc::new(AsyncMutex::new(None)),
             tun: AsyncMutex::default(),
-            tun_open: AtomicBool::new(true),
             tun_config: StdMutex::new(None),
             dns_server: AsyncMutex::new(None),
             faults: Faults::default(),
             warnings: ArcSwap::from_pointee(Vec::new()),
-            system_dns: StdMutex::new(None),
+            runtime_settings: StdMutex::default(),
             dns_update_seq: AtomicU64::new(0),
             mitm,
             ordered_events,
@@ -340,28 +341,27 @@ impl Engine {
             watchdog,
             cli_watchdog: ArcSwap::from_pointee(CoreOptions::default()),
             #[cfg(test)]
-            pause_after_apply_before_dns: StdMutex::new(None),
-            #[cfg(test)]
             pause_after_setup_read_before_prepare: StdMutex::new(None),
             own,
             prober,
             tasks,
             intent: Arc::new(AsyncMutex::new(0)),
             profile_controller: AtomicBool::new(false),
-            rule_stats_enabled: StdMutex::new(false),
             selected_file: Default::default(),
+            usage: Default::default(),
             host_credential: StdMutex::new(None),
             answered: StdMutex::new(released()),
-            #[cfg(test)]
-            test_hooks: Default::default(),
-            #[cfg(test)]
-            before_install: StdMutex::new(None),
         })
     }
 
-    /// Reads a file inside the home directory for [`ProfileSource::File`]. The apply waits for
-    /// no file under the config guard, and refuses the file if the home has changed since.
-    pub async fn read_profile_file(&self, path: String) -> Result<ProfileFile, Failure> {
+    /// Reads a regular file of at most `limit` bytes inside the home directory for
+    /// [`ProfileSource::File`]. The apply waits for no file under the config guard, and refuses
+    /// the file if the home has changed since.
+    pub async fn read_profile_file(
+        &self,
+        path: String,
+        limit: u64,
+    ) -> Result<ProfileFile, Failure> {
         let home = self
             .home()
             .ok_or_else(|| Failure::core("the engine is not initialized"))?;
@@ -370,7 +370,11 @@ impl Engine {
             .shared
             .proxy_tasks
             .tasks()
-            .spawn_blocking_independent(move || reader.read(&path).map_err(|source| (path, source)))
+            .spawn_blocking_independent(move || {
+                reader
+                    .read_bounded(&path, limit)
+                    .map_err(|source| (path, source))
+            })
             .await
             .map_err(|err| Failure::core(err.to_string()))?
             .map_err(|(path, source)| Failure::Open { path, source })?;
@@ -390,6 +394,14 @@ impl Engine {
 
     pub fn is_android(&self) -> bool {
         self.shared.android
+    }
+
+    /// The context a profile this engine applies is loaded in.
+    pub fn load_context(&self) -> crate::ops::LoadContext {
+        crate::ops::LoadContext {
+            home: self.home(),
+            android: self.is_android(),
+        }
     }
 
     fn runtime(&self) -> Option<Arc<concord_tunnel::Runtime>> {
@@ -415,6 +427,12 @@ impl Engine {
     pub fn is_configured(&self) -> bool {
         self.configured.load(Ordering::SeqCst)
     }
+
+    fn set_applied(&self, state: &mut Option<Applied>, applied: Option<Applied>) {
+        *state = applied;
+        self.configured.store(state.is_some(), Ordering::SeqCst);
+    }
+
     pub fn sdk_version(&self) -> i32 {
         self.sdk_version.load(Ordering::SeqCst)
     }
@@ -430,7 +448,7 @@ impl Engine {
             home,
             Profile::rejected_empty(),
             Arc::new(SelectionStore::new()),
-            false,
+            &CoreOptions::default(),
         )
         .await
         .map_err(|err| Failure::core(err.to_string()))?;
@@ -465,8 +483,6 @@ impl Engine {
         host_credential: Option<String>,
         on_committed: Option<OnCommitted>,
     ) -> Result<Vec<crate::views::WarningView>, Failure> {
-        #[cfg(test)]
-        self.test_hooks.pause_after_ticket().await;
         let state = self.admitted(ticket).await?;
         let (home, mitm_term) = self.snapshot_setup_target()?;
         let selections = Arc::new(SelectionStore::new());
@@ -474,18 +490,30 @@ impl Engine {
         if !standalone {
             selections.replace_all(request.selected);
         }
-        let skip_cert_verify = request.options.skip_cert_verify;
-        let (built, mitm_limits, save) = self
-            .load_and_build(&home, request.source, &selections, skip_cert_verify)
+        let options = self.merge_options(&request.options);
+        let candidate = self
+            .load_and_build(&home, request.source, &selections, &options)
             .await?;
         let keep_running = standalone && state.is_some();
-        let (built, rejected) = self
-            .built_or_default(&home, built, &selections, skip_cert_verify, keep_running)
+        let chosen = self
+            .built_or_default(&home, candidate, &selections, &options, keep_running)
             .await?;
-        let save = save.filter(|_| rejected.is_none());
-        let mitm_limits = match (mitm_limits, rejected.is_some()) {
-            (Some(limits), false) => limits,
-            _ => self.mitm.default_limits(),
+        let (built, mitm_limits, save, host_credential, result) = match chosen {
+            BuiltProfile::Candidate((mut built, limits, save)) => {
+                built.applied.store_selected &= standalone;
+                (built, limits, save, host_credential, Ok(()))
+            }
+            BuiltProfile::Default(mut built, err) => {
+                built.applied.fell_back = true;
+                built.applied.store_selected = false;
+                (
+                    built,
+                    self.mitm.default_limits(),
+                    None,
+                    None,
+                    Err(Failure::config_rejected(err)),
+                )
+            }
         };
         let apply::Built {
             runtime,
@@ -499,13 +527,7 @@ impl Engine {
             trust,
             globals,
         } = built;
-        applied.fell_back = rejected.is_some();
         applied.inbound_tls = reconcile::InboundTls::from_trust(trust.clone());
-        let selected_file = if standalone && applied.store_selected && rejected.is_none() {
-            self.selected_file.open(&home).await
-        } else {
-            None
-        };
         if !standalone {
             crate::views::host_owns_controller(&mut applied.general, &mut warnings);
         }
@@ -523,11 +545,8 @@ impl Engine {
                 self.shared.proxy_tasks.tasks(),
             )
             .await?;
-        let publish_guard = self.mitm.lock_publish_for(&prepared_mitm).await;
 
         let engine = Arc::clone(self);
-        let options = request.options;
-        let host_credential = host_credential.filter(|_| rejected.is_none());
         let returned = warnings.clone();
         self.hand_over(async move {
             let committed = Arc::clone(&engine)
@@ -538,7 +557,6 @@ impl Engine {
                     options,
                     globals,
                     warnings,
-                    selected_file,
                     outbounds,
                     runtime,
                     selections,
@@ -546,7 +564,6 @@ impl Engine {
                     rule_providers,
                     apply_guard,
                     prepared_mitm,
-                    publish_guard,
                     applied,
                     save,
                     host_credential,
@@ -557,10 +574,7 @@ impl Engine {
             committed
         })
         .await?;
-        match rejected {
-            Some(err) => Err(Failure::config_rejected(err)),
-            None => Ok(returned),
-        }
+        result.map(|()| returned)
     }
 
     /// Reads and builds the request's profile in `home`, which a file it names must have been
@@ -570,15 +584,8 @@ impl Engine {
         home: &Arc<HomeDir>,
         source: ProfileSource,
         selections: &Arc<SelectionStore>,
-        skip_cert_verify: bool,
-    ) -> Result<
-        (
-            Result<apply::Built, apply::ApplyError>,
-            Option<mitm::ResolvedLimits>,
-            Option<Vec<u8>>,
-        ),
-        Failure,
-    > {
+        options: &CoreOptions,
+    ) -> Result<Result<BuiltCandidate, apply::ApplyError>, Failure> {
         if let ProfileSource::File(file) = &source
             && !Arc::ptr_eq(&file.home, home)
         {
@@ -590,19 +597,12 @@ impl Engine {
         .await?;
         self.ensure_bootstrap(home).await?;
         Ok(match loaded {
-            Ok((profile, limits, save)) => (
-                apply::build(
-                    &self.shared,
-                    home,
-                    profile,
-                    selections.clone(),
-                    skip_cert_verify,
-                )
-                .await,
-                Some(limits),
-                save,
-            ),
-            Err(err) => (Err(err), None, None),
+            Ok((profile, limits, save)) => {
+                apply::build(&self.shared, home, profile, selections.clone(), options)
+                    .await
+                    .map(|built| (built, limits, save))
+            }
+            Err(err) => Err(err),
         })
     }
 
@@ -611,13 +611,13 @@ impl Engine {
     async fn built_or_default(
         &self,
         home: &Arc<HomeDir>,
-        built: Result<apply::Built, apply::ApplyError>,
+        built: Result<BuiltCandidate, apply::ApplyError>,
         selections: &Arc<SelectionStore>,
-        skip_cert_verify: bool,
+        options: &CoreOptions,
         keep_running: bool,
-    ) -> Result<(apply::Built, Option<apply::ApplyError>), Failure> {
+    ) -> Result<BuiltProfile, Failure> {
         match built {
-            Ok(built) => Ok((built, None)),
+            Ok(built) => Ok(BuiltProfile::Candidate(built)),
             Err(err) if keep_running => Err(Failure::config_kept(err)),
             Err(err) => {
                 tracing::error!(
@@ -628,11 +628,11 @@ impl Engine {
                     home,
                     Profile::rejected_empty(),
                     selections.clone(),
-                    skip_cert_verify,
+                    options,
                 )
                 .await
                 {
-                    Ok(built) => Ok((built, Some(err))),
+                    Ok(built) => Ok(BuiltProfile::Default(built, err)),
                     Err(_) => Err(Failure::config_rejected(err)),
                 }
             }
@@ -665,12 +665,12 @@ impl Engine {
                     parsed
                 })
                 .collect();
-            let mut held = lock(&engine.system_dns);
+            let mut held = lock(&engine.runtime_settings);
             if engine.dns_update_seq.load(Ordering::SeqCst) != seq {
                 return;
             }
             tracing::info!("[DNS] updateDns {value}");
-            *held = Some(servers.clone());
+            held.system_dns = Some(servers.clone());
             if let Some(runtime) = engine.runtime() {
                 runtime.dns.set_system_servers(servers);
             }

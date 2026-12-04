@@ -2,7 +2,7 @@
 //! are what brings the network up, so the network neither takes them, carries them, nor is
 //! asked for a name on their way.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Weak;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -37,6 +37,10 @@ impl MeshClaims for Tailnet {
     }
 
     fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
         None
     }
 
@@ -680,6 +684,10 @@ impl MeshClaims for StubTailnetDns {
         self.slot.claims().addr(ip)
     }
 
+    fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.slot.claims().subnet(ip)
+    }
+
     fn has_subnets(&self) -> bool {
         self.slot.claims().has_subnets()
     }
@@ -914,19 +922,33 @@ async fn udp_query_a(server: std::net::SocketAddr, host: &str) -> Ipv4Addr {
     Ipv4Addr::new(buf[n - 4], buf[n - 3], buf[n - 2], buf[n - 1])
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reserve an ephemeral localhost UDP+TCP port for dns.listen"
-)]
-fn free_udp_and_tcp_port() -> u16 {
-    for _ in 0..64 {
-        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = udp.local_addr().unwrap().port();
-        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
+async fn start_mesh_dns_listener<T>(
+    dir: &std::path::Path,
+    prepare: impl Fn() -> (Arc<Engine>, T),
+    config: impl Fn(u16) -> String,
+    ports: impl Iterator<Item = u16>,
+) -> (Arc<Engine>, u16, T) {
+    for port in ports.take(8) {
+        std::fs::write(dir.join("config.yaml"), config(port)).unwrap();
+        let (candidate, fixture) = prepare();
+        candidate.init(dir.to_str().unwrap(), 0).unwrap();
+        candidate.setup(setup_request()).await.unwrap();
+        candidate.start_listeners().await;
+        if candidate.dns_server.lock().await.is_some() {
+            return (candidate, port, fixture);
         }
+        let faults = candidate.faults.list();
+        assert!(
+            faults.iter().any(|f| {
+                f.service == crate::faults::Service::Dns && f.kind == std::io::ErrorKind::AddrInUse
+            }),
+            "dns.listen failed to bind for a non-AddrInUse reason: {faults:?}"
+        );
+        // A failed candidate must release its fixture's channels before closing its node.
+        drop(fixture);
+        candidate.shutdown().await;
     }
-    panic!("failed to find a free localhost port for both UDP and TCP");
+    panic!("dns.listen hit AddrInUse on all candidate ports");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -994,29 +1016,18 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
              rules:\n  - MATCH,DIRECT\n"
         )
     };
-    let (engine, dns_listen_port) = 'bind: {
-        for _ in 0..8 {
-            let port = free_udp_and_tcp_port();
-            std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a", port)).unwrap();
-            let candidate = engine_with_mesh_starter(quiet_config(), starter.clone());
-            candidate.init(dir.path().to_str().unwrap(), 0).unwrap();
-            candidate.setup(setup_request()).await.unwrap();
-            candidate.start_listeners().await;
-            if candidate.dns_server.lock().await.is_some() {
-                break 'bind (candidate, port);
-            }
-            let addr_in_use = candidate.faults.list().iter().any(|f| {
-                f.service == crate::faults::Service::Dns && f.kind == std::io::ErrorKind::AddrInUse
-            });
-            assert!(
-                addr_in_use,
-                "dns.listen failed to bind for a non-AddrInUse reason: {:?}",
-                candidate.faults.list()
-            );
-            candidate.shutdown().await;
-        }
-        panic!("dns.listen hit AddrInUse on 8 consecutive free UDP+TCP ports");
-    };
+    let (engine, dns_listen_port, ()) = start_mesh_dns_listener(
+        dir.path(),
+        || {
+            (
+                engine_with_mesh_starter(quiet_config(), starter.clone()),
+                (),
+            )
+        },
+        |port| cfg_for("ts-a", port),
+        std::iter::repeat_with(concord_test_support::port_to_bind_later),
+    )
+    .await;
     let dns_listen_addr: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, dns_listen_port).into();
 
     let wait_node_ready = |expected_peer: Ipv4Addr| {
@@ -2793,6 +2804,9 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
         fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
             self.inner.addr(ip)
         }
+        fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
+            self.inner.subnet(ip)
+        }
         fn has_subnets(&self) -> bool {
             self.inner.has_subnets()
         }
@@ -3025,70 +3039,89 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
     }
 
     let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 86)).await;
-    let dns_listen_port = concord_test_support::free_port();
-    let dns_listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_listen_port));
-    let attempt = Arc::new(AtomicUsize::new(0));
-    let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel::<()>();
-    let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel::<()>();
-    let drop_slot = Arc::new(StdMutex::new(Some((drop_entered_tx, drop_release_rx))));
-    let starter2_entered = Arc::new(tokio::sync::Notify::new());
-    let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let prepare = || {
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel::<()>();
+        let drop_slot = Arc::new(StdMutex::new(Some((drop_entered_tx, drop_release_rx))));
+        let starter2_entered = Arc::new(tokio::sync::Notify::new());
+        let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
 
-    let starter: TestNodeStarter = {
-        let (att, dslot, s2e, b2) = (
-            attempt.clone(),
-            drop_slot.clone(),
-            starter2_entered.clone(),
-            bridge2_slot.clone(),
-        );
-        Arc::new(move |start, tasks, _cancel| {
-            let (att, dslot, s2e, b2) = (att.clone(), dslot.clone(), s2e.clone(), b2.clone());
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    let (entered, release) = lock(&dslot).take().unwrap();
-                    let guard = BlockingDrop {
-                        entered,
-                        release: StdMutex::new(release),
-                    };
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
-                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    bridge.emit_netmap(
-                        &serde_json::json!({
-                            "state": "Running",
-                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                            "dns": {"forward": ["corp.example"]}
-                        })
-                        .to_string(),
-                    );
-                    Ok(node)
-                } else {
-                    s2e.notify_one();
-                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 64, 4)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&b2) = Some(bridge);
-                    Ok(node)
-                }
+        let starter: TestNodeStarter = {
+            let (att, dslot, s2e, b2) = (
+                attempt.clone(),
+                drop_slot.clone(),
+                starter2_entered.clone(),
+                bridge2_slot.clone(),
+            );
+            Arc::new(move |start, tasks, _cancel| {
+                let (att, dslot, s2e, b2) = (att.clone(), dslot.clone(), s2e.clone(), b2.clone());
+                Box::pin(async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        let (entered, release) = lock(&dslot).take().unwrap();
+                        let guard = BlockingDrop {
+                            entered,
+                            release: StdMutex::new(release),
+                        };
+                        let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
+                        bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                        bridge.emit_netmap(
+                            &serde_json::json!({
+                                "state": "Running",
+                                "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                                "dns": {"forward": ["corp.example"]}
+                            })
+                            .to_string(),
+                        );
+                        Ok(node)
+                    } else {
+                        s2e.notify_one();
+                        let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
+                            let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 64, 4)));
+                            bridge.dns_answer(id, Ok(&reply));
+                            true
+                        });
+                        let (node, bridge) =
+                            spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                        *lock(&b2) = Some(bridge);
+                        Ok(node)
+                    }
+                })
             })
-        })
+        };
+        (
+            engine_with_mesh_starter(quiet_config(), starter),
+            (
+                drop_entered_rx,
+                drop_release_tx,
+                starter2_entered,
+                bridge2_slot,
+            ),
+        )
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let cfg = format!(
-        "dns:\n  enable: true\n  listen: 127.0.0.1:{dns_listen_port}\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+    let config = |dns_listen_port| {
+        format!(
+            "dns:\n  enable: true\n  listen: 127.0.0.1:{dns_listen_port}\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
          mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n\
          rules:\n  - MATCH,DIRECT\n"
-    );
-    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
-    let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
-    engine.setup(setup_request()).await.unwrap();
-    engine.start_listeners().await;
+        )
+    };
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let ports = std::iter::once(occupied_port).chain(std::iter::repeat_with(
+        concord_test_support::port_to_bind_later,
+    ));
+    let (
+        engine,
+        dns_listen_port,
+        (drop_entered_rx, drop_release_tx, starter2_entered, bridge2_slot),
+    ) = start_mesh_dns_listener(dir.path(), prepare, config, ports).await;
+    assert_ne!(dns_listen_port, occupied_port);
+    drop(occupied);
+    let dns_listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_listen_port));
 
     tokio::time::timeout(Duration::from_secs(2), async {
         while !engine
@@ -3108,7 +3141,7 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
     .expect("ephemeral attempt 1 did not settle");
 
     // Phase 1: Real `stop_listeners()` blocked on old node's drop; wait for the exact Stop
-    // publish point on `watch` before reading the lock-free view and sending a real UDP query.
+    // publish point on `watch` before reading the lock-free view and querying the DNS engine.
     let mut stop_watch = engine.shared.mesh.watch();
     let stop_task = tokio::spawn({
         let engine = engine.clone();
@@ -3126,9 +3159,20 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
     // and fails closed without reaching the profile upstream (`up_asked == 0`).
     assert!(!engine.shared.mesh.running());
     assert_eq!(engine.shared.mesh.name("db.corp.example"), NameClaim::Yes);
-    let during_stop =
-        tokio::spawn(async move { udp_query_a(dns_listen_addr, "db.corp.example").await });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // stop_admitted closes the listener before awaiting the blocked mesh drain.
+    assert!(engine.dns_server.lock().await.is_none());
+    let runtime = engine.runtime().unwrap();
+    let query = encode_dns_a_query(0x4242, "db.corp.example");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime
+            .dns
+            .handle_query_udp(&query, concord_common::Initiator::Direct),
+    )
+    .await
+    .expect("the halted mesh must refuse the query without waiting for drain")
+    .unwrap();
+    assert_eq!(reply[3] & 0x0f, 2, "the halted mesh must return SERVFAIL");
     assert_eq!(
         up_asked.load(Ordering::SeqCst),
         0,
@@ -3140,7 +3184,6 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
         .await
         .expect("stop_listeners did not finish after old node drop completed")
         .unwrap();
-    during_stop.abort();
     assert_eq!(engine.shared.mesh.name("api.corp.example"), NameClaim::Yes);
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
@@ -3173,7 +3216,12 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
 
     let during_start =
         tokio::spawn(async move { udp_query_a(dns_listen_addr, "api.corp.example").await });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.shared.mesh.wait_for_settled_waiters(1),
+    )
+    .await
+    .expect("DNS query must wait for the new generation's digest");
     assert!(
         !during_start.is_finished(),
         "real dns.listen query leaked to profile upstream before attempt 2 first digest"
@@ -3739,6 +3787,10 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
 ///   frozen subnet `10.99.0.0/24`) to `TAILSCALE` -> `AddrNotAvailable` with 0 `MATCH` hits.
 /// - Same-identity healthy reload reuses the slot without freezing or restarting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "held on the test's own thread to stop the commit inside its synchronous install"
+)]
 async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_2_v5_11() {
     use concord_common::mesh::TAILSCALE;
     use concord_common::{DialCx, HostResolver, Initiator, IpVersion};
@@ -3832,21 +3884,17 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
     let env_a = rt_a.outbounds.env();
     let dial_a = DialCx::new(&env_a, Initiator::Direct, None);
 
-    // Pause setup(B) strictly between `mesh.reconcile(B)` and `tunnel.install(rt_B)`.
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    *lock(&engine.before_install) = Some(Box::new(move || {
-        let _ = entered_tx.send(());
-        let _ = release_rx.recv_timeout(Duration::from_secs(5));
-    }));
+    // The install takes `runtime_settings` between `mesh.reconcile(B)` and `tunnel.install(rt_B)`.
+    let held = lock(&engine.runtime_settings);
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-b", "ts-b")).unwrap();
     let reload_b = tokio::spawn({
         let engine = engine.clone();
         async move { engine.setup(setup_request()).await }
     });
-    entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("setup(B) must hit before_install hook right after mesh.reconcile");
+    super::commit_tests::until("setup(B) did not reconcile the mesh", || {
+        engine.shared.mesh.snapshot().digest.state != "Running"
+    })
+    .await;
 
     // R1 holding rt_A in the window sees A Frozen/Refuse on peer, subnet, host record, and suffix.
     let err_peer = ob_a
@@ -3876,7 +3924,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
     // Release install: R2 immediately sees rt_B with A's frozen claims already adopted (Guarded).
-    release_tx.send(()).unwrap();
+    drop(held);
     reload_b.await.unwrap().unwrap();
     let rt_b = engine.runtime().unwrap();
     let mesh_b = rt_b.mesh.as_ref().expect("rt_B must carry mesh claims");
@@ -4392,7 +4440,7 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
     let seq = *engine.intent.lock().await;
     let index = dir.path().join("mitm/module-resources.json");
     let index_bytes = std::fs::read(&index).ok();
-    let slot_epoch = engine.watchdog.slot_epoch();
+    let watchdog_config = engine.watchdog_config();
     let url = "https://stale-mesh.test/m.js";
     std::fs::create_dir_all(dir.path().join("mitm/resources")).unwrap();
     std::fs::write(dir.path().join("mitm/resources/m.js"), "$done({});").unwrap();
@@ -4402,14 +4450,7 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
     )
     .unwrap();
 
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
-    *lock(&engine.test_hooks.before_commit) = Some((entered_tx, go_rx));
-    let setup = tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.setup(setup_request()).await }
-    });
-    entered_rx.await.unwrap();
+    let (resume, setup) = pause_setup_after_stage(&engine).await;
     assert_eq!(
         engine
             .shared
@@ -4419,7 +4460,7 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
         concord_mesh::ReconcileOutcome::Applied,
         "a mesh commit behind the setup's back makes its staged candidate stale"
     );
-    go_tx.send(()).unwrap();
+    resume.send(()).unwrap();
 
     let err = tokio::time::timeout(Duration::from_secs(5), setup)
         .await
@@ -4438,9 +4479,9 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
         "the module's resources were not persisted"
     );
     assert_eq!(
-        engine.watchdog.slot_epoch(),
-        slot_epoch,
-        "the watchdog slot is untouched"
+        engine.watchdog_config(),
+        watchdog_config,
+        "the active watchdog configuration is untouched"
     );
     engine.shutdown().await;
 }
@@ -4493,4 +4534,178 @@ async fn the_faults_name_a_mesh_node_that_failed_until_a_config_without_it() {
     engine.setup(setup_request()).await.unwrap();
     assert!(mesh(&engine).is_none(), "the failure outlived its node");
     engine.shutdown().await;
+}
+
+/// A session the core opens for itself to a name sends its datagrams for that name to the
+/// address the session was made for: the name is not looked up again, so an answer that
+/// changes in between cannot move them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(clippy::disallowed_methods, reason = "a receiver outside the core")]
+async fn the_cores_own_datagrams_to_a_name_go_where_their_session_was_made_for() {
+    let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = receiver.local_addr().unwrap().port();
+    let (dns, asked) = moving_nameserver().await;
+    let (engine, _, _home) = running(&format!(
+        "ipv6: false\ndns:\n  enable: true\n  ipv6: false\n  nameserver: ['udp://127.0.0.1:{dns}']\nrules:\n  - MATCH,DIRECT\n"
+    ))
+    .await;
+    let (general, _) = dialers(&engine);
+    let target = Address::Domain("moving.example".into(), port);
+    let session = general.bind_udp(RESPECT_RULES, &target).await.unwrap();
+    let mut packet = concord_common::PacketBuf::from_slice(b"datagram");
+    concord_common::send_packet(session.as_ref(), &mut packet, &target)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let got = tokio::time::timeout(Duration::from_secs(5), receiver.recv_from(&mut buf)).await;
+    let (len, _) = got
+        .expect("the datagram missed the address its session was made for")
+        .unwrap();
+    assert_eq!(&buf[..len], b"datagram");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// Every name is this device for the first question and a documentation address after, with
+/// answers not to be kept.
+#[expect(clippy::disallowed_methods, reason = "a server outside the core")]
+async fn moving_nameserver() -> (u16, Arc<AtomicUsize>) {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+            let ip = match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Ipv4Addr::LOCALHOST,
+                _ => Ipv4Addr::new(192, 0, 2, 1),
+            };
+            let mut reply = dns_a_reply(&buf[..len], Some(ip));
+            let ttl = reply.len() - 10;
+            reply[ttl..ttl + 4].fill(0);
+            let _ = socket.send_to(&reply, from).await;
+        }
+    });
+    (port, asked)
+}
+
+/// A network whose only claim is one accepted subnet route.
+struct Routed;
+
+#[async_trait]
+impl MeshClaims for Routed {
+    fn name(&self, _host: &str) -> NameClaim {
+        NameClaim::No
+    }
+
+    fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
+        (ip == IpAddr::from([10, 1, 0, 9])).then(|| Arc::from("10.1.0.0/16"))
+    }
+
+    fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.addr(ip)
+    }
+
+    fn has_subnets(&self) -> bool {
+        true
+    }
+
+    async fn answer(&self, _host: &str, _query: &[u8]) -> std::io::Result<Vec<u8>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    async fn settled(&self) {}
+}
+
+/// A session the core opens for itself to a name the rules send DIRECT is prepared like any
+/// flow's: a name answered inside an accepted subnet goes to the network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cores_own_datagrams_to_a_name_inside_a_subnet_go_through_the_network() {
+    let (policy, carried) = closing().await;
+    let (dns, _, _answering) = udp_dns_stub(Ipv4Addr::new(10, 1, 0, 9)).await;
+    let engine = Engine::with_mesh(quiet_config(), Arc::new(Routed));
+    let (engine, _, _home) = running_as(
+        engine,
+        &format!(
+            "dns: {{enable: true, ipv6: false, nameserver: ['127.0.0.1:{dns}']}}\n\
+             proxies:\n  \
+             - {{name: TAILSCALE, type: socks5, server: 127.0.0.1, port: {policy}, udp: true}}\n\
+             rules:\n  - MATCH,DIRECT\n"
+        ),
+    )
+    .await;
+    let (core, _) = dialers(&engine);
+    let target = Address::Domain("inside.example".into(), 53);
+    let _ = core.bind_udp(RESPECT_RULES, &target).await;
+    assert_eq!(carried.load(Ordering::SeqCst), 1);
+    engine.shutdown().await;
+}
+
+/// A session the core opens for itself through DIRECT to an address the network holds goes
+/// through the network, as a flow's does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cores_own_datagrams_through_direct_to_a_held_address_go_through_the_network() {
+    let (policy, carried) = closing().await;
+    let engine = Engine::with_mesh(quiet_config(), Arc::new(Routed));
+    let (engine, _, _home) = running_as(
+        engine,
+        &format!(
+            "proxies:\n  \
+             - {{name: TAILSCALE, type: socks5, server: 127.0.0.1, port: {policy}, udp: true}}\n\
+             rules:\n  - MATCH,REJECT\n"
+        ),
+    )
+    .await;
+    let (core, _) = dialers(&engine);
+    let target = Address::Socket(SocketAddr::from(([10, 1, 0, 9], 53)));
+    let _ = core.bind_udp("DIRECT", &target).await;
+    assert_eq!(carried.load(Ordering::SeqCst), 1);
+    engine.shutdown().await;
+}
+
+/// A session the core opens for itself to a name's fake address sends its datagrams for that
+/// address where the name was prepared to go, not to the fake address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(clippy::disallowed_methods, reason = "a receiver outside the core")]
+async fn the_cores_own_datagrams_to_a_fake_address_go_where_its_name_was_prepared_for() {
+    let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = receiver.local_addr().unwrap().port();
+    let (dns, _) = moving_nameserver().await;
+    let asking = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listen = {
+        let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        free.local_addr().unwrap()
+    };
+    let (engine, _, _home) = running(&format!(
+        "ipv6: false\ndns:\n  enable: true\n  listen: {listen}\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: ['udp://127.0.0.1:{dns}']\nrules:\n  - MATCH,DIRECT\n"
+    ))
+    .await;
+    let mut query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in ["moving", "example"] {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    asking.send_to(&query, listen).await.unwrap();
+    let mut answer = [0u8; 512];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(5), asking.recv_from(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    let fake = IpAddr::from(<[u8; 4]>::try_from(&answer[len - 4..len]).unwrap());
+    assert_eq!(
+        fake.to_string().split('.').take(2).collect::<Vec<_>>(),
+        ["198", "18"]
+    );
+    let (general, _) = dialers(&engine);
+    let target = Address::Socket(std::net::SocketAddr::new(fake, port));
+    let session = general.bind_udp(RESPECT_RULES, &target).await.unwrap();
+    let mut packet = concord_common::PacketBuf::from_slice(b"datagram");
+    concord_common::send_packet(session.as_ref(), &mut packet, &target)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let got = tokio::time::timeout(Duration::from_secs(5), receiver.recv_from(&mut buf)).await;
+    let (len, _) = got.expect("the datagram went to the fake address").unwrap();
+    assert_eq!(&buf[..len], b"datagram");
 }

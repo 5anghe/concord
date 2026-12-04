@@ -167,6 +167,12 @@ async fn http_server<B: AsRef<[u8]> + Send + Sync + 'static>(
 
 /// A SOCKS5 server that counts what passes through it, to show a flow took a node.
 async fn upstream_socks() -> (u16, Arc<Mutex<Vec<String>>>) {
+    upstream_socks_to(None).await
+}
+
+/// [`upstream_socks`] that delivers every target to the local port `to`, when given, as a
+/// network that carries addresses the test host does not have.
+async fn upstream_socks_to(to: Option<u16>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -182,7 +188,10 @@ async fn upstream_socks() -> (u16, Arc<Mutex<Vec<String>>>) {
                 client.write_all(&[5, 0]).await.ok()?;
                 let target = read_socks_target(&mut client).await?;
                 lock(&log).push(target.clone());
-                let mut remote = TcpStream::connect(&target).await.ok()?;
+                let mut remote = match to {
+                    Some(port) => TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?,
+                    None => TcpStream::connect(&target).await.ok()?,
+                };
                 client
                     .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
                     .await
@@ -1228,7 +1237,7 @@ async fn the_lan_keys_bind_and_filter_the_listeners() {
     round_trip(&mut stream).await;
 
     let request = UpdateRequest {
-        lan_disallowed_ips: Some(vec!["127.0.0.1/32".to_string()]),
+        lan_disallowed_ips: Some(vec!["127.0.0.1/32".parse().unwrap()]),
         ..UpdateRequest::default()
     };
     rig.engine.update(request).await.unwrap();
@@ -1252,15 +1261,6 @@ async fn the_lan_keys_bind_and_filter_the_listeners() {
     let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut stream).await;
 
-    let request = UpdateRequest {
-        lan_allowed_ips: Some(vec!["10.0.0.0/8".to_string(), "127.0.0.1".to_string()]),
-        ..UpdateRequest::default()
-    };
-    let failure = rig.engine.update(request).await.unwrap_err();
-    assert!(
-        matches!(failure, Failure::InvalidArguments(_)),
-        "{failure:?}"
-    );
     let general = rig.engine.general().await.unwrap();
     assert_eq!(general.lan_allowed_ips, ["127.0.0.0/8"]);
     assert_eq!(general.bind_address, "192.0.2.1");
@@ -2253,4 +2253,17 @@ async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
         ]
     );
     rig.engine.shutdown().await;
+}
+
+trait TestDelay {
+    async fn test_delay(&self, name: &str, url: &str, timeout: u64) -> concord_common::DelayResult;
+}
+
+impl TestDelay for Engine {
+    async fn test_delay(&self, name: &str, url: &str, timeout: u64) -> concord_common::DelayResult {
+        let (named, expected) = (concord_engine::DelayTarget::Named, Default::default());
+        self.prepare_delay(url, expected, timeout)
+            .run(&named, name)
+            .await
+    }
 }

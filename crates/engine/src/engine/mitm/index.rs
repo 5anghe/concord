@@ -158,22 +158,13 @@ impl Index {
         {
             return Some((v2, false));
         }
-        if let Ok(v1) = serde_json::from_slice::<LegacyIndexV1>(bytes) {
-            return Some((
-                Index {
-                    version: INDEX_VERSION,
-                    urls: v1.urls,
-                },
-                true,
-            ));
-        }
-        serde_json::from_slice::<BTreeMap<String, Entry>>(bytes)
+        serde_json::from_slice::<LegacyIndexV1>(bytes)
             .ok()
-            .map(|urls| {
+            .map(|v1| {
                 (
                     Index {
                         version: INDEX_VERSION,
-                        urls,
+                        urls: v1.urls,
                     },
                     true,
                 )

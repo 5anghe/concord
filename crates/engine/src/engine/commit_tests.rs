@@ -1,58 +1,81 @@
 //! The commit a config change makes: which lifetime of the engine admits it, and what still
 //! happens once the caller has gone.
 
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use super::lifecycle_tests::wait_for_clone;
 use super::tests::{running, setup_request};
 use super::*;
+use crate::oom::PhaseKind;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
-type Hook = (oneshot::Sender<()>, oneshot::Receiver<()>);
+/// Returns once `done` holds.
+pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    timeout(PATIENCE, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
 
 /// Starts an init to `home` while a commit holds the config guard, and returns once the init
-/// waits for that guard. An init that switches home without waiting fails the test here.
+/// is queued for it. An init that switches home without waiting fails the test here.
 pub(crate) async fn init_behind_commit(
     engine: &Arc<Engine>,
     home: &std::path::Path,
     sdk: i32,
 ) -> tokio::task::JoinHandle<Result<(), Failure>> {
-    let queued = engine.test_hooks.init_queued.notified();
-    tokio::pin!(queued);
-    queued.as_mut().enable();
-    let mut init = tokio::spawn({
+    let holders = Arc::strong_count(&engine.state);
+    let init = tokio::spawn({
         let engine = engine.clone();
         let home = home.to_str().unwrap().to_string();
         async move { engine.init_async(&home, sdk).await }
     });
-    tokio::select! {
-        () = &mut queued => {}
-        done = &mut init => panic!("the init switched home while a commit held the config: {done:?}"),
-        () = tokio::time::sleep(PATIENCE) => panic!("the init neither queued for the config nor finished"),
-    }
+    wait_for_clone(&engine.state, holders)
+        .await
+        .expect("the init did not queue for the config");
+    assert!(
+        !init.is_finished(),
+        "the init switched home while a commit held the config"
+    );
     init
 }
 
-fn pause_hook() -> (Hook, oneshot::Receiver<()>, oneshot::Sender<()>) {
-    let (entered_tx, entered_rx) = oneshot::channel();
-    let (resume_tx, resume_rx) = oneshot::channel();
-    ((entered_tx, resume_rx), entered_rx, resume_tx)
+/// Returns once a teardown has begun; the caller holds the TUN slot, so it goes no further.
+async fn tearing_down(engine: &Arc<Engine>) {
+    until("the teardown did not begin", || {
+        engine.pressure.phase_kind() == PhaseKind::TearingDown
+    })
+    .await;
+}
+
+fn lifecycle_count(engine: &Arc<Engine>) -> Arc<AtomicUsize> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    engine.observe_lifecycle(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    count
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_asked_for_while_shutdown_tears_down_is_refused_at_once_and_after_reinit() {
     let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
     engine.stop_listeners().await;
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_pressure_clear) = Some(hook);
+    let held = engine.tun.lock().await;
     let shutdown = tokio::spawn({
         let engine = engine.clone();
         async move { engine.shutdown().await }
     });
-    entered.await.unwrap();
+    tearing_down(&engine).await;
 
     let start = tokio::spawn({
         let engine = engine.clone();
@@ -70,7 +93,7 @@ async fn a_start_asked_for_while_shutdown_tears_down_is_refused_at_once_and_afte
         "{started:?}"
     );
 
-    resume.send(()).unwrap();
+    drop(held);
     shutdown.await.unwrap();
     engine
         .init_async(home.path().to_str().unwrap(), 0)
@@ -81,32 +104,27 @@ async fn a_start_asked_for_while_shutdown_tears_down_is_refused_at_once_and_afte
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_setup_queued_before_a_restart_is_refused_after_it() {
+async fn a_setup_ticketed_before_a_restart_is_refused_after_it() {
     let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
     engine.stop_listeners().await;
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_ticket) = Some(hook);
-    let setup = tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.setup(setup_request()).await }
-    });
-    entered.await.unwrap();
+    let ticket = engine.life_ticket().unwrap();
 
     engine.shutdown().await;
     engine
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    resume.send(()).unwrap();
 
-    let applied = timeout(PATIENCE, setup).await.unwrap().unwrap();
+    let applied = engine
+        .setup_with(ticket, Origin::Host, setup_request(), None, None)
+        .await;
     assert!(
         matches!(applied, Err(Failure::EngineBusy("shutting_down"))),
         "{applied:?}"
     );
     assert!(
         engine.general().await.is_none(),
-        "the queued setup applied in the next lifetime"
+        "the old setup applied in the next lifetime"
     );
     engine.shutdown().await;
 }
@@ -132,13 +150,15 @@ async fn a_ticket_from_another_engine_at_the_same_epoch_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
     let (engine, port, home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_install) = Some(hook);
+    let held = engine.intent.lock().await;
     let setup = tokio::spawn({
         let engine = engine.clone();
         async move { engine.setup(setup_request()).await }
     });
-    entered.await.unwrap();
+    until("the setup did not take the config", || {
+        engine.state.try_lock().is_err()
+    })
+    .await;
     let init = init_behind_commit(&engine, home.path(), 0).await;
 
     let mut shutdown = Box::pin(engine.shutdown());
@@ -149,38 +169,37 @@ async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
     assert!(first_poll.is_pending(), "the shutdown waits for the init");
     drop(shutdown);
 
-    resume.send(()).unwrap();
+    drop(held);
     timeout(PATIENCE, setup).await.unwrap().unwrap().unwrap();
     timeout(PATIENCE, init).await.unwrap().unwrap().unwrap();
     timeout(PATIENCE, engine.pressure.wait_closed())
         .await
         .expect("the dropped shutdown ended the lifetime once the init settled");
-    assert_eq!(engine.test_hooks.teardown_count.load(Ordering::SeqCst), 1);
     drop(std::net::TcpListener::bind(("127.0.0.1", port)).expect("the listener was closed"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_whose_caller_goes_away_still_tears_down() {
     let (engine, port, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_pressure_clear) = Some(hook);
+    let teardowns = lifecycle_count(&engine);
+    let held = engine.tun.lock().await;
     let caller = tokio::spawn({
         let engine = engine.clone();
         async move { engine.shutdown().await }
     });
-    entered.await.unwrap();
+    tearing_down(&engine).await;
     caller.abort();
     let _ = caller.await;
     assert_eq!(
         engine.pressure.phase_kind(),
-        crate::oom::PhaseKind::TearingDown,
+        PhaseKind::TearingDown,
         "the teardown went with its caller"
     );
 
-    resume.send(()).unwrap();
+    drop(held);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    assert_eq!(engine.pressure.phase_kind(), crate::oom::PhaseKind::Closed);
-    assert_eq!(engine.test_hooks.teardown_count.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.pressure.phase_kind(), PhaseKind::Closed);
+    assert_eq!(teardowns.load(Ordering::SeqCst), 1);
     assert!(!engine.is_initialized());
     drop(std::net::TcpListener::bind(("127.0.0.1", port)).expect("the listener was closed"));
 }
@@ -188,13 +207,8 @@ async fn a_shutdown_whose_caller_goes_away_still_tears_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_level() {
     let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    std::fs::write(
-        home.path().join("config.yaml"),
-        "mixed-port: 0\nlog-level: debug\nrules:\n  - MATCH,DIRECT\n",
-    )
-    .unwrap();
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.before_commit) = Some(hook);
+    let text = b"mixed-port: 0\nlog-level: debug\nrules:\n  - MATCH,DIRECT\n";
+    let held = engine.intent.lock().await;
     let (level_tx, level_rx) = oneshot::channel();
     let caller = tokio::spawn({
         let engine = engine.clone();
@@ -209,18 +223,24 @@ async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_l
                 .setup_with(
                     ticket,
                     Origin::Host,
-                    setup_request(),
+                    SetupRequest {
+                        source: ProfileSource::Text(text.to_vec()),
+                        ..setup_request()
+                    },
                     None,
                     Some(on_committed),
                 )
                 .await
         }
     });
-    entered.await.unwrap();
+    until("the commit did not save the profile", || {
+        std::fs::read(home.path().join("config.yaml")).is_ok_and(|saved| saved == text)
+    })
+    .await;
     caller.abort();
     let _ = caller.await;
 
-    resume.send(()).unwrap();
+    drop(held);
     let level = timeout(PATIENCE, level_rx)
         .await
         .unwrap()
@@ -229,39 +249,35 @@ async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_l
     engine.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// On one thread nothing the update hands over runs before the test yields.
+#[tokio::test]
 #[expect(clippy::disallowed_methods, reason = "a client outside the core")]
 async fn an_update_whose_caller_goes_away_still_moves_the_listener() {
     let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_sync_watchdog) = Some(hook);
     let (level_tx, level_rx) = oneshot::channel();
-    let caller = tokio::spawn({
-        let engine = engine.clone();
-        async move {
-            let on_committed: OnCommitted = Box::new(move |outcome| {
-                if let Outcome::Installed { log_level } = outcome {
-                    let _ = level_tx.send(log_level);
-                }
-            });
-            let request = UpdateRequest {
-                mixed_port: Some(port),
-                ..UpdateRequest::default()
-            };
-            let ticket = engine.life_ticket()?;
-            engine
-                .update_with(ticket, Origin::Host, request, Some(on_committed))
-                .await
+    let on_committed: OnCommitted = Box::new(move |outcome| {
+        if let Outcome::Installed { log_level } = outcome {
+            let _ = level_tx.send(log_level);
         }
     });
-    entered.await.unwrap();
-    caller.abort();
-    let _ = caller.await;
+    let request = UpdateRequest {
+        mixed_port: Some(port),
+        ..UpdateRequest::default()
+    };
+    let ticket = engine.life_ticket().unwrap();
+    // One poll takes the free config guard and hands the commit over; dropping the future
+    // then is the caller going away.
+    let caller = engine.update_with(ticket, Origin::Host, request, Some(on_committed));
+    assert!(caller.now_or_never().is_none());
+    assert!(engine.state.try_lock().is_err(), "nothing took the config");
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "the listener moved before the caller went away"
+    );
 
-    resume.send(()).unwrap();
     timeout(PATIENCE, level_rx)
         .await
         .unwrap()
@@ -276,13 +292,17 @@ async fn an_update_whose_caller_goes_away_still_moves_the_listener() {
 async fn an_init_waits_for_the_commit_holding_the_config_and_then_switches_home() {
     let (engine, _, home_a) = running("rules:\n  - MATCH,DIRECT\n").await;
     let home_b = tempfile::tempdir().unwrap();
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_install) = Some(hook);
+    let old_runtime = engine.runtime().unwrap();
+    // Held after the install, where nothing but the config guard stands in an init's way.
+    let held = engine.tun.lock().await;
     let setup = tokio::spawn({
         let engine = engine.clone();
         async move { engine.setup(setup_request()).await }
     });
-    entered.await.unwrap();
+    until("the setup did not install its runtime", || {
+        !Arc::ptr_eq(&engine.runtime().unwrap(), &old_runtime)
+    })
+    .await;
 
     let busy = engine.init(home_b.path().to_str().unwrap(), 1);
     assert!(
@@ -292,7 +312,7 @@ async fn an_init_waits_for_the_commit_holding_the_config_and_then_switches_home(
     let init = init_behind_commit(&engine, home_b.path(), 1).await;
     assert_eq!(engine.home().unwrap().root(), home_a.path());
 
-    resume.send(()).unwrap();
+    drop(held);
     timeout(PATIENCE, setup).await.unwrap().unwrap().unwrap();
     timeout(PATIENCE, init).await.unwrap().unwrap().unwrap();
     assert_eq!(engine.home().unwrap().root(), home_b.path());
@@ -303,35 +323,29 @@ async fn an_init_waits_for_the_commit_holding_the_config_and_then_switches_home(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_that_joined_a_teardown_leaves_the_lifetime_after_it_open() {
     let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_pressure_clear) = Some(hook);
+    let held = engine.tun.lock().await;
     let first = tokio::spawn({
         let engine = engine.clone();
         async move { engine.shutdown().await }
     });
-    entered.await.unwrap();
+    tearing_down(&engine).await;
 
-    let (hook, joined, resume_joined) = pause_hook();
-    *lock(&engine.test_hooks.before_shutdown_wait) = Some(hook);
-    let second = tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.shutdown().await }
-    });
-    joined.await.unwrap();
-    resume.send(()).unwrap();
+    let joined = engine.pressure.request_shutdown();
+    drop(held);
     timeout(PATIENCE, first).await.unwrap().unwrap();
     engine
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
 
-    resume_joined.send(()).unwrap();
-    timeout(PATIENCE, second).await.unwrap().unwrap();
     assert!(
-        engine.is_initialized(),
+        timeout(PATIENCE, engine.pressure.shutdown_of(joined))
+            .await
+            .unwrap()
+            .is_none(),
         "the joined shutdown ended the next lifetime"
     );
-    assert_eq!(engine.test_hooks.teardown_count.load(Ordering::SeqCst), 1);
+    assert!(engine.is_initialized());
     engine.shutdown().await;
 }
 
@@ -341,17 +355,19 @@ const NO_DEVICE: &str = "concord/none";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_tun_that_does_not_come_up_is_turned_off_after_its_caller_goes_away() {
     let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_sync_watchdog) = Some(hook);
+    let held = engine.tun.lock().await;
     let caller = tokio::spawn({
         let engine = engine.clone();
         async move { engine.start_named_tun(Some(NO_DEVICE.into())).await }
     });
-    entered.await.unwrap();
+    until("the update did not take the config", || {
+        engine.state.try_lock().is_err()
+    })
+    .await;
     caller.abort();
     let _ = caller.await;
 
-    resume.send(()).unwrap();
+    drop(held);
     let state = timeout(PATIENCE, engine.state.lock()).await.unwrap();
     assert!(
         !state.as_ref().unwrap().tun.enable,
@@ -379,22 +395,30 @@ async fn a_system_dns_update_during_an_install_reaches_the_runtime_it_installs()
     use concord_common::{HostResolver, Initiator, IpVersion};
     let (stub, asked, server) =
         super::mesh_tests::udp_dns_stub(std::net::Ipv4Addr::new(192, 0, 2, 53)).await;
-    let (engine, _, _home) =
+    let (engine, _, home) =
         running("dns:\n  enable: true\n  nameserver:\n    - system\nrules:\n  - MATCH,DIRECT\n")
             .await;
-    let (hook, entered, resume) = pause_hook();
-    *lock(&engine.test_hooks.after_reload_plan) = Some(hook);
+    let text = b"dns:\n  enable: true\n  nameserver:\n    - system\nrules:\n  - MATCH,DIRECT\n";
+    let held = engine.intent.lock().await;
     let setup = tokio::spawn({
         let engine = engine.clone();
-        async move { engine.setup(setup_request()).await }
+        let request = SetupRequest {
+            source: ProfileSource::Text(text.to_vec()),
+            ..setup_request()
+        };
+        async move { engine.setup(request).await }
     });
-    entered.await.unwrap();
+    // Saved once the runtime is built, with the install still to come.
+    until("the commit did not save the profile", || {
+        std::fs::read(home.path().join("config.yaml")).is_ok_and(|saved| saved == text)
+    })
+    .await;
     let fresh: std::net::SocketAddr = format!("127.0.0.1:{stub}").parse().unwrap();
     engine.update_system_dns(fresh.to_string());
     tokio::task::yield_now().await;
-    assert_eq!(*lock(&engine.system_dns), Some(vec![fresh]));
+    assert_eq!(lock(&engine.runtime_settings).system_dns, Some(vec![fresh]));
 
-    resume.send(()).unwrap();
+    drop(held);
     setup.await.unwrap().unwrap();
     let runtime = engine.runtime().unwrap();
     let _ = timeout(

@@ -72,17 +72,24 @@ fn encode_events<E: Serialize + Send + 'static>(
 }
 
 macro_rules! invoke_one {
-    (rpc, $service:ident, $fun:ident, $params:ty, $raw:ident) => {
+    (rpc, $service:ident, $fun:ident, $params:ty, $raw:ident, $room:ident) => {
         Box::pin(async move { Err(ApiError::internal("answered by the RPC layer")) })
     };
-    (unary, $service:ident, $fun:ident, $params:ty, $raw:ident) => {
+    (unary, $service:ident, $fun:ident, $params:ty, $raw:ident, $room:ident) => {
         Box::pin(async move {
             let params: $params = decode($raw.as_deref())?;
             let result = $service.$fun(params).await?;
             Ok(Reply::Unary(encode(&result)?))
         })
     };
-    (stream, $service:ident, $fun:ident, $params:ty, $raw:ident) => {
+    (sized, $service:ident, $fun:ident, $params:ty, $raw:ident, $room:ident) => {
+        Box::pin(async move {
+            let params: $params = decode($raw.as_deref())?;
+            let result = $service.$fun(params, $room).await?;
+            Ok(Reply::Unary(encode(&result)?))
+        })
+    };
+    (stream, $service:ident, $fun:ident, $params:ty, $raw:ident, $room:ident) => {
         Box::pin(async move {
             let params: $params = decode($raw.as_deref())?;
             let options = params.watch.clone();
@@ -108,9 +115,10 @@ macro_rules! invoke_table {
             service: Arc<S>,
             name: &str,
             raw: Option<Box<RawValue>>,
+            room: usize,
         ) -> Option<Call> {
             match name {
-                $($name => Some(invoke_one!($kind, service, $fun, $params, raw)),)*
+                $($name => Some(invoke_one!($kind, service, $fun, $params, raw, room)),)*
                 _ => None,
             }
         }

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use concord_proto::ApiError;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -18,35 +20,47 @@ pub fn id_key(id: &RawValue) -> String {
     id.get().trim().to_string()
 }
 
-fn start(id: Option<&str>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
-    out.extend_from_slice(id.unwrap_or("null").as_bytes());
+const HEAD: &[u8] = br#"{"jsonrpc":"2.0","id":"#;
+const RESULT: &[u8] = br#","result":"#;
+const ERROR: &[u8] = br#","error":"#;
+
+/// Assembled by hand because `body` is already JSON, and decoding a megabyte
+/// payload only to wrap it would double the cost.
+fn frame(id: &str, key: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frame_len(id, key, body));
+    for part in [HEAD, id.as_bytes(), key, body, b"}"] {
+        out.extend_from_slice(part);
+    }
     out
 }
 
-/// Assembled by hand because `result` is already JSON, and decoding a megabyte
-/// payload only to wrap it would double the cost.
-pub fn response(id: &str, result: &[u8]) -> Vec<u8> {
-    let mut out = start(Some(id));
-    out.reserve(result.len() + 12);
-    out.extend_from_slice(br#","result":"#);
-    out.extend_from_slice(result);
-    out.push(b'}');
-    out
+fn frame_len(id: &str, key: &[u8], body: &[u8]) -> usize {
+    HEAD.len() + id.len() + key.len() + body.len() + 1
+}
+
+fn error_body(error: &ApiError) -> Vec<u8> {
+    serde_json::to_vec(&error.to_object()).unwrap_or_else(|_| {
+        br#"{"code":-32603,"message":"encode error","data":{"kind":"internal"}}"#.to_vec()
+    })
 }
 
 pub fn error_response(id: Option<&str>, error: &ApiError) -> Vec<u8> {
-    let mut out = start(id);
-    out.extend_from_slice(br#","error":"#);
-    match serde_json::to_vec(&error.to_object()) {
-        Ok(body) => out.extend_from_slice(&body),
-        Err(_) => out.extend_from_slice(
-            br#"{"code":-32603,"message":"encode error","data":{"kind":"internal"}}"#,
-        ),
-    }
-    out.push(b'}');
-    out
+    frame(id.unwrap_or("null"), ERROR, &error_body(error))
+}
+
+pub fn result_room(id: &str, max: u64) -> usize {
+    usize::try_from(max)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(frame_len(id, RESULT, b""))
+}
+
+/// The reply to `id`, built only when it fits in `max` bytes.
+pub fn reply_within(id: &str, outcome: Result<&[u8], &ApiError>, max: u64) -> Option<Vec<u8>> {
+    let (key, body) = match outcome {
+        Ok(result) => (RESULT, Cow::Borrowed(result)),
+        Err(error) => (ERROR, Cow::Owned(error_body(error))),
+    };
+    (frame_len(id, key, &body) as u64 <= max).then(|| frame(id, key, &body))
 }
 
 pub fn notification(method: &str, params: &[u8]) -> Vec<u8> {

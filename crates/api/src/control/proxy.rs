@@ -1,16 +1,15 @@
 use concord_common::Origin;
-use concord_engine::{SelectError, Selected, StatusRanges};
+use concord_engine::{DelayTarget, NodeStateView, NodeView, SelectError, Selected, StatusRanges};
 use concord_proto::ApiError;
 use concord_proto::types::*;
 
 use super::{Control, data_error};
 use crate::convert;
-use crate::stream::Subscription;
+use crate::stream::{EventStream, Subscription};
 use crate::watch as streams;
 
-/// Whether `expected` of a delay test reads as status ranges.
-pub fn valid_status_ranges(text: &str) -> bool {
-    StatusRanges::parse(text).is_some()
+fn member((node, state): (NodeView, NodeStateView)) -> (NodeInfo, ProxyState) {
+    (convert::node_info(&node), convert::proxy_state(state))
 }
 
 fn expected_statuses(text: Option<&str>) -> Result<StatusRanges, ApiError> {
@@ -92,19 +91,50 @@ impl Control {
         params: DelayTestParams,
     ) -> Result<DelayResult, ApiError> {
         let expected = expected_statuses(params.expected.as_deref())?;
-        let url = params.url.unwrap_or_default();
-        let timeout = params
-            .timeout
-            .map_or(0, |ms| i64::try_from(ms).unwrap_or(i64::MAX));
-        let result = self
+        let timeout = params.timeout.unwrap_or_default();
+        Ok(self
+            .delay_test_of(
+                DelayTarget::Named,
+                &params.proxy,
+                params.url,
+                expected,
+                timeout,
+            )
+            .await)
+    }
+
+    pub fn provider_members(&self, provider: &str) -> Vec<(NodeInfo, ProxyState)> {
+        let members = self.engine.provider_members(provider);
+        members.into_iter().map(member).collect()
+    }
+
+    pub fn provider_member(&self, provider: &str, name: &str) -> Option<(NodeInfo, ProxyState)> {
+        self.engine.provider_member(provider, name).map(member)
+    }
+
+    pub fn provider_target(&self, provider: &str, name: &str) -> Option<DelayTarget> {
+        self.engine.provider_target(provider, name)
+    }
+
+    pub fn group_targets(&self, group: &str) -> Vec<(String, DelayTarget)> {
+        self.engine.group_targets(group)
+    }
+
+    /// `delay.test` of `target`, whose deadline is `timeout` milliseconds.
+    pub async fn delay_test_of(
+        &self,
+        target: DelayTarget,
+        name: &str,
+        url: Option<String>,
+        expected: StatusRanges,
+        timeout: u64,
+    ) -> DelayResult {
+        let concord_common::DelayResult { name, url, value } = self
             .engine
-            .test_delay_expecting(&params.proxy, &url, &expected, timeout)
+            .prepare_delay(url.as_deref().unwrap_or_default(), expected, timeout)
+            .run(&target, name)
             .await;
-        Ok(DelayResult {
-            name: result.name,
-            url: result.url,
-            value: result.value,
-        })
+        DelayResult { name, url, value }
     }
 
     pub(super) async fn delay_run(
@@ -112,20 +142,30 @@ impl Control {
         params: DelayRunParams,
     ) -> Result<Subscription<Empty, DelayRunEvent>, ApiError> {
         let expected = expected_statuses(params.expected.as_deref())?;
-        let timeout = params
-            .timeout
-            .map_or(0, |ms| i64::try_from(ms).unwrap_or(i64::MAX));
-        Ok(Subscription::new(
-            None,
-            streams::delay_run(
-                self.engine.clone(),
-                params.proxies,
-                params.url.unwrap_or_default(),
-                expected,
-                timeout,
-                params.concurrency,
-            ),
-        ))
+        let proxies = params.proxies.into_iter();
+        let targets = proxies.map(|name| (name, DelayTarget::Named)).collect();
+        let timeout = params.timeout.unwrap_or_default();
+        let events = self.delay_run_of(targets, params.url, expected, timeout, params.concurrency);
+        Ok(Subscription::new(None, events))
+    }
+
+    /// `delay.run` of `targets`.
+    pub fn delay_run_of(
+        &self,
+        targets: Vec<(String, DelayTarget)>,
+        url: Option<String>,
+        expected: StatusRanges,
+        timeout: u64,
+        concurrency: Option<u32>,
+    ) -> EventStream<DelayRunEvent> {
+        streams::delay_run(
+            self.engine.clone(),
+            targets,
+            url.unwrap_or_default(),
+            expected,
+            timeout,
+            concurrency,
+        )
     }
 
     pub(super) async fn probe_outbound_ip(

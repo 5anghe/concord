@@ -10,6 +10,8 @@ use concord_tun::{
 
 use super::Engine;
 use crate::apply::Applied;
+#[cfg(unix)]
+use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
 #[cfg(unix)]
 use crate::tun::{InheritedTun, TunStartError, vpn_options};
@@ -66,13 +68,6 @@ impl Engine {
         )
     }
 
-    /// The one decision whether a TUN start may follow: the slot is emptied first, and none
-    /// may once shutdown has closed TUN.
-    async fn vacate_tun(&self, slot: &mut TunSlot) -> bool {
-        slot.close().await;
-        self.tun_open.load(Ordering::SeqCst)
-    }
-
     /// `listener.ReCreateTun`: a running device with the same settings is left alone,
     /// and a start that failed is tried again by the next call.
     pub(super) async fn reconcile_tun(&self, applied: &Applied) {
@@ -82,13 +77,13 @@ impl Engine {
         if same && slot.running() {
             return;
         }
-        let open = self.vacate_tun(&mut slot).await;
+        slot.close().await;
         self.faults.set_tun(None);
         {
             let mut held = lock(&self.tun_config);
             *held = Some(desired);
         }
-        if !applied.tun.enable || !open {
+        if !applied.tun.enable {
             return;
         }
         let options = options_of(&applied.tun, applied.tun_inet4, applied.general.ipv6);
@@ -112,30 +107,23 @@ impl Engine {
         }
     }
 
-    pub(super) async fn close_tun_for_shutdown(&self) {
-        let mut slot = self.tun.lock().await;
-        self.tun_open.store(false, Ordering::SeqCst);
-        slot.close().await;
-    }
-
     /// `handleStartTun`: runs TUN on a descriptor the host opened. Takes the
     /// descriptor: it is closed on every failing path. `state` is held throughout, so a
     /// shutdown or stop comes wholly before or wholly after the device and its listeners.
+    /// A request from a lifetime that has ended, or before init, is refused.
     #[cfg(unix)]
     pub async fn start_inherited_tun(
         self: &Arc<Self>,
         fd: OwnedFd,
         tun: InheritedTun,
     ) -> Result<(), TunStartError> {
+        let refused = |failure: Failure| TunStartError::Unavailable(failure.to_string());
+        let ticket = self.life_ticket().map_err(refused)?;
         self.shared.sockets.protect_held().await;
-        let state = self.state.lock().await;
+        let state = self.admitted(ticket).await.map_err(refused)?;
         {
             let mut slot = self.tun.lock().await;
-            if !self.vacate_tun(&mut slot).await {
-                return Err(TunStartError::Unavailable(
-                    "the core is shutting down".into(),
-                ));
-            }
+            slot.close().await;
             let (options, congestion) = vpn_options(&tun)?;
             let starting = self.begin_tun(&options, DeviceSource::Adopt(fd), congestion, None);
             slot.admit(starting).await?;

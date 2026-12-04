@@ -96,7 +96,7 @@ async fn a_system_dns_update_sent_before_shutdown_has_landed_when_it_returns() {
     engine.update_system_dns("192.0.2.1:53".to_string());
     engine.shutdown().await;
     assert_eq!(
-        *lock(&engine.system_dns),
+        lock(&engine.runtime_settings).system_dns,
         Some(vec!["192.0.2.1:53".parse().unwrap()])
     );
 }
@@ -297,6 +297,45 @@ async fn shutdown_returns_at_its_bound_when_a_task_never_ends() {
     assert_eq!(engine.tasks.len(), 1);
 }
 
+#[tokio::test]
+async fn configured_follows_applied_through_home_switch_and_teardown() {
+    let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    assert!(engine.is_configured());
+
+    let new_home = tempfile::tempdir().unwrap();
+    engine
+        .init_async(new_home.path().to_str().unwrap(), 1)
+        .await
+        .unwrap();
+    let applied_stop = engine.state.lock().await.as_ref().unwrap().stop.clone();
+    assert!(
+        engine.is_configured(),
+        "switching home preserves the applied config"
+    );
+
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    engine.own.spawn_to_end(async move {
+        let _ = held.await;
+    });
+    let teardown = engine.own.spawn_independent({
+        let engine = engine.clone();
+        async move { engine.shutdown().await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), applied_stop.cancelled())
+        .await
+        .expect("teardown retires the applied config");
+    assert!(!teardown.is_finished());
+    let configured_during_teardown = engine.is_configured();
+    drop(release);
+    teardown.await.unwrap();
+
+    assert!(
+        !configured_during_teardown,
+        "the retired config is no longer in force"
+    );
+    assert_eq!(engine.is_configured(), engine.state.lock().await.is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(
     clippy::disallowed_methods,
@@ -479,7 +518,7 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
         &home_dir,
         profile,
         Arc::new(SelectionStore::new()),
-        false,
+        &CoreOptions::default(),
     )
     .await;
     assert!(built.is_err(), "the country database cannot be downloaded");
@@ -598,6 +637,17 @@ async fn shutdown_closes_a_connection_still_in_its_handshake() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
+    use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network, RouteState};
+    use concord_rules::{MatchCtx, Step};
+
+    let flow = FlowMeta {
+        dscp: 0,
+        network: Network::Tcp,
+        inbound: InboundInfo::new(InboundKind::Socks5),
+        src: "127.0.0.1:12345".parse().unwrap(),
+        dst: Address::Socket("127.0.0.1:443".parse().unwrap()),
+    };
+    let state = RouteState::seed(&flow.dst);
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
@@ -645,12 +695,18 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
         stop.store(true, Ordering::Relaxed);
         toggler.join().unwrap();
 
-        let flag = *lock(&engine.rule_stats_enabled);
-        assert_eq!(flag, expected_end);
-        assert_eq!(
-            engine.runtime().unwrap().program.stats_enabled(),
-            expected_end
-        );
+        let runtime = engine.runtime().unwrap();
+        let mut run = runtime.program.start();
+        let step = run.step(&flow, &state, &MatchCtx::new(&runtime.geo));
+        assert!(matches!(
+            step,
+            Step::Candidate {
+                target: "DIRECT",
+                ..
+            }
+        ));
+        let _ = run.finish();
+        assert_eq!(engine.rules()[1].hit_count, u64::from(expected_end));
     }
 
     shuts_down_promptly(&engine).await;
@@ -668,6 +724,57 @@ fn minimal_geosite_bytes() -> Vec<u8> {
     list
 }
 
+pub(crate) fn minimal_mmdb_bytes() -> Vec<u8> {
+    fn ctrl(out: &mut Vec<u8>, kind: u8, size: usize) {
+        let (ext, bits) = if kind > 7 { (kind - 7, 0) } else { (0, kind) };
+        out.push((bits << 5) | (size as u8));
+        if kind > 7 {
+            out.push(ext);
+        }
+    }
+    fn s(out: &mut Vec<u8>, text: &str) {
+        ctrl(out, 2, text.len());
+        out.extend_from_slice(text.as_bytes());
+    }
+    fn uint(out: &mut Vec<u8>, kind: u8, val: u64) {
+        let bytes: Vec<u8> = val
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|b| *b == 0)
+            .collect();
+        ctrl(out, kind, bytes.len());
+        out.extend_from_slice(&bytes);
+    }
+
+    // 1 node (6 bytes for 24-bit records pointing to node_count=1 = empty) + 16-byte separator.
+    let mut out = vec![0, 0, 1, 0, 0, 1];
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
+    ctrl(&mut out, 7, 9);
+    s(&mut out, "binary_format_major_version");
+    uint(&mut out, 5, 2);
+    s(&mut out, "binary_format_minor_version");
+    uint(&mut out, 5, 0);
+    s(&mut out, "build_epoch");
+    uint(&mut out, 9, 1);
+    s(&mut out, "database_type");
+    s(&mut out, "GeoLite2-Country");
+    s(&mut out, "description");
+    ctrl(&mut out, 7, 1);
+    s(&mut out, "en");
+    s(&mut out, "test");
+    s(&mut out, "ip_version");
+    uint(&mut out, 5, 4);
+    s(&mut out, "languages");
+    ctrl(&mut out, 11, 1);
+    s(&mut out, "en");
+    s(&mut out, "node_count");
+    uint(&mut out, 6, 1);
+    s(&mut out, "record_size");
+    uint(&mut out, 5, 24);
+    out
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileged_allows_symlinks()
@@ -678,7 +785,7 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
 
     use crate::resources::file_digest;
 
-    let mmdb = crate::resources::minimal_mmdb_bytes();
+    let mmdb = minimal_mmdb_bytes();
     let geosite = minimal_geosite_bytes();
 
     // 1. Unprivileged Engine::init keeps symlink support (e.g. Nix store / shared system dirs).
@@ -965,8 +1072,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
             table: engine.table.clone(),
             io_tasks: engine.shared.proxy_tasks.tasks(),
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
-        })
-        .unwrap();
+        });
         assert_eq!(
             hard_store.stored("https://a.test/x"),
             None,
@@ -982,8 +1088,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
             table: engine.table.clone(),
             io_tasks: engine.shared.proxy_tasks.tasks(),
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
-        })
-        .unwrap();
+        });
         let expected = format!(
             "managed/{}",
             concord_config::mitm::modules::stored_name("https://a.test/x", b"x-body")
@@ -1152,8 +1257,15 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
         );
         client.write_all(req.as_bytes()).await.unwrap();
         let mut out = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut out)).await;
-        String::from_utf8_lossy(&out).into_owned()
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut out)).await;
+        let read = out.len();
+        match outcome {
+            Err(_) => panic!("GET to port {target_port} timed out after {read} bytes"),
+            Ok(Err(err)) => panic!("GET to port {target_port} failed after {read} bytes: {err}"),
+            Ok(Ok(0)) => panic!("GET to port {target_port} ended in EOF with no response"),
+            Ok(Ok(_)) => String::from_utf8_lossy(&out).into_owned(),
+        }
     }
 
     let (p1, pem1, srv1) = start_https("from-ca1").await;
@@ -1169,7 +1281,7 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
     );
     let bad2 = proxy_https_get(proxy_port, p2).await;
     assert!(
-        !bad2.contains("200 OK"),
+        bad2.starts_with("HTTP/1.1 502 Bad Gateway"),
         "untrusted CA 2 unexpectedly accepted: {bad2:?}"
     );
 
@@ -1192,7 +1304,7 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
         &home_dir,
         profile,
         Arc::new(SelectionStore::new()),
-        false,
+        &CoreOptions::default(),
     )
     .await;
     assert!(built.is_err(), "candidate build must fail");
@@ -1206,7 +1318,7 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
     );
     let still_bad2 = proxy_https_get(proxy_port, p2).await;
     assert!(
-        !still_bad2.contains("200 OK"),
+        still_bad2.starts_with("HTTP/1.1 502 Bad Gateway"),
         "failed candidate CA 2 leaked into running listeners: {still_bad2:?}"
     );
 
@@ -1224,7 +1336,7 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
     );
     let bad1 = proxy_https_get(proxy_port, p1).await;
     assert!(
-        !bad1.contains("200 OK"),
+        bad1.starts_with("HTTP/1.1 502 Bad Gateway"),
         "replaced CA 1 still trusted: {bad1:?}"
     );
 
@@ -1240,7 +1352,7 @@ async fn an_empty_profile_file_changes_nothing() {
     std::fs::write(&empty, "").unwrap();
 
     let file = engine
-        .read_profile_file(empty.to_str().unwrap().to_string())
+        .read_profile_file(empty.to_str().unwrap().to_string(), 1024)
         .await
         .unwrap();
     let refused = engine
@@ -1252,4 +1364,36 @@ async fn an_empty_profile_file_changes_nothing() {
     assert!(matches!(refused, Err(Failure::Config(_))), "{refused:?}");
     assert_eq!(engine.general().await.unwrap().mixed_port, port);
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_delay_test_before_any_config_names_the_url_it_would_have_tested() {
+    let engine = Engine::new(EngineConfig {
+        sink: Arc::new(concord_common::NullSink),
+        android: false,
+        platform: Arc::new(concord_platform::NativePlatform::new()),
+    });
+    let result = engine
+        .prepare_delay("  ", Default::default(), 0)
+        .run(&concord_group::DelayTarget::Named, "n")
+        .await;
+    assert_eq!(
+        (result.url.as_str(), result.value),
+        (concord_group::DEFAULT_TEST_URL, -2)
+    );
+}
+
+/// A directory where the module index belongs makes every write of it fail.
+#[cfg(feature = "mitm")]
+pub(super) fn block_index(index: &std::path::Path) -> std::path::PathBuf {
+    let aside = index.with_extension("aside");
+    std::fs::rename(index, &aside).unwrap();
+    std::fs::create_dir(index).unwrap();
+    aside
+}
+
+#[cfg(feature = "mitm")]
+pub(super) fn unblock_index(index: &std::path::Path, aside: &std::path::Path) {
+    std::fs::remove_dir(index).unwrap();
+    std::fs::rename(aside, index).unwrap();
 }

@@ -130,6 +130,10 @@ impl ControlService for Mock {
         panic!("boom")
     }
 
+    async fn debug_crash(&self, _params: Empty) -> Result<Empty, ApiError> {
+        Ok(Empty {})
+    }
+
     async fn proxy_select(&self, params: ProxySelectParams) -> Result<ProxySelectResult, ApiError> {
         Err(ApiError::not_found("proxy", params.proxy))
     }
@@ -413,6 +417,22 @@ async fn capabilities_gate_the_methods_they_name() {
     assert_eq!(refused["error"]["data"]["capability"], "mitm");
     let hidden = client.call("debug.crash", Value::Null).await;
     assert_eq!(hidden["error"]["data"]["method"], "debug.crash");
+
+    let (mut client, _, _) = start(Mock {
+        debug: true,
+        ..Mock::default()
+    });
+    client
+        .call(
+            "core.hello",
+            json!({"protocol": {"min": 1, "max": 1}, "client": {"name": "t", "version": "0"}}),
+        )
+        .await;
+    let unasked = client.call("debug.crash", Value::Null).await;
+    assert_eq!(
+        unasked["error"]["data"]["method"], "debug.crash",
+        "{unasked}"
+    );
 }
 
 #[tokio::test]
@@ -914,6 +934,44 @@ async fn a_result_above_the_message_limit_is_a_typed_error_not_a_dropped_message
             .get("result")
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_result_only_its_envelope_puts_above_the_limit_is_answered_to_its_request() {
+    let (mut client, _, _) = ready(Mock::default()).await;
+    let whole = client.call("core.lastWarnings", Value::Null).await;
+    let max_message = whole.to_string().len() as u64 - 1;
+    let (mut client, _, _) = start_with(Mock::default(), ServerConfig { max_message });
+    client.hello().await;
+
+    let answer = client.call("core.lastWarnings", Value::Null).await;
+
+    assert_eq!(
+        answer["error"]["data"]["kind"], "payload_too_large",
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn an_id_too_long_for_the_payload_too_large_reply_is_answered_with_a_null_id() {
+    let (mut client, _, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    client.hello().await;
+    for (id, echoed) in [("i".repeat(100), true), ("i".repeat(4040), false)] {
+        client
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": "core.lastWarnings"}))
+            .await;
+
+        let bytes = timeout(Duration::from_secs(5), client.channel.recv())
+            .await
+            .expect("no message arrived")
+            .expect("the connection closed");
+
+        assert!(bytes.len() <= 4096, "{} bytes", bytes.len());
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["error"]["data"]["kind"], "payload_too_large");
+        let expected = if echoed { json!(id) } else { Value::Null };
+        assert_eq!(answer["id"], expected);
+    }
 }
 
 #[tokio::test]

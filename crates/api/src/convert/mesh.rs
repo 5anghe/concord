@@ -20,9 +20,9 @@ fn peer(peer: mesh::MeshPeer) -> MeshPeer {
     }
 }
 
-pub fn mesh_status(status: mesh::MeshStatus) -> MeshStatus {
+pub fn mesh_status(network: MeshNetwork, status: mesh::MeshStatus) -> MeshStatus {
     MeshStatus {
-        network: MeshNetwork::Tailscale,
+        network,
         state: match status.state {
             mesh::MeshState::Starting => MeshState::Starting,
             mesh::MeshState::NeedsLogin => MeshState::NeedsLogin,

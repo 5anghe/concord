@@ -156,22 +156,22 @@ async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_co
         format!("mixed-port: {mixed}\n{new}"),
     )
     .unwrap();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (go_on, held) = tokio::sync::oneshot::channel();
-    *lock(&engine.pause_after_apply_before_dns) = Some((entered_tx, held));
+    let old_runtime = engine.runtime().unwrap();
+    // The apply installs its runtime and then waits here, before it moves the DNS server.
+    let held = engine.dns_server.lock().await;
     let taking_over = tokio::spawn({
         let engine = engine.clone();
         async move { engine.setup(setup_request()).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), entered_rx)
-        .await
-        .expect("the second config's runtime is in force")
-        .unwrap();
+    super::commit_tests::until("the second config's runtime is not in force", || {
+        !Arc::ptr_eq(&engine.runtime().unwrap(), &old_runtime)
+    })
+    .await;
 
     assert_eq!(ask(listen, "halfway.example").await, Some([10, 0, 0, 1]));
     assert_eq!(*lock(&sink.chains), ["DIRECT", "old-way"]);
 
-    go_on.send(()).unwrap();
+    drop(held);
     taking_over.await.unwrap().unwrap();
     assert_eq!(ask(listen, "after.example").await, Some([10, 0, 0, 2]));
     assert_eq!(*lock(&sink.chains), ["DIRECT", "old-way", "DIRECT"]);

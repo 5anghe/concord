@@ -66,7 +66,7 @@ fn request(port: u16, path: &str, headers: &[(&str, &str)]) -> FetchRequest {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
         via_proxy: None,
-        budget: FetchBudget::for_provider(0),
+        budget: FetchBudget::for_provider(None),
         timeout: Duration::from_secs(10),
     }
 }
@@ -725,7 +725,7 @@ async fn scheme_only_redirect_on_same_host_and_port_strips_credentials() {
             ("X-API-Key".into(), "k".into()),
         ],
         via_proxy: None,
-        budget: FetchBudget::for_provider(0),
+        budget: FetchBudget::for_provider(None),
         timeout: Duration::from_secs(10),
     };
     let (_, body) = fetch_collect(&*engine.shared.fetcher, req).await.unwrap();
@@ -854,6 +854,14 @@ async fn wire_limit_rejects_even_when_decoded_budget_is_larger() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_cleans_temps() {
+    concord_test_support::in_test_process(
+        "engine::fetch_tests::unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_cleans_temps",
+        exercise_oversized_rule_cache_warning(),
+    )
+    .await;
+}
+
+async fn exercise_oversized_rule_cache_warning() {
     use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
     use concord_common::{CoreEvent, EventSink, ResourcePhase};
     use concord_config::{LoadOptions, load_str};
@@ -936,7 +944,6 @@ async fn unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_
         route,
     )
     .unwrap();
-    use tracing::instrument::WithSubscriber as _;
 
     #[derive(Clone, Default)]
     struct WarnCapture(Arc<Mutex<Vec<String>>>);
@@ -980,11 +987,8 @@ async fn unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_
     big_cache.set_len(DEFAULT_RESOURCE_LIMIT + 1).unwrap();
     drop(big_cache);
     let warns = WarnCapture::default();
-    providers
-        .initial(&rp)
-        .with_subscriber(warns.clone())
-        .await
-        .unwrap();
+    tracing::subscriber::set_global_default(warns.clone()).unwrap();
+    providers.initial(&rp).await.unwrap();
     assert!(
         lock(&warns.0).iter().any(|m| {
             m.contains("local cache unreadable") && m.contains(&DEFAULT_RESOURCE_LIMIT.to_string())

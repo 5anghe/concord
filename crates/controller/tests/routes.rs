@@ -152,8 +152,18 @@ async fn raw(
     headers: &[(&str, &str)],
     body: Option<Value>,
 ) -> Reply {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let body = body.map(|body| body.to_string()).unwrap_or_default();
+    raw_text(port, method, path, headers, &body).await
+}
+
+async fn raw_text(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Reply {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
@@ -162,7 +172,7 @@ async fn raw(
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
-    request.push_str(&body);
+    request.push_str(body);
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut bytes = Vec::new();
     timeout(PATIENCE, stream.read_to_end(&mut bytes))
@@ -530,6 +540,83 @@ async fn a_patch_changes_what_concord_changes_live_and_refuses_the_rest_whole() 
     rig.control.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_patch_checks_each_duplicate_before_changing_the_running_config() {
+    let rig = Rig::new(true).await;
+    let auth = format!("Bearer {}", rig.secret);
+    let headers = [("Authorization", auth.as_str())];
+    let patch = async |body: &str| raw_text(rig.port, "PATCH", "/configs", &headers, body).await;
+    let before = rig.call("GET", "/configs", None).await.json();
+    let ipv6 = !before["ipv6"].as_bool().unwrap();
+    for body in [
+        format!(r#"{{"mode":"global","ipv6":[],"ipv6":{ipv6}}}"#),
+        format!(r#"{{"mode":"global","IPv6":"wrong","ipv6":{ipv6}}}"#),
+        r#"{"mode":"global","tun":{"enable":[],"enable":false}}"#.to_string(),
+        r#"{"mode":"global","tun":{"device":[]},"TUN":{"device":"utun-k"}}"#.to_string(),
+        r#"{"mode":"sideways","MODE":"global"}"#.to_string(),
+        r#"{"mode":"global","find-process-mode":"invalid","Find-Process-Mode":"always"}"#
+            .to_string(),
+        r#"{"mode":"global","lan-allowed-ips":["10.0.0.0/8","bad"],"LAN-ALLOWED-IPS":[]}"#
+            .to_string(),
+        r#"{"mode":"global","lan-disallowed-ips":["::/129"],"LAN-DISALLOWED-IPS":[]}"#.to_string(),
+    ] {
+        let refused = patch(&body).await;
+        assert_eq!(refused.status, 400, "{body}: {}", refused.body);
+        let active = rig.call("GET", "/configs", None).await.json();
+        assert_eq!(active["mode"], before["mode"], "{body}");
+        assert_eq!(active["ipv6"], before["ipv6"], "{body}");
+        assert_eq!(active["tun"], before["tun"], "{body}");
+        assert_eq!(
+            active["find-process-mode"], before["find-process-mode"],
+            "{body}"
+        );
+        assert_eq!(
+            active["lan-allowed-ips"], before["lan-allowed-ips"],
+            "{body}"
+        );
+        assert_eq!(
+            active["lan-disallowed-ips"], before["lan-disallowed-ips"],
+            "{body}"
+        );
+    }
+
+    let legal = format!(r#"{{"ipv6":{},"IPv6":{ipv6},"Mode":"global"}}"#, !ipv6);
+    assert_eq!(patch(&legal).await.status, 204);
+    let active = rig.call("GET", "/configs", None).await.json();
+    assert_eq!(active["mode"], "global");
+    assert_eq!(active["ipv6"], ipv6);
+    rig.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_patch_folds_known_keys_and_preserves_unknown_tun_keys() {
+    let rig = Rig::new(true).await;
+    let auth = format!("Bearer {}", rig.secret);
+    let headers = [("Authorization", auth.as_str())];
+    let patch = async |body: &str| raw_text(rig.port, "PATCH", "/configs", &headers, body).await;
+    let before = rig.call("GET", "/configs", None).await.json();
+    for body in [
+        r#"{"mode":"global","find-proceſs-mode":[]}"#,
+        r#"{"mode":"global","tun":{"vendor-opt":1,"VENDOR-OPT":null}}"#,
+    ] {
+        let refused = patch(body).await;
+        assert_eq!(refused.status, 400, "{body}: {}", refused.body);
+        let active = rig.call("GET", "/configs", None).await.json();
+        assert_eq!(active["mode"], before["mode"], "{body}");
+        assert_eq!(
+            active["find-process-mode"], before["find-process-mode"],
+            "{body}"
+        );
+        assert_eq!(active["tun"], before["tun"], "{body}");
+    }
+    let legal = r#"{"mode":"global","Find-Proceſs-Mode":"ALWAYS","tun":{"StacK":[],"vendor-opt":1,"vendor-opt":null}}"#;
+    assert_eq!(patch(legal).await.status, 204);
+    let active = rig.call("GET", "/configs", None).await.json();
+    assert_eq!(active["mode"], "global");
+    assert_eq!(active["find-process-mode"], "always");
+    rig.control.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_core_on_its_own_takes_the_controller_from_its_profile_and_reloads_a_payload() {
     let rig = Rig::new(true).await;
@@ -688,6 +775,349 @@ async fn the_controller_outlives_an_engine_stop() {
 }
 
 /// Serves whatever `body` holds at the time of each request.
+#[tokio::test]
+async fn connections_past_the_limit_wait_for_a_place() {
+    let rig = Rig::new(false).await;
+    let mut socket = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
+    let upgrade = format!(
+        "GET /traffic?token={} HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        rig.secret
+    );
+    socket.write_all(upgrade.as_bytes()).await.unwrap();
+    assert!(read_http_head(&mut socket).await);
+    let mut idle = Vec::new();
+    for _ in 1..256 {
+        idle.push(TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap());
+    }
+    let mut waiting = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
+    waiting
+        .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let mut byte = [0];
+    assert!(
+        timeout(Duration::from_millis(300), waiting.read(&mut byte))
+            .await
+            .is_err(),
+        "a connection past the limit was served"
+    );
+    drop(socket);
+    timeout(PATIENCE, waiting.read_exact(&mut byte))
+        .await
+        .expect("the WebSocket's place was not given back")
+        .unwrap();
+    rig.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_client_that_stalls_is_dropped() {
+    let rig = Rig::new(false).await;
+    let mut idle = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
+    idle.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(read_http_head(&mut idle).await);
+    let mut body = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
+    let request = format!(
+        "PATCH /configs HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer {}\r\n\
+         Expect: 100-continue\r\nContent-Length: 10\r\n\r\n",
+        rig.secret
+    );
+    body.write_all(request.as_bytes()).await.unwrap();
+    assert!(read_http_head(&mut body).await);
+    // Both of the controller's timers are set; only they and the guard remain.
+    tokio::time::pause();
+    let guard = Duration::from_secs(300);
+    let mut rest = Vec::new();
+    timeout(guard, idle.read_to_end(&mut rest))
+        .await
+        .expect("an idle connection was kept")
+        .unwrap();
+    rest.clear();
+    timeout(guard, body.read_to_end(&mut rest))
+        .await
+        .expect("a stalled body was waited for")
+        .unwrap();
+    assert!(rest.starts_with(b"HTTP/1.1 400"), "{rest:?}");
+    tokio::time::resume();
+    rig.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_websocket_that_declares_a_long_frame_is_closed() {
+    let rig = Rig::new(false).await;
+    let mut socket = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
+    let upgrade = format!(
+        "GET /traffic?token={} HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        rig.secret
+    );
+    socket.write_all(upgrade.as_bytes()).await.unwrap();
+    assert!(read_http_head(&mut socket).await);
+    // A masked text frame's header declaring 1 MiB, and none of its payload.
+    socket
+        .write_all(&[0x81, 0xff, 0, 0, 0, 0, 0, 0x10, 0, 0, 1, 2, 3, 4])
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        let mut buf = [0; 1024];
+        while matches!(socket.read(&mut buf).await, Ok(1..)) {}
+    })
+    .await
+    .expect("the controller waited for the frame");
+    rig.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_connections_interval_has_a_floor() {
+    let rig = Rig::new(false).await;
+    let url = format!(
+        "ws://127.0.0.1:{}/connections?interval=1&token={}",
+        rig.port, rig.secret
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut frames = 0;
+    let _ = timeout(Duration::from_millis(500), async {
+        while socket.next().await.is_some() {
+            frames += 1;
+        }
+    })
+    .await;
+    assert!((1..=7).contains(&frames), "{frames} frames in 500 ms");
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_two_providers_share_reaches_the_one_the_path_names() {
+    let answering = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let answers = answering.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = answering.accept().await {
+            tokio::spawn(serve_http_connect_204(stream));
+        }
+    });
+    let nodes = |kind: &str, port: u16, extra: &str| {
+        format!("proxies:\n  - {{name: n, type: {kind}, server: 127.0.0.1, port: {port}}}\n{extra}")
+    };
+    let rules = |domain: &str| format!("payload:\n  - '{domain}'\n");
+    let first = Arc::new(Mutex::new(nodes("socks5", 1, "")));
+    let second = Arc::new(Mutex::new(nodes("http", answers, "")));
+    let ruled = Arc::new(Mutex::new(rules("example.test")));
+    let (socks, http, domains) = (
+        subscription(first.clone()).await,
+        subscription(second.clone()).await,
+        subscription(ruled.clone()).await,
+    );
+    let rig = Rig::with_profile(
+        false,
+        &format!(
+            "mixed-port: 0
+proxy-providers:
+  first: {{type: http, url: 'http://{socks}/p', path: providers/1.yaml, interval: 0}}
+  second: {{type: http, url: 'http://{http}/p', path: providers/2.yaml, interval: 0}}
+rule-providers:
+  first: {{type: http, behavior: domain, url: 'http://{domains}/r', path: providers/r.yaml}}
+proxy-groups:
+  - {{name: Only, type: select, use: [second]}}
+  - {{name: Both, type: select, use: [first, second]}}
+rules:
+  - RULE-SET,first,REJECT
+  - MATCH,DIRECT
+"
+        ),
+    )
+    .await;
+    let count = async || {
+        let listed = rig.call("GET", "/providers/rules", None).await.json();
+        listed["providers"]["first"]["ruleCount"].clone()
+    };
+    let members = async || {
+        let listed = rig
+            .call("GET", "/providers/proxies/first", None)
+            .await
+            .json();
+        listed["proxies"].as_array().map_or(0, Vec::len)
+    };
+    for (provider, kind) in [("first", "Socks5"), ("second", "Http")] {
+        let path = format!("/providers/proxies/{provider}");
+        let update = rig.call("PUT", &path, None).await;
+        assert_eq!(update.status, 204, "{}", update.body);
+        let member = rig.call("GET", &format!("{path}/n"), None).await.json();
+        assert_eq!(member["type"], kind, "{member}");
+    }
+    let update = rig.call("PUT", "/providers/rules/first", None).await;
+    assert_eq!(update.status, 204, "{}", update.body);
+
+    *lock(&first) = nodes("socks5", 1, "  - {name: m, type: direct}\n");
+    *lock(&ruled) = "payload:\n  - 'a.test'\n  - 'b.test'\n".to_string();
+    let rules_before = count().await;
+    let update = rig.call("PUT", "/providers/proxies/first", None).await;
+    assert_eq!(update.status, 204, "{}", update.body);
+    assert_eq!((members().await, count().await), (2, rules_before));
+    *lock(&first) = nodes("socks5", 1, "");
+    let update = rig.call("PUT", "/providers/rules/first", None).await;
+    assert_eq!(update.status, 204, "{}", update.body);
+    assert_eq!((members().await, count().await), (2, json!(2)));
+
+    *lock(&second) = nodes("http", answers, "  - {name: m, type: direct}\n");
+    let missing = rig.call("PUT", "/providers/rules/second", None).await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+    let listed = rig
+        .call("GET", "/providers/proxies/second", None)
+        .await
+        .json();
+    assert_eq!(
+        listed["proxies"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+
+    // `Only` takes the node of `second`; a rule reaches the one of `first` by the name.
+    let query = "url=http://127.0.0.1:80/&timeout=2000";
+    for (path, status) in [
+        (
+            format!("/providers/proxies/second/n/healthcheck?{query}"),
+            200,
+        ),
+        (
+            format!("/providers/proxies/first/n/healthcheck?{query}"),
+            503,
+        ),
+        (format!("/group/Only/delay?{query}"), 200),
+        (
+            format!("/providers/proxies/first/none/healthcheck?{query}"),
+            404,
+        ),
+        ("/providers/proxies/first/none/healthcheck".to_string(), 404),
+    ] {
+        let tested = rig.call("GET", &path, None).await;
+        assert_eq!(tested.status, status, "{path}: {}", tested.body);
+    }
+    let both = rig
+        .call("GET", &format!("/group/Both/delay?{query}"), None)
+        .await;
+    assert_eq!(both.status, 200, "{}", both.body);
+    assert!(both.json()["n"].as_i64() > Some(0), "{}", both.body);
+    // Each already has the tests above; the group adds one to both.
+    for (provider, count) in [("first", 2), ("second", 3)] {
+        let path = format!("/providers/proxies/{provider}/n");
+        let node = rig.call("GET", &path, None).await.json();
+        let tests = &node["extra"]["http://127.0.0.1:80/"]["history"];
+        assert_eq!(
+            tests.as_array().map(Vec::len),
+            Some(count),
+            "{provider}: {node}"
+        );
+    }
+    rig.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reload_body_of_the_wrong_type_changes_nothing() {
+    let rig = Rig::new(true).await;
+    let auth = format!("Bearer {}", rig.secret);
+    let headers = [("Authorization", auth.as_str())];
+    let put = |body| raw_text(rig.port, "PUT", "/configs", &headers, body);
+    for body in [
+        r#"["mode: global\nrules: ['MATCH,REJECT']", null]"#,
+        r#"[null, "mode: global\nrules: ['MATCH,REJECT']"]"#,
+        r#"{"path": 1}"#,
+        r#"{"Path": 1}"#,
+        r#"{"PAYLOAD": [], "payload": "mode: global"}"#,
+        r#"{"Payload":[],"Payload":"mode: global"}"#,
+        r#"{"payload": "rules: []", "path": []}"#,
+        "[]",
+    ] {
+        let working = rig._dir.path().join("config.yaml");
+        let before = std::fs::read(&working).unwrap();
+        let refused = put(body).await;
+        assert_eq!(refused.status, 400, "{body}: {}", refused.body);
+        assert_eq!(std::fs::read(&working).unwrap(), before, "{body}");
+        let running = rig.call("GET", "/configs", None).await.json();
+        assert_eq!(running["mode"], "rule", "{body}: {running}");
+    }
+    let applied = put(r#"{"payload":"mode: rule","PAYLOAD":"mode: rule","payload":"mode: global","Payload":null,"Path":"/ignored.yaml"}"#).await;
+    assert_eq!(applied.status, 204, "{}", applied.body);
+    let running = rig.call("GET", "/configs", None).await.json();
+    assert_eq!(running["mode"], "global");
+    rig.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_proxy_delay_keeps_the_callers_timeout_over_the_nodes_own() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                serve_http_connect_204(stream).await;
+            });
+        }
+    });
+    let rig = Rig::with_profile(
+        false,
+        &format!(
+            "mixed-port: 0
+proxies:
+  - {{name: s, type: http, server: 127.0.0.1, port: {slow}}}
+proxy-groups:
+  - {{name: Timed, type: url-test, proxies: [s], url: 'http://127.0.0.1:80/', timeout: 9000, lazy: true}}
+rules:
+  - MATCH,DIRECT
+"
+        ),
+    )
+    .await;
+    for (path, status) in [("/proxies/s", 504), ("/group/Timed", 200)] {
+        let path = format!("{path}/delay?url=http://127.0.0.1:80/&timeout=100");
+        let tested = rig.call("GET", &path, None).await;
+        assert_eq!(tested.status, status, "{path}: {}", tested.body);
+    }
+    rig.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_websocket_of_another_version_is_told_which_to_use() {
+    let rig = Rig::new(false).await;
+    for (headers, status, told) in [
+        (
+            "Connection: Upgrade\r\nSec-WebSocket-Version: 8",
+            "426",
+            true,
+        ),
+        (
+            "Connection: close\r\nSec-WebSocket-Version: 13",
+            "400",
+            false,
+        ),
+        (
+            "Connection: Upgrade\r\nSec-WebSocket-Version: \u{e9}",
+            "426",
+            true,
+        ),
+    ] {
+        let mut socket = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
+        let upgrade = format!(
+            "GET /traffic?token={} HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n{headers}\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            rig.secret
+        );
+        socket.write_all(upgrade.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        assert!(head.starts_with(&format!("http/1.1 {status}")), "{head}");
+        assert_eq!(head.contains("sec-websocket-version: 13"), told, "{head}");
+    }
+    rig.control.shutdown().await;
+}
+
 async fn subscription(body: Arc<Mutex<String>>) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -923,7 +1353,11 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
         .unwrap()
         .unwrap();
     let ws_body: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-    assert_eq!(rig.bus.topic_joins()[4], 1);
+    assert_eq!(
+        rig.bus.topic_joins()[4],
+        0,
+        "a frame is read from the table"
+    );
     assert_eq!(get_body["connections"], ws_body["connections"]);
     assert_eq!(get_body["uploadTotal"], ws_body["uploadTotal"]);
     assert_eq!(get_body["downloadTotal"], ws_body["downloadTotal"]);
@@ -968,38 +1402,6 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
     rig.control.shutdown().await;
 }
 
-fn dummy_conn_record() -> concord_common::ConnRecord {
-    concord_common::ConnRecord::new(
-        concord_common::ConnMeta {
-            network: concord_common::Network::Tcp,
-            inbound: concord_common::InboundInfo::new(concord_common::InboundKind::Socks5),
-            src: "127.0.0.1:1".parse().unwrap(),
-            dst_ip: None,
-            dst_port: 1,
-            host: concord_common::Host::default(),
-            sniff_host: concord_common::Host::default(),
-            dns_mode: None,
-            uid: None,
-            process: String::new(),
-            process_path: String::new(),
-            remote_destination: String::new(),
-            src_geoip: None,
-            dst_geoip: None,
-            src_asn: String::new(),
-            dst_asn: String::new(),
-            rematch_name: String::new(),
-            special_rules: String::new(),
-            special_proxy: String::new(),
-        },
-        Box::new([]),
-        Box::new([]),
-        Arc::from(""),
-        Arc::from(""),
-        false,
-        0,
-    )
-}
-
 async fn open_proxied(proxy: u16, target: &TcpListener) -> (TcpStream, TcpStream) {
     let target_port = target.local_addr().unwrap().port();
     let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
@@ -1013,65 +1415,6 @@ async fn open_proxied(proxy: u16, target: &TcpListener) -> (TcpStream, TcpStream
     client.read_exact(&mut ok).await.unwrap();
     let (far, _) = target.accept().await.unwrap();
     (client, far)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_connections_rebuilds_cleanly_after_resync_overflow() {
-    let proxy = port_to_bind_later();
-    let rig = Rig::with_profile(
-        false,
-        &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
-    )
-    .await;
-    rig.control.engine_start(Empty {}).await.unwrap();
-
-    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let (client1, far1) = open_proxied(proxy, &target).await;
-    let dummies: Vec<_> = (0..=8_192).map(|_| dummy_conn_record()).collect();
-
-    let url = format!(
-        "ws://127.0.0.1:{}/connections?interval=200&token={}",
-        rig.port, rig.secret
-    );
-    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    let first = timeout(PATIENCE, socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let first: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-    assert_eq!(first["connections"].as_array().unwrap().len(), 1);
-    let active_id = first["connections"][0]["id"].as_str().unwrap().to_string();
-    let joins_before = rig.bus.topic_joins()[4];
-    assert_eq!(joins_before, 1);
-
-    for dummy in &dummies {
-        concord_common::EventSink::closed(rig.bus.as_ref(), dummy);
-    }
-    let (client2, far2) = open_proxied(proxy, &target).await;
-
-    let rebuilt = timeout(PATIENCE, async {
-        loop {
-            let msg = socket.next().await.unwrap().unwrap();
-            let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-            let conns = frame["connections"].as_array().unwrap();
-            if rig.bus.topic_joins()[4] > joins_before && conns.len() == 2 {
-                return frame;
-            }
-        }
-    })
-    .await
-    .expect("websocket table did not rebuild with both connections after Resync");
-    let conns = rebuilt["connections"].as_array().unwrap();
-    assert_eq!(conns.len(), 2);
-    assert!(
-        conns
-            .iter()
-            .any(|item| item["id"].as_str() == Some(active_id.as_str()))
-    );
-
-    drop((socket, client1, far1, client2, far2));
-    rig.control.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

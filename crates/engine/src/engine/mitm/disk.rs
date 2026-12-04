@@ -102,14 +102,7 @@ pub(super) fn open_and_initialize(home: &Arc<HomeDir>) -> (StoreAccess, Index) {
                 }
                 IndexLoad::LoadedV2(mut v2) => {
                     if v2.prune_invalid_managed() {
-                        #[cfg(test)]
-                        let write = if test_faults::take(home, test_faults::Fault::PrunePersist) {
-                            Err(io::Error::other("simulated prune persist failure"))
-                        } else {
-                            replace_index_file(home, &v2)
-                        };
-                        #[cfg(not(test))]
-                        let write = replace_index_file(home, &v2);
+                        let write = persist_index_atomic(home, &v2);
                         if let Err(reason) = map_open_index_write(write, "prune_persist_failed") {
                             return (StoreAccess::ReadOnly(reason), v2);
                         }
@@ -226,10 +219,6 @@ fn ensure_managed_dir_durable(home: &HomeDir) -> Result<(), &'static str> {
         tracing::warn!(error = %err, "[MITM] failed to sync managed/ parent dir; opening read-only");
         return Err("dir_sync_failed");
     }
-    #[cfg(test)]
-    if test_faults::take(home, test_faults::Fault::ParentDirSync) {
-        return Err("dir_sync_failed");
-    }
     if let Err(err) = home.write_atomic(home.join(marker_path()), MANAGED_MARKER_BYTES) {
         tracing::warn!(error = %err, "[MITM] failed to write .concord-managed marker; opening read-only");
         return Err("marker_write_failed");
@@ -238,14 +227,10 @@ fn ensure_managed_dir_durable(home: &HomeDir) -> Result<(), &'static str> {
         tracing::warn!(error = %err, "[MITM] failed to sync managed/ dir; opening read-only");
         return Err("dir_sync_failed");
     }
-    #[cfg(test)]
-    if test_faults::take(home, test_faults::Fault::ManagedDirSync) {
-        return Err("dir_sync_failed");
-    }
     Ok(())
 }
 
-fn replace_index_file(home: &HomeDir, index: &Index) -> io::Result<()> {
+pub(super) fn persist_index_atomic(home: &HomeDir, index: &Index) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(index).map_err(io::Error::other)?;
     home.replace_atomic(home.join(index_path()), &bytes)
         .map_err(io::Error::from)
@@ -264,27 +249,25 @@ fn write_index_on_open(
     index: &Index,
     err_tag: &'static str,
 ) -> Result<(), &'static str> {
-    map_open_index_write(replace_index_file(home, index), err_tag)
+    map_open_index_write(persist_index_atomic(home, index), err_tag)
 }
 
 /// Places a synced staging file into `managed/<managed_name>` and confirms `managed/` directory
 /// durability. Even when a content-addressed file already exists, `managed/` is still synced so
 /// an earlier uncertain rename cannot skip directory durability.
+/// Returns whether the file was new to `managed/`.
 pub(super) fn place_staged_into_managed(
     home: &HomeDir,
     guard: &StagedFileGuard,
     managed_name: &str,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let target = home.join(managed_path(managed_name));
-    if !home.is_regular_file(&target)? {
+    let created = !home.is_regular_file(&target)?;
+    if created {
         home.rename_file(home.join(guard.path()), &target)?;
     }
     home.sync_dir(home.join(MANAGED_DIR))?;
-    #[cfg(test)]
-    if test_faults::take(home, test_faults::Fault::ManagedDirSync) {
-        return Err(io::Error::other("simulated managed/ dir sync failure"));
-    }
-    Ok(())
+    Ok(created)
 }
 
 /// Streams a legacy file through a bounded 64 KiB buffer into a private staging file while
@@ -297,10 +280,6 @@ pub(super) fn stream_copy_to_managed(
 ) -> io::Result<String> {
     let mut src = home.open_read(home.join(resource_path(legacy_file)))?;
     let (mut dst, guard) = create_staged_file(Arc::clone(home), staging_rel)?;
-    #[cfg(test)]
-    if test_faults::take(home, test_faults::Fault::Copy) {
-        return Err(io::Error::other("simulated copy failure"));
-    }
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -357,20 +336,10 @@ fn migrate_v1_copy_only(home: &Arc<HomeDir>, mut candidate: Index) -> Result<Ind
 
 pub(super) fn copy_into_managed(
     home: &Arc<HomeDir>,
-    store: &ResourceStore,
     url: &str,
     legacy_file: &str,
 ) -> io::Result<String> {
-    stream_copy_to_managed(home, store.next_staging_path(), legacy_file, url)
-}
-
-pub(super) fn persist_index_atomic(home: &HomeDir, index: &Index) -> io::Result<()> {
-    replace_index_file(home, index)?;
-    #[cfg(test)]
-    if test_faults::take(home, test_faults::Fault::IndexDirSync) {
-        return Err(io::Error::other("simulated parent dir sync failure"));
-    }
-    Ok(())
+    stream_copy_to_managed(home, ResourceStore::next_staging_path(), legacy_file, url)
 }
 
 /// Unlinks only verified regular files inside `managed/` strictly matching
@@ -394,54 +363,5 @@ pub(super) fn sweep_managed_dir(home: &HomeDir, persisted_index: &Index, pinned:
         if home.is_regular_file(&path).unwrap_or(false) {
             let _ = home.remove_file(&path);
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_faults {
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
-
-    use concord_common::sync::lock;
-    use concord_platform::HomeDir;
-
-    use super::super::lease::canonical_dir_key;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum Fault {
-        ParentDirSync,
-        ManagedDirSync,
-        Copy,
-        PrunePersist,
-        IndexDirSync,
-        StagingSync,
-    }
-
-    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Vec<Fault>>>> = OnceLock::new();
-
-    fn table() -> &'static Mutex<HashMap<PathBuf, Vec<Fault>>> {
-        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
-    pub(crate) fn arm(root: &Path, fault: Fault) {
-        let key = canonical_dir_key(root);
-        lock(table()).entry(key).or_default().push(fault);
-    }
-
-    pub(crate) fn take(home: &HomeDir, fault: Fault) -> bool {
-        let key = canonical_dir_key(home.root());
-        let mut map = lock(table());
-        let Some(faults) = map.get_mut(&key) else {
-            return false;
-        };
-        let Some(pos) = faults.iter().position(|f| *f == fault) else {
-            return false;
-        };
-        faults.remove(pos);
-        if faults.is_empty() {
-            map.remove(&key);
-        }
-        true
     }
 }

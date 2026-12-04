@@ -24,8 +24,6 @@ mod watchdog;
 pub use arbiter::LifeTicket;
 pub(crate) use arbiter::{InitGuard, PressureArbiter, ShutdownGuard, ShutdownRequest};
 #[cfg(test)]
-pub(crate) use host::EngineTestHooks;
-#[cfg(test)]
 pub(crate) use phase::PhaseKind;
 pub(crate) use watchdog::{CommitSteps, MemoryWatchdog, ReloadPlan};
 
@@ -87,15 +85,8 @@ impl WatchdogConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StoppedCause {
-    Explicit,
-    Unsupported(WatchdogConfig),
-    RetryAfterUnknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PolicyResolution {
-    Disable(StoppedCause),
+    Disable,
     Run(ActivePolicy),
     ProbeUnknown,
 }
@@ -114,16 +105,14 @@ impl ActivePolicy {
         probe: impl FnOnce() -> AvailableSupport,
     ) -> PolicyResolution {
         if !config.enabled {
-            return PolicyResolution::Disable(StoppedCause::Explicit);
+            return PolicyResolution::Disable;
         }
         if config.memory_limit > 0 {
             return PolicyResolution::Run(ActivePolicy::MemoryLimit(config.memory_limit));
         }
         match probe() {
             AvailableSupport::Supported => PolicyResolution::Run(ActivePolicy::Available),
-            AvailableSupport::Unsupported => {
-                PolicyResolution::Disable(StoppedCause::Unsupported(config))
-            }
+            AvailableSupport::Unsupported => PolicyResolution::Disable,
             AvailableSupport::Unknown => PolicyResolution::ProbeUnknown,
         }
     }

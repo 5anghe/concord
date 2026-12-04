@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use concord_common::pressure::MemoryPressure;
 use tokio::sync::watch;
@@ -142,17 +141,6 @@ impl Phase {
     }
 
     #[cfg(test)]
-    pub(super) fn current_receipt(&self) -> Option<&ShutdownReceipt> {
-        match self {
-            Phase::Draining { receipt, .. } | Phase::TearingDown { receipt } => Some(receipt),
-            Phase::Open { .. }
-            | Phase::Initializing { .. }
-            | Phase::TeardownOwed { .. }
-            | Phase::Closed => None,
-        }
-    }
-
-    #[cfg(test)]
     pub(super) fn kind(&self) -> PhaseKind {
         match self {
             Phase::Open { in_flight } => PhaseKind::Open(*in_flight),
@@ -164,15 +152,6 @@ impl Phase {
             Phase::TearingDown { .. } => PhaseKind::TearingDown,
             Phase::TeardownOwed { in_flight, .. } => PhaseKind::TeardownOwed(*in_flight),
             Phase::Closed => PhaseKind::Closed,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn epoch(&self) -> Option<u64> {
-        match self {
-            Phase::Draining { receipt, .. } | Phase::TearingDown { receipt } => Some(receipt.epoch),
-            Phase::TeardownOwed { epoch, .. } => Some(*epoch),
-            Phase::Open { .. } | Phase::Initializing { .. } | Phase::Closed => None,
         }
     }
 }
@@ -189,14 +168,7 @@ pub(super) struct ArbiterState {
     pub(super) next_shutdown_epoch: u64,
     pub(super) host_hold: Option<HostHold>,
     pub(super) timer_stop: Option<CancellationToken>,
-    pub(super) timer_gen: u64,
     pub(super) watchdog_level: MemoryPressure,
-}
-
-pub(super) enum TimerAction {
-    None,
-    Wake,
-    Spawn(CancellationToken, u64),
 }
 
 impl ArbiterState {
@@ -210,24 +182,21 @@ impl ArbiterState {
         }
     }
 
-    pub(super) fn apply_host(&mut self, level: u8, now: Instant, hold: Duration) -> TimerAction {
+    pub(super) fn apply_host(&mut self, level: u8, now: Instant) -> Option<CancellationToken> {
         self.expire_host(now);
-        let Some(level) = std::num::NonZeroU8::new(level)
-            .filter(|&lvl| !self.host_hold.is_some_and(|cur| lvl < cur.level))
-        else {
-            return TimerAction::None;
-        };
-        let until = self
-            .host_hold
-            .map_or(now + hold, |cur| cur.until.max(now + hold));
-        self.host_hold = Some(HostHold { level, until });
+        let level = std::num::NonZeroU8::new(level)
+            .filter(|&lvl| !self.host_hold.is_some_and(|cur| lvl < cur.level))?;
+        self.host_hold = Some(HostHold {
+            level,
+            until: now + super::arbiter::PRESSURE_HOLD,
+        });
+        // A running timer re-reads the hold when its old deadline arrives.
         if self.timer_stop.is_some() {
-            return TimerAction::Wake;
+            return None;
         }
         let stop = CancellationToken::new();
-        self.timer_gen += 1;
         self.timer_stop = Some(stop.clone());
-        TimerAction::Spawn(stop, self.timer_gen)
+        Some(stop)
     }
 
     pub(super) fn effective_pool(&self) -> MemoryPressure {

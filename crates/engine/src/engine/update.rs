@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -7,12 +8,12 @@ use concord_common::{
     Change, CoreOptions, FindProcessMode, GeneralChange, LogLevel, Origin, TunnelMode,
 };
 use concord_config::general::General;
+use concord_config::net::IpCidr;
 
 use super::views::users_of;
 use super::{Engine, Outcome};
 use crate::apply::Applied;
 use crate::error::Failure;
-use crate::lan::LanPatch;
 use crate::oom::LifeTicket;
 use crate::resources::GeoUrls;
 
@@ -27,8 +28,8 @@ pub struct UpdateRequest {
     pub tun: Option<TunPatch>,
     pub allow_lan: Option<bool>,
     pub bind_address: Option<String>,
-    pub lan_allowed_ips: Option<Vec<String>>,
-    pub lan_disallowed_ips: Option<Vec<String>>,
+    pub lan_allowed_ips: Option<Vec<IpCidr>>,
+    pub lan_disallowed_ips: Option<Vec<IpCidr>>,
     pub mixed_port: Option<u16>,
     pub find_process_mode: Option<FindProcessMode>,
     pub mode: Option<TunnelMode>,
@@ -60,7 +61,6 @@ impl Engine {
         #[cfg(not(feature = "mitm"))]
         self.home.store(Some(home));
         self.initialized.store(true, Ordering::SeqCst);
-        self.tun_open.store(true, Ordering::SeqCst);
         guard.commit();
     }
 
@@ -69,7 +69,7 @@ impl Engine {
         home: Arc<concord_platform::HomeDir>,
     ) -> Result<Arc<concord_platform::HomeDir>, Failure> {
         if let Some(current) = self.home()
-            && current.root() == home.root()
+            && same_directory(current.root(), home.root())
         {
             if !current.same_access(&home) {
                 return Err(Failure::core(
@@ -117,8 +117,6 @@ impl Engine {
             },
         };
         drop(state);
-        #[cfg(test)]
-        self.test_hooks.pause_before_resync();
         self.watchdog.resync();
         result
     }
@@ -167,7 +165,7 @@ impl Engine {
         options: &concord_common::CoreOptions,
     ) -> concord_common::CoreOptions {
         let mut current = (**self.shared.options.current.load()).clone();
-        if !options.test_url.is_empty() {
+        if options.test_url.is_some() {
             current.test_url.clone_from(&options.test_url);
         }
         if options.delay_test_timeout != 0 {
@@ -191,14 +189,16 @@ impl Engine {
         current
     }
 
+    /// Installs what an apply does not publish with its MITM section.
     pub(super) fn install_merged_options(&self, merged: concord_common::CoreOptions) {
         self.mitm.set_capture(merged.mitm_capture);
-        self.mitm.set_trusted_ca(merged.mitm_trusted_ca.clone());
         self.shared.options.current.store(Arc::new(merged));
     }
 
     pub(super) fn apply_options(&self, options: &concord_common::CoreOptions) {
-        self.install_merged_options(self.merge_options(options));
+        let merged = self.merge_options(options);
+        self.mitm.set_trusted_ca(merged.mitm_trusted_ca.clone());
+        self.install_merged_options(merged);
     }
 
     pub(super) fn watchdog_config_for_options(
@@ -240,11 +240,6 @@ impl Engine {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn intent_is_unlocked(&self) -> bool {
-        self.intent.try_lock().is_ok()
-    }
-
     pub async fn update(self: &Arc<Self>, request: UpdateRequest) -> Result<(), Failure> {
         self.update_as(Origin::Host, request).await.map(|_| ())
     }
@@ -271,11 +266,10 @@ impl Engine {
         if state.is_none() {
             return Err(Failure::core("config is not applied"));
         }
-        let lan = LanPatch::of(&request)?;
         let engine = Arc::clone(self);
         self.hand_over(async move {
             Ok(engine
-                .commit_update(state, origin, request, lan, on_committed)
+                .commit_update(state, origin, request, on_committed)
                 .await)
         })
         .await
@@ -285,8 +279,7 @@ impl Engine {
         &self,
         mut state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
         origin: Origin,
-        request: UpdateRequest,
-        lan: LanPatch,
+        mut request: UpdateRequest,
         on_committed: Option<super::OnCommitted>,
     ) -> u64 {
         let applied = state.as_mut().expect("checked before the hand-over");
@@ -295,10 +288,7 @@ impl Engine {
         if let Some(port) = request.mixed_port {
             general.mixed_port = port;
         }
-        if let Some(allow) = request.allow_lan {
-            general.allow_lan = allow;
-        }
-        lan.apply(general);
+        crate::lan::apply(general, &mut request);
         let mut live = self.shared.tunnel.live();
         if let Some(mode) = request.find_process_mode {
             general.find_process_mode = mode;
@@ -353,8 +343,6 @@ impl Engine {
             self.apply_options(options);
         }
         self.sync_watchdog(applied);
-        #[cfg(test)]
-        self.test_hooks.pause_after_sync_watchdog().await;
         self.reconcile_listeners(applied).await;
         if tun_on && self.tun_fault().is_some() {
             applied.tun.enable = false;
@@ -427,8 +415,6 @@ impl Engine {
     }
 }
 
-/// A patch's named values, read before anything changes: a value that names nothing refuses
-/// the whole patch, as mihomo refuses a PATCH body it cannot decode.
 /// What `update` can change that a host keeps, so a patch reports only what moved.
 struct Settled {
     mode: TunnelMode,
@@ -494,6 +480,19 @@ impl Settled {
     }
 }
 
+/// Whether the two paths lead to one directory, however each is spelled: a second resource
+/// store on a directory would sweep the files of the first.
+fn same_directory(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let identity = |dir: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).map(|meta| (meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let identity = |dir: &Path| std::fs::canonicalize(dir);
+    a == b || matches!((identity(a), identity(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 fn geox_url_of(urls: &GeoUrls) -> BTreeMap<String, String> {
     urls.entries()
         .into_iter()
@@ -510,18 +509,16 @@ impl Engine {
         mut state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
         home: Arc<concord_platform::HomeDir>,
         origin: Origin,
-        options: CoreOptions,
+        merged_options: CoreOptions,
         globals: crate::apply::Globals,
         warnings: Vec<crate::views::WarningView>,
-        selected_file: Option<Arc<concord_platform::StringMapFile>>,
         outbounds: Arc<concord_group::Outbounds>,
         runtime: Arc<concord_tunnel::Runtime>,
         selections: Arc<concord_group::SelectionStore>,
         deferred_geo: Vec<concord_rules::geo::GeoFile>,
         rule_providers: Arc<crate::resources::RuleProviders>,
         apply_guard: impl Drop,
-        prepared_mitm: super::mitm::PreparedApplyOpt,
-        publish_guard: super::mitm::PublishGuardOpt,
+        prepared_mitm: super::mitm::PreparedApply,
         applied: Applied,
         save: Option<Vec<u8>>,
         host_credential: Option<String>,
@@ -529,41 +526,39 @@ impl Engine {
     ) -> Result<(), Failure> {
         let fell_back = applied.fell_back;
         let committed = async {
-            #[cfg(test)]
-            self.test_hooks.pause_before_commit().await;
             let mesh = self
                 .plan_mesh_for_setup(applied.mesh.clone())
                 .await
                 .map_err(|concord_mesh::Stale| Failure::core("mesh candidate is stale"))?;
-            let merged_options = self.merge_options(&options);
             let next_watchdog = self
                 .is_running()
                 .then(|| self.watchdog_config_for_options(&merged_options, &applied));
             let reload = self.watchdog.prepare_reload(next_watchdog);
-            #[cfg(test)]
-            self.test_hooks.pause_after_reload_plan().await;
             if let Some(bytes) = save {
                 crate::apply::save_profile(&home, bytes).await?;
             }
-            let persisted = self
-                .mitm
-                .persist_prepared(prepared_mitm, publish_guard)
-                .await?;
+            let persisted = self.mitm.persist_prepared(prepared_mitm).await?;
+            let selected = if applied.store_selected {
+                self.selected_file.open(&home).await
+            } else {
+                None
+            };
             let resolver = runtime.dns.clone();
-            let mut post_commit: Option<super::mitm::AppliedPostCommitOpt> = None;
+            let mut post_commit: Option<super::mitm::PostCommitWork> = None;
             let mesh = || Self::apply_mesh(mesh);
             let install = || {
-                post_commit = Some(self.install_committed_state(
-                    &mut state,
-                    merged_options,
-                    globals,
-                    warnings,
-                    selected_file,
-                    &outbounds,
-                    &runtime,
-                    persisted,
-                    applied,
-                ));
+                post_commit = Some(
+                    self.mitm
+                        .commit_apply_locked(persisted, merged_options.mitm_trusted_ca.clone()),
+                );
+                self.install_merged_options(merged_options);
+                if let Some(old) = state.as_ref() {
+                    old.stop.cancel();
+                }
+                globals.put_in_force(&self.shared);
+                self.warnings.store(Arc::new(warnings));
+                self.selected_file.install(selected, &outbounds);
+                self.install_committed_state(&mut state, &runtime, applied);
             };
             self.reload_watchdog_and_install(
                 origin,
@@ -577,16 +572,6 @@ impl Engine {
             let post_commit = post_commit.expect("install ran");
             self.mitm.finish_post_commit(post_commit).await;
             drop(apply_guard);
-            #[cfg(test)]
-            self.test_hooks.pause_after_install().await;
-            #[cfg(test)]
-            {
-                let hook = lock(&self.pause_after_apply_before_dns).take();
-                if let Some((entered_tx, resume_rx)) = hook {
-                    let _ = entered_tx.send(());
-                    let _ = resume_rx.await;
-                }
-            }
             let applied_ref = state.as_ref().expect("applied installed in commit");
             self.start_applied_services(
                 &home,
@@ -620,48 +605,21 @@ impl Engine {
         committed
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "synchronous commit snapshot installing prepared engine state atomically"
-    )]
     fn install_committed_state(
         &self,
         state: &mut Option<Applied>,
-        merged_options: CoreOptions,
-        globals: crate::apply::Globals,
-        warnings: Vec<crate::views::WarningView>,
-        selected_file: Option<Arc<concord_platform::StringMapFile>>,
-        outbounds: &Arc<concord_group::Outbounds>,
         runtime: &Arc<concord_tunnel::Runtime>,
-        persisted_mitm: super::mitm::PersistedApplyOpt,
         applied: Applied,
-    ) -> super::mitm::AppliedPostCommitOpt {
-        let post_commit = self.mitm.commit_apply_locked(persisted_mitm);
-        self.install_merged_options(merged_options);
-        if let Some(old) = state.take() {
-            old.stop.cancel();
-        }
-        globals.put_in_force(&self.shared);
-        self.warnings.store(Arc::new(warnings));
-        self.selected_file.install(selected_file, outbounds);
-        #[cfg(test)]
-        if let Some(hook) = lock(&self.before_install).take() {
-            hook();
-        }
+    ) {
         {
-            // `update_system_dns` holds this lock while it writes the servers and the runtime
-            // in force, so the runtime installed here misses no update.
-            let system_dns = lock(&self.system_dns);
-            if let Some(servers) = system_dns.clone() {
+            let settings = lock(&self.runtime_settings);
+            if let Some(servers) = settings.system_dns.clone() {
                 runtime.dns.set_system_servers(servers);
             }
-            let stats_enabled = lock(&self.rule_stats_enabled);
+            runtime.program.set_stats_enabled(settings.rule_stats);
             self.shared.tunnel.install(runtime.clone());
-            runtime.program.set_stats_enabled(*stats_enabled);
         }
-        *state = Some(applied);
-        self.configured.store(true, Ordering::SeqCst);
-        post_commit
+        self.set_applied(state, Some(applied));
     }
 
     #[expect(

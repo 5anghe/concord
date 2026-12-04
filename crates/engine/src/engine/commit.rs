@@ -14,16 +14,10 @@ impl Engine {
         F: Future<Output = Result<T, Failure>> + Send + 'static,
         T: Send + 'static,
     {
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let started = self.own.spawn_to_end(async move {
-            let _ = done_tx.send(work.await);
-        });
-        if !started {
-            return Err(Failure::core("engine is shutting down"));
-        }
-        done_rx
+        self.own
+            .spawn_to_end_join(work)
             .await
-            .map_err(|_| Failure::core("config apply commit task aborted"))?
+            .map_err(|_| Failure::core("engine task aborted"))?
     }
 }
 

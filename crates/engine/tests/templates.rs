@@ -84,7 +84,7 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
     std::fs::write(&profile, PROFILE).unwrap();
     let path = profile.display().to_string();
 
-    let checked = ops::check_config(CallerScope::Standalone, path.clone(), false)
+    let checked = ops::check_config(CallerScope::Standalone, path.clone(), Default::default())
         .await
         .unwrap();
     assert!(checked.is_empty(), "-t warns: {checked:?}");

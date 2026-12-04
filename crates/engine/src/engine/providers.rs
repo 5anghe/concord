@@ -56,20 +56,47 @@ impl Providers<'_> {
             .then(|| proxy_provider_view(&provider))
     }
 
+    /// The rule provider of the name, else the proxy provider.
     pub async fn update(&self, name: &str) -> Result<(), Failure> {
-        if let Some(rules) = self.rule_providers()
-            && let Some(provider) = rules.get(name)
-        {
-            let provider: Arc<RuleProvider> = provider.clone();
-            let _claim = rules
-                .claim(&provider)
-                .ok_or_else(|| updating_failure(name))?;
-            let outcome = rules.reported(&provider, rules.pull(&provider)).await;
-            drop(_claim);
-            outcome.map_err(|err| request_failure(err, Some(name)))?;
-            self.refresh_route();
-            return Ok(());
+        match self.rule(name) {
+            Some((rules, provider)) => self.pull_rule(&rules, &provider).await,
+            None => self.update_proxy(name).await,
         }
+    }
+
+    /// Only a listed rule provider, never a proxy provider of the name.
+    pub async fn update_listed_rule(&self, name: &str) -> Result<(), Failure> {
+        let (rules, provider) = self
+            .rule(name)
+            .filter(|(_, provider)| provider.is_listed())
+            .ok_or_else(|| not_found(name))?;
+        self.pull_rule(&rules, &provider).await
+    }
+
+    fn rule(&self, name: &str) -> Option<(Arc<RuleProviders>, Arc<RuleProvider>)> {
+        let rules = self.rule_providers()?;
+        let provider = rules.get(name)?.clone();
+        Some((rules, provider))
+    }
+
+    async fn pull_rule(
+        &self,
+        rules: &RuleProviders,
+        provider: &Arc<RuleProvider>,
+    ) -> Result<(), Failure> {
+        let name = provider.handle.name();
+        let _claim = rules
+            .claim(provider)
+            .ok_or_else(|| updating_failure(name))?;
+        let outcome = rules.reported(provider, rules.pull(provider)).await;
+        drop(_claim);
+        outcome.map_err(|err| request_failure(err, Some(name)))?;
+        self.refresh_route();
+        Ok(())
+    }
+
+    /// `update` for a name a rule provider shares.
+    pub async fn update_proxy(&self, name: &str) -> Result<(), Failure> {
         self.proxy_provider(name)?
             .update()
             .await
@@ -146,7 +173,10 @@ fn proxy_provider_view(provider: &ProxyProvider) -> ProviderView {
             total: info.total,
             expire: info.expire,
         }),
-        test_url: provider.health_check_url().to_string(),
+        test_url: provider
+            .health_check_url()
+            .map_or("", |url| &**url)
+            .to_owned(),
         expected_status: provider.expected_text().to_string(),
         behavior: "",
         format: "",

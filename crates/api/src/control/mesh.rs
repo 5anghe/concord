@@ -19,16 +19,33 @@ fn map_control_err(target: impl Into<String>, after: Option<u64>, err: io::Error
     }
 }
 
+/// One network's controller, bound to its protocol identity and the target its errors name.
+pub(crate) struct MeshBinding {
+    network: MeshNetwork,
+    pub(crate) control: Arc<dyn MeshControl>,
+    target: &'static str,
+}
+
+impl MeshBinding {
+    pub(crate) async fn status(&self) -> MeshStatus {
+        convert::mesh_status(self.network, self.control.status().await)
+    }
+}
+
 impl Control {
-    fn mesh(&self, network: MeshNetwork) -> Arc<dyn MeshControl> {
-        let MeshNetwork::Tailscale = network;
-        self.mesh.clone()
+    fn mesh(&self, network: MeshNetwork) -> MeshBinding {
+        let (control, target) = match network {
+            MeshNetwork::Tailscale => (self.mesh.clone(), "mesh.tailscale"),
+        };
+        MeshBinding {
+            network,
+            control,
+            target,
+        }
     }
 
     pub(super) async fn mesh_status(&self, params: MeshParams) -> Result<MeshStatus, ApiError> {
-        Ok(convert::mesh_status(
-            self.mesh(params.network).status().await,
-        ))
+        Ok(self.mesh(params.network).status().await)
     }
 
     pub(super) async fn mesh_watch(
@@ -42,18 +59,20 @@ impl Control {
         &self,
         params: MeshExitNodeParams,
     ) -> Result<Empty, ApiError> {
-        self.mesh(params.network)
+        let mesh = self.mesh(params.network);
+        mesh.control
             .set_exit_node(&params.exit_node)
             .await
-            .map_err(|err| map_control_err("mesh.tailscale", None, err))?;
+            .map_err(|err| map_control_err(mesh.target, None, err))?;
         Ok(Empty {})
     }
 
     pub(super) async fn mesh_logout(&self, params: MeshParams) -> Result<Empty, ApiError> {
-        self.mesh(params.network)
+        let mesh = self.mesh(params.network);
+        mesh.control
             .logout()
             .await
-            .map_err(|err| map_control_err("mesh.tailscale", None, err))?;
+            .map_err(|err| map_control_err(mesh.target, None, err))?;
         Ok(Empty {})
     }
 
@@ -71,6 +90,7 @@ impl Control {
         let patience = Duration::from_millis(u64::from(params.timeout_ms)).min(CONTROL_TIMEOUT);
         let deadline = tokio::time::Instant::now() + patience;
         self.mesh(params.network)
+            .control
             .ping(peer, deadline)
             .await
             .map(convert::mesh_ping)

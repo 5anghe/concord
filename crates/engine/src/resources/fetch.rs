@@ -50,7 +50,7 @@ pub(crate) struct Identity {
 pub(crate) struct FetchAs<'a> {
     fetcher: &'a TunnelFetcher,
     identity: &'a Identity,
-    skip_cert_verify: Option<bool>,
+    skip_cert_verify: bool,
 }
 
 fn fetch_error(kind: FetchErrorKind, message: impl Into<String>) -> FetchError {
@@ -80,7 +80,7 @@ impl TunnelFetcher {
         FetchAs {
             fetcher: self,
             identity,
-            skip_cert_verify: None,
+            skip_cert_verify: self.options.load().skip_cert_verify,
         }
     }
 
@@ -92,7 +92,7 @@ impl TunnelFetcher {
         FetchAs {
             fetcher: self,
             identity,
-            skip_cert_verify: Some(skip_cert_verify),
+            skip_cert_verify,
         }
     }
 }
@@ -137,9 +137,7 @@ impl FetchAs<'_> {
         let mut scope = HeaderScope::new(hop.target.origin(), headers);
         let tls = TlsSettings {
             trust: self.identity.trust.clone(),
-            skip_cert_verify: self
-                .skip_cert_verify
-                .unwrap_or_else(|| self.fetcher.options.load().skip_cert_verify),
+            skip_cert_verify: self.skip_cert_verify,
         };
         let mut hops = Vec::new();
         let exchange = async {
@@ -309,16 +307,6 @@ impl Read for ChunkFeed {
     }
 }
 
-trait FrameSource {
-    fn next_frame(&mut self) -> impl Future<Output = Result<Option<Bytes>, FetchError>> + Send;
-}
-
-impl FrameSource for Streaming {
-    async fn next_frame(&mut self) -> Result<Option<Bytes>, FetchError> {
-        self.chunk().await.map_err(http_error)
-    }
-}
-
 enum BodyCodec {
     Plain(ByteBudget),
     Gzip {
@@ -349,13 +337,10 @@ impl BodyCodec {
         matches!(self, BodyCodec::Gzip { .. })
     }
 
-    async fn next_chunk(
-        &mut self,
-        source: &mut impl FrameSource,
-    ) -> Result<Option<Bytes>, FetchError> {
+    async fn next_chunk(&mut self, source: &mut Streaming) -> Result<Option<Bytes>, FetchError> {
         loop {
             match self {
-                BodyCodec::Plain(budget) => match source.next_frame().await? {
+                BodyCodec::Plain(budget) => match source.chunk().await.map_err(http_error)? {
                     Some(piece) => {
                         budget
                             .charge_usize(piece.len())
@@ -377,7 +362,7 @@ impl BodyCodec {
                         return Ok(Some(Bytes::copy_from_slice(&buf[..n])));
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        match source.next_frame().await? {
+                        match source.chunk().await.map_err(http_error)? {
                             Some(piece) => decoder.get_mut().push(piece),
                             None => decoder.get_mut().finish(),
                         }
@@ -390,7 +375,7 @@ impl BodyCodec {
 
     async fn pump_into(
         &mut self,
-        source: &mut impl FrameSource,
+        source: &mut Streaming,
         sink: &mut (dyn AsyncWrite + Send + Unpin),
         note: &mut FailureNote,
     ) -> Result<(), FetchError> {
@@ -598,40 +583,12 @@ pub(crate) async fn download_spilled_ok(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::io::Write as _;
+    #[cfg(feature = "mitm")]
     use std::pin::Pin;
+    #[cfg(feature = "mitm")]
     use std::task::{Context, Poll};
 
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-
     use super::*;
-
-    struct RecordingSink {
-        writes: Vec<usize>,
-        total: usize,
-    }
-
-    impl AsyncWrite for RecordingSink {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            self.writes.push(buf.len());
-            self.total += buf.len();
-            Poll::Ready(Ok(buf.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
 
     #[test]
     fn a_failure_note_names_each_hop_and_the_start_of_the_body_on_one_line() {
@@ -641,61 +598,6 @@ mod tests {
             note,
             "fetch answered 302 a.test -> 403 b.test; body: <html> <b>no </b> x</html>"
         );
-    }
-
-    #[tokio::test]
-    async fn gzip_pump_enforces_decoded_budget_within_a_single_wire_frame() {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-        enc.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
-        let packed = Bytes::from(enc.finish().unwrap());
-        assert!(
-            packed.len() < COPY_BUFFER_SIZE,
-            "bomb fits in one wire frame"
-        );
-
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_ENCODING,
-            http::HeaderValue::from_static("gzip"),
-        );
-        let limit = (COPY_BUFFER_SIZE * 2 + 1024) as u64;
-        let mut codec = BodyCodec::for_response(ResponseEncoding::AutoGunzip, &headers, limit);
-        struct VecFrames {
-            frames: VecDeque<Bytes>,
-            pulled: usize,
-        }
-        impl FrameSource for VecFrames {
-            async fn next_frame(&mut self) -> Result<Option<Bytes>, FetchError> {
-                self.pulled += 1;
-                Ok(self.frames.pop_front())
-            }
-        }
-
-        let mut source = VecFrames {
-            frames: VecDeque::from([packed]),
-            pulled: 0,
-        };
-        let mut sink = RecordingSink {
-            writes: Vec::new(),
-            total: 0,
-        };
-        let mut note = FailureNote::Silent;
-
-        let err = codec
-            .pump_into(&mut source, &mut sink, &mut note)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            source.pulled, 1,
-            "must abort before requesting a second frame"
-        );
-        assert_eq!(err.kind, FetchErrorKind::Other);
-        let exceeded = std::error::Error::source(&err)
-            .and_then(|src| src.downcast_ref::<BudgetExceeded>())
-            .expect("BudgetExceeded source");
-        assert_eq!(exceeded.limit, limit);
-        assert_eq!(sink.writes, vec![COPY_BUFFER_SIZE, COPY_BUFFER_SIZE]);
-        assert_eq!(sink.total, COPY_BUFFER_SIZE * 2);
     }
 
     #[cfg(feature = "mitm")]

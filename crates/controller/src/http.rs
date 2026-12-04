@@ -1,14 +1,16 @@
 use std::convert::Infallible;
 
 use bytes::Bytes;
-use concord_api::ControllerCors;
+use concord_api::{ControllerCors, StatusRanges};
 use http::header::{self, HeaderMap, HeaderValue};
-use http::{Method, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
 use percent_encoding::percent_decode_str;
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
 
 pub type Body = UnsyncBoxBody<Bytes, Infallible>;
 
@@ -90,10 +92,6 @@ pub fn is_websocket(headers: &HeaderMap) -> bool {
         .get(header::UPGRADE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value == "websocket")
-}
-
-pub fn parse_body(bytes: &[u8]) -> Option<Value> {
-    serde_json::from_slice(bytes).ok()
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -241,6 +239,106 @@ pub fn cors(
     {
         out.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
+}
+
+pub(crate) trait ObjectFields {
+    fn read_field<'de, M: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        fields: &mut M,
+    ) -> Result<(), M::Error>;
+}
+
+pub(crate) fn fold_field(key: &str) -> String {
+    // These are the Unicode simple folds that also match ASCII field names in Go.
+    key.chars()
+        .map(|ch| match ch {
+            'ſ' => 's',
+            'K' => 'k',
+            _ => ch.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+pub(crate) struct Object<T>(pub T);
+
+impl<'de, T: ObjectFields> Visitor<'de> for Object<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a configuration object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(mut self, mut fields: M) -> Result<T, M::Error> {
+        while let Some(key) = fields.next_key::<String>()? {
+            self.0.read_field(&key, &mut fields)?;
+        }
+        Ok(self.0)
+    }
+}
+
+impl<'de, T: Default + ObjectFields> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_map(Object(T::default())).map(Object)
+    }
+}
+
+pub(crate) struct OptionalObject<T>(pub Option<T>);
+
+impl<'de, T: Default + ObjectFields> Visitor<'de> for OptionalObject<T> {
+    type Value = Option<T>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a configuration object or null")
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_map(Object(self.0.unwrap_or_default()))
+            .map(Some)
+    }
+}
+
+impl<'de, T: Default + ObjectFields> DeserializeSeed<'de> for OptionalObject<T> {
+    type Value = Option<T>;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_option(self)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ConfigSource {
+    pub path: String,
+    pub payload: String,
+}
+
+impl ObjectFields for ConfigSource {
+    fn read_field<'de, M: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        fields: &mut M,
+    ) -> Result<(), M::Error> {
+        let slot = match fold_field(key).as_str() {
+            "path" => &mut self.path,
+            "payload" => &mut self.payload,
+            _ => {
+                fields.next_value::<IgnoredAny>()?;
+                return Ok(());
+            }
+        };
+        if let Some(text) = fields.next_value::<Option<String>>()? {
+            *slot = text;
+        }
+        Ok(())
+    }
+}
+
+pub fn statuses(request: &Request<Incoming>) -> Option<StatusRanges> {
+    StatusRanges::parse(&query(request.uri(), "expected").unwrap_or_default())
 }
 
 #[cfg(test)]

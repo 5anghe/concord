@@ -3,6 +3,7 @@ use std::sync::Arc;
 use concord_common::ConnRecord;
 
 use super::Engine;
+use crate::usage::{UsageBatch, UsageMeasure};
 
 impl Engine {
     pub fn traffic_now(&self, only_proxy: bool) -> (i64, i64) {
@@ -15,6 +16,18 @@ impl Engine {
 
     pub fn traffic_reset(&self) {
         self.table.reset();
+    }
+
+    pub fn usage_take(&self, room: usize, wire: &dyn UsageMeasure) -> Option<Arc<UsageBatch>> {
+        self.usage.take(&self.table, &self.own, room, wire)
+    }
+
+    pub fn usage_ack(&self, id: u64) {
+        self.usage.ack(id);
+    }
+
+    pub fn usage_stop(&self) {
+        self.usage.stop(&self.table);
     }
 
     pub fn connections(&self) -> Vec<Arc<ConnRecord>> {

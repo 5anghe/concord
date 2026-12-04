@@ -13,5 +13,5 @@ pub use channel::{
     Incoming, MemoryChannel, MemoryReader, MemoryWriter, MessageChannel, MessageReader,
     MessageWriter, SendError,
 };
-pub use envelope::{error_response, notification, response};
+pub use envelope::{error_response, notification};
 pub use server::{Server, ServerConfig};

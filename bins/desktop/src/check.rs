@@ -42,7 +42,10 @@ pub async fn run(options: Options) -> ExitCode {
     match concord_engine::ops::check_config(
         concord_platform::CallerScope::Standalone,
         options.config,
-        options.android,
+        concord_engine::ops::LoadContext {
+            home: None,
+            android: options.android,
+        },
     )
     .await
     {

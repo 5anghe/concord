@@ -202,8 +202,6 @@ impl Engine {
 
     pub async fn stop_listeners_with(self: &Arc<Self>, ticket: LifeTicket) -> Result<(), Failure> {
         let state = self.admitted(ticket).await?;
-        #[cfg(test)]
-        self.test_hooks.pause_after_admit().await;
         let engine = Arc::clone(self);
         self.hand_over(async move {
             engine.stop_admitted().await;
@@ -218,7 +216,7 @@ impl Engine {
         self.watchdog.stop_for_listeners();
         self.shared.mesh.halt();
         self.set_running(false);
-        self.listeners.stop_all().await;
+        self.listeners.stop_all(&self.own).await;
         self.faults.set_listeners(Vec::new());
         if let Some(stopped) = self.dns_server.lock().await.take() {
             stopped.stop().await;

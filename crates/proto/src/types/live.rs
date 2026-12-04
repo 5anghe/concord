@@ -28,6 +28,49 @@ dto! {
         pub total_down: i64,
     }
 
+    /// What one app moved to one host through one node in one 15 minute slot.
+    pub struct UsageEntry {
+        /// Unix milliseconds at which the slot starts.
+        pub slot: i64,
+        /// The owning process, empty when none was looked up.
+        pub app: String,
+        /// The registrable domain of `host`, or `host` itself when it has none.
+        pub domain: String,
+        pub host: String,
+        pub node: String,
+        /// Whether the exit dialed the destination itself.
+        pub direct: bool,
+        pub up: i64,
+        pub down: i64,
+    }
+
+    /// The first `usage.take` starts the recording. A batch is given again until
+    /// `usage.ack` names its id; id 0 is the empty batch. A batch holds what fits the
+    /// reply to the request that first took it, so a host takes and acks until id 0.
+    /// `payload_too_large` means a reply to that request id has no room: nothing was
+    /// lost, take again with a shorter id. `usage.stop` ends the recording.
+    ///
+    /// There is one recording per Core: every session takes, acks and stops the same one,
+    /// and it goes on when a session ends. It is kept in memory only, so a host collects
+    /// before it ends the Core.
+    ///
+    /// When too much is left uncollected, new combinations are added up by direction
+    /// alone: app, domain, host and node come empty, and slot is when the sum began.
+    /// An entry too large for a reply comes with those four empty too.
+    ///
+    /// Slots are aligned to the wall clock and sampled, not stamped per byte: bytes belong
+    /// to the slot open at the last sample before they were counted. After a sleep or a
+    /// clock set forward, slots may be skipped and one holds more than its 15 minutes; a
+    /// clock set back gives a slot start again.
+    pub struct UsageBatch {
+        pub id: u64,
+        pub entries: Vec<UsageEntry>,
+    }
+
+    pub struct UsageAckParams {
+        pub id: u64,
+    }
+
     #[derive(Default)]
     pub struct ConnectionWatchParams {
         /// Send the running `counters` in the deltas. Default true; a client

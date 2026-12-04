@@ -17,7 +17,7 @@ use concord_proto::types::{
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
     GeneralChange, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
     ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState, UrlHealth,
-    Warning,
+    UsageBatch, UsageEntry, Warning,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -43,6 +43,47 @@ pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
         i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
     })
+}
+
+pub fn usage_batch(batch: &concord_engine::UsageBatch) -> UsageBatch {
+    UsageBatch {
+        id: batch.id,
+        entries: batch.entries.iter().map(usage_entry).collect(),
+    }
+}
+
+fn usage_entry(entry: &concord_engine::UsageEntry) -> UsageEntry {
+    let signed = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    UsageEntry {
+        slot: signed(entry.slot.saturating_mul(1000)),
+        app: entry.app.clone(),
+        domain: entry.domain.clone(),
+        host: entry.host.clone(),
+        node: entry.node.clone(),
+        direct: entry.direct,
+        up: signed(entry.up),
+        down: signed(entry.down),
+    }
+}
+
+pub struct UsageWire;
+
+impl concord_engine::UsageMeasure for UsageWire {
+    fn empty_batch(&self, id: u64) -> usize {
+        let empty = UsageBatch {
+            id,
+            entries: Vec::new(),
+        };
+        encoded_len(serde_json::to_vec(&empty))
+    }
+
+    fn entry(&self, entry: &concord_engine::UsageEntry) -> usize {
+        encoded_len(serde_json::to_vec(&usage_entry(entry)))
+    }
+}
+
+fn encoded_len(encoded: serde_json::Result<Vec<u8>>) -> usize {
+    encoded.map_or(usize::MAX, |bytes| bytes.len())
 }
 
 pub fn log_level(level: EngineLevel) -> LogLevel {

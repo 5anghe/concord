@@ -1,3 +1,4 @@
+use concord_engine::UsageMeasure;
 use concord_proto::ApiError;
 use concord_proto::types::*;
 
@@ -29,6 +30,32 @@ impl Control {
 
     pub(super) async fn traffic_reset(&self, _params: Empty) -> Result<Empty, ApiError> {
         self.engine.traffic_reset();
+        Ok(Empty {})
+    }
+
+    pub(super) async fn usage_take(
+        &self,
+        _params: Empty,
+        room: usize,
+    ) -> Result<UsageBatch, ApiError> {
+        let wire = convert::UsageWire;
+        // Refused before the engine is asked, which would start a recording.
+        let taken = (room >= wire.empty_batch(0))
+            .then(|| self.engine.usage_take(room, &wire))
+            .flatten();
+        let Some(batch) = taken else {
+            return Err(ApiError::payload_too_large(room as u64));
+        };
+        Ok(convert::usage_batch(&batch))
+    }
+
+    pub(super) async fn usage_ack(&self, params: UsageAckParams) -> Result<Empty, ApiError> {
+        self.engine.usage_ack(params.id);
+        Ok(Empty {})
+    }
+
+    pub(super) async fn usage_stop(&self, _params: Empty) -> Result<Empty, ApiError> {
+        self.engine.usage_stop();
         Ok(Empty {})
     }
 

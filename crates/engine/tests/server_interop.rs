@@ -1099,9 +1099,9 @@ fn write_ech_and_client_certs(home: &Path, client_dir: &Path) -> String {
         client.signing_key.serialize_pem(),
     )
     .unwrap();
-    let (ech_cfg, ech_pem) = concord_tls::server::generate_ech_keypair("public.ech.test").unwrap();
+    let (ech_cfg, ech_pem) = concord_test_support::ech::FIRST;
     std::fs::write(home.join("ech.pem"), ech_pem).unwrap();
-    ech_cfg
+    ech_cfg.to_owned()
 }
 
 async fn start_concord(
@@ -3017,8 +3017,7 @@ async fn mihomo_generated_ech_keypair_and_negative_control() {
         "{}\n",
         text.split_once("Key: ").expect("Key block").1.trim()
     );
-    let (wrong_cfg, _) =
-        concord_tls::server::generate_ech_keypair_with_id(9, "public.ech.test").unwrap();
+    let (wrong_cfg, _) = concord_test_support::ech::SECOND;
 
     let home = tempfile::tempdir().unwrap();
     let client_dir = tempfile::tempdir().unwrap();

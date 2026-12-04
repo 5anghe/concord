@@ -8,13 +8,12 @@ pub(crate) struct NoopGuard;
 impl Drop for NoopGuard {
     fn drop(&mut self) {}
 }
-pub(crate) struct AppliedPostCommit;
 pub(crate) struct ResolvedLimits;
 pub(crate) struct ActiveTerm;
-pub(crate) type PreparedApplyOpt = Option<bool>;
-pub(crate) type PersistedApplyOpt = Option<bool>;
-pub(crate) type PublishGuardOpt = NoopGuard;
-pub(crate) type AppliedPostCommitOpt = AppliedPostCommit;
+pub(crate) struct PreparedApply(bool);
+pub(crate) struct PersistedApply(bool);
+
+pub(crate) struct PostCommitWork;
 
 /// Stands in for the MITM engine in a build without the `mitm` feature: the engine's own
 /// calls into it do nothing. `concord-api` needs the feature for the MITM methods.
@@ -63,10 +62,6 @@ impl MitmService {
         NoopGuard
     }
 
-    pub(crate) async fn lock_publish_for(&self, _prepared: &PreparedApplyOpt) -> NoopGuard {
-        NoopGuard
-    }
-
     pub(crate) async fn prepare_apply(
         &self,
         _term: ActiveTerm,
@@ -75,26 +70,29 @@ impl MitmService {
         _limits: ResolvedLimits,
         _trust: Arc<TrustStore>,
         _tasks: concord_common::Tasks,
-    ) -> Result<Option<bool>, crate::error::Failure> {
-        Ok(Some(section.enable))
+    ) -> Result<PreparedApply, crate::error::Failure> {
+        Ok(PreparedApply(section.enable))
     }
 
     pub(crate) async fn persist_prepared(
         &self,
-        prepared: PreparedApplyOpt,
-        _publish: NoopGuard,
-    ) -> Result<PersistedApplyOpt, crate::error::Failure> {
-        Ok(prepared)
+        prepared: PreparedApply,
+    ) -> Result<PersistedApply, crate::error::Failure> {
+        Ok(PersistedApply(prepared.0))
     }
 
-    pub(crate) fn commit_apply_locked(&self, persisted: PersistedApplyOpt) -> AppliedPostCommit {
-        if persisted == Some(true) {
+    pub(crate) fn commit_apply_locked(
+        &self,
+        persisted: PersistedApply,
+        _trusted_ca: Option<String>,
+    ) -> PostCommitWork {
+        if persisted.0 {
             tracing::warn!("[MITM] this build has no MITM; the section is ignored");
         }
-        AppliedPostCommit
+        PostCommitWork
     }
 
-    pub(crate) async fn finish_post_commit(&self, _post: AppliedPostCommit) {}
+    pub(crate) async fn finish_post_commit(&self, _work: PostCommitWork) {}
 
     pub(crate) fn set_running(&self, _running: bool) {}
 

@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use concord_config::mitm::modules::{ModuleTexts, Unreadable};
-use concord_config::{LoadOptions, Profile, RawConfig};
+use concord_config::{ConfigError, LoadOptions, Profile, RawConfig};
 use concord_platform::HomeDir;
 
 use super::{ApplyError, Shared, capabilities};
 use crate::engine::ProfileSource;
 use crate::error::Failure;
-use crate::ops::on_parse_stack;
+use crate::ops::{LoadContext, on_parse_stack};
 
 struct StagedProfile {
     profile: Profile,
@@ -72,19 +72,34 @@ async fn load_profile_staged(
             Ok(staged) => staged,
             Err(err) => return Ok(Err(err)),
         };
-        let options = LoadOptions {
-            capabilities: capabilities(),
+        let context = LoadContext {
+            home: Some(home.clone()),
             android,
-            age_secret_key: None,
-            modules: module_texts(&home, &raw.mitm),
         };
-        match concord_config::load_raw(raw, &options) {
+        match load(raw, &context) {
             Ok(profile) => Ok(Ok(StagedProfile { profile, save })),
             Err(err) if replaces => Err(Failure::Config(err)),
             Err(err) => Ok(Err(ApplyError::from(err))),
         }
     })
     .await?
+}
+
+/// Loads `raw` as an apply does, with the modules the MITM section names read from the context's
+/// home when it has one.
+pub(crate) fn load(raw: RawConfig, context: &LoadContext) -> Result<Profile, ConfigError> {
+    let modules = context
+        .home
+        .as_deref()
+        .map(|home| module_texts(home, &raw.mitm))
+        .unwrap_or_default();
+    let options = LoadOptions {
+        capabilities: capabilities(),
+        android: context.android,
+        age_secret_key: None,
+        modules,
+    };
+    concord_config::load_raw(raw, &options)
 }
 
 pub(crate) async fn save_profile(home: &Arc<HomeDir>, bytes: Vec<u8>) -> Result<(), Failure> {

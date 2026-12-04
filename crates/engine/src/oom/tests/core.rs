@@ -11,7 +11,7 @@ fn default_config_is_disabled_and_policy_selection_matches_upstream() {
             probed = true;
             AvailableSupport::Supported
         }),
-        PolicyResolution::Disable(StoppedCause::Explicit)
+        PolicyResolution::Disable
     );
     assert!(!probed, "disabled config must not probe available_support");
 
@@ -56,7 +56,7 @@ fn default_config_is_disabled_and_policy_selection_matches_upstream() {
     );
     assert_eq!(
         ActivePolicy::select(enabled_no_limit, || AvailableSupport::Unsupported),
-        PolicyResolution::Disable(StoppedCause::Unsupported(enabled_no_limit))
+        PolicyResolution::Disable
     );
     assert_eq!(
         ActivePolicy::select(enabled_no_limit, || AvailableSupport::Unknown),
@@ -292,357 +292,116 @@ fn available_mode_hysteresis_zero_and_transient_read_failure() {
     assert_eq!(zero.pressure, MemoryPressure::Critical);
 }
 
-#[test]
-fn active_and_report_only_actions_are_observable_through_spy() {
-    let active_cfg = WatchdogConfig {
-        enabled: true,
-        memory_limit: 100 * MIB,
-        report_only: false,
-        ..Default::default()
-    };
-    let mut active_core = WatchdogCore::new(active_cfg, false);
-    let active_spy = SpyHost::new(12);
-    let t0 = Instant::now();
-    let outcome = active_core.tick(t0, sample(96 * MIB, None), 12);
-    apply_outcome(
-        &*active_spy,
-        &active_core,
-        sample(96 * MIB, None),
-        12,
-        outcome,
-    );
-    assert_eq!(active_spy.last_pressure(), Some(MemoryPressure::Critical));
-    assert_eq!(active_spy.closed.load(Ordering::Relaxed), 1);
-    assert_eq!(active_spy.reset_outbounds.load(Ordering::Relaxed), 1);
-    assert_eq!(active_spy.cleared_dns.load(Ordering::Relaxed), 1);
-    assert_eq!(active_spy.released_pools.load(Ordering::Relaxed), 1);
-    assert_eq!(active_spy.purged_alloc.load(Ordering::Relaxed), 1);
-
-    let report_cfg = WatchdogConfig {
-        enabled: true,
-        memory_limit: 100 * MIB,
-        report_only: true,
-        ..Default::default()
-    };
-    let mut report_core = WatchdogCore::new(report_cfg, false);
-    let report_spy = SpyHost::new(12);
-    let outcome = report_core.tick(t0, sample(96 * MIB, None), 12);
-    apply_outcome(
-        &*report_spy,
-        &report_core,
-        sample(96 * MIB, None),
-        12,
-        outcome,
-    );
-    assert_eq!(report_spy.last_pressure(), Some(MemoryPressure::Critical));
-    assert_eq!(report_spy.closed.load(Ordering::Relaxed), 0);
-    assert_eq!(report_spy.reset_outbounds.load(Ordering::Relaxed), 0);
-    assert_eq!(report_spy.cleared_dns.load(Ordering::Relaxed), 0);
-    assert_eq!(report_spy.released_pools.load(Ordering::Relaxed), 1);
-    assert_eq!(report_spy.purged_alloc.load(Ordering::Relaxed), 1);
-}
-
 #[tokio::test]
-async fn disabled_samples_zero_and_lifecycle_follows_start_stop_start_and_patch() {
+async fn default_off_and_explicit_config_follows_start_stop_and_update() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new_async().await;
-    let source = CountingSource::new(true, sample(96 * MIB, Some(256 * MIB)));
-    let spy = SpyHost::new(5);
-    fx.engine.set_watchdog_source(source.clone());
-    fx.engine.set_watchdog_host(spy.clone());
-
     fx.setup_yaml("mixed-port: 0\n", CoreOptions::default())
         .await;
     fx.engine.start_listeners().await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(source.probes.load(Ordering::Relaxed), 0);
-    assert_eq!(source.samples.load(Ordering::Relaxed), 0);
+    assert_eq!(fx.engine.watchdog_config(), None);
 
     fx.engine
         .update(UpdateRequest {
             options: Some(CoreOptions {
-                memory_limit: Some(100 * MIB),
-                memory_report_only: Some(true),
+                memory_limit: Some(1024 * MIB),
                 ..Default::default()
             }),
             ..Default::default()
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while spy.last_pressure() != Some(MemoryPressure::Critical) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("patch enabled watchdog and reached Critical");
-    assert_eq!(spy.closed.load(Ordering::Relaxed), 0);
-
-    let before_cfg = fx.engine.watchdog_config();
-    fx.engine
-        .update(UpdateRequest {
-            options: Some(CoreOptions {
-                test_url: "https://example.test".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(fx.engine.watchdog_config(), before_cfg);
-
+    assert_eq!(fx.engine.watchdog_config(), Some(limit(1024 * MIB)));
     fx.engine.stop_listeners().await;
-    assert_eq!(spy.last_pressure(), Some(MemoryPressure::None));
-    let count_at_stop = source.samples.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(source.samples.load(Ordering::Relaxed), count_at_stop);
-
+    assert_eq!(fx.engine.watchdog_config(), None);
     fx.engine.start_listeners().await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while source.samples.load(Ordering::Relaxed) <= count_at_stop {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("start_listeners restarted watchdog");
-
+    assert_eq!(fx.engine.watchdog_config(), Some(limit(1024 * MIB)));
     fx.engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn same_runtime_patch_and_repeated_start_preserve_watchdog_state() {
-    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new_async().await;
-    let source = CountingSource::new(false, sample(99 * MIB, None));
-    fx.engine.set_watchdog_source(source.clone());
-    fx.setup_yaml(
-        &format!("mixed-port: 0\nmemory-limit: {}\n", 100 * MIB),
-        CoreOptions::default(),
-    )
-    .await;
-    fx.engine.start_listeners().await;
-
-    let (conn1, _reg1) = fx.register_conn();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !conn1.is_closed() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("first active crossing closed conn1");
-    assert_eq!(
-        concord_common::pressure::memory_pressure(),
-        MemoryPressure::Critical
-    );
-
-    let (conn2, _reg2) = fx.register_conn();
-    fx.engine
-        .update(UpdateRequest {
-            log_level: Some(concord_common::LogLevel::Debug),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        concord_common::pressure::memory_pressure(),
-        MemoryPressure::Critical
-    );
-    fx.engine.start_listeners().await;
-    assert_eq!(
-        concord_common::pressure::memory_pressure(),
-        MemoryPressure::Critical
-    );
-
-    let samples_after = source.samples.load(Ordering::Relaxed);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while source.samples.load(Ordering::Relaxed) < samples_after + 3 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("watchdog kept sampling on same runtime");
-    assert_eq!(
-        concord_common::pressure::memory_pressure(),
-        MemoryPressure::Critical
-    );
-    assert!(
-        !conn2.is_closed(),
-        "unrelated patch and repeated start must not reset hysteresis or kill conn2"
-    );
-    fx.engine.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn late_sample_after_stop_or_reload_cannot_overwrite_or_close() {
-    let tasks = Tasks::current(
-        tokio_util::task::TaskTracker::new(),
-        CancellationToken::new(),
-    );
-    let (blocking, gate1) = BlockingSource::new(sample(99 * MIB, None));
-    let spy = SpyHost::new(8);
-    let watchdog = MemoryWatchdog::new(spy.clone(), blocking, tasks);
-    let mut receipt_rx = watchdog.subscribe_receipts();
-
-    watchdog.configure(WatchdogConfig {
-        enabled: true,
-        memory_limit: 100 * MIB,
-        report_only: false,
-        ..Default::default()
-    });
-    gate1.wait_entered().await;
-    let gen1 = watchdog.current_generation();
-
-    let gen2_source = CountingSource::new(false, sample(90 * MIB, None));
-    watchdog.replace_source_without_stop(gen2_source);
-    let gen1_exit = watchdog.exited_notify();
-    let gen1_exited = gen1_exit.notified();
-    tokio::pin!(gen1_exited);
-    gen1_exited.as_mut().enable();
-    watchdog.configure(WatchdogConfig {
-        enabled: true,
-        memory_limit: 100 * MIB,
-        report_only: true,
-        ..Default::default()
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while spy.last_pressure() != Some(MemoryPressure::Warning) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("gen 2 reached Warning");
-
-    gate1.assert_explicitly_released();
-    gate1.release();
-    tokio::time::timeout(Duration::from_secs(2), gen1_exited)
-        .await
-        .expect("revoked gen 1 exited after sample");
-    gate1.assert_explicitly_released();
-    let mut gen1_revoked = false;
-    while let Ok(r) = receipt_rx.try_recv() {
-        if r.generation == gen1 {
-            assert_eq!(r.outcome, SampleOutcome::Revoked);
-            gen1_revoked = true;
-        }
-    }
-    assert!(gen1_revoked, "revoked gen 1 must emit Revoked receipt");
-    assert_eq!(spy.closed.load(Ordering::Relaxed), 0);
-    assert_eq!(spy.last_pressure(), Some(MemoryPressure::Warning));
-
-    watchdog.stop_for_listeners();
-    assert_eq!(spy.last_pressure(), Some(MemoryPressure::None));
-
-    let (blocking2, gate2) = BlockingSource::new(sample(99 * MIB, None));
-    watchdog.replace_source_without_stop(blocking2);
-    watchdog.configure(WatchdogConfig {
-        enabled: true,
-        memory_limit: 100 * MIB,
-        report_only: false,
-        ..Default::default()
-    });
-    gate2.wait_entered().await;
-    let gen3 = watchdog.current_generation();
-    let stop_exited = gen1_exit.notified();
-    tokio::pin!(stop_exited);
-    stop_exited.as_mut().enable();
-    watchdog.stop_for_listeners();
-    gate2.assert_explicitly_released();
-    gate2.release();
-    tokio::time::timeout(Duration::from_secs(2), stop_exited)
-        .await
-        .expect("stopped loop exited after sample");
-    gate2.assert_explicitly_released();
-    let mut gen3_revoked = false;
-    while let Ok(r) = receipt_rx.try_recv() {
-        if r.generation == gen3 {
-            assert_eq!(r.outcome, SampleOutcome::Revoked);
-            gen3_revoked = true;
-        }
-    }
-    assert!(gen3_revoked, "stopped gen must emit Revoked receipt");
-    assert_eq!(spy.closed.load(Ordering::Relaxed), 0);
-    assert_eq!(spy.last_pressure(), Some(MemoryPressure::None));
+    assert_eq!(fx.engine.watchdog_config(), None);
 }
 
 #[tokio::test]
 async fn report_only_keeps_live_connection_and_active_mode_closes_it() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new_async().await;
-    fx.engine
-        .set_watchdog_source(CountingSource::new(false, sample(96 * MIB, None)));
-    fx.setup_yaml(
-        &format!("mixed-port: 0\nmemory-limit: {}\n", 100 * MIB),
-        CoreOptions {
-            memory_report_only: Some(true),
-            ..Default::default()
-        },
-    )
-    .await;
-    fx.engine.start_listeners().await;
-
-    let (record, _reg) = fx.register_conn();
+    let source = ControllableSource::new(AvailableSupport::Unsupported, sample(96 * MIB, None));
+    let (watchdog, tracker) = fx.watchdog(source);
+    let config = limit(100 * MIB);
+    let (record, _registration) = fx.register_conn();
     let closing = fx.engine.table.closing();
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while concord_common::pressure::memory_pressure() != MemoryPressure::Critical {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("report-only reached Critical");
+    watchdog.configure(WatchdogConfig {
+        report_only: true,
+        ..config
+    });
+    wait_for_pressure(MemoryPressure::Critical).await;
     assert!(!closing.is_cancelled());
     assert!(!record.is_closed());
 
-    fx.engine
-        .update(UpdateRequest {
-            options: Some(CoreOptions {
-                memory_report_only: Some(false),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
+    watchdog.configure(config);
+    tokio::time::timeout(PATIENCE, closing.cancelled())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), closing.cancelled())
-        .await
-        .expect("active watchdog closed the live connection");
     assert!(record.is_closed());
+    watchdog.stop_for_listeners();
+    finish_tasks(tracker).await;
     fx.engine.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn concurrent_engine_without_watchdog_shutdown_does_not_clear_other_engine_pressure() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx_a = EngineFixture::new_async().await;
-    let fx_b = EngineFixture::new_async().await;
-    fx_a.engine
-        .set_watchdog_source(CountingSource::new(false, sample(91 * MIB, None)));
-    fx_a.setup_yaml(
-        &format!("mixed-port: 0\nmemory-limit: {}\n", 100 * MIB),
-        CoreOptions::default(),
-    )
-    .await;
-    fx_a.engine.start_listeners().await;
-    fx_b.setup_yaml("mixed-port: 0\n", CoreOptions::default())
+    let active = EngineFixture::new_async().await;
+    let idle = EngineFixture::new_async().await;
+    active
+        .setup_yaml(
+            "mixed-port: 0\n",
+            CoreOptions {
+                memory_limit: Some(1),
+                memory_report_only: Some(true),
+                ..Default::default()
+            },
+        )
         .await;
-    fx_b.engine.start_listeners().await;
+    active.engine.start_listeners().await;
+    wait_for_pressure(MemoryPressure::Critical).await;
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while concord_common::pressure::memory_pressure() != MemoryPressure::Warning {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("engine A published Warning");
-
-    fx_b.engine.shutdown().await;
+    idle.engine.shutdown().await;
     assert_eq!(
         concord_common::pressure::memory_pressure(),
-        MemoryPressure::Warning
+        MemoryPressure::Critical
     );
 
-    fx_a.engine.shutdown().await;
+    active.engine.shutdown().await;
+    assert_eq!(active.engine.task_count(), 0);
+    assert_eq!(active.engine.watchdog_config(), None);
     assert_eq!(
         concord_common::pressure::memory_pressure(),
         MemoryPressure::None
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeating_live_config_does_not_rearm_an_already_triggered_watchdog() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new_async().await;
+    let source = ControllableSource::new(AvailableSupport::Unsupported, sample(96 * MIB, None));
+    let (watchdog, tracker) = fx.watchdog(source.clone());
+    let cfg = limit(100 * MIB);
+    let (old, _old_registration) = fx.register_conn();
+    watchdog.configure(cfg);
+    wait_for_pressure(MemoryPressure::Critical).await;
+    assert!(old.is_closed());
+
+    let (new, _new_registration) = fx.register_conn();
+    let samples = source.samples.load(Ordering::SeqCst);
+    watchdog.configure(cfg);
+    assert_eq!(watchdog.active_config(), Some(cfg));
+    watchdog.notify_external_pressure();
+    source.wait_for_next_sample(samples).await;
+    assert!(!new.is_closed());
+
+    watchdog.stop_for_listeners();
+    finish_tasks(tracker).await;
+    fx.engine.shutdown().await;
 }

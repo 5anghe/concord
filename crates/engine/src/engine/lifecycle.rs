@@ -31,8 +31,6 @@ impl Engine {
                 "synchronous init cannot run on a current_thread runtime; use init_async",
             ));
         }
-        #[cfg(test)]
-        self.test_hooks.pause_sync_init_before_config();
         let state =
             self.state
                 .clone()
@@ -62,12 +60,7 @@ impl Engine {
         let home = self.home_for(home_dir);
         self.own
             .spawn_independent(async move {
-                #[cfg(test)]
-                engine.test_hooks.pause_init_before_config();
-                let state = engine.state.clone().lock_owned();
-                #[cfg(test)]
-                let state = engine.test_hooks.queued(state);
-                let state = state.await;
+                let state = engine.state.clone().lock_owned().await;
                 engine
                     .run_init_switch(guard, state, home, sdk_version)
                     .await
@@ -78,10 +71,6 @@ impl Engine {
 
     pub(super) fn set_running(&self, running: bool) {
         self.running.store(running, Ordering::SeqCst);
-        #[cfg(test)]
-        if let Some(cb) = lock(&self.test_hooks.on_running_change).as_ref() {
-            cb(running);
-        }
         self.mitm.set_running(running);
     }
 
@@ -108,28 +97,11 @@ impl Engine {
             return;
         }
         let engine = Arc::clone(self);
-        #[cfg(test)]
-        let owns_teardown = matches!(request, ShutdownRequest::Sealed(_));
-        #[cfg(test)]
-        let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<()>();
         let teardown = self.own.spawn_independent(async move {
-            #[cfg(test)]
-            let _ = registered_rx.await;
-            #[cfg(test)]
-            if !owns_teardown {
-                engine.test_hooks.pause_before_shutdown_wait().await;
-            }
             if let Some(guard) = engine.pressure.shutdown_of(request).await {
                 engine.teardown(guard).await;
             }
         });
-        #[cfg(test)]
-        {
-            if owns_teardown {
-                *lock(&self.test_hooks.teardown_task) = Some(teardown.abort_handle());
-            }
-            let _ = registered_tx.send(());
-        }
         if let Err(err) = teardown.await {
             tracing::error!("[Engine] shutdown ended before its teardown finished: {err}");
         }
@@ -141,25 +113,20 @@ impl Engine {
         self.shared.mesh.halt();
         self.set_running(false);
         self.pressure.wait_drained().await;
-        #[cfg(test)]
-        self.test_hooks.begin_teardown().await;
         self.mitm.shutdown().await;
         self.route.watch(false);
-        self.listeners.stop_all().await;
-        #[cfg(test)]
-        self.test_hooks
-            .reached_tun_lock
-            .store(true, Ordering::SeqCst);
-        self.close_tun_for_shutdown().await;
+        self.listeners.stop_all(&self.own).await;
+        self.tun.lock().await.close().await;
         if let Some(stopped) = self.dns_server.lock().await.take() {
             stopped.stop().await;
         }
         self.shared.mesh.drained().await;
         self.shared.geo.close();
         self.shared.rule_providers.store(None);
-        if let Some(applied) = state.take() {
+        if let Some(applied) = state.as_ref() {
             applied.stop.cancel();
         }
+        self.set_applied(&mut state, None);
         self.shared.proxy_tasks.stop();
         self.table.close_all();
         self.shared.tunnel.set_status(TunnelStatus::Suspended);
@@ -182,7 +149,6 @@ impl Engine {
         #[cfg(not(feature = "mitm"))]
         self.home.store(None);
         self.initialized.store(false, Ordering::SeqCst);
-        self.configured.store(false, Ordering::SeqCst);
         self.lifecycle_changed();
         drop(state);
         shutdown_guard.finish();

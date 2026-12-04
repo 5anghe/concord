@@ -12,8 +12,11 @@ mod watch;
 
 pub use bus::EventBus;
 pub use concord_common::Origin;
-pub use concord_engine::{ControllerCors, RuleView};
-pub use control::{Control, ControlOptions, ControllerSettings, Reload, valid_status_ranges};
+pub use concord_engine::{
+    ControllerCors, DelayTarget, IpCidr, RuleView, StatusRanges, TunPatch as ConfigTunUpdate,
+    UpdateRequest as ConfigUpdate,
+};
+pub use control::{Control, ControlOptions, ControllerSettings, Reload};
 #[cfg(unix)]
 pub use fds::AdoptedFds;
 pub use logging::{LogBridge, LogGate};

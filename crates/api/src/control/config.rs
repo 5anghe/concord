@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use concord_common::sync::lock;
 use concord_common::{CoreOptions, FindProcessMode, Origin, TunnelMode};
 use concord_engine::{
-    ControllerCors, Failure, LifeTicket, OnCommitted, Outcome, ProfileSource, SetupRequest,
+    ControllerCors, Failure, IpCidr, LifeTicket, OnCommitted, Outcome, ProfileSource, SetupRequest,
     TunPatch as EngineTunPatch, UpdateRequest, ops,
 };
-use concord_proto::ApiError;
 use concord_proto::types::*;
+use concord_proto::{ApiError, MAX_MESSAGE};
 use serde_json::Value;
 
 use super::{Control, core_error, data_error};
@@ -23,7 +23,7 @@ pub enum Reload {
 
 fn core_options(options: Options) -> CoreOptions {
     CoreOptions {
-        test_url: options.test_url,
+        test_url: concord_common::TestUrl::new(&options.test_url),
         skip_cert_verify: options.skip_cert_verify,
         delay_test_timeout: options.delay_test_timeout,
         mitm_capture: options.mitm_capture,
@@ -77,7 +77,7 @@ impl Control {
                 }
                 let file = self
                     .engine
-                    .read_profile_file(path)
+                    .read_profile_file(path, MAX_MESSAGE)
                     .await
                     .map_err(|failure| ApiError::invalid_field("path", failure.to_string()))?;
                 ProfileSource::File(file)
@@ -190,13 +190,14 @@ impl Control {
         self.refresh();
     }
 
-    pub async fn config_patch_as(
+    pub async fn config_update_as(
         &self,
         origin: Origin,
-        params: ConfigPatchParams,
+        request: UpdateRequest,
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
-        self.config_patch_with(ticket, origin, params, HostSettings::default())
+        self.require_configured()?;
+        self.commit_config_update(ticket, origin, request, HostSettings::default())
             .await
     }
 
@@ -223,8 +224,8 @@ impl Control {
             }),
             allow_lan: params.allow_lan,
             bind_address: params.bind_address,
-            lan_allowed_ips: params.lan_allowed_ips,
-            lan_disallowed_ips: params.lan_disallowed_ips,
+            lan_allowed_ips: prefixes(params.lan_allowed_ips)?,
+            lan_disallowed_ips: prefixes(params.lan_disallowed_ips)?,
             mixed_port: params.mixed_port,
             find_process_mode,
             mode,
@@ -239,6 +240,17 @@ impl Control {
             geox_url: params.geox_url,
             options: params.options.map(core_options),
         };
+        self.commit_config_update(ticket, origin, request, host)
+            .await
+    }
+
+    async fn commit_config_update(
+        &self,
+        ticket: LifeTicket,
+        origin: Origin,
+        request: UpdateRequest,
+        host: HostSettings,
+    ) -> Result<ChangeSeq, ApiError> {
         let control = self.this.clone();
         let on_committed: OnCommitted = Box::new(move |outcome| {
             if let Some(control) = control.upgrade() {
@@ -316,7 +328,8 @@ impl Control {
         &self,
         params: ConfigValidateParams,
     ) -> Result<ConfigValidateResult, ApiError> {
-        let message = ops::validate_config(self.read_scope(), params.profile.path)
+        let context = self.engine.load_context();
+        let message = ops::validate_config(self.read_scope(), params.profile.path, context)
             .await
             .map_err(data_error)?;
         Ok(ConfigValidateResult {
@@ -376,4 +389,18 @@ fn named<T>(
             .ok_or_else(|| ApiError::invalid_field(field, format!("unknown value {text:?}")))
     })
     .transpose()
+}
+
+fn prefixes(texts: Option<Vec<String>>) -> Result<Option<Vec<IpCidr>>, ApiError> {
+    texts
+        .map(|texts| {
+            texts
+                .iter()
+                .map(|text| {
+                    text.parse()
+                        .map_err(|_| ApiError::invalid_params(format!("invalid prefix: {text}")))
+                })
+                .collect()
+        })
+        .transpose()
 }

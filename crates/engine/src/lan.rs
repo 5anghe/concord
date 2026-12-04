@@ -3,54 +3,20 @@ use concord_config::net::IpCidr;
 use concord_inbound::Cidr;
 
 use crate::engine::UpdateRequest;
-use crate::error::Failure;
 
-/// A live update's LAN keys, checked whole before any of the update applies: mihomo decodes the
-/// lists as `netip.Prefix`, so one bad entry fails the request.
-pub(crate) struct LanPatch {
-    bind_address: Option<String>,
-    allowed: Option<Vec<IpCidr>>,
-    disallowed: Option<Vec<IpCidr>>,
-}
-
-impl LanPatch {
-    pub(crate) fn of(request: &UpdateRequest) -> Result<Self, Failure> {
-        Ok(LanPatch {
-            bind_address: request.bind_address.clone(),
-            allowed: request
-                .lan_allowed_ips
-                .as_deref()
-                .map(prefixes)
-                .transpose()?,
-            disallowed: request
-                .lan_disallowed_ips
-                .as_deref()
-                .map(prefixes)
-                .transpose()?,
-        })
+pub(crate) fn apply(general: &mut General, request: &mut UpdateRequest) {
+    if let Some(allow) = request.allow_lan {
+        general.allow_lan = allow;
     }
-
-    pub(crate) fn apply(self, general: &mut General) {
-        if let Some(bind) = self.bind_address {
-            general.bind_address = bind;
-        }
-        if let Some(allowed) = self.allowed {
-            general.lan_allowed_ips = allowed;
-        }
-        if let Some(disallowed) = self.disallowed {
-            general.lan_disallowed_ips = disallowed;
-        }
+    if let Some(bind) = request.bind_address.take() {
+        general.bind_address = bind;
     }
-}
-
-fn prefixes(texts: &[String]) -> Result<Vec<IpCidr>, Failure> {
-    texts
-        .iter()
-        .map(|text| {
-            IpCidr::parse(text.trim())
-                .ok_or_else(|| Failure::InvalidArguments(format!("invalid prefix: {text}")))
-        })
-        .collect()
+    if let Some(allowed) = request.lan_allowed_ips.take() {
+        general.lan_allowed_ips = allowed;
+    }
+    if let Some(disallowed) = request.lan_disallowed_ips.take() {
+        general.lan_disallowed_ips = disallowed;
+    }
 }
 
 pub(crate) fn cidrs(prefixes: &[IpCidr]) -> Vec<Cidr> {

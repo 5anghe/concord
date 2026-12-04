@@ -4,6 +4,7 @@
 //! state beyond its listener and the sessions on it.
 
 mod http;
+mod patch;
 mod routes;
 mod shapes;
 mod stream;
@@ -14,11 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_api::{Control, ControllerCors, ControllerSettings};
-use concord_common::Tasks;
+use concord_common::{Guarded, Tasks};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -28,6 +30,10 @@ use crate::routes::Routes;
 /// descriptors, the wait starts here and doubles up to the cap.
 const FIRST_ACCEPT_BACKOFF: Duration = Duration::from_millis(5);
 const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+/// Connections served at once, WebSockets included; more wait to be accepted.
+const MAX_SESSIONS: usize = 256;
+/// For a request's head, an idle keep-alive wait and a request's body.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Serves the controller wherever `Control::external_controller` says, and
 /// moves it when that changes. With no address it opens nothing. Returns once `stop`
@@ -100,7 +106,11 @@ async fn run(
     let secret: Arc<str> = Arc::from(settings.secret.as_str());
     let cors = Arc::new(settings.cors.clone());
     let mut backoff = Duration::ZERO;
+    let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
     loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            unreachable!("the semaphore is never closed");
+        };
         let (socket, _) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(err) if connection_error(&err) => continue,
@@ -114,13 +124,14 @@ async fn run(
         backoff = Duration::ZERO;
         let (routes, secret, cors) = (routes.clone(), secret.clone(), cors.clone());
         sessions.spawn(async move {
+            let socket = Guarded::new(socket, Arc::new(slot));
             let service = service_fn(move |request| {
                 let (routes, secret, cors) = (routes.clone(), secret.clone(), cors.clone());
                 async move { Ok::<_, Infallible>(answer(&routes, &secret, &cors, request).await) }
             });
-            // mihomo's and sing-box's controllers set no ReadHeaderTimeout; hyper's default is 30 s.
             let connection = http1::Builder::new()
-                .header_read_timeout(None)
+                .timer(TokioTimer::new())
+                .header_read_timeout(CLIENT_TIMEOUT)
                 .serve_connection(TokioIo::new(socket), service)
                 .with_upgrades();
             let _ = connection.await;

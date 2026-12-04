@@ -103,6 +103,44 @@ pub fn group(info: &GroupInfo, state: Option<&ProxyState>) -> Value {
     Value::Object(map)
 }
 
+pub fn proxy_provider(info: &ProviderInfo, members: &[(NodeInfo, ProxyState)]) -> Value {
+    let mut map = Map::new();
+    map.insert("name".into(), json!(info.name));
+    map.insert("type".into(), json!("Proxy"));
+    map.insert("vehicleType".into(), json!(info.vehicle_type));
+    let members = members.iter().map(|(info, state)| node(info, Some(state)));
+    map.insert("proxies".into(), Value::Array(members.collect()));
+    map.insert(
+        "testUrl".into(),
+        json!(info.test_url.clone().unwrap_or_default()),
+    );
+    map.insert(
+        "expectedStatus".into(),
+        json!(info.expected_status.clone().unwrap_or_default()),
+    );
+    map.insert(
+        "updatedAt".into(),
+        json!(info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time)),
+    );
+    if let Some(sub) = &info.subscription_info {
+        map.insert(
+            "subscriptionInfo".into(),
+            json!({
+                "Upload": sub.upload,
+                "Download": sub.download,
+                "Total": sub.total,
+                "Expire": sub.expire,
+            }),
+        );
+    }
+    Value::Object(map)
+}
+
+pub enum Member<'a> {
+    Group(&'a GroupInfo),
+    Node(&'a NodeInfo),
+}
+
 /// Every name `proxies` can answer for, as mihomo's `tunnel.Proxies()`.
 pub struct Catalog {
     pub groups: ProxyGroups,
@@ -153,77 +191,39 @@ impl Catalog {
         json!({ "proxies": list })
     }
 
-    /// A member of `default_provider`.
-    pub fn default_member(&self, name: &str) -> Option<Value> {
-        if name == "GLOBAL" {
-            return None;
-        }
-        if let Some(info) = self.group(name) {
-            return Some(group(info, self.states.get(name)));
-        }
-        let info = self
-            .groups
-            .nodes
-            .iter()
-            .find(|node| node.name == name && node.provider.is_none())?;
-        Some(node(info, self.states.get(name)))
+    /// The members of `default_provider`: the profile's own proxies and groups.
+    fn default_members(&self) -> impl Iterator<Item = Member<'_>> {
+        let nodes = self.groups.nodes.iter();
+        let groups = self.groups.groups.iter();
+        nodes
+            .filter(|node| node.provider.is_none())
+            .map(Member::Node)
+            .chain(
+                groups
+                    .filter(|info| info.name != "GLOBAL")
+                    .map(Member::Group),
+            )
     }
 
-    fn provider_nodes(&self, provider: Option<&str>) -> Vec<Value> {
-        self.groups
-            .nodes
-            .iter()
-            .filter(|info| info.provider.as_deref() == provider)
-            .map(|info| node(info, self.states.get(&info.name)))
-            .collect()
+    pub fn default_member(&self, name: &str) -> Option<Member<'_>> {
+        self.default_members().find(|member| match member {
+            Member::Group(info) => info.name == name,
+            Member::Node(info) => info.name == name,
+        })
     }
 
-    pub fn provider(&self, info: &ProviderInfo) -> Value {
-        let mut map = Map::new();
-        map.insert("name".into(), json!(info.name));
-        map.insert("type".into(), json!("Proxy"));
-        map.insert("vehicleType".into(), json!(info.vehicle_type));
-        map.insert(
-            "proxies".into(),
-            Value::Array(self.provider_nodes(Some(&info.name))),
-        );
-        map.insert(
-            "testUrl".into(),
-            json!(info.test_url.clone().unwrap_or_default()),
-        );
-        map.insert(
-            "expectedStatus".into(),
-            json!(info.expected_status.clone().unwrap_or_default()),
-        );
-        map.insert(
-            "updatedAt".into(),
-            json!(info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time)),
-        );
-        if let Some(sub) = &info.subscription_info {
-            map.insert(
-                "subscriptionInfo".into(),
-                json!({
-                    "Upload": sub.upload,
-                    "Download": sub.download,
-                    "Total": sub.total,
-                    "Expire": sub.expire,
-                }),
-            );
+    pub fn shape(&self, member: Member<'_>) -> Value {
+        match member {
+            Member::Group(info) => group(info, self.states.get(&info.name)),
+            Member::Node(info) => node(info, self.states.get(&info.name)),
         }
-        Value::Object(map)
     }
 
     /// mihomo's reserved `default` provider: the profile's own proxies and groups
     /// (`config/config.go:967-976`).
     pub fn default_provider(&self) -> Value {
-        let mut proxies = self.provider_nodes(None);
-        proxies.extend(
-            self.groups
-                .groups
-                .iter()
-                .filter(|info| info.name != "GLOBAL")
-                .map(|info| group(info, self.states.get(&info.name))),
-        );
+        let members = self.default_members().map(|member| self.shape(member));
+        let proxies: Vec<Value> = members.collect();
         json!({
             "name": "default",
             "type": "Proxy",

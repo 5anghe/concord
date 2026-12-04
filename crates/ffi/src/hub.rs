@@ -112,18 +112,16 @@ impl Hub {
     /// One complete message. `false` when the session is gone. A message above the server's
     /// limit is not copied: the session answers it `payload_too_large`, as the IPC framing does.
     pub fn send(&self, session: u64, message: &[u8]) -> bool {
-        if !locked(&self.sessions).contains_key(&session) {
+        let Some(input) = locked(&self.sessions).get(&session).cloned() else {
             return false;
-        }
+        };
         let len = message.len() as u64;
         let incoming = if len > self.server.max_message() {
             Incoming::Oversized { len }
         } else {
             Incoming::Message(message.to_vec())
         };
-        locked(&self.sessions)
-            .get(&session)
-            .is_some_and(|input| input.send(incoming).is_ok())
+        input.send(incoming).is_ok()
     }
 
     /// Ends the session, cancelling everything it started. Closing twice is harmless.

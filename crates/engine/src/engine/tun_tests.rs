@@ -115,13 +115,9 @@ async fn a_vpn_stop_waits_for_state_before_it_touches_the_slot() {
 }
 
 #[tokio::test]
-async fn an_inherited_start_before_init_is_admitted() {
-    assert!(admitted(&bare_engine()).await);
-}
-
-#[tokio::test]
-async fn shutdown_closes_admission_and_init_opens_it() {
+async fn an_inherited_start_is_admitted_only_between_init_and_shutdown() {
     let engine = bare_engine();
+    assert!(!admitted(&engine).await);
     engine.shutdown().await;
     assert!(!admitted(&engine).await);
     let home = tempfile::tempdir().unwrap();

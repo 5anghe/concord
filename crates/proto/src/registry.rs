@@ -102,6 +102,9 @@ macro_rules! kind_of {
     (unary) => {
         $crate::Kind::Unary
     };
+    (sized) => {
+        $crate::Kind::Unary
+    };
     (stream) => {
         $crate::Kind::Stream
     };
@@ -113,6 +116,8 @@ macro_rules! kind_of {
 /// Every method, declared once. Consumers pass a macro that is called with the
 /// whole list, so the service trait, the dispatcher and the schema cannot drift
 /// apart.
+/// A `sized` method is unary on the wire; its handler is also told how many bytes the
+/// result may take, and builds one that fits.
 #[macro_export]
 macro_rules! with_methods {
     ($callback:ident) => {
@@ -165,6 +170,9 @@ macro_rules! with_methods {
 
             { kind: stream, fun: traffic_watch, name: "traffic.watch", exec: Inline, params: $crate::types::TrafficWatchParams, result: $crate::types::Traffic, event: $crate::types::Traffic, policy: Latest, cap: None }
             { kind: unary, fun: traffic_reset, name: "traffic.reset", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: sized, fun: usage_take, name: "usage.take", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::UsageBatch, event: (), policy: None, cap: None }
+            { kind: unary, fun: usage_ack, name: "usage.ack", exec: Concurrent, params: $crate::types::UsageAckParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: usage_stop, name: "usage.stop", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: stream, fun: connection_watch, name: "connection.watch", exec: Inline, params: $crate::types::ConnectionWatchParams, result: $crate::types::ConnectionSnapshot, event: $crate::types::ConnectionDelta, policy: Resync, cap: None }
             { kind: unary, fun: connection_close, name: "connection.close", exec: Concurrent, params: $crate::types::ConnectionCloseParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: network_reset, name: "network.reset", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }

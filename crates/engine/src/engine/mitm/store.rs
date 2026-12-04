@@ -3,18 +3,24 @@
 //!
 //! Async lock order: `Engine.state -> apply_gate -> publish_gate -> Engine.intent`.
 //! Sync lock order (never held across `.await`): `ResourceStore.state -> Mitm.state`.
+//! The index changes only inside `apply_gate`, in the section that installs the engine composed
+//! from it. Resource events are enqueued only under `store.state`, so none of a profile's events
+//! follows the change that replaced or closed it.
 //! All `SnapshotPin`, `PreparedMitm`, and `CommitOutcome` drops happen outside every state lock.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use concord_common::Tasks;
 use concord_common::sync::lock;
 use concord_config::MitmDef;
-use concord_config::mitm::modules::{AppliedModule, MANAGED_DIR, compose};
+use concord_config::mitm::modules::{AppliedModule, compose};
 use concord_group::Fetcher;
-use concord_mitm::{FilePinOwner, Limits, Mitm, SnapshotPin};
+use concord_mitm::{
+    CommitOutcome, FilePinOwner, Limits, Mitm, PrepareError, PrepareTarget, PreparedMitm,
+    SnapshotPin,
+};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::ConnTable;
@@ -31,8 +37,10 @@ use super::disk::{
 };
 pub use super::index::{FailureReason, FetchFailure, ResourceState};
 use super::index::{Index, collect_index_urls, managed_rel, plain_name, staging_dir};
-use super::lease::{DirLease, PublishGateGuard};
 use crate::engine::SHUTDOWN_GRACE;
+
+/// How many module refreshes download at once, whatever the number of modules.
+const DOWNLOAD_CONCURRENCY: usize = 4;
 use crate::engine::events::OrderedEvents;
 use crate::error::Failure;
 
@@ -42,12 +50,12 @@ pub(crate) enum StoreAccess {
     ReadOnly(&'static str),
 }
 
-pub(in crate::engine) struct Applied {
-    pub(in crate::engine) section: MitmDef,
-    pub(in crate::engine) modules: Vec<AppliedModule>,
-    pub(in crate::engine) limits: Limits,
-    pub(in crate::engine) trust: Arc<TrustStore>,
-    pub(in crate::engine) tasks: Tasks,
+pub(super) struct Applied {
+    pub(super) section: MitmDef,
+    pub(super) modules: Vec<AppliedModule>,
+    pub(super) limits: Limits,
+    pub(super) trust: Arc<TrustStore>,
+    pub(super) tasks: Tasks,
 }
 
 pub(super) struct ActiveModuleRefresh {
@@ -57,10 +65,8 @@ pub(super) struct ActiveModuleRefresh {
 }
 
 pub(super) struct ActiveProfile {
-    pub(super) generation: u64,
     pub(super) applied: Arc<Applied>,
-    pub(super) installed_rev: u64,
-    pub(super) gen_cancel: CancellationToken,
+    pub(super) cancel: CancellationToken,
     pub(super) active_refreshes: HashMap<String, ActiveModuleRefresh>,
 }
 
@@ -76,57 +82,45 @@ pub(super) enum Refetch {
     Module(String),
 }
 
-pub(super) struct CommitInput {
-    pub(super) prepared: concord_mitm::PreparedMitm,
-    pub(super) pin: Arc<SnapshotPin>,
-    pub(super) candidate_rev: u64,
-    pub(super) persisted: ProfilePersistOutcome,
-    pub(super) applied: Arc<Applied>,
+/// What a publish puts in force, its index already on disk.
+enum Publish {
+    /// The engine in force already reads every file the index names.
+    Index(Index),
+    Engine(Index, PreparedMitm),
+    /// A setup's engine, which may go over an unchanged index.
+    Setup(Option<Index>, PreparedMitm),
 }
 
-pub(super) enum ProfilePersistOutcome {
-    IndexUnchanged { recompose: bool },
-    Persisted { index: Index, recompose: bool },
-}
-
-impl ProfilePersistOutcome {
-    fn needs_recompose(&self) -> bool {
-        match self {
-            ProfilePersistOutcome::IndexUnchanged { recompose }
-            | ProfilePersistOutcome::Persisted { recompose, .. } => *recompose,
-        }
-    }
-}
-
-pub(super) struct StagedPrepare {
-    pub(super) composed: MitmDef,
-    pub(super) inline_files: HashMap<String, Vec<u8>>,
-    pub(super) pin: Arc<SnapshotPin>,
-    pub(super) candidate_rev: u64,
-    pub(super) adopted: Vec<(String, String)>,
-}
-
-pub(in crate::engine) struct RefreshSnapshot {
-    pub(in crate::engine) composed: MitmDef,
-    pub(in crate::engine) inline_files: HashMap<String, Vec<u8>>,
-    pub(in crate::engine) pin: Arc<SnapshotPin>,
-    pub(in crate::engine) rev: u64,
-}
-
-pub(super) struct PostCommitWork {
+/// A profile's MITM candidate, compiled with its files pinned; dropping it publishes nothing.
+pub(crate) struct PreparedApply {
     store: Arc<ResourceStore>,
     mitm: Arc<Mitm>,
     applied: Arc<Applied>,
-    generation: u64,
-    persisted: ProfilePersistOutcome,
-    publish: PublishGateGuard,
+    prepared: PreparedMitm,
+    adopted: Vec<(String, String)>,
+}
+
+/// The candidate with the index change it needed on disk, holding `publish_gate`.
+pub(crate) struct PersistedApply {
+    store: Arc<ResourceStore>,
+    mitm: Arc<Mitm>,
+    applied: Arc<Applied>,
+    prepared: PreparedMitm,
+    index: Option<Index>,
+    publish: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// An installed profile's sweep, which `publish_gate` covers.
+pub(crate) struct PostCommitWork {
+    store: Arc<ResourceStore>,
+    mitm: Arc<Mitm>,
+    index: Option<Index>,
+    publish: tokio::sync::OwnedMutexGuard<()>,
 }
 
 struct StoreState {
     lifecycle: Lifecycle,
-    next_gen: u64,
     next_refresh_id: u64,
-    index_rev: u64,
     index: Index,
     pins: HashMap<String, usize>,
 }
@@ -134,7 +128,6 @@ struct StoreState {
 pub(crate) struct ResourceStore {
     home: Arc<HomeDir>,
     access: StoreAccess,
-    lease: DirLease,
     fetcher: Arc<dyn Fetcher>,
     events: OrderedEvents,
     table: Arc<ConnTable>,
@@ -142,7 +135,8 @@ pub(crate) struct ResourceStore {
     apply_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) publish_gate: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<StoreState>,
-    staging_seq: AtomicU64,
+    /// One permit per module refresh while it downloads.
+    downloads: tokio::sync::Semaphore,
 }
 
 impl FilePinOwner for ResourceStore {
@@ -170,19 +164,11 @@ pub(crate) struct StoreHandles {
 }
 
 impl ResourceStore {
-    pub(super) fn acquire_lease(
-        home: &HomeDir,
-        wait: std::time::Duration,
-    ) -> Result<DirLease, Failure> {
-        DirLease::acquire(&home.join(MANAGED_DIR), wait)
-    }
-
-    pub(super) fn open_with_lease(handles: StoreHandles, lease: DirLease) -> Arc<ResourceStore> {
+    pub(crate) fn open(handles: StoreHandles) -> Arc<ResourceStore> {
         let (access, index) = open_and_initialize(&handles.home);
         Arc::new(ResourceStore {
             home: handles.home,
             access,
-            lease,
             fetcher: handles.fetcher,
             events: handles.events,
             table: handles.table,
@@ -191,13 +177,11 @@ impl ResourceStore {
             publish_gate: Arc::new(tokio::sync::Mutex::new(())),
             state: Mutex::new(StoreState {
                 lifecycle: Lifecycle::Ready,
-                next_gen: 0,
                 next_refresh_id: 0,
-                index_rev: 0,
                 index,
                 pins: HashMap::new(),
             }),
-            staging_seq: AtomicU64::new(0),
+            downloads: tokio::sync::Semaphore::new(DOWNLOAD_CONCURRENCY),
         })
     }
 
@@ -243,74 +227,62 @@ impl ResourceStore {
         (entry.file.as_deref().map(managed_rel), status, entry.error)
     }
 
-    pub(in crate::engine) fn applied(&self) -> Option<(u64, Arc<Applied>)> {
+    pub(super) fn applied(&self) -> Option<Arc<Applied>> {
         let state = lock(&self.state);
         match &state.lifecycle {
-            Lifecycle::Active(profile) => Some((profile.generation, profile.applied.clone())),
+            Lifecycle::Active(profile) => Some(profile.applied.clone()),
             Lifecycle::Ready | Lifecycle::Closed => None,
         }
     }
 
-    fn is_refresh_live_locked(
-        state: &StoreState,
-        generation: u64,
-        cancel: &CancellationToken,
-    ) -> bool {
-        matches!(
-            &state.lifecycle,
-            Lifecycle::Active(profile)
-                if profile.generation == generation
-                    && !profile.gen_cancel.is_cancelled()
-                    && !cancel.is_cancelled()
-        )
+    fn ensure_open_locked(state: &StoreState) -> Result<(), Failure> {
+        if matches!(state.lifecycle, Lifecycle::Closed) {
+            return Err(Failure::core("MITM resource store is closed"));
+        }
+        Ok(())
     }
 
-    pub(super) fn is_refresh_admitted(
-        &self,
-        generation: u64,
-        attempt_cancel: &CancellationToken,
-    ) -> bool {
-        Self::is_refresh_live_locked(&lock(&self.state), generation, attempt_cancel)
-    }
-
-    pub(super) fn next_staging_path(&self) -> String {
-        let seq = self.staging_seq.fetch_add(1, Ordering::Relaxed);
+    /// Unique in the process: a store closed on this directory may still be unlinking its own.
+    pub(super) fn next_staging_path() -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         format!("{}/r{}-{seq}.tmp", staging_dir(), std::process::id())
     }
 
     fn pin_files_locked(
         self: &Arc<Self>,
-        state: &mut StoreState,
+        pins: &mut HashMap<String, usize>,
         files: Vec<String>,
     ) -> Arc<SnapshotPin> {
         let mut unique = Vec::new();
         for file in files {
             if plain_name(&file) && !unique.contains(&file) {
-                *state.pins.entry(file.clone()).or_insert(0) += 1;
+                *pins.entry(file.clone()).or_insert(0) += 1;
                 unique.push(file);
             }
         }
         let owner: Weak<dyn FilePinOwner> = Arc::downgrade(self) as Weak<dyn FilePinOwner>;
-        SnapshotPin::new_with_lease(owner, unique, Some(self.lease.clone().into_any()))
+        SnapshotPin::new(owner, unique)
     }
 
-    /// Single source of truth assembling composed rules, inline scripts, and file pins under
-    /// `store.state` so every file referenced by `compose` is guaranteed to be pinned.
-    fn snapshot_and_pin_locked(
+    /// Composes the profile from `candidate`, or the index in force, and pins every file it
+    /// reads, all under `state`. The target is built after the unlock: a profile with MITM off
+    /// drops its pin there, which takes the lock again.
+    fn pinned_target(
         self: &Arc<Self>,
-        state: &mut StoreState,
-        section: &MitmDef,
-        modules: &[AppliedModule],
+        mut state: MutexGuard<'_, StoreState>,
+        candidate: Option<&Index>,
+        applied: &Applied,
         adopted: &[(String, String)],
-    ) -> (MitmDef, HashMap<String, Vec<u8>>, Arc<SnapshotPin>, u64) {
-        let rev = state.index_rev;
+    ) -> PrepareTarget {
+        let StoreState { index, pins, .. } = &mut *state;
+        let index = candidate.unwrap_or(index);
         let adopted_map: HashMap<&str, &str> = adopted
             .iter()
             .map(|(url, file)| (url.as_str(), file.as_str()))
             .collect();
         let resolve_file = |url: &str| -> Option<String> {
-            state
-                .index
+            index
                 .urls
                 .get(url)
                 .and_then(|e| e.file.as_deref())
@@ -318,14 +290,14 @@ impl ResourceStore {
                 .map(str::to_string)
         };
         let pinned_files = std::cell::RefCell::new(Vec::new());
-        let composed = compose(section, modules, |url| {
+        let composed = compose(&applied.section, &applied.modules, |url| {
             let file = resolve_file(url)?;
             pinned_files.borrow_mut().push(file.clone());
             Some(managed_rel(&file))
         });
         let mut pinned_files = pinned_files.into_inner();
         let mut inline_files = HashMap::new();
-        for module in modules.iter().filter(|m| m.in_force()) {
+        for module in applied.modules.iter().filter(|m| m.in_force()) {
             for item in &module.def.inline_files {
                 inline_files.insert(item.file.clone(), item.content.as_bytes().to_vec());
             }
@@ -335,49 +307,52 @@ impl ResourceStore {
                 }
             }
         }
-        let pin = self.pin_files_locked(state, pinned_files);
-        (composed, inline_files, pin, rev)
+        let pin = self.pin_files_locked(pins, pinned_files);
+        drop(state);
+        PrepareTarget::from_def(
+            composed,
+            applied.limits,
+            Arc::clone(&applied.trust),
+            pin,
+            inline_files,
+        )
     }
 
-    /// Snapshots index + inline files + pins in one store lock for same-generation refresh.
-    pub(in crate::engine) fn snapshot_for_refresh(
+    /// Copies adoptable legacy host files into `managed/` and compiles the profile with every
+    /// file it reads pinned. Publishes nothing. Caller holds `apply_gate`.
+    pub(super) async fn prepare_apply(
         self: &Arc<Self>,
-        generation: u64,
-        applied: &Applied,
-    ) -> Option<RefreshSnapshot> {
-        let mut state = lock(&self.state);
-        match &state.lifecycle {
-            Lifecycle::Active(profile)
-                if profile.generation == generation && state.index_rev > profile.installed_rev => {}
-            _ => return None,
-        }
-        let (composed, inline_files, pin, rev) =
-            self.snapshot_and_pin_locked(&mut state, &applied.section, &applied.modules, &[]);
-        Some(RefreshSnapshot {
-            composed,
-            inline_files,
-            pin,
-            rev,
+        mitm: Arc<Mitm>,
+        applied: Arc<Applied>,
+    ) -> Result<PreparedApply, Failure> {
+        let (target, adopted) = self.stage(&applied).await?;
+        let prepared = mitm
+            .prepare(target, &applied.tasks)
+            .await
+            .map_err(|err| match err {
+                PrepareError::Aborted(detail) => Failure::core(detail),
+            })?;
+        Ok(PreparedApply {
+            store: Arc::clone(self),
+            mitm,
+            applied,
+            prepared,
+            adopted,
         })
     }
 
-    /// Stages a new profile under `apply_gate`: copies adoptable legacy host files into `managed/`
-    /// with an owned `publish_gate` moved into the blocking task, collects inline scripts in memory
-    /// only, and pins all referenced files in a single `store.state` transaction.
-    pub(super) async fn stage_profile_prepare(
+    /// The copy runs in a blocking task that owns `publish_gate`, which a cancelled caller
+    /// leaves held until the copy ends.
+    async fn stage(
         self: &Arc<Self>,
-        section: MitmDef,
-        modules: Vec<AppliedModule>,
-        tasks: &Tasks,
-    ) -> Result<StagedPrepare, Failure> {
+        applied: &Arc<Applied>,
+    ) -> Result<(PrepareTarget, Vec<(String, String)>), Failure> {
         let mut adopt_candidates: Vec<(String, String)> = Vec::new();
         {
             let state = lock(&self.state);
-            if matches!(state.lifecycle, Lifecycle::Closed) {
-                return Err(Failure::core("MITM resource store is closed"));
-            }
+            Self::ensure_open_locked(&state)?;
             if self.access == StoreAccess::ReadWrite {
-                for module in &modules {
+                for module in &applied.modules {
                     for (url, file) in &module.spec.adopt_resources {
                         if plain_name(file)
                             && !state.index.urls.get(url).is_some_and(|e| e.file.is_some())
@@ -388,259 +363,78 @@ impl ResourceStore {
                     }
                 }
             }
+            if adopt_candidates.is_empty() {
+                let target = self.pinned_target(state, None, applied, &[]);
+                return Ok((target, Vec::new()));
+            }
         }
 
-        let staged = if adopt_candidates.is_empty() {
-            self.finish_staged_prepare(&section, &modules, Vec::new())?
-        } else {
-            let publish = self.publish_gate.clone().lock_owned().await;
-            let store = Arc::clone(self);
-            tasks
-                .spawn_blocking(move || -> Result<StagedPrepare, Failure> {
-                    let _publish = publish;
-                    if matches!(lock(&store.state).lifecycle, Lifecycle::Closed) {
-                        return Err(Failure::core("MITM resource store is closed"));
-                    }
-                    let mut adopted = Vec::new();
-                    for (url, legacy_file) in adopt_candidates {
-                        let managed_name =
-                            copy_into_managed(&store.home, &store, &url, &legacy_file).map_err(
-                                |err| {
-                                    tracing::warn!(
-                                        url = %url,
-                                        file = %legacy_file,
-                                        error = %err,
-                                        "[MITM] failed to adopt legacy resource into managed/"
-                                    );
-                                    Failure::core(format!(
-                                        "MITM failed to adopt legacy resource {legacy_file}: {err}"
-                                    ))
-                                },
-                            )?;
-                        adopted.push((url, managed_name));
-                    }
-                    store.finish_staged_prepare(&section, &modules, adopted)
-                })
-                .await
-                .map_err(|err| Failure::core(format!("MITM prepare staging aborted: {err}")))??
-        };
-        Ok(staged)
-    }
-
-    fn finish_staged_prepare(
-        self: &Arc<Self>,
-        section: &MitmDef,
-        modules: &[AppliedModule],
-        adopted: Vec<(String, String)>,
-    ) -> Result<StagedPrepare, Failure> {
-        let mut state = lock(&self.state);
-        if matches!(state.lifecycle, Lifecycle::Closed) {
-            return Err(Failure::core("MITM resource store is closed"));
-        }
-        let (composed, inline_files, pin, candidate_rev) =
-            self.snapshot_and_pin_locked(&mut state, section, modules, &adopted);
-        Ok(StagedPrepare {
-            composed,
-            inline_files,
-            pin,
-            candidate_rev,
-            adopted,
-        })
-    }
-
-    /// Persists any candidate index change (adopt or URL prune) inside `publish_gate` BEFORE the
-    /// engine retires the previous `Applied` profile, mutates options, or emits `Change::Applied`.
-    pub(super) async fn persist_profile_candidate(
-        self: &Arc<Self>,
-        section: MitmDef,
-        modules: Vec<AppliedModule>,
-        candidate_rev: u64,
-        adopted: Vec<(String, String)>,
-        publish: PublishGateGuard,
-    ) -> Result<(PublishGateGuard, ProfilePersistOutcome), Failure> {
+        let publish = self.publish_gate.clone().lock_owned().await;
         let store = Arc::clone(self);
-        self.io_tasks
+        let staging = Arc::clone(applied);
+        applied
+            .tasks
             .spawn_blocking(move || {
-                let (recompose, candidate_index) = {
-                    let state = lock(&store.state);
-                    if matches!(state.lifecycle, Lifecycle::Closed) {
-                        return Err(Failure::core("MITM resource store is closed"));
-                    }
-                    let recompose = state.index_rev > candidate_rev;
-                    let candidate_index = if store.access == StoreAccess::ReadWrite {
-                        let mut candidate = state.index.clone();
-                        let mut changed = false;
-                        for (url, file) in adopted {
-                            let entry = candidate.urls.entry(url).or_default();
-                            if entry.file.is_none() {
-                                entry.file = Some(file);
-                                entry.error = None;
-                                changed = true;
-                            }
-                        }
-                        if section.enable
-                            && section.modules_listed
-                            && collect_index_urls(&mut candidate, &modules)
-                        {
-                            changed = true;
-                        }
-                        changed.then_some(candidate)
-                    } else {
-                        None
-                    };
-                    (recompose, candidate_index)
-                };
-                if let Some(candidate) = candidate_index {
-                    persist_index_atomic(&store.home, &candidate).map_err(|err| {
-                        tracing::warn!(error = %err, "[MITM] failed to persist profile index");
-                        Failure::core(format!("MITM profile index persistence failed: {err}"))
-                    })?;
-                    Ok((
-                        publish,
-                        ProfilePersistOutcome::Persisted {
-                            index: candidate,
-                            recompose,
-                        },
-                    ))
-                } else {
-                    Ok((publish, ProfilePersistOutcome::IndexUnchanged { recompose }))
+                let _publish = publish;
+                let mut adopted = Vec::new();
+                for (url, legacy_file) in adopt_candidates {
+                    let managed_name =
+                        copy_into_managed(&store.home, &url, &legacy_file).map_err(|err| {
+                            tracing::warn!(
+                                url = %url,
+                                file = %legacy_file,
+                                error = %err,
+                                "[MITM] failed to adopt legacy resource into managed/"
+                            );
+                            Failure::core(format!(
+                                "MITM failed to adopt legacy resource {legacy_file}: {err}"
+                            ))
+                        })?;
+                    adopted.push((url, managed_name));
                 }
+                let target = store.pinned_target(lock(&store.state), None, &staging, &adopted);
+                Ok((target, adopted))
             })
             .await
-            .map_err(|err| Failure::core(format!("MITM profile persist task aborted: {err}")))?
+            .map_err(|err| Failure::core(format!("MITM prepare staging aborted: {err}")))?
     }
 
-    pub(super) fn commit_profile_locked(
-        self: &Arc<Self>,
-        mitm: &Arc<Mitm>,
-        input: CommitInput,
-        publish: PublishGateGuard,
-    ) -> PostCommitWork {
-        let CommitInput {
-            prepared,
-            pin,
-            candidate_rev,
-            persisted,
-            applied,
-        } = input;
-        let (generation, retired_commit, retired_profile) = {
-            let mut state = lock(&self.state);
-            if let ProfilePersistOutcome::Persisted { index, .. } = &persisted {
-                state.index = index.clone();
-                state.index_rev += 1;
+    /// Puts `publish` in force in one `store.state` section. Caller holds `publish_gate`.
+    fn install_locked(
+        state: &mut StoreState,
+        publish: Publish,
+        mitm: &Mitm,
+        tasks: &Tasks,
+    ) -> Option<CommitOutcome> {
+        let (index, prepared) = match publish {
+            Publish::Index(index) => {
+                state.index = index;
+                return None;
             }
-            let prev_profile = take_active_and_cancel(&mut state.lifecycle, Lifecycle::Ready);
-            state.next_gen += 1;
-            let generation = state.next_gen;
-
-            let outcome = mitm.commit(prepared, applied.tasks.clone());
-            for error in &outcome.errors {
-                tracing::warn!("[MITM] {error}");
-            }
-            state.lifecycle = Lifecycle::Active(ActiveProfile {
-                generation,
-                applied: Arc::clone(&applied),
-                installed_rev: if persisted.needs_recompose() {
-                    candidate_rev
-                } else {
-                    state.index_rev
-                },
-                gen_cancel: CancellationToken::new(),
-                active_refreshes: HashMap::new(),
-            });
-            (generation, outcome, prev_profile)
+            Publish::Engine(index, prepared) => (Some(index), prepared),
+            Publish::Setup(index, prepared) => (index, prepared),
         };
-        self.table.set_closed_capacity(mitm.capture_entries());
-        drop((retired_commit, pin, retired_profile));
-
-        PostCommitWork {
-            store: Arc::clone(self),
-            mitm: Arc::clone(mitm),
-            applied,
-            generation,
-            persisted,
-            publish,
+        if let Some(index) = index {
+            state.index = index;
         }
-    }
-
-    pub(super) async fn finish_post_commit(work: PostCommitWork) {
-        let PostCommitWork {
-            store,
-            mitm,
-            applied,
-            generation,
-            persisted,
-            publish,
-        } = work;
-        let recompose = match persisted {
-            ProfilePersistOutcome::Persisted { index, recompose } => {
-                let sweep_store = Arc::clone(&store);
-                let _ = store
-                    .io_tasks
-                    .spawn_blocking(move || {
-                        let _publish = publish;
-                        let pinned: HashSet<String> =
-                            lock(&sweep_store.state).pins.keys().cloned().collect();
-                        sweep_managed_dir(&sweep_store.home, &index, &pinned);
-                    })
-                    .await;
-                recompose
-            }
-            ProfilePersistOutcome::IndexUnchanged { recompose } => {
-                drop(publish);
-                recompose
-            }
-        };
-        if recompose {
-            let recompose_store = Arc::clone(&store);
-            let recompose_mitm = Arc::clone(&mitm);
-            let recompose_applied = Arc::clone(&applied);
-            applied.tasks.spawn_to_end(async move {
-                recompose_store
-                    .recompose_and_install(&recompose_mitm, generation, &recompose_applied)
-                    .await;
-            });
-        }
-        store.fill(mitm, generation, applied, Refetch::Missing);
-    }
-
-    /// Commits a same-generation refresh candidate under `apply_gate` (`store.state -> Mitm.state`).
-    pub(in crate::engine) fn commit_refresh(
-        self: &Arc<Self>,
-        mitm: &Arc<Mitm>,
-        generation: u64,
-        candidate_rev: u64,
-        prepared: concord_mitm::PreparedMitm,
-        pin: Arc<SnapshotPin>,
-        tasks: Tasks,
-    ) {
-        let retired_pin_or_outcome = {
-            let mut state = lock(&self.state);
-            let Lifecycle::Active(profile) = &mut state.lifecycle else {
-                drop(state);
-                drop((prepared, pin));
-                return;
-            };
-            if profile.generation != generation || candidate_rev <= profile.installed_rev {
-                drop(state);
-                drop((prepared, pin));
-                return;
-            }
-            let outcome = mitm.commit(prepared, tasks);
-            profile.installed_rev = candidate_rev;
-            outcome
-        };
-        for error in &retired_pin_or_outcome.errors {
+        let outcome = mitm.commit(prepared, tasks.clone());
+        for error in &outcome.errors {
             tracing::warn!("[MITM] {error}");
         }
-        self.table.set_closed_capacity(mitm.capture_entries());
-        drop((retired_pin_or_outcome, pin));
+        Some(outcome)
     }
 
-    fn cancel_active_generation(&self) {
+    /// Removes the files in `managed/` that neither `index` nor a pin holds. Caller holds
+    /// `publish_gate`.
+    fn sweep_unpinned(&self, index: &Index) {
+        let pinned: HashSet<String> = lock(&self.state).pins.keys().cloned().collect();
+        sweep_managed_dir(&self.home, index, &pinned);
+    }
+
+    fn cancel_active_profile(&self) {
         let state = lock(&self.state);
         if let Lifecycle::Active(profile) = &state.lifecycle {
-            profile.gen_cancel.cancel();
+            profile.cancel.cancel();
         }
     }
 
@@ -657,7 +451,7 @@ impl ResourceStore {
     /// Cancels active work on this store, waits on `publish_gate` until any in-flight publisher
     /// exits, marks the store `Closed`, and closes `mitm` before returning.
     pub(crate) async fn close_async(&self, mitm: &Arc<Mitm>) {
-        self.cancel_active_generation();
+        self.cancel_active_profile();
         let lock_fut = self.publish_gate.clone().lock_owned();
         tokio::pin!(lock_fut);
         let publish = loop {
@@ -675,10 +469,142 @@ impl ResourceStore {
     }
 }
 
+impl PreparedApply {
+    /// Writes the index change the candidate needs, if any, before anything retires the profile
+    /// in force.
+    pub(super) async fn persist(self) -> Result<PersistedApply, Failure> {
+        let PreparedApply {
+            store,
+            mitm,
+            applied,
+            prepared,
+            adopted,
+        } = self;
+        let publish = store.publish_gate.clone().lock_owned().await;
+        let writer = Arc::clone(&store);
+        let writing = Arc::clone(&applied);
+        let (index, publish) = store
+            .io_tasks
+            .spawn_blocking(move || {
+                let candidate_index = {
+                    let state = lock(&writer.state);
+                    ResourceStore::ensure_open_locked(&state)?;
+                    if writer.access == StoreAccess::ReadWrite {
+                        let mut candidate = state.index.clone();
+                        let mut changed = false;
+                        for (url, file) in adopted {
+                            let entry = candidate.urls.entry(url).or_default();
+                            if entry.file.is_none() {
+                                entry.file = Some(file);
+                                entry.error = None;
+                                changed = true;
+                            }
+                        }
+                        if writing.section.enable
+                            && writing.section.modules_listed
+                            && collect_index_urls(&mut candidate, &writing.modules)
+                        {
+                            changed = true;
+                        }
+                        changed.then_some(candidate)
+                    } else {
+                        None
+                    }
+                };
+                let index = candidate_index
+                    .map(|candidate| {
+                        persist_index_atomic(&writer.home, &candidate).map(|()| candidate)
+                    })
+                    .transpose()
+                    .map_err(|err| {
+                        tracing::warn!(error = %err, "[MITM] failed to persist profile index");
+                        Failure::core(format!("MITM profile index persistence failed: {err}"))
+                    })?;
+                Ok::<_, Failure>((index, publish))
+            })
+            .await
+            .map_err(|err| Failure::core(format!("MITM profile persist task aborted: {err}")))??;
+        Ok(PersistedApply {
+            store,
+            mitm,
+            applied,
+            prepared,
+            index,
+            publish,
+        })
+    }
+}
+
+impl PersistedApply {
+    /// Has the commit put the host's word on the CA it trusts in force with the section.
+    pub(super) fn trusting(self, fingerprint: Option<String>) -> Self {
+        PersistedApply {
+            prepared: self.prepared.trusting(fingerprint),
+            ..self
+        }
+    }
+
+    pub(super) fn commit(self) -> PostCommitWork {
+        let PersistedApply {
+            store,
+            mitm,
+            applied,
+            prepared,
+            index,
+            publish,
+        } = self;
+        let retired = {
+            let mut state = lock(&store.state);
+            let prev_profile = take_active_and_cancel(&mut state.lifecycle, Lifecycle::Ready);
+            let setup = Publish::Setup(index.clone(), prepared);
+            let outcome = ResourceStore::install_locked(&mut state, setup, &mitm, &applied.tasks);
+            state.lifecycle = Lifecycle::Active(ActiveProfile {
+                applied,
+                cancel: CancellationToken::new(),
+                active_refreshes: HashMap::new(),
+            });
+            (outcome, prev_profile)
+        };
+        store.table.set_closed_capacity(mitm.capture_entries());
+        drop(retired);
+        PostCommitWork {
+            store,
+            mitm,
+            index,
+            publish,
+        }
+    }
+}
+
+impl PostCommitWork {
+    /// Sweeps what the new index and pins no longer hold, then fetches the files still missing.
+    pub(super) async fn finish(self) {
+        let PostCommitWork {
+            store,
+            mitm,
+            index,
+            publish,
+        } = self;
+        if let Some(index) = index {
+            let sweeper = Arc::clone(&store);
+            let _ = store
+                .io_tasks
+                .spawn_blocking(move || {
+                    let _publish = publish;
+                    sweeper.sweep_unpinned(&index);
+                })
+                .await;
+        } else {
+            drop(publish);
+        }
+        let _ = store.fill(mitm, Refetch::Missing);
+    }
+}
+
 fn take_active_and_cancel(lifecycle: &mut Lifecycle, next: Lifecycle) -> Option<ActiveProfile> {
     match std::mem::replace(lifecycle, next) {
         Lifecycle::Active(profile) => {
-            profile.gen_cancel.cancel();
+            profile.cancel.cancel();
             Some(profile)
         }
         Lifecycle::Ready | Lifecycle::Closed => None,

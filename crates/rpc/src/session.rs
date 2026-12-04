@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::dispatch::{Call, Reply, StreamReply, decode, invoke};
-use crate::envelope::{Envelope, error_response, id_key, response};
+use crate::envelope::{Envelope, error_response, id_key, reply_within, result_room};
 use crate::pump::Pump;
 
 type SerialJob = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -81,7 +81,6 @@ pub struct Session<S: ControlService> {
     hello: Mutex<Option<Hello>>,
     serial: mpsc::UnboundedSender<SerialJob>,
     pub root: CancellationToken,
-    closing: AtomicBool,
 }
 
 fn panic_error(panic: Box<dyn std::any::Any + Send>) -> ApiError {
@@ -110,22 +109,26 @@ impl<S: ControlService> Session<S> {
             hello: Mutex::new(None),
             serial,
             root: CancellationToken::new(),
-            closing: AtomicBool::new(false),
         })
     }
 
     pub fn close(&self) {
-        self.closing.store(true, Ordering::SeqCst);
         self.root.cancel();
     }
 
-    async fn send(&self, message: Vec<u8>) {
-        let message = if message.len() as u64 > self.max_message {
-            error_response(None, &ApiError::payload_too_large(self.max_message))
-        } else {
-            message
-        };
-        let _ = self.outbox.send(message).await;
+    /// Sends the answer to request `id`. One above the message limit goes out as
+    /// `payload_too_large` instead, with a null id when `id` leaves that no room, and `false`
+    /// says so.
+    async fn send(&self, id: &str, outcome: Result<&[u8], &ApiError>) -> bool {
+        let reply = reply_within(id, outcome, self.max_message);
+        let fits = reply.is_some();
+        let reply = reply.unwrap_or_else(|| {
+            let error = ApiError::payload_too_large(self.max_message);
+            reply_within(id, Err(&error), self.max_message)
+                .unwrap_or_else(|| error_response(None, &error))
+        });
+        let _ = self.outbox.send(reply).await;
+        fits
     }
 
     /// Answers from the read loop without waiting: when the outbox is full the answer is
@@ -231,7 +234,8 @@ impl<S: ControlService> Session<S> {
             tasks.spawn(async move { session.settle(request, outcome).await });
             return None;
         }
-        let Some(call) = invoke(self.service.clone(), name, envelope.params) else {
+        let room = result_room(&request.id, self.max_message);
+        let Some(call) = invoke(self.service.clone(), name, envelope.params, room) else {
             drop(input);
             let error = ApiError::unsupported_method(name);
             tasks.spawn(async move { session.settle(request, Err(error)).await });
@@ -304,33 +308,27 @@ impl<S: ControlService> Session<S> {
 
     /// The method's spec when this session may call it, `None` for a name no method has.
     fn gate(&self, name: &str) -> Result<Option<&'static concord_proto::MethodSpec>, ApiError> {
-        self.admit(name)?;
-        Ok(METHODS.iter().find(|spec| spec.name == name))
-    }
-
-    fn admit(&self, name: &str) -> Result<(), ApiError> {
-        let hello = self.hello_state();
-        if name == "core.hello" {
-            return Ok(());
+        let spec = METHODS.iter().find(|spec| spec.name == name);
+        if spec.is_some_and(|spec| spec.kind == Kind::Rpc) {
+            return Ok(spec);
         }
-        let Some(hello) = hello else {
+        let Some(hello) = self.hello_state() else {
             return Err(ApiError::conflict(
                 "hello_required",
                 "core.hello must be the first call on a connection",
             ));
         };
-        let Some(spec) = METHODS.iter().find(|spec| spec.name == name) else {
-            return Ok(());
+        let Some(spec) = spec else {
+            return Ok(None);
         };
         match spec.capability {
-            Cap::None => Ok(()),
-            Cap::Mitm if self.service.info().features.mitm => Ok(()),
-            Cap::Mitm => Err(ApiError::unsupported_capability(
-                "mitm",
-                "this core has no MITM",
-            )),
-            Cap::Debug if hello.debug && self.service.info().debug => Ok(()),
-            Cap::Debug => Err(ApiError::unsupported_method(name)),
+            Cap::Mitm if !self.service.info().features.mitm => Err(
+                ApiError::unsupported_capability("mitm", "this core has no MITM"),
+            ),
+            Cap::Debug if !(hello.debug && self.service.info().debug) => {
+                Err(ApiError::unsupported_method(name))
+            }
+            Cap::None | Cap::Mitm | Cap::Debug => Ok(Some(spec)),
         }
     }
 
@@ -422,15 +420,10 @@ impl<S: ControlService> Session<S> {
     pub async fn settle(self: Arc<Self>, request: Request, outcome: Result<Reply, ApiError>) {
         match outcome {
             Err(error) => {
-                self.send(error_response(Some(&request.id), &error)).await;
+                self.send(&request.id, Err(&error)).await;
             }
             Ok(Reply::Unary(body)) => {
-                if body.len() as u64 > self.max_message {
-                    let error = ApiError::payload_too_large(self.max_message);
-                    self.send(error_response(Some(&request.id), &error)).await;
-                } else {
-                    self.send(response(&request.id, &body)).await;
-                }
+                self.send(&request.id, Ok(&body)).await;
             }
             Ok(Reply::Stream(reply)) => self.stream(request, reply).await,
         }
@@ -458,13 +451,10 @@ impl<S: ControlService> Session<S> {
             body.extend_from_slice(&snapshot);
         }
         body.push(b'}');
-        if body.len() as u64 > self.max_message {
+        if !self.send(&request.id, Ok(&body)).await {
             self.finish_stream(sub);
-            let error = ApiError::payload_too_large(self.max_message);
-            self.send(error_response(Some(&request.id), &error)).await;
             return;
         }
-        self.send(response(&request.id, &body)).await;
         let pump = Pump {
             sub,
             events,

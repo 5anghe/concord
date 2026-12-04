@@ -113,9 +113,8 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         )
         .await
         .unwrap();
-    let publish = service.lock_publish_for(&prepared).await;
-    let persisted = service.persist_prepared(prepared, publish).await.unwrap();
-    let post = service.commit_apply_locked(persisted);
+    let persisted = service.persist_prepared(prepared).await.unwrap();
+    let post = service.commit_apply_locked(persisted, None);
     service.finish_post_commit(post).await;
     drop(_apply);
 

@@ -10,9 +10,9 @@ use concord_dns::{Admission, admit};
 use concord_tunnel::Runtime;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::task::JoinHandle;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 const FIRST_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAM_IDLE: Duration = Duration::from_secs(8);
@@ -38,7 +38,7 @@ pub(crate) struct DnsServer {
     mark: u32,
     config: Arc<ArcSwap<Runtime>>,
     stop: CancellationToken,
-    handles: Vec<JoinHandle<()>>,
+    serving: TaskTracker,
 }
 
 impl Drop for DnsServer {
@@ -94,23 +94,23 @@ impl DnsServer {
 
         let config = Arc::new(ArcSwap::new(config));
         let stop = CancellationToken::new();
-        let tasks = tasks.with_stop(stop.clone());
-        let udp_handle = tasks.spawn(serve_udp(Arc::new(udp), config.clone(), tasks.clone()));
-        let tcp_handle = tasks.spawn(serve_tcp(tcp, stop.clone(), config.clone(), tasks.clone()));
+        let (tasks, serving) = tasks.child_scope(stop.clone());
+        tasks.spawn(serve_udp(Arc::new(udp), config.clone(), tasks.clone()));
+        tasks.spawn(serve_tcp(tcp, stop.clone(), config.clone(), tasks.clone()));
         Ok(DnsServer {
             address: address.to_string(),
             mark,
             config,
             stop,
-            handles: vec![udp_handle, tcp_handle],
+            serving,
         })
     }
 
-    pub async fn stop(mut self) {
+    /// Returns once the accept loops and every answer in flight have let go of the sockets.
+    pub async fn stop(self) {
         self.stop.cancel();
-        for handle in self.handles.drain(..) {
-            let _ = handle.await;
-        }
+        self.serving.close();
+        self.serving.wait().await;
     }
 
     pub fn address(&self) -> &str {
@@ -181,37 +181,22 @@ async fn serve_tcp_with_quota(
     tasks: Tasks,
     quota: Arc<Quota>,
 ) {
-    serve_tcp_with(
-        || listener.accept(),
-        stop,
-        |stream| {
-            if config.load().platform.fd_pressure() {
-                drop(stream);
-                return;
-            }
-            let Some(permit) = quota.try_acquire_owned(1) else {
-                drop(stream);
-                return;
-            };
-            let config = config.clone();
-            tasks.spawn(async move {
-                let _permit = permit;
-                let _ = serve_stream(stream, &config).await;
-            });
-        },
-    )
+    concord_inbound::accept_loop(listener, stop, |stream, _| {
+        if config.load().platform.fd_pressure() {
+            drop(stream);
+            return;
+        }
+        let Some(permit) = quota.try_acquire_owned(1) else {
+            drop(stream);
+            return;
+        };
+        let config = config.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let _ = serve_stream(stream, &config).await;
+        });
+    })
     .await;
-}
-
-async fn serve_tcp_with<F, Fut>(
-    accept: F,
-    stop: CancellationToken,
-    mut on_stream: impl FnMut(TcpStream),
-) where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = io::Result<(TcpStream, SocketAddr)>>,
-{
-    concord_inbound::accept_loop_with(accept, stop, |stream, _| on_stream(stream)).await;
 }
 
 async fn read_tcp_frame_into<S>(
@@ -282,6 +267,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpStream;
 
     #[test]
     fn a_bare_port_listens_on_every_address() {
@@ -304,88 +290,6 @@ mod tests {
             Ok(socket) => assert_eq!(socket.mark().unwrap(), 0x1234),
             Err(err) => assert_eq!(err.kind(), io::ErrorKind::PermissionDenied),
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dns_tcp_accept_errors_log_warn_once_and_back_off_without_fixed_50ms_sleep() {
-        use std::collections::VecDeque;
-        use std::fmt;
-        use std::sync::Mutex;
-
-        use concord_common::sync::lock;
-        use tracing::field::{Field, Visit};
-        use tracing::{Event, Level, Subscriber};
-        use tracing_subscriber::Layer;
-        use tracing_subscriber::layer::{Context, SubscriberExt};
-
-        #[derive(Default)]
-        struct MessageVisitor(String);
-
-        impl Visit for MessageVisitor {
-            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-                if field.name() == "message" {
-                    self.0 = format!("{value:?}");
-                }
-            }
-        }
-
-        struct EventCapture(Arc<Mutex<Vec<(Level, String)>>>);
-
-        impl<S: Subscriber> Layer<S> for EventCapture {
-            fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-                let mut visitor = MessageVisitor::default();
-                event.record(&mut visitor);
-                lock(&self.0).push((*event.metadata().level(), visitor.0));
-            }
-        }
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::registry().with(EventCapture(events.clone())),
-        );
-
-        let mut steps: VecDeque<io::Result<(TcpStream, SocketAddr)>> = VecDeque::from([
-            Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
-            Err(io::Error::other("first dns accept error")),
-            Err(io::Error::other("second dns accept error")),
-        ]);
-        let start = tokio::time::Instant::now();
-        let mut elapsed_ms = Vec::new();
-        let stop = CancellationToken::new();
-        let stop_on_end = stop.clone();
-
-        serve_tcp_with(
-            || {
-                elapsed_ms.push(start.elapsed().as_millis());
-                let next = steps.pop_front();
-                let stop = stop_on_end.clone();
-                async move {
-                    match next {
-                        Some(step) => step,
-                        None => {
-                            stop.cancel();
-                            std::future::pending().await
-                        }
-                    }
-                }
-            },
-            stop,
-            |_| unreachable!("no stream accepted"),
-        )
-        .await;
-
-        assert_eq!(
-            elapsed_ms,
-            [0, 0, 5, 15],
-            "lost connections skip backoff; errors double from 5 ms rather than sleeping 50 ms"
-        );
-        let captured = lock(&events);
-        assert_eq!(captured.len(), 1, "{captured:?}");
-        assert_eq!(captured[0].0, Level::WARN);
-        assert!(
-            captured[0].1.contains("first dns accept error"),
-            "{captured:?}"
-        );
     }
 
     struct NoEvents;
@@ -789,5 +693,41 @@ mod tests {
         assert!(eof.is_empty());
 
         engine.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[expect(clippy::disallowed_methods, reason = "loopback test port and clients")]
+    async fn stop_returns_after_every_task_of_the_server_ended() {
+        let pressure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, config, _home) = test_runtime("rules:\n  - MATCH,DIRECT\n", pressure).await;
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::new(
+            tracker.clone(),
+            CancellationToken::new(),
+            tokio::runtime::Handle::current(),
+        );
+        let port = concord_test_support::port_to_bind_later();
+        let server =
+            DnsServer::start(&format!("127.0.0.1:{port}"), 0, config.load_full(), &tasks).unwrap();
+        let clients: Vec<_> = (0..64)
+            .map(|_| std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
+            .collect();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while tracker.len() < 2 + clients.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.stop().await;
+        assert_eq!(tracker.len(), 0);
+        std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        engine.shutdown().await;
+    }
+
+    #[test]
+    fn the_listener_admits_up_to_the_descriptor_ceiling() {
+        let ceiling = concord_platform::fd_pressure_ceiling().unwrap_or(u64::MAX);
+        assert_eq!(admission_quota().limit(), ceiling);
     }
 }

@@ -47,11 +47,6 @@ pub(crate) struct Options {
 }
 
 impl TestDefaults for Options {
-    fn test_url(&self) -> Option<String> {
-        let options = self.current.load();
-        (!options.test_url.is_empty()).then(|| options.test_url.clone())
-    }
-
     fn delay_timeout(&self) -> Option<std::time::Duration> {
         let millis = self.current.load().delay_test_timeout;
         u64::try_from(millis)
@@ -468,7 +463,7 @@ pub(crate) async fn build(
     home: &Arc<HomeDir>,
     mut profile: Profile,
     selections: Arc<SelectionStore>,
-    skip_cert_verify: bool,
+    options: &CoreOptions,
 ) -> Result<Built, ApplyError> {
     let trust = shared
         .trust
@@ -480,7 +475,7 @@ pub(crate) async fn build(
             user_agent: user_agent(&profile.general),
             trust: trust.clone(),
         }),
-        skip_cert_verify,
+        skip_cert_verify: options.skip_cert_verify,
         ip4p: profile.dialer_ip4p_convert,
         unified_delay: profile.general.unified_delay,
         mesh: mesh_claims,
@@ -521,6 +516,7 @@ pub(crate) async fn build(
         env,
         &trust,
         mesh_outbound,
+        options.default_test_url(),
     )
     .await?;
     let nodes = outbounds.env().nodes.clone();
@@ -538,7 +534,6 @@ pub(crate) async fn build(
         geo: shared.geo.store.clone(),
         platform: shared.platform.clone(),
         scripts: shared.scripts.clone(),
-        mesh: globals.mesh.clone(),
         upstreams,
         live: LiveOptions {
             mode: profile.general.mode,
@@ -669,6 +664,10 @@ fn carry_rule_sets(providers: &RuleProviders, previous: &RuleProviders) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inputs for building an isolated outbound snapshot"
+)]
 async fn build_outbounds(
     shared: &Shared,
     home: &Arc<HomeDir>,
@@ -677,6 +676,7 @@ async fn build_outbounds(
     env_factory: EnvFactory,
     trust: &Arc<TrustStore>,
     mesh_outbound: Option<Arc<dyn concord_common::Outbound>>,
+    default_url: concord_common::TestUrl,
 ) -> Result<(Profile, Arc<Outbounds>), ApplyError> {
     let clock = shared.clock.clone();
     let mut ctx = BuildCtx::new(trust.clone(), shared.proxy_tasks.tasks())
@@ -691,6 +691,7 @@ async fn build_outbounds(
         events: shared.events.clone(),
         route: Arc::new(Moved(shared.route.clone())),
         options: shared.options.clone(),
+        default_url,
         home: home.clone(),
         trust: trust.clone(),
         tasks: ctx.tasks.clone(),
@@ -716,7 +717,7 @@ fn user_agent(general: &General) -> String {
 mod env;
 mod profile;
 use env::{dial_env, stage_mesh, tailscale_spec};
-pub(crate) use profile::{load_profile_checked, save_profile};
+pub(crate) use profile::{load, load_profile_checked, save_profile};
 
 #[cfg(test)]
 mod tests {

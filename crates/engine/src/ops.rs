@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use concord_config::proxy::ProxyParse;
-use concord_config::{
-    LoadOptions, Map, crypt, filter, load_raw, parse_proxy, parse_raw, share_link,
-};
+use concord_config::{Map, crypt, filter, parse_proxy, parse_raw, share_link};
 pub use concord_config::{ProfileBase, ProfileOutbound, ProfileOutbounds};
 use concord_platform::{CallerScope, HomeDir};
 use serde_json::Value;
@@ -79,13 +77,30 @@ pub(crate) fn read_file(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Fail
     })
 }
 
-pub async fn validate_config(scope: CallerScope, path: String) -> Result<Option<String>, Failure> {
+/// What loading a profile reads besides its text, as the engine that would apply it has it.
+#[derive(Clone, Default)]
+pub struct LoadContext {
+    /// Where the MITM modules are read from; none before the engine has a home, or for `-t`.
+    pub home: Option<Arc<HomeDir>>,
+    pub android: bool,
+}
+
+/// Why applying the profile at `path` would refuse it, as far as loading goes; building the
+/// runtime can still refuse it.
+pub async fn validate_config(
+    scope: CallerScope,
+    path: String,
+    context: LoadContext,
+) -> Result<Option<String>, Failure> {
     on_parse_stack(move || {
         let bytes = match read_file(&scope, &path) {
             Ok(bytes) => bytes,
             Err(failure) => return Some(failure.to_string()),
         };
-        parse_raw(&bytes).err().map(|err| err.to_string())
+        match parse_raw(&bytes) {
+            Ok(raw) => apply::load(raw, &context).err().map(|err| err.to_string()),
+            Err(err) => Some(err.to_string()),
+        }
     })
     .await
 }
@@ -95,17 +110,12 @@ pub async fn validate_config(scope: CallerScope, path: String) -> Result<Option<
 pub async fn check_config(
     scope: CallerScope,
     path: String,
-    android: bool,
+    context: LoadContext,
 ) -> Result<Vec<WarningView>, Failure> {
     on_parse_stack(move || {
         let raw = parse_raw(&read_file(&scope, &path)?).map_err(Failure::Config)?;
-        let options = LoadOptions {
-            capabilities: apply::capabilities(),
-            android,
-            ..LoadOptions::default()
-        };
-        let profile = load_raw(raw, &options).map_err(Failure::Config)?;
-        Ok(crate::views::warning_views(&profile, android))
+        let profile = apply::load(raw, &context).map_err(Failure::Config)?;
+        Ok(crate::views::warning_views(&profile, context.android))
     })
     .await?
 }
@@ -266,6 +276,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validate_refuses_what_loading_the_profile_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "proxy-providers:\n  p: {type: file, path: p.yaml, payload: [{name: n, type: direct}]}\n\
+             proxy-groups:\n  - {name: p, type: select, proxies: [DIRECT]}\n",
+        )
+        .unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let issue = validate_config(CallerScope::Standalone, path, LoadContext::default())
+            .await
+            .unwrap();
+        assert!(
+            issue
+                .as_deref()
+                .is_some_and(|issue| issue.ends_with("p: duplicate provider name")),
+            "{issue:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_check_reports_the_load_and_the_engine_warnings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
@@ -279,23 +311,34 @@ mod tests {
             warnings.into_iter().map(|w| (w.path, w.code)).collect()
         };
         let desktop = codes(
-            check_config(CallerScope::Standalone, path.clone(), false)
-                .await
-                .unwrap(),
+            check_config(
+                CallerScope::Standalone,
+                path.clone(),
+                LoadContext::default(),
+            )
+            .await
+            .unwrap(),
         );
         assert!(desktop.contains(&("inbound-tfo".into(), "unsupported_key")));
         assert!(desktop.contains(&("tun.congestion-controller".into(), "not_applied")));
         let android = codes(
-            check_config(CallerScope::Standalone, path, true)
-                .await
-                .unwrap(),
+            check_config(
+                CallerScope::Standalone,
+                path,
+                LoadContext {
+                    home: None,
+                    android: true,
+                },
+            )
+            .await
+            .unwrap(),
         );
         assert!(!android.iter().any(|(path, _)| path.starts_with("tun.")));
 
         std::fs::write(dir.path().join("bad.yaml"), "mode: sideways\n").unwrap();
         let bad = dir.path().join("bad.yaml").to_string_lossy().into_owned();
         assert!(
-            check_config(CallerScope::Standalone, bad, false)
+            check_config(CallerScope::Standalone, bad, LoadContext::default())
                 .await
                 .is_err()
         );
@@ -395,13 +438,13 @@ mod tests {
 
         // Single-link files inside home succeed when elevated.
         assert_eq!(
-            validate_config(elevated.clone(), s(&ok_yaml))
+            validate_config(elevated.clone(), s(&ok_yaml), LoadContext::default())
                 .await
                 .unwrap(),
             None
         );
         assert!(
-            check_config(elevated.clone(), s(&ok_yaml), false)
+            check_config(elevated.clone(), s(&ok_yaml), LoadContext::default())
                 .await
                 .is_ok()
         );
@@ -447,14 +490,14 @@ mod tests {
         for bad in [&ext_yaml, &hard_yaml, &via_link] {
             let p = s(bad);
             assert!(
-                validate_config(elevated.clone(), p.clone())
+                validate_config(elevated.clone(), p.clone(), LoadContext::default())
                     .await
                     .unwrap()
                     .is_some(),
                 "validate_config must reject {p}"
             );
             assert!(
-                check_config(elevated.clone(), p.clone(), false)
+                check_config(elevated.clone(), p.clone(), LoadContext::default())
                     .await
                     .is_err()
             );
