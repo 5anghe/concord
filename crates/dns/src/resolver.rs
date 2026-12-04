@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -13,7 +14,7 @@ use concord_config::dns::CacheAlgorithm;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use hickory_proto::op::{Message, Query, ResponseCode};
-use hickory_proto::rr::RecordType;
+use hickory_proto::rr::{Name, RecordType};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -52,9 +53,7 @@ pub(crate) async fn batch_exchange(
             });
         }
         pending.push(async move {
-            let answer = tokio::time::timeout_at(cx.deadline, client.exchange(req, cx))
-                .await
-                .unwrap_or_else(|_| Err(timed_out()));
+            let answer = client.exchange(req, cx).await;
             (client, answer)
         });
     }
@@ -366,18 +365,16 @@ impl Group {
     fn spawn_flight(
         self: &Arc<Self>,
         key: String,
-        request: Message,
+        asked: Asked<'static>,
         initiator: Initiator,
         tx: watch::Sender<Option<Outcome>>,
         retry: Retry,
     ) {
         let group = Arc::clone(self);
         dialer::spawn(&self.parts.tasks, async move {
-            let [query, ..] = request.queries.as_slice() else {
-                unreachable!("a flight is only started for a request with a question");
-            };
+            let (request, query) = (&*asked.0, asked.query());
             let trace = Trace::new(query, initiator);
-            let result = group.run_query(&request, query, Cx::new(initiator)).await;
+            let result = group.run_query(request, query, Cx::new(initiator)).await;
             let cached = result
                 .as_ref()
                 .ok()
@@ -419,19 +416,18 @@ impl Group {
             };
             tx.send_replace(Some((answer, id)));
             if let Some(next_tx) = successor {
-                group.spawn_flight(key, request, initiator, next_tx, Retry::Never);
+                group.spawn_flight(key, asked, initiator, next_tx, Retry::Never);
             }
         });
     }
 
     fn join_flight(
         self: &Arc<Self>,
-        req: &Message,
-        query: &Query,
+        asked: &Asked<'_>,
         initiator: Initiator,
         retry: Retry,
     ) -> Flight {
-        let mut key = msg::cache_key(query);
+        let mut key = msg::cache_key(asked.query());
         if initiator == Initiator::Proxy {
             key.insert(0, 'p');
         }
@@ -449,17 +445,16 @@ impl Group {
             state.flights.insert(key.clone(), rx.clone());
             (tx, rx)
         };
-        self.spawn_flight(key, req.clone(), initiator, tx, retry);
+        self.spawn_flight(key, asked.to_owned(), initiator, tx, retry);
         rx
     }
 
     async fn exchange_uncached(
         self: &Arc<Self>,
-        req: &Message,
-        query: &Query,
+        asked: &Asked<'_>,
         initiator: Initiator,
     ) -> io::Result<Message> {
-        let mut flight = self.join_flight(req, query, initiator, Retry::Once);
+        let mut flight = self.join_flight(asked, initiator, Retry::Once);
         let outcome = flight
             .wait_for(Option::is_some)
             .await
@@ -479,14 +474,14 @@ impl Group {
     /// the cached one: its TTLs are those of the moment it was stored.
     fn hit(
         self: &Arc<Self>,
-        req: &Message,
-        query: &Query,
+        asked: &Asked<'_>,
         initiator: Initiator,
     ) -> Option<(Arc<Message>, Age)> {
+        let query = asked.query();
         let (cached, expire, upstream) = self.cached(query)?;
         let now = Instant::now();
         let age = if expire < now {
-            self.join_flight(req, query, initiator, Retry::Never);
+            self.join_flight(asked, initiator, Retry::Never);
             Age::Stale
         } else {
             Age::Remaining(u32::try_from(expire.duration_since(now).as_secs()).unwrap_or(u32::MAX))
@@ -510,9 +505,17 @@ impl Group {
         req: &Message,
         initiator: Initiator,
     ) -> io::Result<Message> {
-        let query = first_question(req)?;
-        let Some((cached, age)) = self.hit(req, query, initiator) else {
-            let mut resp = self.exchange_uncached(req, query, initiator).await?;
+        self.exchange_asked(&Asked::of(req)?, initiator).await
+    }
+
+    pub(crate) async fn exchange_asked(
+        self: &Arc<Self>,
+        asked: &Asked<'_>,
+        initiator: Initiator,
+    ) -> io::Result<Message> {
+        let req = asked.message();
+        let Some((cached, age)) = self.hit(asked, initiator) else {
+            let mut resp = self.exchange_uncached(asked, initiator).await?;
             resp.metadata.id = req.metadata.id;
             return Ok(resp);
         };
@@ -533,11 +536,11 @@ impl Group {
         initiator: Initiator,
         read: impl FnOnce(&Message) -> R + Send,
     ) -> io::Result<R> {
-        let query = first_question(req)?;
-        if let Some((cached, _)) = self.hit(req, query, initiator) {
+        let asked = Asked::of(req)?;
+        if let Some((cached, _)) = self.hit(&asked, initiator) {
             return Ok(read(&cached));
         }
-        let resp = self.exchange_uncached(req, query, initiator).await?;
+        let resp = self.exchange_uncached(&asked, initiator).await?;
         Ok(read(&resp))
     }
 
@@ -636,8 +639,43 @@ impl Group {
     }
 }
 
-fn first_question(request: &Message) -> io::Result<&Query> {
-    msg::first_query(request).ok_or_else(|| io::Error::other("should have one question at least"))
+/// A request known to hold a question.
+pub(crate) struct Asked<'a>(Cow<'a, Message>);
+
+impl<'a> Asked<'a> {
+    pub(crate) fn of(message: &'a Message) -> io::Result<Self> {
+        if msg::first_query(message).is_none() {
+            return Err(io::Error::other("should have one question at least"));
+        }
+        Ok(Self(Cow::Borrowed(message)))
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`of` admits no request without one"
+    )]
+    pub(crate) fn query(&self) -> &Query {
+        &self.0.queries[0]
+    }
+
+    pub(crate) fn message(&self) -> &Message {
+        &self.0
+    }
+
+    pub(crate) fn to_owned(&self) -> Asked<'static> {
+        Asked(Cow::Owned(self.0.as_ref().clone()))
+    }
+
+    /// The same request asking `name`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`of` admits no request without one"
+    )]
+    pub(crate) fn renamed(&self, name: Name) -> Asked<'static> {
+        let mut message = self.0.as_ref().clone();
+        message.queries[0].name = name;
+        Asked(Cow::Owned(message))
+    }
 }
 
 /// A node's lookup of its own server is the node's, not the connection's.

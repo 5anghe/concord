@@ -8,9 +8,8 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::budget::{
-    BudgetExceeded, ByteBudget, DEFAULT_GEO_LIMIT, DEFAULT_RESOURCE_LIMIT, read_chunks_bounded,
+    BudgetExceeded, ByteBudget, DEFAULT_GEO_LIMIT, DEFAULT_RESOURCE_LIMIT,
 };
-use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_platform::mmap::MappedFile;
 use concord_platform::{HomeDir, ReplaceError};
 use md5::{Digest as _, Md5};
@@ -36,16 +35,8 @@ impl FetchBudget {
         }
     }
 
-    pub fn normalize_limit(configured_size_limit: i64) -> Option<u64> {
-        u64::try_from(configured_size_limit)
-            .ok()
-            .filter(|limit| *limit > 0)
-    }
-
-    pub fn for_provider(configured_size_limit: i64) -> Self {
-        Self::uniform(
-            Self::normalize_limit(configured_size_limit).unwrap_or(DEFAULT_RESOURCE_LIMIT),
-        )
+    pub fn for_provider(configured: Option<u64>) -> Self {
+        Self::uniform(configured.unwrap_or(DEFAULT_RESOURCE_LIMIT))
     }
 
     pub const fn for_geo() -> Self {
@@ -153,16 +144,24 @@ impl Spilled {
     }
 }
 
-/// Outcome of synchronizing a [`PayloadSource`] against the caller's cached content hash.
+/// Outcome of synchronizing a [`PayloadSource`] against the gate's committed content.
 #[derive(Debug)]
 pub enum CacheSync<T> {
     Unchanged,
-    Updated { hash: [u8; 16], value: T },
+    Updated(T),
 }
 
 #[derive(Default)]
 pub struct CacheGate {
-    needs_verification: bool,
+    committed: Option<[u8; 16]>,
+}
+
+impl CacheGate {
+    /// The digest of the content last published, with the cache holding it. `None` before the
+    /// first publication, and after a write that was cancelled or whose outcome is unknown.
+    pub fn committed(&self) -> Option<[u8; 16]> {
+        self.committed
+    }
 }
 
 pub type CacheGuard = tokio::sync::OwnedMutexGuard<CacheGate>;
@@ -178,24 +177,6 @@ struct CommitPayload {
 }
 
 impl CommitPayload {
-    fn matches_cache(&self, home: &HomeDir, hash: [u8; 16]) -> io::Result<bool> {
-        let file = match home.open_read(&self.dest) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err),
-        };
-        let len = match &self.body {
-            PersistBody::Downloaded(spilled) => spilled.len,
-            PersistBody::SideLoad(bytes) => bytes.len() as u64,
-        };
-        let mut digest = Md5::new();
-        match read_chunks_bounded(file, len, COPY_BUFFER_SIZE, |chunk| digest.update(chunk)) {
-            Ok(()) => Ok(<[u8; 16]>::from(digest.finalize()) == hash),
-            Err(err) if BudgetExceeded::from_io(&err).is_some() => Ok(false),
-            Err(err) => Err(err),
-        }
-    }
-
     fn with_bytes<R>(&self, limit: u64, parse: impl FnOnce(&[u8]) -> R) -> io::Result<R> {
         match &self.body {
             PersistBody::Downloaded(spilled) => {
@@ -310,10 +291,7 @@ impl PayloadSource {
                 PayloadInner::Local { bytes, .. } => PayloadRefInner::Local(bytes.clone()),
                 PayloadInner::Commit { payload, .. } => PayloadRefInner::Commit(payload.clone()),
             });
-            CacheSync::Updated {
-                hash,
-                value: parse(source).await?,
-            }
+            CacheSync::Updated(parse(source).await?)
         };
         Ok(PreparedPayload(self, outcome))
     }
@@ -323,13 +301,6 @@ impl PayloadSource {
 pub struct PreparedPayload<T>(PayloadSource, CacheSync<T>);
 
 impl<T> PreparedPayload<T> {
-    pub fn parsed(&self) -> Option<&T> {
-        match &self.1 {
-            CacheSync::Unchanged => None,
-            CacheSync::Updated { value, .. } => Some(value),
-        }
-    }
-
     /// Persists this body, then publishes the outcome through `finish` under the same gate.
     pub async fn sync_cache<E, R>(
         self,
@@ -340,46 +311,44 @@ impl<T> PreparedPayload<T> {
         map_io: impl FnOnce(io::Error) -> E,
     ) -> Result<R, E> {
         let Self(source, outcome) = self;
-        let PayloadInner::Commit { payload, hash } = source.0 else {
-            return Ok(finish(outcome));
-        };
-        let unchanged = matches!(outcome, CacheSync::Unchanged);
-        let verify = gate.needs_verification;
-        gate.needs_verification = true;
-        let home = home.clone();
-        let (mut gate, committed) = match with_cache_gate(gate, move || {
-            if unchanged
-                && (!verify
-                    || payload
-                        .matches_cache(&home, hash)
-                        .map_err(ReplaceError::Kept)?)
+        let hash = source.hash();
+        if let PayloadInner::Commit { payload, .. } = source.0 {
+            let unchanged = matches!(outcome, CacheSync::Unchanged);
+            let previous = gate.committed;
+            if !unchanged {
+                gate.committed = None;
+            }
+            let home = home.clone();
+            let (held, written) = match with_cache_gate(gate, move || {
+                if unchanged {
+                    let _ = home.touch(&payload.dest);
+                    return Ok(());
+                }
+                payload.commit(&home)
+            })
+            .await
             {
-                let _ = home.touch(&payload.dest);
-                return Ok(());
-            }
-            payload.commit(&home)
-        })
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                return Err(map_io(io::Error::other(format!(
-                    "cache commit task failed (disk state unknown): {err}"
-                ))));
-            }
-        };
-        match committed {
-            Ok(()) => {}
-            Err(ReplaceError::Unsynced(err)) => tracing::warn!(
-                "[Provider] {provider_name} cache replaced but directory sync failed: {err}"
-            ),
-            Err(ReplaceError::Kept(err)) => {
-                gate.needs_verification = verify;
-                return Err(map_io(err));
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Err(map_io(io::Error::other(format!(
+                        "cache commit task failed (disk state unknown): {err}"
+                    ))));
+                }
+            };
+            gate = held;
+            match written {
+                Ok(()) => {}
+                Err(ReplaceError::Unsynced(err)) => tracing::warn!(
+                    "[Provider] {provider_name} cache replaced but directory sync failed: {err}"
+                ),
+                Err(ReplaceError::Kept(err)) => {
+                    gate.committed = previous;
+                    return Err(map_io(err));
+                }
             }
         }
         let result = finish(outcome);
-        gate.needs_verification = false;
+        gate.committed = Some(hash);
         Ok(result)
     }
 }
@@ -585,20 +554,14 @@ mod tests {
     }
 
     #[test]
-    fn provider_budget_defaults_to_64_mib_and_respects_positive_override() {
+    fn provider_budget_defaults_to_64_mib_and_respects_override() {
         assert_eq!(
-            FetchBudget::for_provider(0),
+            FetchBudget::for_provider(None),
             FetchBudget::uniform(DEFAULT_RESOURCE_LIMIT)
         );
         assert_eq!(
-            FetchBudget::for_provider(-1),
-            FetchBudget::uniform(DEFAULT_RESOURCE_LIMIT)
-        );
-        assert_eq!(FetchBudget::for_provider(1024), FetchBudget::uniform(1024));
-        let above_u32 = i64::from(u32::MAX) + 100;
-        assert_eq!(
-            FetchBudget::for_provider(above_u32),
-            FetchBudget::uniform(above_u32 as u64)
+            FetchBudget::for_provider(Some(1024)),
+            FetchBudget::uniform(1024)
         );
     }
 
@@ -627,7 +590,7 @@ mod tests {
             .await
             .unwrap()
         {
-            CacheSync::Updated { value, .. } => value,
+            CacheSync::Updated(value) => value,
             CacheSync::Unchanged => panic!("expected Updated"),
         };
         assert_eq!(
@@ -655,7 +618,7 @@ mod tests {
             .await
             .unwrap()
         {
-            CacheSync::Updated { value, .. } => value,
+            CacheSync::Updated(value) => value,
             CacheSync::Unchanged => panic!("expected Updated"),
         };
         assert_eq!(

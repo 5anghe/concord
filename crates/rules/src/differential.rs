@@ -651,7 +651,8 @@ fn compile_case(
         .iter()
         .map(|(name, lines)| (name.clone(), parse(lines)))
         .collect();
-    let program = RouteProgram::compile(&rules, &subs, &kit.env(merge))
+    let lines = case.rules.iter().map(String::as_str).collect();
+    let program = RouteProgram::compile_lines(&lines, &subs, &kit.env(merge))
         .unwrap_or_else(|err| panic!("{err}\n{:#?}", case.rules));
     (program, rules, subs)
 }

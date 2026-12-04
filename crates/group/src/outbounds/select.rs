@@ -5,6 +5,7 @@ use concord_common::{Address, Network};
 
 use super::{Found, Outbounds, dummy_flow};
 use crate::group::{Group, Policy};
+use crate::health::History;
 use crate::node::Node;
 use crate::selection::Probing;
 
@@ -113,7 +114,8 @@ impl Outbounds {
         if staged.probing.is_some()
             && let Some(node) = target.members().find(&staged.proxy)
         {
-            self.url_test_node(node, target.url(), target.expected(), PROBE_TIMEOUT)
+            let (url, expected) = (target.url(), target.expected());
+            self.url_test_node(node, url, expected, PROBE_TIMEOUT, History::Configured)
                 .await;
         }
     }

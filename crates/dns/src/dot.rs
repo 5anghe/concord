@@ -7,7 +7,7 @@ use concord_common::sync::lock;
 use concord_tls::{TlsConnector, TlsOptions};
 use hickory_proto::op::Message;
 
-use crate::client::{Client, Params, exchange_framed, with_random_id, with_timeout};
+use crate::client::{Client, Params, by_deadline, exchange_framed, with_random_id};
 use crate::dialer::{Connector, Cx};
 use crate::resets::{Resets, Ticket};
 
@@ -92,7 +92,7 @@ impl Client for DotClient {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
         let req = with_random_id(req);
-        with_timeout(async {
+        by_deadline(cx, async {
             loop {
                 let ticket = self.resets.ticket();
                 let (mut conn, reused) = match self.take_idle() {

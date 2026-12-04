@@ -31,13 +31,6 @@ pub trait UpstreamTunnel: Send + Sync {
     fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer>;
 }
 
-/// A dialer that keeps nothing is the one every query dials with.
-impl<D: UpstreamDialer + 'static> UpstreamTunnel for D {
-    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
-        self
-    }
-}
-
 /// Reaches an upstream through the tunnel, over its outbound table and rules.
 #[async_trait]
 pub trait UpstreamDialer: Send + Sync {

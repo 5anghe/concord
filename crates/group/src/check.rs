@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tokio_util::sync::CancellationToken;
 
+use crate::TestUrl;
 use crate::health::StatusRanges;
 use crate::node::{Item, Node};
 use crate::outbounds::Outbounds;
@@ -16,25 +17,46 @@ use crate::provider::ProxyProvider;
 
 const SHARE_ROUND: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Extra {
-    pub url: String,
+/// One URL a schedule tests, and the filter segments registered on it, each with what it
+/// compiled to.
+#[derive(Clone)]
+pub(crate) struct PlanRow {
+    pub url: TestUrl,
     pub expected: StatusRanges,
-    pub filters: Vec<String>,
+    filters: Vec<(String, Option<Matcher>)>,
+}
+
+impl PlanRow {
+    /// No segment tests every node; segments that all failed to compile test none.
+    pub fn matches(&self, name: &str) -> bool {
+        let mut compiled = self
+            .filters
+            .iter()
+            .filter_map(|(_, matcher)| matcher.as_ref());
+        self.filters.is_empty() || compiled.any(|matcher| matcher.is_match(name))
+    }
 }
 
 pub(crate) enum Source {
     Static {
         nodes: Vec<Node>,
-        names: HashSet<Arc<str>>,
+        own: HashSet<usize>,
     },
     Provider(Weak<ProxyProvider>),
 }
 
+/// Distinct for every live node.
+fn identity(node: &Node) -> usize {
+    match node {
+        Node::Leaf(leaf) => Arc::as_ptr(leaf).addr(),
+        Node::Group(group) => Arc::as_ptr(group).addr(),
+    }
+}
+
 impl Source {
     pub(crate) fn static_nodes(nodes: Vec<Node>) -> Self {
-        let names = nodes.iter().map(|node| node.name().clone()).collect();
-        Source::Static { nodes, names }
+        let own = nodes.iter().map(identity).collect();
+        Source::Static { nodes, own }
     }
 }
 
@@ -46,33 +68,20 @@ struct Memo {
 
 /// One health-check schedule: the nodes it tests, the URLs, and how often.
 pub struct Check {
-    id: String,
     source: Source,
-    url: String,
+    main: Option<Arc<PlanRow>>,
     timeout: Option<Duration>,
     interval: AtomicU64,
     lazy: bool,
-    expected: StatusRanges,
-    extras: Mutex<Vec<(Extra, Option<Matcher>)>>,
+    extras: Mutex<Vec<Arc<PlanRow>>>,
     base: Instant,
     last_touch: AtomicU64,
     kick: Notify,
     round: tokio::sync::Mutex<Memo>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckSpec {
-    pub url: String,
-    pub interval: Duration,
-    pub timeout: Option<Duration>,
-    pub lazy: bool,
-    pub expected: StatusRanges,
-    pub extras: Vec<Extra>,
-}
-
 pub struct CheckParams {
-    pub id: String,
-    pub url: String,
+    pub url: Option<TestUrl>,
     pub timeout_ms: u32,
     pub interval_secs: u32,
     pub lazy: bool,
@@ -81,11 +90,17 @@ pub struct CheckParams {
 
 impl Check {
     pub(crate) fn new(params: CheckParams, source: Source) -> Arc<Check> {
-        let no_url = params.url.is_empty();
+        let main = params.url.map(|url| {
+            Arc::new(PlanRow {
+                url,
+                expected: params.expected,
+                filters: Vec::new(),
+            })
+        });
+        let no_url = main.is_none();
         Arc::new(Check {
-            id: params.id,
             source,
-            url: params.url,
+            main,
             timeout: (params.timeout_ms > 0)
                 .then(|| Duration::from_millis(u64::from(params.timeout_ms))),
             interval: AtomicU64::new(if no_url {
@@ -94,11 +109,6 @@ impl Check {
                 u64::from(params.interval_secs)
             }),
             lazy: params.lazy,
-            expected: if no_url {
-                StatusRanges::default()
-            } else {
-                params.expected
-            },
             extras: Mutex::new(Vec::new()),
             base: Instant::now(),
             last_touch: AtomicU64::new(0),
@@ -107,24 +117,17 @@ impl Check {
         })
     }
 
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    pub fn expected(&self) -> &StatusRanges {
-        &self.expected
+    pub fn url(&self) -> Option<&TestUrl> {
+        self.main.as_ref().map(|row| &row.url)
     }
 
     pub fn interval(&self) -> Duration {
         Duration::from_secs(self.interval.load(Ordering::Relaxed))
     }
 
-    pub fn is_auto(&self) -> bool {
-        self.interval.load(Ordering::Relaxed) != 0
+    pub(crate) fn period(&self) -> Option<Duration> {
+        let interval = self.interval();
+        (!interval.is_zero()).then_some(interval)
     }
 
     pub fn touch(&self) {
@@ -151,15 +154,14 @@ impl Check {
 
     /// A group using a provider asks for its own URL to be tested too. A
     /// provider without a schedule of its own adopts the group's interval.
-    pub fn register_extra(
+    pub(crate) fn register_extra(
         &self,
-        url: &str,
+        url: &TestUrl,
         expected: &StatusRanges,
         filter: &str,
         interval_secs: u32,
     ) {
-        let url = url.trim();
-        if url.is_empty() || url == self.url {
+        if self.url() == Some(url) {
             return;
         }
         let _ = self.interval.compare_exchange(
@@ -169,59 +171,38 @@ impl Check {
             Ordering::Relaxed,
         );
         let mut extras = lock(&self.extras);
-        let position = match extras.iter().position(|(extra, _)| extra.url == url) {
+        let position = match extras.iter().position(|extra| &extra.url == url) {
             Some(position) => position,
             None => {
-                extras.push((
-                    Extra {
-                        url: url.to_string(),
-                        expected: expected.clone(),
-                        filters: Vec::new(),
-                    },
-                    None,
-                ));
+                extras.push(Arc::new(PlanRow {
+                    url: url.clone(),
+                    expected: expected.clone(),
+                    filters: Vec::new(),
+                }));
                 extras.len() - 1
             }
         };
-        if let Some((extra, matcher)) = extras.get_mut(position) {
-            for part in filter.trim().split('`') {
-                let part = part.trim();
-                if !part.is_empty() && !extra.filters.iter().any(|known| known == part) {
-                    extra.filters.push(part.to_string());
+        if let Some(extra) = extras.get_mut(position).map(Arc::make_mut) {
+            for part in filter.trim().split('`').map(str::trim) {
+                if !part.is_empty() && !extra.filters.iter().any(|(known, _)| known == part) {
+                    let compiled = compile_pattern(part, false).ok();
+                    extra.filters.push((part.to_string(), compiled));
                 }
             }
-            *matcher = if extra.filters.is_empty() {
-                None
-            } else {
-                compile_pattern(&extra.filters.join("|"), false).ok()
-            };
         }
     }
 
-    pub fn spec(&self) -> CheckSpec {
-        CheckSpec {
-            url: self.url.clone(),
-            interval: self.interval(),
-            timeout: self.timeout,
-            lazy: self.lazy,
-            expected: self.expected.clone(),
-            extras: lock(&self.extras)
-                .iter()
-                .map(|(extra, _)| extra.clone())
-                .collect(),
-        }
-    }
-
-    /// The timeout the config names for this URL, if this schedule tests it.
-    pub fn timeout_for(&self, url: &str) -> Option<Duration> {
-        let url = url.trim();
-        let timeout = self.timeout?;
-        if url.is_empty() {
-            return None;
-        }
-        let tested =
-            url == self.url || lock(&self.extras).iter().any(|(extra, _)| extra.url == url);
-        tested.then_some(timeout)
+    pub(crate) fn row(&self, url: &TestUrl) -> Option<Arc<PlanRow>> {
+        self.main
+            .iter()
+            .find(|row| &row.url == url)
+            .cloned()
+            .or_else(|| {
+                lock(&self.extras)
+                    .iter()
+                    .find(|row| &row.url == url)
+                    .cloned()
+            })
     }
 
     pub fn timeout(&self) -> Option<Duration> {
@@ -256,24 +237,26 @@ impl Check {
         }
     }
 
-    pub fn covers(&self, name: &str) -> bool {
-        match &self.source {
-            Source::Static { names, .. } => names.contains(name),
-            Source::Provider(provider) => provider
-                .upgrade()
-                .is_some_and(|p| p.nodes().get(name).is_some()),
+    /// Whether this schedule tests `node` itself, not merely one of its name.
+    pub(crate) fn covers(&self, node: &Node) -> bool {
+        match (&self.source, node) {
+            (Source::Static { own, .. }, node) => own.contains(&identity(node)),
+            (Source::Provider(provider), Node::Leaf(leaf)) => provider.upgrade().is_some_and(|p| {
+                let nodes = p.nodes();
+                nodes
+                    .get(leaf.name())
+                    .is_some_and(|own| Arc::ptr_eq(own, leaf))
+            }),
+            (Source::Provider(_), Node::Group(_)) => false,
         }
     }
 
-    pub(crate) fn plan(&self) -> Vec<(String, StatusRanges, Option<Matcher>)> {
-        let mut plan = vec![(self.url.clone(), self.expected.clone(), None)];
-        let extras = lock(&self.extras);
-        plan.extend(
-            extras.iter().map(|(extra, matcher)| {
-                (extra.url.clone(), extra.expected.clone(), matcher.clone())
-            }),
-        );
-        plan
+    pub(crate) fn plan(&self) -> Vec<Arc<PlanRow>> {
+        self.main
+            .iter()
+            .chain(lock(&self.extras).iter())
+            .cloned()
+            .collect()
     }
 
     /// Callers arriving while a round runs wait for it and share its result,
@@ -305,11 +288,12 @@ impl Check {
     }
 }
 
-pub(crate) async fn process(check: Arc<Check>, owner: Weak<Outbounds>, stop: CancellationToken) {
-    let period = check.interval();
-    if period.is_zero() {
-        return;
-    }
+pub(crate) async fn process(
+    check: Arc<Check>,
+    owner: Weak<Outbounds>,
+    stop: CancellationToken,
+    period: Duration,
+) {
     let mut ticker = interval_at(Instant::now() + period, period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut first = true;
@@ -336,62 +320,59 @@ pub(crate) async fn process(check: Arc<Check>, owner: Weak<Outbounds>, stop: Can
     }
 }
 
-struct Running {
-    spec: CheckSpec,
-    cancel: CancellationToken,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Keeps one task per schedule that runs on its own, restarting it when its
-/// spec changed and cancelling it when the schedule is gone.
-#[derive(Default)]
-pub(crate) struct Supervisor {
-    running: HashMap<String, Running>,
-    restarts: u64,
-}
+    use crate::tests::key;
 
-impl Supervisor {
-    pub fn reconcile(
-        &mut self,
-        checks: &[Arc<Check>],
-        owner: &Weak<Outbounds>,
-        stop: &CancellationToken,
-        tasks: &concord_common::Tasks,
-    ) {
-        let wanted: HashMap<&str, &Arc<Check>> = checks
-            .iter()
-            .filter(|check| check.is_auto())
-            .map(|check| (check.id(), check))
-            .collect();
-        self.running.retain(|id, running| {
-            let keep = wanted.contains_key(id.as_str());
-            if !keep {
-                running.cancel.cancel();
-            }
-            keep
-        });
-        for (id, check) in wanted {
-            let spec = check.spec();
-            if let Some(running) = self.running.get(id) {
-                if running.spec == spec {
-                    continue;
-                }
-                running.cancel.cancel();
-                self.restarts += 1;
-            }
-            let cancel = stop.child_token();
-            tasks.spawn(process((*check).clone(), owner.clone(), cancel.clone()));
-            self.running
-                .insert(id.to_string(), Running { spec, cancel });
-        }
+    fn test_check() -> Arc<Check> {
+        Check::new(
+            CheckParams {
+                url: Some(key("http://default.test/")),
+                timeout_ms: 1000,
+                interval_secs: 60,
+                lazy: true,
+                expected: StatusRanges::default(),
+            },
+            Source::static_nodes(Vec::new()),
+        )
     }
 
-    #[cfg(test)]
-    pub fn running(&self) -> usize {
-        self.running.len()
+    fn plan_matches(check: &Check, url: &TestUrl, name: &str) -> bool {
+        let row = check.plan().into_iter().find(|row| &row.url == url);
+        row.expect("registered url").matches(name)
     }
 
-    #[cfg(test)]
-    pub fn restarts(&self) -> u64 {
-        self.restarts
+    #[test]
+    fn extra_filters_isolate_inline_flags_and_invalid_patterns() {
+        let check = test_check();
+        let expected = StatusRanges::default();
+        let flags = key("http://flags.test/");
+        check.register_extra(&flags, &expected, "(?i)hk", 60);
+        check.register_extra(&flags, &expected, "JP", 60);
+        assert!(plan_matches(&check, &flags, "HK-1"));
+        assert!(plan_matches(&check, &flags, "hk-1"));
+        assert!(plan_matches(&check, &flags, "JP-1"));
+        assert!(
+            !plan_matches(&check, &flags, "jp-1"),
+            "inline (?i) from one group must not leak into another group's filter"
+        );
+
+        let mixed = key("http://bad.test/");
+        check.register_extra(&mixed, &expected, "hk", 60);
+        check.register_extra(&mixed, &expected, "(invalid", 60);
+        assert!(plan_matches(&check, &mixed, "hk-1"));
+        assert!(
+            !plan_matches(&check, &mixed, "us-1"),
+            "an invalid regex must not discard valid filters or widen to all proxies"
+        );
+
+        let invalid = key("http://onlybad.test/");
+        check.register_extra(&invalid, &expected, "(bad", 60);
+        assert!(
+            !plan_matches(&check, &invalid, "any"),
+            "a solely invalid filter must not silently match every proxy"
+        );
     }
 }

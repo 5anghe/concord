@@ -4,7 +4,7 @@ use std::sync::Arc;
 use concord_common::{
     Address, FlowMeta, InboundInfo, InboundKind, Network, ProcessInfo, RouteState,
 };
-use concord_config::rule::parse_rule;
+use concord_config::rule::{RuleLines, parse_rule};
 use indexmap::IndexMap;
 
 use crate::geo::GeoStore;
@@ -53,7 +53,8 @@ impl Kit {
             .iter()
             .map(|(name, lines)| (name.to_string(), defs(lines)))
             .collect();
-        RouteProgram::compile(&defs(lines), &sub_rules, &self.env(merge_min))
+        let rules: RuleLines = lines.iter().copied().collect();
+        RouteProgram::compile_lines(&rules, &sub_rules, &self.env(merge_min))
             .unwrap_or_else(|err| panic!("{err}"))
     }
 }
@@ -182,8 +183,7 @@ pub(crate) fn drive(
         assert!(guard < 100_000, "the run does not end");
         match run.step(&meta, &state, &ctx) {
             Step::Done => {
-                trace.observed = run.take_observed();
-                trace.http_pending = run.http_pending();
+                (trace.observed, trace.http_pending) = run.finish();
                 return trace;
             }
             Step::NeedIp => {
@@ -213,8 +213,7 @@ pub(crate) fn drive(
                     "PASS" => run.skip(),
                     _ if accept_first => {
                         trace.accepted = trace.candidates.last().cloned();
-                        trace.observed = run.take_observed();
-                        trace.http_pending = run.http_pending();
+                        (trace.observed, trace.http_pending) = run.finish();
                         return trace;
                     }
                     _ => run.skip(),

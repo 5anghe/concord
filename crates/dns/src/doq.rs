@@ -7,7 +7,7 @@ use concord_tls::TlsOptions;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
-use crate::client::{Client, Params, checked, decode, encode, with_random_id, with_timeout};
+use crate::client::{Client, Params, by_deadline, checked, decode, encode};
 use crate::dialer::{Connector, Cx};
 use crate::shared_dial::SharedDial;
 
@@ -102,15 +102,18 @@ impl DoqClient {
 impl Client for DoqClient {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
-        let mut query = with_random_id(req);
+        let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        let mut resp = with_timeout(self.session.exchange(
-            |(_, conn)| conn.close_reason().is_none(),
-            || self.dial(cx),
-            async |session| checked(&query, Self::round_trip(&session.1, &bytes).await?),
-            close,
-        ))
+        let mut resp = by_deadline(
+            cx,
+            self.session.exchange(
+                |(_, conn)| conn.close_reason().is_none(),
+                || self.dial(cx),
+                async |session| checked(&query, Self::round_trip(&session.1, &bytes).await?),
+                close,
+            ),
+        )
         .await?;
         resp.metadata.id = original;
         Ok(resp)

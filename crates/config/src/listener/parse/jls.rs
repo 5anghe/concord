@@ -1,3 +1,5 @@
+use concord_common::{Address, addr::split_inner_host_port};
+
 use super::super::{JlsServer, JlsUser};
 use super::{R, skip, user_list};
 use crate::error::Result;
@@ -11,7 +13,7 @@ pub(super) fn jls(f: &mut Fields<'_>) -> Result<Option<R<JlsServer>>> {
         return Ok(None);
     };
     let enable = block.boolean("enable")?;
-    let users = user_list(&mut block, "users", &["username", "password"])?;
+    let users = user_list(&mut block, "users", jls_user)?;
     let sni = block.string("sni")?;
     let dest = block.string("dest")?;
     let alpn = block.strings("alpn")?;
@@ -35,10 +37,17 @@ pub(super) fn jls(f: &mut Fields<'_>) -> Result<Option<R<JlsServer>>> {
     )))
 }
 
+pub(super) fn jls_user(u: &mut Fields<'_>) -> Result<JlsUser> {
+    Ok(JlsUser {
+        username: u.string("username")?,
+        password: u.string("password")?,
+    })
+}
+
 fn checked(
     dest: String,
     mut sni: String,
-    raw_users: Vec<Vec<String>>,
+    users: Vec<JlsUser>,
     alpn: Vec<String>,
     proxy: String,
     rate_limit: u64,
@@ -46,50 +55,29 @@ fn checked(
     if dest.is_empty() {
         return skip("jls: dest is required");
     }
-    let Some(dest_host) = split_host_port(&dest) else {
+    let Some((dest_host, port)) = split_inner_host_port(&dest) else {
         return skip(format!("jls: invalid dest address {dest:?}"));
     };
     if sni.is_empty() {
         sni = dest_host.to_owned();
     }
-    if raw_users.is_empty() {
+    if users.is_empty() {
         return skip("jls: at least one user is required");
     }
-    let mut users = Vec::with_capacity(raw_users.len());
-    for mut entry in raw_users {
-        let username = entry.remove(0);
-        let password = entry.remove(0);
-        if username.is_empty() {
+    for user in &users {
+        if user.username.is_empty() {
             return skip("jls: username is required");
         }
-        if password.is_empty() {
+        if user.password.is_empty() {
             return skip("jls: password is required");
         }
-        users.push(JlsUser { username, password });
     }
     Ok(JlsServer {
         users,
         sni,
-        dest,
+        dest: Address::new(dest_host, port),
         alpn,
         proxy,
         rate_limit,
     })
-}
-
-/// Splits `host:port` (including bracketed IPv6 `[::1]:443`) as Go's `net.SplitHostPort` does.
-pub(super) fn split_host_port(addr: &str) -> Option<&str> {
-    if let Some(rest) = addr.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
-        let port = after.strip_prefix(':')?;
-        if host.is_empty() || port.parse::<u16>().is_err() {
-            return None;
-        }
-        return Some(host);
-    }
-    let (host, port) = addr.rsplit_once(':')?;
-    if host.is_empty() || host.contains(':') || port.parse::<u16>().is_err() {
-        return None;
-    }
-    Some(host)
 }

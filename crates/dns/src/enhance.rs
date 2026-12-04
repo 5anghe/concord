@@ -16,7 +16,7 @@ use crate::fakeip::FakeIpPool;
 use crate::lru::LruCache;
 use crate::matchers::Skipper;
 use crate::msg;
-use crate::resolver::Group;
+use crate::resolver::{Asked, Group};
 use std::sync::Arc;
 
 const MAPPING_SIZE: usize = 4096;
@@ -102,10 +102,6 @@ enum Stage {
 
 type Served<'a> = Pin<Box<dyn Future<Output = io::Result<Message>> + Send + 'a>>;
 
-fn query_host(req: &Message) -> String {
-    msg::msg_domain(req)
-}
-
 impl Resolver {
     fn stage_after(&self, from: Option<Stage>) -> Stage {
         let en = &self.enhancer;
@@ -131,40 +127,51 @@ impl Resolver {
     /// The server-side handler chain of mihomo: hosts, fake-ip, mapping, then
     /// the resolver.
     pub(crate) async fn serve(&self, req: &Message, initiator: Initiator) -> io::Result<Message> {
-        if req.queries.is_empty() {
-            return Err(io::Error::other("at least one question is required"));
-        }
-        self.serve_stage(self.stage_after(None), req.clone(), initiator)
+        let asked = Asked::of(req)?.to_owned();
+        self.serve_stage(self.stage_after(None), asked, initiator)
             .await
     }
 
-    fn next_stage<'a>(&'a self, from: Stage, req: Message, initiator: Initiator) -> Served<'a> {
-        self.serve_stage(self.stage_after(Some(from)), req, initiator)
+    fn next_stage<'a>(
+        &'a self,
+        from: Stage,
+        asked: Asked<'static>,
+        initiator: Initiator,
+    ) -> Served<'a> {
+        self.serve_stage(self.stage_after(Some(from)), asked, initiator)
     }
 
-    fn serve_stage<'a>(&'a self, stage: Stage, req: Message, initiator: Initiator) -> Served<'a> {
+    fn serve_stage<'a>(
+        &'a self,
+        stage: Stage,
+        asked: Asked<'static>,
+        initiator: Initiator,
+    ) -> Served<'a> {
         Box::pin(async move {
             match stage {
-                Stage::Hosts => self.hosts_stage(req, initiator).await,
-                Stage::Mesh => match self.mesh_answer(&req).await {
+                Stage::Hosts => self.hosts_stage(asked, initiator).await,
+                Stage::Mesh => match self.mesh_answer(asked.message()).await {
                     Some(answer) => answer,
-                    None => self.next_stage(Stage::Mesh, req, initiator).await,
+                    None => self.next_stage(Stage::Mesh, asked, initiator).await,
                 },
-                Stage::FakeIp => self.fake_ip_stage(req, initiator).await,
-                Stage::Mapping => self.mapping_stage(req, initiator).await,
-                Stage::Resolver => self.resolver_stage(req, initiator).await,
+                Stage::FakeIp => self.fake_ip_stage(asked, initiator).await,
+                Stage::Mapping => self.mapping_stage(asked, initiator).await,
+                Stage::Resolver => self.resolver_stage(asked, initiator).await,
             }
         })
     }
 
-    async fn hosts_stage(&self, req: Message, initiator: Initiator) -> io::Result<Message> {
-        let Some(query) = msg::first_query(&req).cloned() else {
-            return self.next_stage(Stage::Hosts, req, initiator).await;
-        };
+    async fn hosts_stage(
+        &self,
+        asked: Asked<'static>,
+        initiator: Initiator,
+    ) -> io::Result<Message> {
+        let query = asked.query().clone();
         if !msg::is_ip_request(&query) {
-            return self.next_stage(Stage::Hosts, req, initiator).await;
+            return self.next_stage(Stage::Hosts, asked, initiator).await;
         }
-        let host = query_host(&req);
+        let req = asked.message();
+        let host = msg::query_domain(&query);
         let qtype = query.query_type;
         if let Some(script) = self.hosts.script_for(&host) {
             if let Some(mut resp) = self.scripts.kept_reply(&script, &host, qtype) {
@@ -173,7 +180,7 @@ impl Resolver {
                 return Ok(resp);
             }
             let generation = self.scripts.generation();
-            let mut resp = msg::empty_answer(&req);
+            let mut resp = msg::empty_answer(req);
             match self.scripts.answer(&script, &host).await {
                 DnsScriptAnswer::Addresses { ips, ttl } => {
                     let ttl = ttl.map_or(HOSTS_TTL, |ttl| {
@@ -183,11 +190,11 @@ impl Resolver {
                 }
                 DnsScriptAnswer::Servers(servers) => {
                     resp = self
-                        .ask_script_servers(&script, &host, generation, &servers, &req, initiator)
+                        .ask_script_servers(&script, &host, generation, &servers, req, initiator)
                         .await?;
                 }
                 DnsScriptAnswer::Resolve => {
-                    return self.next_stage(Stage::Hosts, req, initiator).await;
+                    return self.next_stage(Stage::Hosts, asked, initiator).await;
                 }
             }
             return Ok(resp);
@@ -196,13 +203,10 @@ impl Resolver {
         let (record, matched) = self.hosts.search(&host, want_domain);
         if !matched {
             if let Some(record) = record.filter(|record| record.is_domain) {
-                let mut rewritten = req.clone();
-                if let (Some(q), Some(name)) = (
-                    rewritten.queries.first_mut(),
-                    msg::fqdn_name(&record.domain),
-                ) {
-                    q.name = name;
-                }
+                let rewritten = match msg::fqdn_name(&record.domain) {
+                    Some(name) => asked.renamed(name),
+                    None => asked.to_owned(),
+                };
                 let mut resp = self.next_stage(Stage::Hosts, rewritten, initiator).await?;
                 resp.metadata.id = req.metadata.id;
                 resp.queries = req.queries.clone();
@@ -211,12 +215,12 @@ impl Resolver {
                 }
                 return Ok(resp);
             }
-            return self.next_stage(Stage::Hosts, req, initiator).await;
+            return self.next_stage(Stage::Hosts, asked, initiator).await;
         }
         let Some(record) = record else {
-            return self.next_stage(Stage::Hosts, req, initiator).await;
+            return self.next_stage(Stage::Hosts, asked, initiator).await;
         };
-        let mut resp = msg::empty_answer(&req);
+        let mut resp = msg::empty_answer(req);
         match qtype {
             RecordType::A | RecordType::AAAA => {
                 self.push_ips(&mut resp, &query, &host, &record.ips, HOSTS_TTL);
@@ -226,7 +230,7 @@ impl Resolver {
                     resp.answers.insert(0, cname);
                 }
             }
-            _ => return self.next_stage(Stage::Hosts, req, initiator).await,
+            _ => return self.next_stage(Stage::Hosts, asked, initiator).await,
         }
         Ok(resp)
     }
@@ -246,19 +250,22 @@ impl Resolver {
         }
     }
 
-    async fn fake_ip_stage(&self, req: Message, initiator: Initiator) -> io::Result<Message> {
+    async fn fake_ip_stage(
+        &self,
+        asked: Asked<'static>,
+        initiator: Initiator,
+    ) -> io::Result<Message> {
         let en = &self.enhancer;
-        let Some(query) = msg::first_query(&req).cloned() else {
-            return self.next_stage(Stage::FakeIp, req, initiator).await;
-        };
-        let host = query_host(&req);
+        let query = asked.query().clone();
+        let req = asked.message();
+        let host = msg::query_domain(&query);
         let qtype = query.query_type;
         if en
             .skipper
             .as_ref()
             .is_some_and(|skipper| skipper.should_skip(&host))
         {
-            let resp = self.next_stage(Stage::FakeIp, req, initiator).await;
+            let resp = self.next_stage(Stage::FakeIp, asked, initiator).await;
             return resp.map(|mut resp| {
                 if matches!(qtype, RecordType::HTTPS | RecordType::SVCB) {
                     msg::strip_ip_hints(&mut resp);
@@ -270,30 +277,34 @@ impl Resolver {
             RecordType::A => {
                 let Some(IpAddr::V4(ip)) = en.pool4.as_ref().and_then(|pool| pool.lookup(&host))
                 else {
-                    return Ok(msg::empty_answer(&req));
+                    return Ok(msg::empty_answer(req));
                 };
                 msg::a_record(&query.name, FAKE_RECORD_TTL, ip)
             }
             RecordType::AAAA => {
                 let Some(IpAddr::V6(ip)) = en.pool6.as_ref().and_then(|pool| pool.lookup(&host))
                 else {
-                    return Ok(msg::empty_answer(&req));
+                    return Ok(msg::empty_answer(req));
                 };
                 msg::aaaa_record(&query.name, FAKE_RECORD_TTL, ip)
             }
-            RecordType::SVCB | RecordType::HTTPS => return Ok(msg::empty_answer(&req)),
-            _ => return self.next_stage(Stage::FakeIp, req, initiator).await,
+            RecordType::SVCB | RecordType::HTTPS => return Ok(msg::empty_answer(req)),
+            _ => return self.next_stage(Stage::FakeIp, asked, initiator).await,
         };
-        let mut resp = msg::empty_answer(&req);
+        let mut resp = msg::empty_answer(req);
         resp.answers.push(record);
         msg::set_msg_ttl(&mut resp, en.fake_ttl);
         Ok(resp)
     }
 
-    async fn mapping_stage(&self, req: Message, initiator: Initiator) -> io::Result<Message> {
-        let is_ip = msg::first_query(&req).is_some_and(msg::is_ip_request);
-        let host = query_host(&req);
-        let (resp, queries) = traced(self.next_stage(Stage::Mapping, req, initiator)).await;
+    async fn mapping_stage(
+        &self,
+        asked: Asked<'static>,
+        initiator: Initiator,
+    ) -> io::Result<Message> {
+        let is_ip = msg::is_ip_request(asked.query());
+        let host = msg::query_domain(asked.query());
+        let (resp, queries) = traced(self.next_stage(Stage::Mapping, asked, initiator)).await;
         let resp = resp?;
         if is_ip {
             for ip in msg::answer_ips(&resp) {
@@ -306,17 +317,22 @@ impl Resolver {
         Ok(resp)
     }
 
-    async fn resolver_stage(&self, req: Message, initiator: Initiator) -> io::Result<Message> {
-        let qtype = msg::first_query(&req).map(|q| q.query_type);
-        if !self.enhancer.ipv6 && qtype == Some(RecordType::AAAA) {
-            return Ok(msg::empty_answer(&req));
+    async fn resolver_stage(
+        &self,
+        asked: Asked<'static>,
+        initiator: Initiator,
+    ) -> io::Result<Message> {
+        let req = asked.message();
+        let qtype = asked.query().query_type;
+        if !self.enhancer.ipv6 && qtype == RecordType::AAAA {
+            return Ok(msg::empty_answer(req));
         }
         let group: &Arc<Group> = &self.main;
-        let mut resp = group.exchange(&req, initiator).await?;
+        let mut resp = group.exchange_asked(&asked, initiator).await?;
         let rcode = resp.metadata.response_code;
-        msg::set_reply(&mut resp, &req, rcode);
+        msg::set_reply(&mut resp, req, rcode);
         resp.metadata.authoritative = true;
-        if !self.enhancer.ipv6 && matches!(qtype, Some(RecordType::HTTPS | RecordType::SVCB)) {
+        if !self.enhancer.ipv6 && matches!(qtype, RecordType::HTTPS | RecordType::SVCB) {
             msg::strip_ipv6_hints(&mut resp);
         }
         Ok(resp)

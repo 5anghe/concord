@@ -298,10 +298,6 @@ impl RouteProgram {
         }
     }
 
-    pub fn stats_enabled(&self) -> bool {
-        self.stats_active.load(Ordering::Relaxed)
-    }
-
     /// Toggles temporary disable state for top-level rules by index. Out-of-range indices
     /// are ignored; returns `true` if any rule's state changed.
     pub fn set_disabled(&self, updates: impl IntoIterator<Item = (usize, bool)>) -> bool {

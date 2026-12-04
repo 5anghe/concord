@@ -367,8 +367,12 @@ fn cancelled_proxy_replace_repairs_the_cache_when_the_live_body_is_retried() {
             assert_eq!(names(&rig, "g"), ["published"]);
             drop(replace);
 
+            // A late initial load must not publish what the cancelled write left behind.
+            provider.initial().await.unwrap();
+            assert_eq!(names(&rig, "g"), ["published"]);
             provider.side_load(a.as_bytes()).await.unwrap();
-            assert_eq!(provider.version(), version);
+            assert!(provider.version() <= version + 1);
+            assert_eq!(names(&rig, "g"), ["published"]);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), a);
             let fresh = Rig::new(HTTP_PROVIDER);
             let reloaded = fresh.out.provider("p").unwrap();
@@ -377,6 +381,26 @@ fn cancelled_proxy_replace_repairs_the_cache_when_the_live_body_is_retried() {
             assert_eq!(names(&fresh, "g"), ["published"]);
             assert!(lock(&fresh.fetcher.requests).is_empty());
         });
+}
+
+#[tokio::test]
+async fn a_late_first_download_does_not_replace_a_side_load() {
+    let rig = Rig::new(HTTP_PROVIDER);
+    let held = rig
+        .fetcher
+        .serve_held("http://sub.test/list", &list(&["downloaded"]));
+    let provider = rig.out.provider("p").unwrap().clone();
+    let first = tokio::spawn({
+        let provider = provider.clone();
+        async move { provider.initial().await }
+    });
+    held.entered.notified().await;
+    let loaded = list(&["loaded"]);
+    provider.side_load(loaded.as_bytes()).await.unwrap();
+    held.release.notify_one();
+    first.await.unwrap().unwrap();
+    assert_eq!(names(&rig, "g"), ["loaded"]);
+    assert_eq!(std::fs::read_to_string(provider.path()).unwrap(), loaded);
 }
 
 #[tokio::test]
@@ -713,9 +737,17 @@ async fn oversized_subscription_userinfo_is_neither_published_nor_written_to_sid
 
 #[tokio::test]
 async fn http_provider_initial_warns_on_oversized_cache_and_falls_back_to_network() {
-    use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
-    use tracing::instrument::WithSubscriber as _;
+    concord_test_support::in_test_process(
+        "tests::providers::http_provider_initial_warns_on_oversized_cache_and_falls_back_to_network",
+        exercise_oversized_cache_warning(),
+    )
+    .await;
+}
 
+async fn exercise_oversized_cache_warning() {
+    use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+    let warns = WarnCapture::default();
+    tracing::subscriber::set_global_default(warns.clone()).unwrap();
     let rig = Rig::new(HTTP_PROVIDER);
     let provider = rig.out.provider("p").unwrap();
     let path = provider.path();
@@ -725,12 +757,7 @@ async fn http_provider_initial_warns_on_oversized_cache_and_falls_back_to_networ
 
     rig.fetcher
         .serve_with("http://sub.test/list", 200, &[], &list(&["from-http"]));
-    let warns = WarnCapture::default();
-    provider
-        .initial()
-        .with_subscriber(warns.clone())
-        .await
-        .unwrap();
+    provider.initial().await.unwrap();
     assert_eq!(names(&rig, "g"), ["from-http"]);
     assert!(
         warns.messages().iter().any(|m| {
@@ -743,20 +770,21 @@ async fn http_provider_initial_warns_on_oversized_cache_and_falls_back_to_networ
 
 #[tokio::test]
 async fn http_provider_initial_warns_on_bad_cache_and_falls_back_to_network() {
-    use tracing::instrument::WithSubscriber as _;
+    concord_test_support::in_test_process(
+        "tests::providers::http_provider_initial_warns_on_bad_cache_and_falls_back_to_network",
+        exercise_bad_cache_warning(),
+    )
+    .await;
+}
 
+async fn exercise_bad_cache_warning() {
+    let warns = WarnCapture::default();
+    tracing::subscriber::set_global_default(warns.clone()).unwrap();
     let rig = Rig::new(HTTP_PROVIDER);
     write_file(&rig, "proxies: [");
     rig.fetcher
         .serve_with("http://sub.test/list", 200, &[], &list(&["from-http"]));
-    let warns = WarnCapture::default();
-    rig.out
-        .provider("p")
-        .unwrap()
-        .initial()
-        .with_subscriber(warns.clone())
-        .await
-        .unwrap();
+    rig.out.provider("p").unwrap().initial().await.unwrap();
     assert_eq!(names(&rig, "g"), ["from-http"]);
     assert_eq!(
         warns

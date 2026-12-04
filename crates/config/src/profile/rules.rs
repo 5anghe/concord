@@ -9,7 +9,10 @@ use crate::error::{ConfigError, Result};
 use crate::mitm::modules::Modules;
 use crate::proxy::Capabilities;
 use crate::report::LoadReport;
-use crate::rule::{Cond, RuleDef, RuleLines, SubRuleError, parse_rule, verify_sub_rules};
+use crate::rule::{
+    Cond, RuleDef, RuleLines, SubRuleError, parse_rule, resolve_sub_target, sub_rule_section,
+    verify_sub_rules,
+};
 
 enum Scope<'a> {
     Top,
@@ -48,7 +51,8 @@ pub(super) fn checked_rules(
             index,
             rule,
         } => ConfigError::new(format!(
-            "sub-rules[{source}][{index}] [{rule}] error: sub-rule [{}] not found",
+            "{}[{index}] [{rule}] error: sub-rule [{}] not found",
+            sub_rule_section(source),
             rule.target
         )),
     })?;
@@ -120,7 +124,7 @@ fn each_checked_rule<'a>(
 ) -> Result<()> {
     let path = match scope {
         Scope::Top => Cow::Borrowed("rules"),
-        Scope::Sub(name) => Cow::Owned(format!("sub-rules[{name}]")),
+        Scope::Sub(name) => Cow::Owned(sub_rule_section(name)),
     };
     let mut types: Vec<&'static str> = Vec::new();
     let mut matched = false;
@@ -145,20 +149,25 @@ fn each_checked_rule<'a>(
                 "rule type {unsupported} is not supported by this core"
             )));
         }
-        let proxy = is_builtin(&rule.target) || ctx.names.resolves(&rule.target);
-        if !matches!(rule.cond, Cond::SubRule(_)) {
-            if !proxy {
-                return Err(fail(&format!("proxy [{}] not found", rule.target)));
+        let proxy = || is_builtin(&rule.target) || ctx.names.resolves(&rule.target);
+        if matches!(rule.cond, Cond::SubRule(_)) {
+            if let Scope::Top = scope {
+                let named = ctx.sub_rules.contains_key(&rule.target).then_some(true);
+                let matches_sub_rule = resolve_sub_target(named, false, proxy)
+                    .ok_or_else(|| fail(&format!("sub-rule [{}] not found", rule.target)))?;
+                if !matches_sub_rule {
+                    report.info(
+                        "rule_never_matches",
+                        format!("{path}[{index}]"),
+                        format!(
+                            "SUB-RULE target {} is not a sub-rule, so the rule never matches",
+                            rule.target
+                        ),
+                    );
+                }
             }
-        } else if matches!(scope, Scope::Top) && !ctx.sub_rules.contains_key(&rule.target) {
-            if !proxy {
-                return Err(fail(&format!("sub-rule [{}] not found", rule.target)));
-            }
-            let message = format!(
-                "SUB-RULE target {} is not a sub-rule, so the rule never matches",
-                rule.target
-            );
-            report.info("rule_never_matches", format!("{path}[{index}]"), message);
+        } else if !proxy() {
+            return Err(fail(&format!("proxy [{}] not found", rule.target)));
         }
         let mut sets = Vec::new();
         rule.cond.rule_sets(&mut sets);

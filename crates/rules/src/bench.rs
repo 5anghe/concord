@@ -55,7 +55,7 @@ fn sweep(program: &RouteProgram, kit: &Kit, flows: &[Flow]) -> Vec<u128> {
                     ..
                 } => run.skip_pass_rule(),
                 Step::Candidate { .. } => {
-                    let _ = std::hint::black_box(run.take_observed());
+                    let _ = std::hint::black_box(run.finish());
                     break;
                 }
                 Step::Done => break,
@@ -96,7 +96,7 @@ fn sweep_mean_ns(program: &RouteProgram, kit: &Kit, flows: &[Flow], rounds: usiz
                         ..
                     } => run.skip_pass_rule(),
                     Step::Candidate { .. } => {
-                        let _ = std::hint::black_box(run.take_observed());
+                        let _ = std::hint::black_box(run.finish());
                         break;
                     }
                     Step::Done => break,

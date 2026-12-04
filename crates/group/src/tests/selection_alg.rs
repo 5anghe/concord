@@ -1,3 +1,6 @@
+use super::key;
+use crate::health::History;
+use crate::health::ProbeResult;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -23,25 +26,24 @@ async fn static_covers_preserves_max_timeout_extra_urls_and_3000_node_lookup() {
     yaml.push_str("  - name: g_extra\n    type: url-test\n    url: 'http://extra.test/204'\n    timeout: 8000\n    filter: 'nomatch'\n    use: [p]\n");
 
     let rig = Rig::new(&yaml);
-    let checks = rig.out.checks();
-    let short = checks.iter().find(|c| c.id() == "group:g_short").unwrap();
+    let short = rig.out.group("g_short").unwrap();
+    let short = short.checks().next().unwrap();
     for i in 0..3000 {
-        assert!(short.covers(&format!("n{i}")));
+        assert!(short.covers(&rig.out.node(&format!("n{i}")).unwrap()));
     }
-    assert!(!short.covers("unknown"));
-    assert!(!short.covers("ghost-ts"));
+    assert!(!short.covers(&rig.out.node("prov-a").unwrap()));
 
     rig.book.get("n2999").set_delay(6000);
     let hit = rig
         .out
-        .test_delay("n2999", TEST_URL, Duration::from_secs(2))
+        .test_delay("n2999", key(TEST_URL), Duration::from_secs(2))
         .await;
     assert_eq!(hit.value, 6000);
 
     rig.book.get("n1").set_delay(4000);
     let capped = rig
         .out
-        .test_delay("n1", TEST_URL, Duration::from_secs(10))
+        .test_delay("n1", key(TEST_URL), Duration::from_secs(10))
         .await;
     assert_eq!(capped.value, -1);
 
@@ -49,14 +51,18 @@ async fn static_covers_preserves_max_timeout_extra_urls_and_3000_node_lookup() {
     rig.book.get("prov-a").set_delay(5000);
     let extra = rig
         .out
-        .test_delay("prov-a", "http://extra.test/204", Duration::from_secs(2))
+        .test_delay(
+            "prov-a",
+            key("http://extra.test/204"),
+            Duration::from_secs(2),
+        )
         .await;
     assert_eq!(extra.value, 5000);
 
     let before_events = rig.events.delays().len();
     let missing = rig
         .out
-        .test_delay("missing", TEST_URL, Duration::from_secs(2))
+        .test_delay("missing", key(TEST_URL), Duration::from_secs(2))
         .await;
     assert_eq!(missing.value, -2);
     assert_eq!(rig.events.delays().len(), before_events);
@@ -89,7 +95,8 @@ async fn smart_priority_factors_are_precomputed_once_per_member_snapshot() {
     let _ = take_table_builds();
     for round in 0..20 {
         let node = rig.out.node("node-0").unwrap();
-        node.health().record(TEST_URL, 50 + round, false, true);
+        node.health()
+            .record(History::Configured, &key(TEST_URL), completed(50 + round));
         let _ = rig.leaf_at("s1", &format!("site{round}.org"));
     }
     assert_eq!(
@@ -135,11 +142,11 @@ proxy-groups:
     let check_bits = |rig: &Rig, delays: &[(&str, Option<u16>, f64)]| {
         for &(name, delay, _) in delays {
             if let Some(ms) = delay {
-                rig.out
-                    .node(name)
-                    .unwrap()
-                    .health()
-                    .record(TEST_URL, ms, false, true);
+                rig.out.node(name).unwrap().health().record(
+                    History::Configured,
+                    &key(TEST_URL),
+                    completed(ms),
+                );
             }
         }
         let group = rig.out.group("s").unwrap();
@@ -296,10 +303,16 @@ proxy-groups:
     let node = rig.out.node("a").unwrap();
     let expected = StatusRanges::parse("200-299").unwrap();
     rig.out
-        .url_test_node(&node, TEST_URL, &expected, Duration::from_secs(5))
+        .url_test_node(
+            &node,
+            &crate::TestUrl::new(TEST_URL).unwrap(),
+            &expected,
+            Duration::from_secs(5),
+            crate::health::History::Configured,
+        )
         .await;
-    assert!(!node.health().alive_for(TEST_URL));
-    assert!(node.health().alive_for("http://other.test/"));
+    assert!(!node.health().alive_for(&key(TEST_URL)));
+    assert!(node.health().alive_for(&key("http://other.test/")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -343,7 +356,11 @@ async fn unrelated_group_records_cause_zero_rescans_and_zero_hot_row_allocs() {
     let mut pick_health_locks = 0usize;
     for i in 0..100 {
         let other = rig.out.node(&format!("other-{i}")).unwrap();
-        other.health().record(TEST_URL, 20 + i as u16, false, true);
+        other.health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(20 + i as u16),
+        );
 
         let _ = take_lock_calls();
         assert_eq!(rig.leaf("u_hot"), "hot-0");
@@ -358,7 +375,8 @@ async fn unrelated_group_records_cause_zero_rescans_and_zero_hot_row_allocs() {
     assert_eq!(take_align_scans(), 0);
 
     let hot5 = rig.out.node("hot-5").unwrap();
-    hot5.health().record(TEST_URL, 15, false, true);
+    hot5.health()
+        .record(History::Configured, &key(TEST_URL), completed(15));
     assert_eq!(rig.leaf("u_hot"), "hot-5");
     assert_eq!(rig.leaf_at("s_hot", "brand-new.org"), "hot-5");
     assert_eq!(take_url_test_scans(), 1);
@@ -391,37 +409,57 @@ proxy-groups:
 
     let node_a = rig.out.node("a").unwrap();
     let node_b = rig.out.node("b").unwrap();
-    node_b.health().record(url_a, 100, false, true);
+    node_b
+        .health()
+        .record(History::Configured, &key(url_a), completed(100));
     assert_eq!(rig.leaf("u"), "b");
-    node_a.health().record(url_a, 50, false, true);
+    node_a
+        .health()
+        .record(History::Configured, &key(url_a), completed(50));
     assert_eq!(rig.leaf("u"), "a");
-    node_b.health().record(url_a, 50, false, true);
-    node_a.health().record(url_a, 70, false, true);
+    node_b
+        .health()
+        .record(History::Configured, &key(url_a), completed(50));
+    node_a
+        .health()
+        .record(History::Configured, &key(url_a), completed(70));
     assert_eq!(rig.leaf("u"), "a");
-    node_a.health().record(url_a, 71, false, true);
+    node_a
+        .health()
+        .record(History::Configured, &key(url_a), completed(71));
     assert_eq!(rig.leaf("u"), "b");
 
     let node_x = rig.out.node("x").unwrap();
     let node_y = rig.out.node("y").unwrap();
-    node_y.health().record(url_a, 200, false, true);
+    node_y
+        .health()
+        .record(History::Configured, &key(url_a), completed(200));
     rig.store.set("up", "x");
     assert_eq!(rig.leaf("up"), "x");
-    node_x.health().record(url_b, 0, true, false);
-    assert!(!node_x.health().alive_for(url_a));
+    node_x
+        .health()
+        .record(History::Configured, &key(url_b), ProbeResult::Failed);
+    assert!(!node_x.health().alive_for(&key(url_a)));
     assert_eq!(rig.leaf("up"), "y");
-    node_x.health().record(url_b, 10, false, true);
-    assert!(node_x.health().alive_for(url_a));
+    node_x
+        .health()
+        .record(History::Configured, &key(url_b), completed(10));
+    assert!(node_x.health().alive_for(&key(url_a)));
     assert_eq!(rig.leaf("up"), "x");
     rig.store.remove("up");
 
     for _ in 0..3 {
-        node_b.health().record(url_a, 20, false, true);
+        node_b
+            .health()
+            .record(History::Configured, &key(url_a), completed(20));
     }
     assert_eq!(rig.leaf_at("s", "w1.org"), "b");
     for _ in 0..10 {
-        node_b.health().record(url_a, 0, true, false);
+        node_b
+            .health()
+            .record(History::Configured, &key(url_a), ProbeResult::Failed);
     }
-    assert_eq!(node_b.health().median_delay_for(url_a), None);
+    assert_eq!(node_b.health().median_delay_for(&key(url_a)), None);
     assert_eq!(rig.leaf_at("s", "w2.org"), "a");
 
     let up = rig.out.group("up").unwrap();
@@ -437,7 +475,9 @@ proxy-groups:
         .unwrap();
     let new_x = rig.out.node("x").unwrap();
     assert!(!old_x.same(&new_x));
-    new_x.health().record(url_a, 30, false, true);
+    new_x
+        .health()
+        .record(History::Configured, &key(url_a), completed(30));
     assert_eq!(rig.leaf("up"), "x");
     let _ = take_align_scans();
     assert_eq!(rig.leaf_at("sp", "after-reload.org"), "x");
@@ -463,7 +503,9 @@ proxy-groups:
     drop(old_sp_members);
     let _ = take_url_test_scans();
     let _ = take_table_builds();
-    old_x.health().record(url_a, 5, false, true);
+    old_x
+        .health()
+        .record(History::Configured, &key(url_a), completed(5));
     assert_eq!(rig.leaf("up"), "x");
     assert_eq!(rig.leaf_at("sp", "still-cached.org"), "x");
     assert_eq!(take_url_test_scans(), 0);
@@ -496,12 +538,22 @@ proxy-groups:
         }
         scope.spawn(|| {
             for round in 1..=200u16 {
-                a.health().record(TEST_URL, 200 - (round % 50), false, true);
-                b.health().record(TEST_URL, 50 + (round % 50), false, true);
+                a.health().record(
+                    History::Configured,
+                    &key(TEST_URL),
+                    completed(200 - (round % 50)),
+                );
+                b.health().record(
+                    History::Configured,
+                    &key(TEST_URL),
+                    completed(50 + (round % 50)),
+                );
             }
             for _ in 0..10 {
-                a.health().record(TEST_URL, 10, false, true);
-                b.health().record(TEST_URL, 500, false, true);
+                a.health()
+                    .record(History::Configured, &key(TEST_URL), completed(10));
+                b.health()
+                    .record(History::Configured, &key(TEST_URL), completed(500));
             }
         });
     });
@@ -526,11 +578,15 @@ proxy-groups:
 
     let ua = rig.out.node("ua").unwrap();
     let ub = rig.out.node("ub").unwrap();
-    ua.health().record(TEST_URL, 50, false, true);
-    ub.health().record(TEST_URL, 100, false, true);
+    ua.health()
+        .record(History::Configured, &key(TEST_URL), completed(50));
+    ub.health()
+        .record(History::Configured, &key(TEST_URL), completed(100));
     let ua_hook = ua.clone();
     set_fastest_mid_scan(move || {
-        ua_hook.health().record(TEST_URL, 0, true, false);
+        ua_hook
+            .health()
+            .record(History::Configured, &key(TEST_URL), ProbeResult::Failed);
     });
     assert_eq!(rig.leaf("u"), "ua");
     let _ = take_url_test_scans();
@@ -539,12 +595,16 @@ proxy-groups:
 
     let sa = rig.out.node("sa").unwrap();
     let sb = rig.out.node("sb").unwrap();
-    sa.health().record(TEST_URL, 50, false, true);
-    sb.health().record(TEST_URL, 100, false, true);
+    sa.health()
+        .record(History::Configured, &key(TEST_URL), completed(50));
+    sb.health()
+        .record(History::Configured, &key(TEST_URL), completed(100));
     let sa_hook = sa.clone();
     set_candidates_mid_scan(move || {
         for _ in 0..10 {
-            sa_hook.health().record(TEST_URL, 0, true, false);
+            sa_hook
+                .health()
+                .record(History::Configured, &key(TEST_URL), ProbeResult::Failed);
         }
     });
     assert_eq!(rig.leaf_at("s", "mid-1.org"), "sa");
@@ -567,8 +627,10 @@ proxy-groups:
 
     let a = rig.out.node("a").unwrap();
     let b = rig.out.node("b").unwrap();
-    a.health().record(TEST_URL, 50, false, true);
-    b.health().record(TEST_URL, 100, false, true);
+    a.health()
+        .record(History::Configured, &key(TEST_URL), completed(50));
+    b.health()
+        .record(History::Configured, &key(TEST_URL), completed(100));
 
     let u = rig.out.group("u").unwrap();
     let s = rig.out.group("s").unwrap();
@@ -577,7 +639,8 @@ proxy-groups:
     assert_eq!(s.pick(&flow, Some("ny.org"), Touch::No).name(), "a");
 
     for _ in 0..3 {
-        b.health().record(TEST_URL, 10, false, true);
+        b.health()
+            .record(History::Configured, &key(TEST_URL), completed(10));
     }
     assert_eq!(u.pick(&flow, None, Touch::Yes).name(), "b");
     assert_eq!(s.pick(&flow, Some("ny.org"), Touch::Yes).name(), "b");
@@ -623,11 +686,11 @@ async fn dirty_refresh_skips_unrelated_non_smart_groups_and_batches_route_moved(
     let _ = take_refresh_visits();
     let moved_before = rig.moved.count();
 
-    rig.out
-        .node("u0-b")
-        .unwrap()
-        .health()
-        .record(TEST_URL, 25, false, true);
+    rig.out.node("u0-b").unwrap().health().record(
+        History::Configured,
+        &key(TEST_URL),
+        completed(25),
+    );
     rig.out.refresh_dirty_picks();
     assert_eq!(take_refresh_visits(), 2);
     assert_eq!(rig.moved.count(), moved_before + 1);
@@ -636,21 +699,21 @@ async fn dirty_refresh_skips_unrelated_non_smart_groups_and_batches_route_moved(
     assert_eq!(take_refresh_visits(), 1);
     assert_eq!(rig.moved.count(), moved_before + 1);
 
-    rig.out
-        .node("u1-b")
-        .unwrap()
-        .health()
-        .record(TEST_URL, 20, false, true);
-    rig.out
-        .node("f0-a")
-        .unwrap()
-        .health()
-        .record(TEST_URL, 0, true, false);
-    rig.out
-        .node("f0-b")
-        .unwrap()
-        .health()
-        .record(TEST_URL, 30, false, true);
+    rig.out.node("u1-b").unwrap().health().record(
+        History::Configured,
+        &key(TEST_URL),
+        completed(20),
+    );
+    rig.out.node("f0-a").unwrap().health().record(
+        History::Configured,
+        &key(TEST_URL),
+        ProbeResult::Failed,
+    );
+    rig.out.node("f0-b").unwrap().health().record(
+        History::Configured,
+        &key(TEST_URL),
+        completed(30),
+    );
     rig.out.refresh_dirty_picks();
     assert_eq!(take_refresh_visits(), 3);
     assert_eq!(rig.moved.count(), moved_before + 2);
@@ -691,16 +754,22 @@ proxy-groups:
     let b = rig.out.node("b").unwrap();
     let sa = rig.out.node("sa").unwrap();
     let sb = rig.out.node("sb").unwrap();
-    a.health().record(TEST_URL, 50, false, true);
-    b.health().record(TEST_URL, 100, false, true);
-    sa.health().record(TEST_URL, 20, false, true);
-    sb.health().record(TEST_URL, 60, false, true);
+    a.health()
+        .record(History::Configured, &key(TEST_URL), completed(50));
+    b.health()
+        .record(History::Configured, &key(TEST_URL), completed(100));
+    sa.health()
+        .record(History::Configured, &key(TEST_URL), completed(20));
+    sb.health()
+        .record(History::Configured, &key(TEST_URL), completed(60));
     rig.out.refresh_dirty_picks();
 
     let moved_before = rig.moved.count();
     let _ = take_refresh_visits();
-    b.health().record(TEST_URL, 10, false, true);
-    b.health().record(TEST_URL, 100, false, true);
+    b.health()
+        .record(History::Configured, &key(TEST_URL), completed(10));
+    b.health()
+        .record(History::Configured, &key(TEST_URL), completed(100));
     rig.out.refresh_dirty_picks();
     assert_eq!(take_refresh_visits(), 2);
     assert_eq!(rig.moved.count(), moved_before);
@@ -733,11 +802,11 @@ proxy-groups:
     assert_eq!(take_refresh_visits(), 1);
     assert_eq!(rig.moved.count(), moved_sel + 1);
 
-    rig.out
-        .node("fb")
-        .unwrap()
-        .health()
-        .record(TEST_URL, 0, true, false);
+    rig.out.node("fb").unwrap().health().record(
+        History::Configured,
+        &key(TEST_URL),
+        ProbeResult::Failed,
+    );
     rig.out.refresh_dirty_picks();
     let staged = rig.out.stage_selection("f", "fb").unwrap();
     rig.out.refresh_dirty_picks();
@@ -793,15 +862,20 @@ proxy-groups:
 
     let ua = rig.out.node("ua").unwrap();
     let ub = rig.out.node("ub").unwrap();
-    ua.health().record(TEST_URL, 50, false, true);
-    ub.health().record(TEST_URL, 100, false, true);
+    ua.health()
+        .record(History::Configured, &key(TEST_URL), completed(50));
+    ub.health()
+        .record(History::Configured, &key(TEST_URL), completed(100));
     rig.out.refresh_dirty_picks();
 
     // A record arriving after take_dirty() during a refresh scan must stay dirty for the next batch.
-    ua.health().record(TEST_URL, 60, false, true);
+    ua.health()
+        .record(History::Configured, &key(TEST_URL), completed(60));
     let ua_hook = ua.clone();
     set_fastest_mid_scan(move || {
-        ua_hook.health().record(TEST_URL, 0, true, false);
+        ua_hook
+            .health()
+            .record(History::Configured, &key(TEST_URL), ProbeResult::Failed);
     });
     let moved_mid = rig.moved.count();
     let _ = take_refresh_visits();
@@ -819,12 +893,12 @@ proxy-groups:
         .node("fa")
         .unwrap()
         .health()
-        .record(TEST_URL, 20, false, true);
+        .record(History::Configured, &key(TEST_URL), completed(20));
     rig.out
         .node("fb")
         .unwrap()
         .health()
-        .record(TEST_URL, 30, false, true);
+        .record(History::Configured, &key(TEST_URL), completed(30));
     assert!(rig.out.select("f", "fb").await.unwrap());
     assert_eq!(rig.leaf("f"), "fb");
 
@@ -832,7 +906,7 @@ proxy-groups:
     rig.book.get("fb").fail.store(true, Ordering::SeqCst);
     let _ = rig
         .out
-        .test_delay("fb", TEST_URL, Duration::from_secs(2))
+        .test_delay("fb", key(TEST_URL), Duration::from_secs(2))
         .await;
     assert_eq!(rig.events.delays().len(), events_before + 1);
 
@@ -925,62 +999,64 @@ proxy-groups:
 
     let both = [&full_rig, &dirty_rig];
     for rig in both {
-        rig.out
-            .node("a")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 50, false, true);
-        rig.out
-            .node("b")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 100, false, true);
-        rig.out
-            .node("fa")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 20, false, true);
-        rig.out
-            .node("fb")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 30, false, true);
-        rig.out
-            .node("sa")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 20, false, true);
-        rig.out
-            .node("sb")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 60, false, true);
-        rig.out
-            .node("u")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 15, false, true);
-        rig.out
-            .node("f")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 80, false, true);
+        rig.out.node("a").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(50),
+        );
+        rig.out.node("b").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(100),
+        );
+        rig.out.node("fa").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(20),
+        );
+        rig.out.node("fb").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(30),
+        );
+        rig.out.node("sa").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(20),
+        );
+        rig.out.node("sb").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(60),
+        );
+        rig.out.node("u").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(15),
+        );
+        rig.out.node("f").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(80),
+        );
     }
     assert_batch_eq(&full_rig, &dirty_rig, "initial-health").await;
 
     for rig in both {
         let b = rig.out.node("b").unwrap();
-        b.health().record(TEST_URL, 10, false, true);
-        b.health().record(TEST_URL, 100, false, true);
+        b.health()
+            .record(History::Configured, &key(TEST_URL), completed(10));
+        b.health()
+            .record(History::Configured, &key(TEST_URL), completed(100));
     }
     assert_batch_eq(&full_rig, &dirty_rig, "oscillation-a-b-a").await;
 
     for rig in both {
-        rig.out
-            .node("f")
-            .unwrap()
-            .health()
-            .record(TEST_URL, 5, false, true);
+        rig.out.node("f").unwrap().health().record(
+            History::Configured,
+            &key(TEST_URL),
+            completed(5),
+        );
     }
     assert_batch_eq(&full_rig, &dirty_rig, "nested-group-health").await;
 
@@ -1035,7 +1111,7 @@ proxy-groups:
         rig.book.get("fb").fail.store(true, Ordering::SeqCst);
         let _ = rig
             .out
-            .test_delay("fb", TEST_URL, Duration::from_secs(2))
+            .test_delay("fb", key(TEST_URL), Duration::from_secs(2))
             .await;
     }
     assert_batch_eq(&full_rig, &dirty_rig, "fallback-dead-pin-revoke").await;

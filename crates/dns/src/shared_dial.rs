@@ -68,7 +68,7 @@ impl<T> SharedDial<T> {
     }
 
     /// Evicts the cached session after a network change and overtakes any dial
-    /// in progress, as sing-box's DNS `ConnPool.Reset` cancels it.
+    /// in progress, which may never finish on the network it began on.
     pub(crate) fn reset(&self) -> Option<Arc<T>> {
         let mut state = lock(&self.state);
         match std::mem::replace(&mut *state, Slot::Empty) {

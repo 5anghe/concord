@@ -2,6 +2,7 @@ use super::{R, non_reality_security, skip};
 use crate::error::ConfigError;
 use crate::lenient::Fields;
 use crate::listener::{SimpleObfsMode, SnellServer};
+use crate::protocol::snell_v6;
 
 pub(super) fn snell_server(f: &mut Fields<'_>) -> R<SnellServer> {
     f.require("psk");
@@ -34,9 +35,6 @@ pub(super) fn snell_server(f: &mut Fields<'_>) -> R<SnellServer> {
         None => None,
     };
     if version == 6 {
-        if !(12..=255).contains(&psk.len()) {
-            return skip("snell v6 psk length must be between 12 and 255 bytes");
-        }
         if let Some(obfs_mode) = simple_obfs {
             let label = match obfs_mode {
                 SimpleObfsMode::Http => "http",
@@ -46,11 +44,11 @@ pub(super) fn snell_server(f: &mut Fields<'_>) -> R<SnellServer> {
                 "snell inbound version 6 does not support obfs mode {label}"
             ));
         }
-        if !matches!(mode.as_str(), "" | "default" | "unshaped" | "unsafe-raw") {
-            return skip(format!("snell v6 unknown mode: {mode}"));
+        if let Err(reason) = snell_v6(&psk, &mode) {
+            return skip(reason.to_string());
         }
     }
-    let security = non_reality_security(f, &None)?;
+    let security = non_reality_security(f)?;
     Ok(SnellServer {
         psk,
         version,

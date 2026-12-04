@@ -1,3 +1,5 @@
+use crate::error::FormatError;
+use concord_common::budget::BudgetExceeded;
 use std::sync::Arc;
 
 use super::*;
@@ -179,7 +181,7 @@ fn classification_picks_the_behavior_the_entries_fit() {
     );
 }
 
-use super::convert::classify;
+use super::convert::{classify, mrs_text};
 
 #[test]
 fn compile_reads_each_source_format() {
@@ -227,6 +229,104 @@ fn compile_reads_each_source_format() {
         );
         assert_eq!(compiled.mrs.is_some(), writes, "{name}");
     }
+}
+
+#[test]
+fn format_detection_preserves_the_original_yaml_merge_syntax() {
+    let result = compile_rule_set(
+        b"payload:\n  - example.org\nx: {<<: {a: 1}, <<: {b: 2}}\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        result.info,
+        SetInfo {
+            format: Format::Yaml,
+            behavior: Behavior::Domain
+        }
+    );
+    assert_eq!(dump_mrs(&result.mrs.unwrap()).unwrap(), "example.org\n");
+
+    let result =
+        compile_rule_set(b"!!merge '<<': {payload: [a.example, b.example]}", false).unwrap();
+    assert_eq!(
+        result.info,
+        SetInfo {
+            format: Format::Text,
+            behavior: Behavior::Classical
+        }
+    );
+    assert!(result.mrs.is_none());
+}
+
+#[test]
+fn mrs_dump_budget_counts_each_line_and_newline() {
+    for (source, expected, text) in [
+        (
+            &b"example.com\nexample.net"[..],
+            MrsBehavior::Domain,
+            "example.com\nexample.net\n",
+        ),
+        (
+            &b"10.0.0.0/8\n2001:db8::/32"[..],
+            MrsBehavior::IpCidr,
+            "10.0.0.0/8\n2001:db8::/32\n",
+        ),
+    ] {
+        let mrs = compile_rule_set(source, false).unwrap().mrs.unwrap();
+        let size = text.len() as u64;
+        assert_eq!(mrs_text(&mrs, expected, size).unwrap(), text);
+        let first_line = text.lines().next().unwrap().len() as u64 + 1;
+        let limit = match expected {
+            MrsBehavior::Domain => (first_line - 1) / 2,
+            MrsBehavior::IpCidr => first_line - 1,
+        };
+        let staging_limit = if expected == MrsBehavior::Domain {
+            limit * 2
+        } else {
+            limit
+        };
+        assert_eq!(
+            mrs_text(&mrs, expected, limit),
+            Err(FormatError::Budget(BudgetExceeded {
+                limit: staging_limit,
+                attempted: first_line
+            })),
+        );
+    }
+}
+
+#[test]
+fn mrs_dump_checks_output_after_combining_domain_patterns() {
+    let bytes = compile_rule_set(b"+.example.com", false)
+        .unwrap()
+        .mrs
+        .unwrap();
+    let expected = "+.example.com\n";
+    let size = expected.len() as u64;
+    assert_eq!(
+        mrs_text(&bytes, MrsBehavior::Domain, size).unwrap(),
+        expected
+    );
+    assert_eq!(
+        mrs_text(&bytes, MrsBehavior::Domain, size - 1),
+        Err(FormatError::Budget(BudgetExceeded {
+            limit: size - 1,
+            attempted: size
+        })),
+    );
+}
+
+#[test]
+fn mrs_dump_stops_at_first_line_over_the_output_limit() {
+    let bytes = compile_rule_set(b"a\nb\nc\nd", false).unwrap().mrs.unwrap();
+    assert_eq!(
+        mrs_text(&bytes, MrsBehavior::Domain, 5),
+        Err(FormatError::Budget(BudgetExceeded {
+            limit: 5,
+            attempted: 6
+        })),
+    );
 }
 
 #[test]

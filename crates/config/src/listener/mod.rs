@@ -7,11 +7,13 @@ mod tunnel;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
+use concord_common::Address;
 use indexmap::IndexMap;
 
 use crate::error::{ConfigError, Result};
 
 use crate::net::PortRange;
+use crate::protocol::mieru_credentials;
 
 pub use parse::{LISTENER_TYPES, from_general, read};
 pub use tunnel::{HostPort, TunnelDef};
@@ -127,7 +129,6 @@ pub struct ProxyServer {
     pub users: ProxyUsers,
     /// SOCKS and mixed only; `true` unless the profile says otherwise.
     pub udp: bool,
-    pub tls: Option<ServerTls>,
 }
 
 /// A certificate is inline PEM or a path the engine resolves within the home directory.
@@ -137,7 +138,19 @@ pub struct ServerTls {
     pub private_key: String,
     pub client_auth: ClientAuth,
     pub client_auth_cert: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TcpTls {
+    pub tls: ServerTls,
     pub ech_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TcpSecurity {
+    Plain,
+    Tls(TcpTls),
+    Wrapped(Security),
 }
 
 /// mihomo's `component/ca/auth.go:17-30`.
@@ -159,31 +172,7 @@ pub struct HttpCarriers {
     pub xhttp: Option<XhttpServer>,
 }
 
-/// mihomo's `listener/inbound/vless.go` `XHTTPConfig`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct XhttpServer {
-    pub path: String,
-    pub host: String,
-    pub mode: String,
-    pub x_padding_bytes: String,
-    pub x_padding_obfs_mode: bool,
-    pub x_padding_key: String,
-    pub x_padding_header: String,
-    pub x_padding_placement: String,
-    pub x_padding_method: String,
-    pub uplink_http_method: String,
-    pub session_placement: String,
-    pub session_key: String,
-    pub seq_placement: String,
-    pub seq_key: String,
-    pub uplink_data_placement: String,
-    pub uplink_data_key: String,
-    pub uplink_chunk_size: String,
-    pub no_sse_header: bool,
-    pub sc_stream_up_server_secs: String,
-    pub sc_max_buffered_posts: String,
-    pub sc_max_each_post_bytes: String,
-}
+pub use concord_common::xhttp::XhttpServerOptions as XhttpServer;
 
 /// `mux-option` (`listener/inbound/mux.go`). A listener that takes it serves sing-mux
 /// streams whether or not it is written; it says what the server asks of them.
@@ -215,25 +204,14 @@ pub struct ShadowTlsServer {
 /// The one layer besides TLS mihomo lets a listener take (`sing_vless/server.go:127-145`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Security {
-    ShadowTls(ShadowTlsServer),
     Reality(RealityServer),
-    Jls(JlsServer),
+    WithUser(UserSecurity),
 }
 
-impl Security {
-    pub fn shadow_tls(&self) -> Option<&ShadowTlsServer> {
-        match self {
-            Security::ShadowTls(server) => Some(server),
-            Security::Reality(_) | Security::Jls(_) => None,
-        }
-    }
-
-    pub fn jls(&self) -> Option<&JlsServer> {
-        match self {
-            Security::Jls(server) => Some(server),
-            Security::ShadowTls(_) | Security::Reality(_) => None,
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserSecurity {
+    ShadowTls(ShadowTlsServer),
+    Jls(JlsServer),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,7 +225,7 @@ pub struct JlsUser {
 pub struct JlsServer {
     pub users: Vec<JlsUser>,
     pub sni: String,
-    pub dest: String,
+    pub dest: Address,
     pub alpn: Vec<String>,
     pub proxy: String,
     pub rate_limit: u64,
@@ -302,7 +280,7 @@ pub struct SsServer {
     pub users: IndexMap<String, String>,
     pub udp: bool,
     pub simple_obfs: Option<SimpleObfsMode>,
-    pub security: Option<Security>,
+    pub security: Option<UserSecurity>,
     pub mux: MuxServer,
 }
 
@@ -313,7 +291,7 @@ pub struct SnellServer {
     pub mode: String,
     pub udp: bool,
     pub simple_obfs: Option<SimpleObfsMode>,
-    pub security: Option<Security>,
+    pub security: Option<UserSecurity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,8 +304,7 @@ pub struct VmessUser {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmessServer {
     pub users: Vec<VmessUser>,
-    pub tls: Option<ServerTls>,
-    pub security: Option<Security>,
+    pub security: TcpSecurity,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
 }
@@ -343,8 +320,7 @@ pub struct VlessUser {
 pub struct VlessServer {
     pub users: Vec<VlessUser>,
     pub decryption: Option<String>,
-    pub tls: Option<ServerTls>,
-    pub security: Option<Security>,
+    pub security: TcpSecurity,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
 }
@@ -364,8 +340,7 @@ pub struct TrojanSsServer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrojanServer {
     pub users: Vec<TrojanUser>,
-    pub tls: Option<ServerTls>,
-    pub security: Option<Security>,
+    pub security: TcpSecurity,
     pub ss: Option<TrojanSsServer>,
     pub carriers: HttpCarriers,
     pub mux: MuxServer,
@@ -379,7 +354,7 @@ pub struct Hysteria2RealmServer {
     pub max_realms_per_ip: usize,
     pub trusted_proxy_header: String,
     pub realm_name_pattern: String,
-    pub tls: Option<ServerTls>,
+    pub tls: Option<TcpTls>,
     pub alpn: Vec<String>,
 }
 
@@ -390,8 +365,7 @@ pub struct AnyTlsServer {
     pub users: IndexMap<String, String>,
     /// As written; empty for the default scheme.
     pub padding_scheme: String,
-    pub tls: Option<ServerTls>,
-    pub security: Option<Security>,
+    pub security: TcpSecurity,
 }
 
 /// mihomo's `listener/config/tuic.go`. The numbers are as written, 0 where absent: the
@@ -484,6 +458,22 @@ pub struct MieruServer {
     pub traffic_pattern: String,
     pub user_hint_is_mandatory: bool,
     pub tcp_idle_timeout_secs: u64,
+}
+
+impl MieruServer {
+    /// What a listener must hold, however it was made.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.users.is_empty() {
+            return Err("users is empty");
+        }
+        for (username, password) in &self.users {
+            mieru_credentials(username, password)?;
+        }
+        if self.tcp_idle_timeout_secs != 0 && self.tcp_idle_timeout_secs < 60 {
+            return Err("invalid TCP idle timeout: minimum supported value is 60");
+        }
+        Ok(())
+    }
 }
 
 /// Camouflage upstream a `shadowquic` listener forwards unauthenticated UDP traffic to

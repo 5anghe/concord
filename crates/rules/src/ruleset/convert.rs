@@ -1,13 +1,18 @@
 //! `rule_set.compile` and `rule_set.dump`: text or YAML to `.mrs`, and `.mrs` back to text.
 
-use concord_common::budget::BudgetExceeded;
+use concord_common::budget::{BudgetExceeded, ByteBudget, DEFAULT_MRS_INFLATE_LIMIT};
 use concord_common::cidr::{IpCidrSet, parse_prefix};
 use serde_json::Value;
 
 use super::{Behavior, Format, lines};
-use crate::domain_set::{DomainSet, DomainSetBuilder};
+use crate::domain_set::DomainSetBuilder;
 use crate::error::FormatError;
-use crate::mrs::{self, MrsBehavior, MrsPayload};
+use crate::mrs::{self, Mrs, MrsBehavior, MrsPayload};
+
+const MRS_CANDIDATES: [(Behavior, MrsBehavior); 2] = [
+    (Behavior::Domain, MrsBehavior::Domain),
+    (Behavior::IpCidr, MrsBehavior::IpCidr),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetInfo {
@@ -68,7 +73,7 @@ fn yaml_string_list(value: &Value) -> Option<Option<Vec<String>>> {
 
 fn rule_set_entries(buf: &[u8]) -> (Format, Vec<String>) {
     if let Ok(text) = std::str::from_utf8(buf)
-        && let Ok(parsed) = concord_config::yaml::parse_document_slow(text)
+        && let Ok(parsed) = concord_config::yaml::parse_document_plain(text)
     {
         let payload = match parsed.root.get("payload") {
             Some(value) => yaml_string_list(value),
@@ -189,11 +194,8 @@ fn encode_keys(behavior: Behavior, keys: &[String]) -> Result<Vec<u8>, CompileSe
 
 pub fn compile_rule_set(buf: &[u8], allow_empty: bool) -> Result<CompiledRuleSet, CompileSetError> {
     if mrs::is_zstd(buf) {
-        for (behavior, mrs_behavior) in [
-            (Behavior::Domain, MrsBehavior::Domain),
-            (Behavior::IpCidr, MrsBehavior::IpCidr),
-        ] {
-            match mrs_to_text(buf, mrs_behavior) {
+        for (behavior, mrs_behavior) in MRS_CANDIDATES {
+            match nonempty_mrs(buf, mrs_behavior) {
                 Ok(_) => {
                     return Ok(CompiledRuleSet {
                         info: SetInfo {
@@ -203,9 +205,7 @@ pub fn compile_rule_set(buf: &[u8], allow_empty: bool) -> Result<CompiledRuleSet
                         mrs: None,
                     });
                 }
-                Err(FormatError::Budget(exceeded)) => {
-                    return Err(CompileSetError::Budget(exceeded));
-                }
+                Err(FormatError::Budget(exceeded)) => return Err(exceeded.into()),
                 Err(FormatError::Message(_)) => {}
             }
         }
@@ -232,54 +232,77 @@ pub fn compile_rule_set(buf: &[u8], allow_empty: bool) -> Result<CompiledRuleSet
     })
 }
 
-fn dump_domains(set: &DomainSet) -> Vec<String> {
-    let mut keys = Vec::new();
-    set.foreach(|key| {
-        keys.push(key.to_string());
-        true
-    });
-    let bare = |key: &str| key.strip_prefix('.').unwrap_or(key).to_string();
-    keys.sort_by_key(|key| bare(key));
+fn bare(key: &str) -> &str {
+    key.strip_prefix('.').unwrap_or(key)
+}
+
+fn group_domains(keys: &mut Vec<String>) {
+    keys.sort_by(|left, right| bare(left).cmp(bare(right)));
     let mut index = 0;
-    while index + 1 < keys.len() {
-        let domain = bare(keys.get(index).map_or("", String::as_str));
-        if domain == bare(keys.get(index + 1).map_or("", String::as_str)) {
-            if let Some(slot) = keys.get_mut(index) {
-                *slot = format!("+.{domain}");
-            }
-            if let Some(slot) = keys.get_mut(index + 1) {
-                slot.clear();
-            }
+    while let Some([first, second]) = keys.get_mut(index..index + 2) {
+        if bare(first) == bare(second) {
+            *first = format!("+.{}", bare(first));
+            second.clear();
             index += 1;
         }
         index += 1;
     }
     keys.retain(|key| !key.is_empty());
     keys.sort();
-    keys
 }
 
-fn mrs_to_text(buf: &[u8], behavior: MrsBehavior) -> Result<String, FormatError> {
-    let file = mrs::decode(buf, behavior)?;
-    if file.count == 0 {
-        return Err(FormatError::new("empty rule"));
+fn nonempty_mrs(buf: &[u8], behavior: MrsBehavior) -> Result<Mrs, FormatError> {
+    match mrs::decode(buf, behavior)? {
+        Mrs { count: 0, .. } => Err(FormatError::new("empty rule")),
+        file => Ok(file),
     }
-    let lines = match &file.payload {
-        MrsPayload::Domain(set) => dump_domains(set),
-        MrsPayload::IpCidr(set) => set
-            .prefixes()
-            .into_iter()
-            .map(|(ip, bits)| format!("{ip}/{bits}"))
-            .collect(),
+}
+
+pub(super) fn mrs_text(buf: &[u8], kind: MrsBehavior, limit: u64) -> Result<String, FormatError> {
+    let file = nonempty_mrs(buf, kind)?;
+    // Two stored patterns can become one output line when an exact and a suffix rule combine.
+    let mut budget = ByteBudget::new(match kind {
+        MrsBehavior::Domain => limit.saturating_mul(2),
+        MrsBehavior::IpCidr => limit,
+    });
+    let mut lines = Vec::new();
+    let mut append = |key: &str| -> Result<(), BudgetExceeded> {
+        budget
+            .charge_usize(key.len() + 1)
+            .map(|()| lines.push(key.to_owned()))
     };
-    Ok(lines.iter().map(|line| format!("{line}\n")).collect())
+    let size = match &file.payload {
+        MrsPayload::Domain(set) => {
+            let mut result = Ok(());
+            set.foreach(|key| {
+                result = append(key);
+                result.is_ok()
+            });
+            result?;
+            group_domains(&mut lines);
+            let mut output = ByteBudget::new(limit);
+            lines
+                .iter()
+                .try_for_each(|line| output.charge_usize(line.len() + 1))?;
+            output.used()
+        }
+        MrsPayload::IpCidr(set) => {
+            set.try_prefixes(|(ip, bits)| append(&format!("{ip}/{bits}")))?;
+            budget.used()
+        }
+    };
+    let mut text = String::new();
+    text.try_reserve_exact(concord_common::budget::check_slice_len(size, limit)?)
+        .map_err(|err| FormatError::new(err.to_string()))?;
+    text.extend(lines.iter().flat_map(|line| [line.as_str(), "\n"]));
+    Ok(text)
 }
 
 /// The text of an `.mrs` file. On failure, the error of each behavior tried.
 pub fn dump_mrs(buf: &[u8]) -> Result<String, Vec<String>> {
     let mut errors = Vec::new();
-    for behavior in [MrsBehavior::Domain, MrsBehavior::IpCidr] {
-        match mrs_to_text(buf, behavior) {
+    for (_, behavior) in MRS_CANDIDATES {
+        match mrs_text(buf, behavior, DEFAULT_MRS_INFLATE_LIMIT) {
             Ok(text) => return Ok(text),
             Err(err) => errors.push(err.to_string()),
         }

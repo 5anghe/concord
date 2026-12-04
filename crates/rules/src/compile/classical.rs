@@ -1,6 +1,6 @@
 use concord_config::rule::{Cond, RuleDef, parse_rule};
 
-use super::{Cx, Loc, compile_list, node_for_def};
+use super::{CompileMode, Cx, Loc, compile_list, node_for_def};
 use crate::prog::Prog;
 use crate::program::{CompileEnv, Demands};
 use crate::ruleset::GeoFault;
@@ -17,7 +17,6 @@ const COMMA_IN_PAYLOAD: &[&str] = &[
     "NOT",
     "OR",
     "AND",
-    "SUB-RULE",
     "DOMAIN-REGEX",
     "PROCESS-NAME-REGEX",
     "PROCESS-PATH-REGEX",
@@ -56,7 +55,7 @@ fn classical_rule(entry: &str) -> Result<RuleDef, String> {
 }
 
 pub(crate) fn compile_classical(entries: &[String], env: &CompileEnv) -> Classical {
-    let mut cx = Cx::for_classical(env);
+    let mut cx = Cx::new(env, CompileMode::Classical);
     let mut warnings = Vec::new();
     let mut geo_faults = Vec::new();
     let mut defs = Vec::with_capacity(entries.len());
@@ -81,11 +80,11 @@ pub(crate) fn compile_classical(entries: &[String], env: &CompileEnv) -> Classic
         );
         if probe {
             let loc = Loc {
-                section: "classical",
+                section: &cx.mode.section(),
                 index: defs.len(),
                 line: entry,
             };
-            let mut scratch = Cx::for_classical(env);
+            let mut scratch = Cx::new(env, CompileMode::Classical);
             if let Err(err) = node_for_def(&mut scratch, &def, &loc) {
                 if let Some(fault) = GeoFault::of(&err)
                     && !geo_faults.contains(&fault)
@@ -99,13 +98,7 @@ pub(crate) fn compile_classical(entries: &[String], env: &CompileEnv) -> Classic
         defs.push(def);
     }
     let count = defs.len();
-    let prog = compile_list(&mut cx, defs.iter().map(Ok), "classical").unwrap_or_default();
-    for file in cx.deferred_geo {
-        let fault = GeoFault::Missing(file);
-        if !geo_faults.contains(&fault) {
-            geo_faults.push(fault);
-        }
-    }
+    let prog = compile_list(&mut cx, defs.iter().map(Ok)).unwrap_or_default();
     Classical {
         prog,
         demands: cx.demands,

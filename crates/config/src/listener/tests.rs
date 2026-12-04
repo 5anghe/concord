@@ -64,7 +64,6 @@ fn the_base_follows_mihomo_defaults() {
     };
     assert_eq!(server.users, ProxyUsers::Global);
     assert!(server.udp);
-    assert_eq!(server.tls, None);
     let empty = one(json!({"name": "x", "type": "socks", "listen": "::1"}));
     assert_eq!(empty.binds.addrs(), vec!["[::1]:0".parse().unwrap()]);
 }
@@ -120,6 +119,21 @@ fn listeners_this_core_does_not_serve_are_skipped_with_a_warning() {
             "mkcp-config",
         ),
         (
+            json!({"name": "v", "type": "vmess", "res-tls": {"enable": 1},
+                   "tlsmirror-config": {"primary-key": "test-key"}}),
+            "option 'res-tls'",
+        ),
+        (
+            json!({"name": "v", "type": "vmess", "users": [{"uuid": "u"}],
+                   "res-tls": {"dest": "example.test:443", "password": "test"}}),
+            "option 'res-tls'",
+        ),
+        (
+            json!({"name": "v", "type": "vmess", "users": [{"uuid": "u"}],
+                   "TLSMIRROR_CONFIG": {"Primary_Key": "test-key"}}),
+            "option 'tlsmirror-config'",
+        ),
+        (
             json!({"name": "p", "type": "vless", "users": [{"uuid": "u"}]}),
             "disallow using Vless",
         ),
@@ -149,6 +163,104 @@ fn only_one_security_layer_is_allowed() {
     assert_eq!(off.kind.type_name(), "vmess");
 }
 
+#[test]
+fn unsupported_security_tlsmirror_keeps_the_vmess_listener_closed() {
+    let profile = crate::load_str(
+        "listeners:\n- name: vmess-test\n  type: vmess\n  users: [{uuid: u}]\n  tlsmirror-config: {enable: false, primary-key: test-key}\n",
+        &crate::LoadOptions::default(),
+    )
+    .unwrap();
+    assert!(profile.inbounds.listeners.is_empty());
+    assert!(profile.report.warnings.iter().any(|warning| {
+        warning.code == "listener_skipped"
+            && warning.path == "listeners[0]"
+            && warning.message
+                == "vmess-test: option 'tlsmirror-config' is not supported by this core"
+    }));
+    let inactive = one(
+        json!({"name": "v", "type": "vmess", "users": [{"uuid": "u"}],
+                               "tlsmirror-config": {"enable": true, "primary-key": ""}}),
+    );
+    assert!(matches!(inactive.kind, ListenerKind::Vmess(_)));
+}
+
+#[test]
+fn unsupported_security_restls_zero_leaves_vmess_enabled() {
+    let profile = crate::load_str(
+        "listeners:\n- name: vmess-test\n  type: vmess\n  users: [{uuid: u}]\n  res-tls: {enable: 0, dest: 'example.test:443', password: test}\n",
+        &crate::LoadOptions::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        profile.inbounds.listeners.as_slice(),
+        [ListenerDef {
+            kind: ListenerKind::Vmess(_),
+            ..
+        }]
+    ));
+    assert!(
+        profile
+            .report
+            .warnings
+            .iter()
+            .all(|warning| warning.code != "listener_skipped")
+    );
+}
+
+#[test]
+fn unsupported_security_required_fields_and_invalid_shapes_stay_closed() {
+    let profile = crate::load_str(
+        "listeners:\n\
+         - {name: good, type: vmess, users: [{uuid: u}], res-tls: {ENABLE: null, dest: 'example.test:443', password: test}}\n\
+         - {name: bad-kcp, type: shadowsocks, cipher: aes-128-gcm, password: test, kcp-tun: {key: test}}\n\
+         - {name: empty-restls, type: vmess, users: [{uuid: u}], res-tls: {}}\n\
+         - {name: incomplete-restls, type: vmess, users: [{uuid: u}], res-tls: {enable: 0}}\n\
+         - {name: bad-mirror, type: vmess, users: [{uuid: u}], tlsmirror-config: {dest: []}}\n\
+         - {name: bad-mkcp, type: vmess, users: [{uuid: u}], mkcp-config: {mtu: []}}\n\
+         - {name: bad-shape, type: vmess, users: [{uuid: u}], tlsmirror-config: []}\n",
+        &crate::LoadOptions::default(),
+    )
+    .unwrap();
+    let names: Vec<_> = profile
+        .inbounds
+        .listeners
+        .iter()
+        .map(|def| def.name.as_str())
+        .collect();
+    assert_eq!(names, ["good"]);
+    let skipped: Vec<_> = profile
+        .report
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == "listener_skipped")
+        .map(|warning| warning.path.as_str())
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "listeners[1]",
+            "listeners[2]",
+            "listeners[3]",
+            "listeners[4]",
+            "listeners[5]",
+            "listeners[6]"
+        ]
+    );
+}
+
+#[test]
+fn unsupported_security_rejects_before_later_options_and_protocol_fields() {
+    let message = skipped(json!({
+        "name": "vmess-test", "type": "vmess", "users": "invalid",
+        "tlsmirror-config": {"enable": false, "primary-key": "test-key"},
+        "mkcp-config": {"enable": true}
+    }));
+    assert_eq!(
+        message,
+        "vmess-test: option 'tlsmirror-config' is not supported by this core"
+    );
+}
+
 fn shadow_tls(block: Value) -> Value {
     json!({"name": "v", "type": "vless", "users": [{"uuid": "u"}], "shadow-tls": block})
 }
@@ -165,11 +277,11 @@ fn a_shadow_tls_block_is_read_as_mihomo_decodes_it() {
     let ListenerKind::Vless(server) = &listener.kind else {
         panic!("vless")
     };
-    let shadow = server
-        .security
-        .as_ref()
-        .and_then(Security::shadow_tls)
-        .unwrap();
+    let TcpSecurity::Wrapped(Security::WithUser(UserSecurity::ShadowTls(shadow))) =
+        &server.security
+    else {
+        panic!("shadow-tls security")
+    };
     assert_eq!(shadow.version, 3);
     assert_eq!(
         shadow.users,
@@ -196,12 +308,12 @@ fn a_shadow_tls_block_is_read_as_mihomo_decodes_it() {
         let ListenerKind::Vless(server) = listener.kind else {
             panic!("vless")
         };
-        server
-            .security
-            .as_ref()
-            .and_then(Security::shadow_tls)
-            .unwrap()
-            .clone()
+        let TcpSecurity::Wrapped(Security::WithUser(UserSecurity::ShadowTls(shadow))) =
+            server.security
+        else {
+            panic!("shadow-tls security")
+        };
+        shadow
     };
     let wildcard = all(
         json!({"enable": true, "version": 3, "users": [{"password": "p"}],
@@ -312,7 +424,10 @@ fn tls_needs_both_halves_and_client_auth_needs_a_certificate() {
     let ListenerKind::Vmess(server) = def.kind else {
         panic!("vmess")
     };
-    let tls = server.tls.unwrap();
+    let TcpSecurity::Tls(tls) = server.security else {
+        panic!("TLS security")
+    };
+    let tls = tls.tls;
     assert_eq!(tls.client_auth, ClientAuth::RequireAndVerify);
     let (defs, report) = load(
         json!([{"name": "v", "type": "vmess", "users": [{"uuid": "u"}],
@@ -714,11 +829,11 @@ fn an_anytls_listener_reads_users_padding_and_tls() {
     };
     assert_eq!(server.users["alice"], "pw");
     assert_eq!(server.padding_scheme, "stop=1\n0=10-20");
-    assert!(server.tls.is_some());
+    assert!(matches!(server.security, TcpSecurity::Tls(_)));
     let ListenerKind::AnyTls(server) = &plain.kind else {
         panic!("anytls")
     };
-    assert!(server.padding_scheme.is_empty() && server.tls.is_none());
+    assert!(server.padding_scheme.is_empty() && matches!(server.security, TcpSecurity::Plain));
 }
 
 #[test]
@@ -868,7 +983,7 @@ fn a_trojan_listener_reads_ss_option_and_accepts_it_as_security_layer() {
             password: "ss-pw".into(),
         })
     );
-    assert!(server.tls.is_none());
+    assert!(matches!(server.security, TcpSecurity::Plain));
 
     let msg = skipped(json!({
         "name": "tr", "type": "trojan", "users": [{"password": "pw"}],
@@ -1130,8 +1245,7 @@ fn vless_decryption_parses_and_satisfies_security_requirement() {
         panic!("vless")
     };
     assert_eq!(server.decryption.as_deref(), Some(dec));
-    assert!(server.tls.is_none());
-    assert!(server.security.is_none());
+    assert!(matches!(server.security, TcpSecurity::Plain));
 
     for none in ["", "none"] {
         assert!(
@@ -1160,7 +1274,7 @@ fn vless_decryption_parses_and_satisfies_security_requirement() {
         panic!("vless")
     };
     assert_eq!(server.decryption.as_deref(), Some(dec));
-    assert!(server.tls.is_some());
+    assert!(matches!(server.security, TcpSecurity::Tls(_)));
 }
 
 #[test]
@@ -1174,14 +1288,17 @@ fn ech_key_is_read_on_tls_listeners_and_skipped_where_unsupported() {
     ] {
         let def = one(listener.clone());
         let tls = match def.kind {
-            ListenerKind::Vmess(s) => s.tls,
-            ListenerKind::Vless(s) => s.tls,
-            ListenerKind::Trojan(s) => s.tls,
-            ListenerKind::AnyTls(s) => s.tls,
-            ListenerKind::Hysteria2Realm(s) => s.tls,
+            ListenerKind::Vmess(s) => s.security,
+            ListenerKind::Vless(s) => s.security,
+            ListenerKind::Trojan(s) => s.security,
+            ListenerKind::AnyTls(s) => s.security,
+            ListenerKind::Hysteria2Realm(s) => s.tls.map_or(TcpSecurity::Plain, TcpSecurity::Tls),
             other => panic!("unexpected {other:?}"),
         };
-        assert_eq!(tls.unwrap().ech_key, "e.pem", "{listener}");
+        let TcpSecurity::Tls(tls) = tls else {
+            panic!("TLS security for {listener}")
+        };
+        assert_eq!(tls.ech_key, "e.pem", "{listener}");
     }
 
     // Without certificate/private-key, ech-key skips the listener rather than dropping ECH silently.
@@ -1240,6 +1357,8 @@ fn ech_key_is_read_on_tls_listeners_and_skipped_where_unsupported() {
 
 #[test]
 fn vless_xhttp_config_reads_all_fields_and_validates_mode_and_ranges() {
+    use concord_common::xhttp::{Range, XhttpMode};
+
     let def = one(json!({
         "name": "vx",
         "type": "vless",
@@ -1279,25 +1398,23 @@ fn vless_xhttp_config_reads_all_fields_and_validates_mode_and_ranges() {
     let xh = vless.carriers.xhttp.expect("xhttp enabled");
     assert_eq!(xh.path, "/xh");
     assert_eq!(xh.host, "cdn.example.com");
-    assert_eq!(xh.mode, "packet-up");
-    assert_eq!(xh.x_padding_bytes, "120-240");
+    assert_eq!(xh.mode, XhttpMode::PacketUp);
+    assert_eq!(xh.x_padding_bytes, Range::new(120, 240));
     assert!(xh.x_padding_obfs_mode);
     assert_eq!(xh.x_padding_key, "pad");
     assert_eq!(xh.x_padding_header, "X-Pad");
     assert_eq!(xh.x_padding_placement, "header");
     assert_eq!(xh.x_padding_method, "tokenish");
-    assert_eq!(xh.uplink_http_method, "PUT");
     assert_eq!(xh.session_placement, "header");
     assert_eq!(xh.session_key, "X-Sid");
     assert_eq!(xh.seq_placement, "cookie");
     assert_eq!(xh.seq_key, "seq_k");
     assert_eq!(xh.uplink_data_placement, "cookie");
     assert_eq!(xh.uplink_data_key, "data");
-    assert_eq!(xh.uplink_chunk_size, "1024-2048");
     assert!(xh.no_sse_header);
-    assert_eq!(xh.sc_stream_up_server_secs, "10-30");
-    assert_eq!(xh.sc_max_buffered_posts, "16");
-    assert_eq!(xh.sc_max_each_post_bytes, "500000");
+    assert_eq!(xh.sc_stream_up_server_secs, Range::new(10, 30));
+    assert_eq!(*xh.sc_max_buffered_posts, Range::fixed(16));
+    assert_eq!(*xh.sc_max_each_post_bytes, Range::fixed(500_000));
 
     let inactive = one(json!({
         "name": "vx0",
@@ -1335,4 +1452,74 @@ fn vless_xhttp_config_reads_all_fields_and_validates_mode_and_ranges() {
             "expected {field} rejection"
         );
     }
+}
+
+#[test]
+fn xhttp_config_from_yaml_keeps_its_warnings_defaults_and_modes() {
+    use concord_common::xhttp::{NonZeroRange, Range, XhttpMode};
+
+    let try_load = |xhttp: &str| {
+        let yaml = format!(
+            "listeners:\n- {{name: x, type: vless, port: 443, allow-insecure: true, \
+             users: [{{uuid: b831381d-6324-4d53-ad4f-8cda48b30811}}], xhttp-config: {xhttp}}}\n"
+        );
+        crate::load_str(&yaml, &crate::LoadOptions::default())
+    };
+    let load = |xhttp: &str| try_load(xhttp).unwrap();
+    // A field the listener never reads still has to be a string.
+    let error = try_load("{path: /x, uplink-chunk-size: []}")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("uplink-chunk-size"), "{error}");
+    let warning = |xhttp: &str| {
+        let profile = load(xhttp);
+        assert!(profile.inbounds.listeners.is_empty(), "{xhttp}");
+        let warnings = profile.report.warnings;
+        warnings
+            .into_iter()
+            .find(|w| w.code == "listener_skipped")
+            .unwrap()
+            .message
+    };
+    let read = |xhttp: &str| {
+        let mut listeners = load(xhttp).inbounds.listeners;
+        let ListenerKind::Vless(vless) = listeners.remove(0).kind else {
+            panic!("vless");
+        };
+        vless.carriers.xhttp
+    };
+    let message = warning("{path: /x, x-padding-bytes: \" 4-2 \"}");
+    assert!(
+        message.ends_with("invalid x-padding-bytes: invalid range:  4-2 "),
+        "{message}"
+    );
+    let message = warning("{path: /x, sc-max-buffered-posts: \"0\"}");
+    assert!(
+        message.ends_with("invalid sc-max-buffered-posts: must be greater than zero"),
+        "{message}"
+    );
+
+    let defaults = read("{path: /x}").unwrap();
+    assert_eq!(defaults.x_padding_bytes, Range::new(100, 1000));
+    assert_eq!(defaults.sc_stream_up_server_secs, Range::new(20, 80));
+    assert_eq!(*defaults.sc_max_buffered_posts, Range::fixed(30));
+    assert_eq!(*defaults.sc_max_each_post_bytes, Range::fixed(1_000_000));
+    assert_eq!(
+        NonZeroRange::new(Range::new(0, 1)),
+        Some(
+            read("{path: /x, sc-max-buffered-posts: 0-1}")
+                .unwrap()
+                .sc_max_buffered_posts
+        )
+    );
+    for (text, mode) in [
+        ("auto", XhttpMode::Auto),
+        ("stream-up", XhttpMode::StreamUp),
+        ("stream-one", XhttpMode::StreamOne),
+        ("packet-up", XhttpMode::PacketUp),
+    ] {
+        assert_eq!(read(&format!("{{mode: {text}}}")).unwrap().mode, mode);
+    }
+    assert!(read("{x-padding-bytes: bad}").is_none());
 }

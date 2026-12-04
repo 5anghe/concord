@@ -24,7 +24,7 @@ const EXCEPTION: u32 = 1;
 /// Go's `publicsuffix.EffectiveTLDPlusOne`: the full public suffix list with
 /// its private section, `*` for unknown TLDs, and no answer for a host that is
 /// itself a suffix or that has an empty label or a trailing dot.
-pub(crate) fn registrable_domain(host: &str) -> Option<String> {
+pub fn registrable_domain(host: &str) -> Option<String> {
     if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return None;
     }

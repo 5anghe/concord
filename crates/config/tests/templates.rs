@@ -182,3 +182,45 @@ fn an_overlay_written_as_yaml_keeps_its_templates_out() {
     assert!(raw.to_json().get("rule-anchor").is_none());
     assert_eq!(raw.to_json()["rule-providers"]["cn"]["behavior"], "domain");
 }
+
+#[test]
+fn a_template_in_a_fixed_section_or_copied_into_one_is_dropped() {
+    let text = "tls:\n  x-tpl: &unused 1\n\
+                x-base: &base\n  x-inner: &on true\n  enable: *on\n\
+                dns: *base\nntp: {<<: *base, server: time.apple.com}\n\
+                hosts:\n  x-host: &h 1.1.1.1\n  a.com: *h\n";
+    assert_dropped(text, &["tls.x-tpl", "x-base", "dns.x-inner", "ntp.x-inner"]);
+    let config = parse_raw(text.as_bytes()).unwrap().to_json();
+    assert_eq!(config["dns"]["enable"], true);
+    assert_eq!(config["hosts"]["x-host"], "1.1.1.1");
+}
+
+#[test]
+fn a_field_of_a_fixed_section_that_holds_an_anchor_is_read_as_usual() {
+    let text = "tls:\n  custom-certificates: &certs [/c.pem]\n\
+                mitm:\n  client-source-address: &lan [192.168.1.0/24]\n  \
+                hostname-disabled: &off [a.com]\n  skip-server-cert-verify-hostname: *off\n  \
+                module-language: &lang zh-Hans\n\
+                experimental:\n  quic-go-disable-gso: &gso true\n";
+    for (way, warned, config) in every_path(text) {
+        assert_eq!(warned, Vec::<String>::new(), "{way} warns");
+        let at = |section: &str, key: &str| config[section][key].clone();
+        assert_eq!(
+            at("tls", "custom-certificates"),
+            serde_json::json!(["/c.pem"]),
+            "{way}"
+        );
+        assert_eq!(
+            at("mitm", "client-source-address"),
+            serde_json::json!(["192.168.1.0/24"]),
+            "{way}"
+        );
+        assert_eq!(
+            at("mitm", "hostname-disabled"),
+            serde_json::json!(["a.com"]),
+            "{way}"
+        );
+        assert_eq!(at("mitm", "module-language"), "zh-Hans", "{way}");
+        assert_eq!(at("experimental", "quic-go-disable-gso"), true, "{way}");
+    }
+}

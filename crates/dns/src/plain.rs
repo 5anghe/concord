@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use hickory_proto::op::Message;
 
 use crate::client::{
-    Client, decode, encode, exchange_framed, is_answer_to, with_random_id, with_timeout,
+    Client, by_deadline, decode, encode, exchange_framed, is_answer_to, with_random_id,
 };
 use crate::dialer::{Connector, Cx, UdpLink};
 
@@ -69,16 +69,16 @@ impl Client for PlainClient {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
         let req = with_random_id(req);
-        let mut resp = with_timeout(async {
-            match self.transport {
-                Transport::Udp => self.over_udp(&req, cx).await,
-                Transport::Tcp => self.over_tcp(&req, cx).await,
+        let mut resp = by_deadline(cx, async {
+            if self.transport == Transport::Udp {
+                let resp = self.over_udp(&req, cx).await?;
+                if !resp.metadata.truncation {
+                    return Ok(resp);
+                }
             }
+            self.over_tcp(&req, cx).await
         })
         .await?;
-        if resp.metadata.truncation && self.transport == Transport::Udp {
-            resp = with_timeout(self.over_tcp(&req, cx)).await?;
-        }
         resp.metadata.id = original;
         Ok(resp)
     }

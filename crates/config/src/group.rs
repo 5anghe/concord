@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use concord_common::TestUrl;
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -72,9 +73,7 @@ pub struct GroupDef {
     pub proxies: Vec<String>,
     pub use_providers: Vec<String>,
     pub use_position: IndexMap<String, i32>,
-    pub url: String,
-    /// Only a nonempty YAML string overrides the runtime's test URL.
-    pub explicit_url: Option<String>,
+    pub url: Option<TestUrl>,
     pub interval: u32,
     /// Kept before group defaults; base-0 strings and floats are not decimal zero here.
     pub interval_is_zero: bool,
@@ -206,13 +205,13 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
             use_position.insert(provider.clone(), index);
         }
     }
+    let url = f.exact_string("url").map_err(decode)?;
     let mut def = GroupDef {
         name: name.clone(),
         proxies: f.strings("proxies").map_err(decode)?,
         use_providers: f.strings("use").map_err(decode)?,
         use_position,
-        url: f.string("url").map_err(decode)?,
-        explicit_url: explicit_text(map, "url").map(str::to_string),
+        url: url.and_then(TestUrl::new),
         interval: f.u32("interval").map_err(decode)?,
         interval_is_zero: interval_is_zero(map),
         timeout: f.u32("timeout").map_err(decode)?,
@@ -287,7 +286,7 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
                 .map_err(|err| ConfigError::new(format!("{name}: {key}: {err}")))?;
         }
     }
-    parse_unsigned_ranges(&def.expected_status, u64::from(u16::MAX))
+    parse_unsigned_ranges::<u16>(&def.expected_status)
         .map_err(|err| ConfigError::new(format!("{name}: {err}")))?;
     def.expected_status = match def.expected_status.trim() {
         "" => "*".to_string(),
@@ -305,7 +304,6 @@ impl GroupDef {
         proxies: &[ProxyDef],
         groups: &[GroupDef],
         extra_builtins: &[&str],
-        url: &str,
     ) -> Self {
         let mut members = vec!["DIRECT".to_string(), "REJECT".to_string()];
         members.extend(extra_builtins.iter().map(|name| (*name).to_string()));
@@ -314,7 +312,6 @@ impl GroupDef {
         GroupDef {
             name: "GLOBAL".to_string(),
             proxies: members,
-            url: url.to_string(),
             interval_is_zero: true,
             empty_fallback: "COMPATIBLE".to_string(),
             lazy: true,

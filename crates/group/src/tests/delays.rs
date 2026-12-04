@@ -1,11 +1,11 @@
+use super::key;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::StatusRanges;
-use crate::check::Supervisor;
+use crate::{DelayTarget, StatusRanges};
 
 const CONFIG: &str = "proxies:
   - {name: a, type: direct}
@@ -32,7 +32,7 @@ async fn a_delay_is_the_virtual_time_the_node_took_and_goes_out_as_an_event() {
         [("a".to_string(), TEST_URL.to_string(), 120)]
     );
     let node = rig.out.node("a").unwrap();
-    assert_eq!(node.health().last_delay_for(TEST_URL), 120);
+    assert_eq!(node.health().last_delay_for(&key(TEST_URL)), 120);
 }
 
 #[tokio::test(start_paused = true)]
@@ -48,20 +48,29 @@ async fn a_timeout_is_minus_one_and_a_failure_minus_two() {
     rig.book.get("a").set_delay(10_000);
     let slow = rig
         .out
-        .test_delay("a", TEST_URL, Duration::from_secs(2))
+        .test_delay("a", key(TEST_URL), Duration::from_secs(2))
         .await;
     assert_eq!(slow.value, -1);
     rig.book.get("b").fail.store(true, Ordering::SeqCst);
     assert_eq!(rig.test("b").await, -2);
-    assert!(!rig.out.node("b").unwrap().health().alive_for(TEST_URL));
+    assert!(
+        !rig.out
+            .node("b")
+            .unwrap()
+            .health()
+            .alive_for(&key(TEST_URL))
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_unknown_node_fails_at_once_with_no_event() {
     let rig = Rig::new(CONFIG);
-    let result = rig.out.test_delay("nope", "", Duration::from_secs(5)).await;
+    let result = rig
+        .out
+        .test_delay("nope", key(TEST_URL), Duration::from_secs(5))
+        .await;
     assert_eq!(result.value, -2);
-    assert_eq!(result.url, crate::DEFAULT_TEST_URL);
+    assert_eq!(result.url, TEST_URL);
     assert!(rig.events.delays().is_empty());
 }
 
@@ -71,7 +80,7 @@ async fn the_longest_configured_timeout_beats_the_requested_one() {
     rig.book.get("a").set_delay(6_000);
     let result = rig
         .out
-        .test_delay("a", TEST_URL, Duration::from_secs(2))
+        .test_delay("a", key(TEST_URL), Duration::from_secs(2))
         .await;
     assert_eq!(result.value, 6_000);
 }
@@ -107,10 +116,16 @@ async fn an_unexpected_status_leaves_the_node_dead_for_that_url_only() {
     let node = rig.out.node("a").unwrap();
     let expected = StatusRanges::parse("200-299").unwrap();
     rig.out
-        .url_test_node(&node, TEST_URL, &expected, Duration::from_secs(5))
+        .url_test_node(
+            &node,
+            &crate::TestUrl::new(TEST_URL).unwrap(),
+            &expected,
+            Duration::from_secs(5),
+            crate::health::History::Configured,
+        )
         .await;
-    assert!(!node.health().alive_for(TEST_URL));
-    assert!(node.health().alive_for("http://other.test/"));
+    assert!(!node.health().alive_for(&key(TEST_URL)));
+    assert!(node.health().alive_for(&key("http://other.test/")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -120,9 +135,10 @@ async fn single_tests_are_not_queued_behind_each_other() {
     let handles: Vec<_> = (0..64)
         .map(|_| {
             let out = rig.out.clone();
-            tokio::spawn(
-                async move { out.test_delay("a", TEST_URL, Duration::from_secs(10)).await },
-            )
+            tokio::spawn(async move {
+                out.test_delay("a", key(TEST_URL), Duration::from_secs(10))
+                    .await
+            })
         })
         .collect();
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -165,38 +181,6 @@ async fn a_lazy_schedule_sleeps_until_a_flow_touches_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_supervisor_restarts_only_a_schedule_whose_spec_changed() {
-    let rig = Rig::new(&url_test(""));
-    let mut supervisor = Supervisor::default();
-    let stop = CancellationToken::new();
-    let weak = Arc::downgrade(&rig.out);
-    supervisor.reconcile(
-        rig.out.checks(),
-        &weak,
-        &stop,
-        &concord_common::Tasks::current(Default::default(), Default::default()),
-    );
-    assert_eq!((supervisor.running(), supervisor.restarts()), (1, 0));
-    supervisor.reconcile(
-        rig.out.checks(),
-        &weak,
-        &stop,
-        &concord_common::Tasks::current(Default::default(), Default::default()),
-    );
-    assert_eq!(supervisor.restarts(), 0);
-    let check = rig.out.group("u").unwrap().checks().next().unwrap().clone();
-    check.register_extra("http://extra.test/", &StatusRanges::default(), "", 60);
-    supervisor.reconcile(
-        rig.out.checks(),
-        &weak,
-        &stop,
-        &concord_common::Tasks::current(Default::default(), Default::default()),
-    );
-    assert_eq!(supervisor.restarts(), 1);
-    stop.cancel();
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_schedule_s_task_ends_when_the_config_or_the_engine_stops() {
     for engine_stops in [false, true] {
         let (tasks, tracker, engine_stop) = tracked();
@@ -217,4 +201,244 @@ async fn a_schedule_s_task_ends_when_the_config_or_the_engine_stops() {
             "{engine_stops}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn groups_sharing_an_extra_url_keep_their_own_capture_numbers() {
+    let extra = "http://extra-captures.test/204";
+    let rig = Rig::new(&format!(
+        "proxy-providers:\n  p:\n    type: inline\n    payload:\n\
+         \x20     - {{name: aa, type: direct}}\n\
+         \x20     - {{name: bb, type: direct}}\n\
+         \x20     - {{name: ab, type: direct}}\n\
+         proxy-groups:\n\
+         \x20 - {{name: ga, type: url-test, use: [p], url: '{extra}', filter: '^(a)\\1$'}}\n\
+         \x20 - {{name: gb, type: url-test, use: [p], url: '{extra}', filter: '^(b)\\1$'}}\n"
+    ));
+    let check = rig.out.provider("p").unwrap().check().clone();
+    check.check(&rig.out).await;
+    let mut probed: Vec<String> = rig
+        .events
+        .delays()
+        .into_iter()
+        .filter(|(_, url, _)| url == extra)
+        .map(|(name, _, _)| name)
+        .collect();
+    probed.sort_unstable();
+    assert_eq!(probed, ["aa", "bb"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn extra_url_round_isolates_group_filters_without_flag_leak() {
+    let yaml = format!(
+        "proxies:\n\
+         \x20 - {{name: HK-1, type: direct}}\n\
+         \x20 - {{name: JP-1, type: direct}}\n\
+         \x20 - {{name: jp-2, type: direct}}\n\
+         \x20 - {{name: US-1, type: direct}}\n\
+         proxy-groups:\n\
+         \x20 - {{name: u, type: url-test, proxies: [HK-1, JP-1, jp-2, US-1], url: '{TEST_URL}', interval: 60}}\n"
+    );
+    let rig = Rig::new(&yaml);
+    let check = rig.out.group("u").unwrap().checks().next().unwrap().clone();
+    let extra_url = "http://extra-flags.test/204";
+    check.register_extra(&key(extra_url), &StatusRanges::default(), "(?i)hk", 60);
+    check.register_extra(&key(extra_url), &StatusRanges::default(), "JP", 60);
+    check.check(&rig.out).await;
+    let probed: Vec<String> = rig
+        .events
+        .delays()
+        .into_iter()
+        .filter(|(_, url, _)| url == extra_url)
+        .map(|(name, _, _)| name)
+        .collect();
+    assert!(
+        probed.iter().any(|n| n == "HK-1") && probed.iter().any(|n| n == "JP-1"),
+        "{probed:?}"
+    );
+    assert!(
+        !probed.iter().any(|n| n == "jp-2") && !probed.iter().any(|n| n == "US-1"),
+        "inline (?i) must not leak into sibling group filter: {probed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_callers_timeout_gives_way_only_to_the_config_of_the_node_itself() {
+    let rig = Rig::new(
+        "proxy-providers:
+  a: {type: inline, payload: [{name: n, type: direct}]}
+  b:
+    type: inline
+    health-check: {enable: true, url: 'http://probe.test/generate_204', timeout: 9000}
+    payload: [{name: n, type: direct}, {name: only, type: direct}]
+proxy-groups:
+  - {name: A, type: select, use: [a]}
+  - {name: B, type: select, use: [b]}
+",
+    );
+    rig.book.get("n").set_delay(3000);
+    let expected = StatusRanges::default();
+    rig.book.get("only").set_delay(3000);
+    let member = |group: &str| rig.out.group_targets(group).remove(0).1;
+    let of_b = rig.out.provider_target("b", "n").unwrap();
+    for (case, target, name, answered) in [
+        ("member of a", member("A"), "n", false),
+        ("provider b", of_b, "n", false),
+        ("named", DelayTarget::Named, "n", false),
+        ("member of b", member("B"), "n", true),
+        (
+            "named with its own config",
+            DelayTarget::Named,
+            "only",
+            true,
+        ),
+        ("direct", DelayTarget::Direct, "only", false),
+    ] {
+        let tested = crate::DelayTest::new(
+            Some(rig.out.clone()),
+            key(TEST_URL),
+            expected.clone(),
+            Duration::from_secs(2),
+        )
+        .run(&target, name)
+        .await;
+        assert_eq!(tested.value > 0, answered, "{case}: {tested:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checked_url_tested_by_hand_first_outlives_asked_ones() {
+    let rig = Rig::new(
+        "proxy-providers:
+  a:
+    type: inline
+    health-check: {enable: true, url: 'http://probe.test/generate_204'}
+    payload: [{name: n, type: direct}]
+",
+    );
+    for i in 0..20 {
+        let url = if i == 0 {
+            TEST_URL.to_string()
+        } else {
+            format!("http://asked{i}.test/")
+        };
+        rig.out
+            .test_delay("n", key(&url), Duration::from_secs(2))
+            .await;
+    }
+    let node = rig.out.node("n").unwrap();
+    assert!(
+        node.health()
+            .snapshot()
+            .extra
+            .iter()
+            .any(|entry| entry.url == TEST_URL && !entry.history.is_empty())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn spellings_of_a_url_share_the_history_the_group_reads() {
+    let rig = Rig::new(&format!(
+        "{CONFIG}proxy-groups:
+  - {{name: G, type: url-test, proxies: [a, b], url: '  {TEST_URL}  ', lazy: true}}
+"
+    ));
+    rig.book.get("a").set_delay(120);
+    rig.book.get("b").set_delay(20);
+    let group = rig.out.group("G").unwrap();
+    assert_eq!(&**group.url(), TEST_URL);
+    for name in ["a", "b"] {
+        for url in [TEST_URL, &format!(" {TEST_URL}\t")] {
+            assert!(
+                rig.out
+                    .test_delay(name, key(url), Duration::from_secs(2))
+                    .await
+                    .value
+                    > 0
+            );
+        }
+    }
+    assert_eq!(group.now(&Rig::flow("example.com")), "b");
+    let node = rig.out.node("b").unwrap();
+    let keys = node.health().snapshot().extra;
+    let keys: Vec<_> = keys
+        .iter()
+        .map(|key| (key.url.as_str(), key.history.len()))
+        .collect();
+    assert_eq!(keys, [(TEST_URL, 2)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn blank_group_url_inherits_the_provider_history_like_an_omitted_url() {
+    let rig = Rig::new(&format!(
+        "proxy-providers:
+  p:
+    type: inline
+    health-check: {{enable: true, url: '  {TEST_URL}  '}}
+    payload: [{{name: a, type: direct}}, {{name: b, type: direct}}]
+proxy-groups:
+  - {{name: omitted, type: url-test, use: [p]}}
+  - {{name: blank, type: url-test, use: [p], url: '   '}}
+"
+    ));
+    rig.book.get("a").set_delay(120);
+    rig.book.get("b").set_delay(20);
+    rig.out.provider("p").unwrap().health_check(&rig.out).await;
+    for name in ["omitted", "blank"] {
+        let group = rig.out.group(name).unwrap();
+        assert_eq!(&**group.url(), TEST_URL, "{name}");
+        assert_eq!(group.now(&Rig::flow("example.com")), "b", "{name}");
+    }
+    let node = rig.out.node("b").unwrap();
+    let keys = node.health().snapshot().extra;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].url, TEST_URL);
+    assert_eq!(keys[0].history.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_an_extra_url_filters_out_keeps_it_as_an_asked_one() {
+    let rig = Rig::new(
+        "proxy-providers:
+  a:
+    type: inline
+    health-check: {enable: true, url: 'http://probe.test/generate_204'}
+    payload: [{name: in, type: direct}, {name: out, type: direct}]
+proxy-groups:
+  - {name: G, type: url-test, use: [a], filter: '^in$', url: 'http://extra.test/', lazy: true}
+",
+    );
+    for (name, kept) in [("in", true), ("out", false)] {
+        for i in 0..20 {
+            let url = match i {
+                0 => "http://extra.test/".to_string(),
+                _ => format!("http://asked{i}.test/"),
+            };
+            rig.out
+                .test_delay(name, key(&url), Duration::from_secs(2))
+                .await;
+        }
+        let node = rig.out.node(name).unwrap();
+        let snapshot = node.health().snapshot();
+        let history = snapshot
+            .extra
+            .iter()
+            .find(|entry| entry.url == "http://extra.test/")
+            .map(|entry| entry.history.as_slice())
+            .unwrap_or_default();
+        assert_eq!(!history.is_empty(), kept, "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delay_tests_of_ever_new_urls_do_not_grow_a_node() {
+    let rig = Rig::new(CONFIG);
+    for i in 0..40 {
+        let url = format!("http://asked{i}.test/");
+        rig.out
+            .test_delay("a", key(&url), Duration::from_secs(2))
+            .await;
+    }
+    let node = rig.out.node("a").unwrap();
+    assert!(node.health().snapshot().extra.len() < 20);
 }

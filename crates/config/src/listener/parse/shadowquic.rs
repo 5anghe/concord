@@ -1,14 +1,15 @@
 use std::net::IpAddr;
 
-use super::jls::split_host_port;
+use super::jls::jls_user;
 use super::{R, mux_option, skip, user_list};
 use crate::error::ConfigError;
 use crate::lenient::Fields;
-use crate::listener::{JlsUser, ShadowQuicJlsUpstream, ShadowQuicServer};
+use crate::listener::{ShadowQuicJlsUpstream, ShadowQuicServer};
+use concord_common::addr::split_host_port;
 
 /// `listener/inbound/shadowquic.go`, `listener/shadowquic/server.go:35-130`.
 pub(super) fn shadowquic_server(f: &mut Fields<'_>) -> R<ShadowQuicServer> {
-    let raw_users = user_list(f, "users", &["username", "password"])?;
+    let users = user_list(f, "users", jls_user)?;
     let upstream = parse_jls_upstream(f)?;
     let alpn = {
         let configured = f.strings("alpn")?;
@@ -34,20 +35,16 @@ pub(super) fn shadowquic_server(f: &mut Fields<'_>) -> R<ShadowQuicServer> {
     let bbr_profile = f.string("bbr-profile")?;
     let mux = mux_option(f)?;
 
-    if raw_users.is_empty() {
+    if users.is_empty() {
         return skip("shadowquic: at least one user is required");
     }
-    let mut users = Vec::with_capacity(raw_users.len());
-    for mut entry in raw_users {
-        let username = entry.remove(0);
-        let password = entry.remove(0);
-        if username.is_empty() {
+    for user in &users {
+        if user.username.is_empty() {
             return skip("shadowquic: username is required");
         }
-        if password.is_empty() {
+        if user.password.is_empty() {
             return skip("shadowquic: password is required");
         }
-        users.push(JlsUser { username, password });
     }
     let Some(jls_upstream) = upstream else {
         return skip("shadowquic: jls-upstream.addr is required");
@@ -84,7 +81,7 @@ fn parse_jls_upstream(f: &mut Fields<'_>) -> R<Option<ShadowQuicJlsUpstream>> {
     if addr.is_empty() {
         return Ok(None);
     }
-    let Some(host) = split_host_port(&addr) else {
+    let Some((host, _)) = split_host_port(&addr).filter(|(host, _)| !host.is_empty()) else {
         return skip(format!("shadowquic: invalid jls-upstream.addr {addr:?}"));
     };
     if sni.is_empty() {

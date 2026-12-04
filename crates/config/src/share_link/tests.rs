@@ -301,9 +301,10 @@ fn an_httpupgrade_proxy_in_mihomo_shape_reads_back_as_httpupgrade() {
     let opts = json!({"path": "/up", "headers": {"Host": "host.example"},
         "v2ray-http-upgrade": true, "v2ray-http-upgrade-fast-open": true});
     let upgraded = [
-        ("network", "httpupgrade"),
+        ("network", "ws"),
         ("ws-opts.path", "/up"),
         ("ws-opts.headers.Host", "host.example"),
+        ("ws-opts.v2ray-http-upgrade", "true"),
         ("ws-opts.v2ray-http-upgrade-fast-open", "true"),
         ("ws-opts.max-early-data", "<nil>"),
     ];
@@ -323,7 +324,11 @@ fn an_httpupgrade_proxy_in_mihomo_shape_reads_back_as_httpupgrade() {
         json!({"name": "trojan httpupgrade", "type": "trojan", "server": "e.example", "port": 443,
             "password": "p", "network": "ws", "ws-opts": {"path": "/up", "v2ray-http-upgrade": true}}),
         "trojan://",
-        &[("network", "httpupgrade"), ("ws-opts.path", "/up")],
+        &[
+            ("network", "ws"),
+            ("ws-opts.path", "/up"),
+            ("ws-opts.v2ray-http-upgrade", "true"),
+        ],
     );
 }
 
@@ -531,7 +536,7 @@ fn vmess_json_transports_and_early_data_query_decoding() {
 
     let ws = decode_link(&encode_vmess(json!({
         "ps": "v-ws", "add": "c.example", "port": 443, "id": "u", "net": "ws",
-        "host": "ws.example", "path": "/ray?ed=2048&eh=X-Custom&keep=1"
+        "host": "ws.example", "path": "/ray?keep=1&ed=2048&eh=X-Custom"
     })));
     assert_eq!(
         ws[0]["ws-opts"],
@@ -544,11 +549,26 @@ fn vmess_json_transports_and_early_data_query_decoding() {
     );
 
     let up = decode_link(&encode_vmess(json!({
-        "ps": "v-up", "add": "c.example", "port": 443, "id": "u", "net": "httpupgrade", "path": "/up?ed=1"
+        "ps": "v-up", "add": "c.example", "port": 443, "id": "u", "net": "httpupgrade", "path": "/up?ed=1&v=a%26b"
     })));
-    assert_eq!(up[0]["ws-opts"]["path"], "/up");
+    assert_eq!(up[0]["network"], "ws");
+    assert_eq!(up[0]["ws-opts"]["path"], "/up?v=a%26b");
+    assert_eq!(up[0]["ws-opts"]["v2ray-http-upgrade"], true);
     assert_eq!(up[0]["ws-opts"]["v2ray-http-upgrade-fast-open"], true);
     assert!(up[0]["ws-opts"].get("max-early-data").is_none());
+
+    let ws_path = |path: &str| {
+        let ws = decode_link(&encode_vmess(json!({
+            "ps": "v-p", "add": "c.example", "port": 443, "id": "u", "net": "ws", "path": path
+        })));
+        ws[0]["ws-opts"].clone()
+    };
+    assert_eq!(ws_path("/up?ed=1&v=a#frag")["path"], "/up?v=a#frag");
+    assert_eq!(ws_path("/a b?ed=1&v=1")["path"], "/a%20b?v=1");
+    let skipped = ws_path("/s?bad=%zz&x;y=1&ed=2&eh=&eh=X-Second");
+    assert_eq!(skipped["path"], "/s?eh=&eh=X-Second");
+    assert_eq!(skipped["max-early-data"], 2);
+    assert_eq!(skipped["early-data-header-name"], "Sec-WebSocket-Protocol");
 
     assert!(decode_link(&encode_vmess(json!({"add": "c.example", "port": 443}))).is_empty());
 }
@@ -558,7 +578,7 @@ fn protocol_line_decoders_cover_realm_tuic_socks_ss_and_mieru_variants() {
     use base64::Engine as _;
 
     let realm = decode_link(
-        "hysteria2+realm://tok@r.example:8443/realm-1?stun=s1.example&stun=s2.example&auth=pw&insecure=1#rm",
+        "hysteria2+realm://tok:sec@r.example:8443/realm-1?stun=s1.example&stun=s2.example&auth=pw&insecure=1#rm",
     );
     assert_eq!(realm[0]["type"], "hysteria2");
     assert_eq!(realm[0]["password"], "pw");
@@ -568,11 +588,26 @@ fn protocol_line_decoders_cover_realm_tuic_socks_ss_and_mieru_variants() {
         json!({
             "enable": true,
             "server-url": "https://r.example:8443",
-            "token": "tok",
+            "token": "tok:sec",
             "realm-id": "realm-1",
             "stun-servers": ["s1.example", "s2.example"],
         })
     );
+    let realm_v6 = decode_link("hy2+realm://tok@[2001:db8::1]:8443//rid#rm6");
+    assert_eq!(
+        realm_v6[0]["realm-opts"],
+        json!({
+            "enable": true,
+            "server-url": "https://[2001:db8::1]:8443",
+            "token": "tok",
+            "realm-id": "/rid",
+        })
+    );
+    let hy2_escaped = decode_link("hysteria2://p%40ss@h.example:443#esc");
+    assert_eq!(hy2_escaped[0]["password"], "p%40ss");
+    let hy2_canonical = decode_link("hysteria2://p%61ss:w%3a1@h.example:443#canon");
+    assert_eq!(hy2_canonical[0]["password"], "pass:w%3A1");
+    assert!(decode_link("hysteria2://p%zz@h.example:443#bad").is_empty());
 
     let tuic = decode_link("tuic://tok@t.example:443?disable_sni=1#tv4");
     assert_eq!(tuic[0]["token"], "tok");
@@ -610,4 +645,82 @@ fn protocol_line_decoders_cover_realm_tuic_socks_ss_and_mieru_variants() {
     assert_eq!(mieru[0]["port-range"], "2000-2010");
     assert_eq!(mieru[1]["name"], "m:3000/TCP");
     assert_eq!(mieru[1]["port"], 3000);
+}
+
+#[test]
+fn xhttp_download_settings_follow_mihomo() {
+    let extra = serde_json::json!({
+        "downloadSettings": {
+            "address": "dl.example",
+            "port": 8443,
+            "security": "reality",
+            "tlsSettings": {
+                "serverName": "dl-sni.example",
+                "fingerprint": "firefox",
+                "alpn": ["h2", "http/1.1"],
+                "allowInsecure": true,
+            },
+            "realitySettings": {
+                "publicKey": "pub-k",
+                "shortId": "abcd",
+            },
+            "xhttpSettings": {
+                "path": "/dl",
+                "host": "dl-host.example",
+                "headers": {"X-Dl": "1"},
+                "extra": {
+                    "xmux": {
+                        "maxConcurrency": 4,
+                        "hKeepAlivePeriod": 30,
+                    }
+                }
+            }
+        }
+    });
+    let encoded_extra = super::urlx::escape(&extra.to_string(), super::urlx::EscapeMode::Query);
+    let vless = decode_link(&format!(
+        "vless://u@a.example:443?type=xhttp&path=/up&extra={encoded_extra}#xh"
+    ));
+    assert_eq!(
+        vless[0]["xhttp-opts"]["download-settings"],
+        json!({
+            "server": "dl.example",
+            "port": 8443,
+            "tls": true,
+            "servername": "dl-sni.example",
+            "client-fingerprint": "firefox",
+            "alpn": ["h2", "http/1.1"],
+            "skip-cert-verify": true,
+            "reality-opts": {"public-key": "pub-k", "short-id": "abcd"},
+            "path": "/dl",
+            "host": "dl-host.example",
+            "headers": {"X-Dl": "1"},
+            "reuse-settings": {"max-concurrency": "4", "h-keep-alive-period": 30},
+        })
+    );
+}
+
+#[test]
+fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() {
+    use base64::Engine as _;
+
+    let hy2 = decode_link("hysteria2://pw@h.example:443?x;y=1&bad=%zz&sni=s.example#h");
+    assert_eq!(hy2[0]["sni"], "s.example");
+
+    let ss = decode_link(
+        "ss://aes-128-gcm:pw@ss.example:443?plugin=obfs-local%3Bobfs%3Dhttp%3Bbad%3D%25zz%3Bobfs-host%3Do.example#o",
+    );
+    assert_eq!(
+        ss[0]["plugin-opts"],
+        json!({"mode": "http", "host": "o.example"})
+    );
+
+    let ssr = |query: &str| {
+        let body = base64::engine::general_purpose::STANDARD.encode(format!(
+            "s.example:443:origin:aes-128-cfb:plain:cHc/?{query}"
+        ));
+        decode_link(&format!("ssr://{body}"))
+    };
+    assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
+    assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
 }

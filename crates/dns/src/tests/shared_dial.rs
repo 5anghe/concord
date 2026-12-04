@@ -226,6 +226,12 @@ impl CountingDialer {
     }
 }
 
+impl crate::UpstreamTunnel for CountingDialer {
+    fn begin(self: Arc<Self>) -> Arc<dyn crate::UpstreamDialer> {
+        self
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::UpstreamDialer for CountingDialer {
     fn knows(&self, via: &str) -> bool {

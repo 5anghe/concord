@@ -26,10 +26,11 @@ mod views;
 mod tests;
 
 pub use bridge::ProxyFactory;
-pub use check::{Check, CheckSpec, Extra};
+pub use check::Check;
+pub use concord_common::{DEFAULT_TEST_URL, TestUrl};
 pub use deps::{
-    BuildFailure, Built, Builtin, DEFAULT_TEST_TIMEOUT, DEFAULT_TEST_URL, EnvFactory, GroupDeps,
-    NoDefaults, NodeFactory, RouteMoved, TestDefaults,
+    BuildFailure, Built, Builtin, DEFAULT_TEST_TIMEOUT, EnvFactory, GroupDeps, NoDefaults,
+    NodeFactory, RouteMoved, TestDefaults,
 };
 pub use error::{FetchError, FetchErrorKind, GroupError, ProviderError};
 pub use fetch::{
@@ -42,7 +43,9 @@ pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges,
 pub use node::{Ghost, Item, Leaf, Node};
 pub use outbounds::{Outbounds, Resolved, SelectError, Staged, load_balancer_exit, node_exit};
 pub use provider::{ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType};
+pub use public_suffix::registrable_domain;
 pub use selection::SelectionStore;
 pub use smart::{FlowEnd, SmartFlow};
 pub use strategy::Strategy;
+pub use urltest::{DelayTarget, DelayTest};
 pub use views::{GroupView, NodeStateView, NodeView, ProxyView, ProxyViews};

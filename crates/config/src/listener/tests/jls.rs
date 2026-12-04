@@ -1,6 +1,7 @@
+use concord_common::Address;
 use serde_json::{Value, json};
 
-use super::super::{JlsServer, JlsUser, ListenerKind, Security};
+use super::super::{JlsServer, JlsUser, ListenerKind, Security, TcpSecurity, UserSecurity};
 use super::{error, one, skipped};
 
 fn jls(block: Value) -> Value {
@@ -14,17 +15,22 @@ fn jls(block: Value) -> Value {
 }
 
 fn jls_of(listener: super::super::ListenerDef) -> Option<JlsServer> {
+    let wrapped = |security| match security {
+        TcpSecurity::Wrapped(Security::WithUser(user)) => Some(user),
+        TcpSecurity::Plain | TcpSecurity::Tls(_) => None,
+        other => panic!("expected JLS or plain security, got {other:?}"),
+    };
     let security = match listener.kind {
-        ListenerKind::Vless(s) => s.security,
-        ListenerKind::Vmess(s) => s.security,
-        ListenerKind::Trojan(s) => s.security,
-        ListenerKind::AnyTls(s) => s.security,
+        ListenerKind::Vless(s) => wrapped(s.security),
+        ListenerKind::Vmess(s) => wrapped(s.security),
+        ListenerKind::Trojan(s) => wrapped(s.security),
+        ListenerKind::AnyTls(s) => wrapped(s.security),
         ListenerKind::Snell(s) => s.security,
         ListenerKind::Shadowsocks(s) => s.security,
         other => panic!("unexpected listener kind: {other:?}"),
     };
     match security {
-        Some(Security::Jls(server)) => Some(server),
+        Some(UserSecurity::Jls(server)) => Some(server),
         None => None,
         other => panic!("expected Jls security, got {other:?}"),
     }
@@ -40,7 +46,7 @@ fn a_jls_block_is_read_with_mihomo_defaults() {
     assert_eq!(
         jls_of(listener),
         Some(JlsServer {
-            dest: "example.com:443".into(),
+            dest: Address::new("example.com", 443),
             sni: "example.com".into(),
             alpn: vec!["h2".into(), "http/1.1".into()],
             users: vec![JlsUser {
@@ -65,7 +71,7 @@ fn a_jls_block_is_read_with_mihomo_defaults() {
     assert_eq!(
         jls_of(custom),
         Some(JlsServer {
-            dest: "127.0.0.1:8443".into(),
+            dest: Address::new("127.0.0.1", 8443),
             sni: "custom.test".into(),
             alpn: vec!["h2".into(), "http/1.1".into()],
             users: vec![JlsUser {
@@ -89,6 +95,40 @@ fn a_jls_block_is_read_with_mihomo_defaults() {
         },
     }));
     assert_eq!(jls_of(off), None);
+}
+
+#[test]
+fn jls_fallback_dest_uses_mihomo_inner_port_parsing() {
+    for (dest, host, port) in [
+        ("fallback.test:https", "fallback.test", 0),
+        ("fallback.test:65536", "fallback.test", 0),
+        ("[::1]:443", "::1", 443),
+    ] {
+        let server = jls_of(one(jls(json!({
+            "enable": true,
+            "dest": dest,
+            "users": [{"username": "alice", "password": "secret"}],
+        }))))
+        .unwrap();
+        assert_eq!(server.dest, Address::new(host, port));
+        assert_eq!(server.sni, host);
+    }
+}
+
+#[test]
+fn only_enabled_jls_blocks_can_conflict_with_certificate() {
+    for block in [
+        json!({"enable": "false", "dest": "bad"}),
+        json!({"dest": "bad"}),
+    ] {
+        let mut listener = jls(block);
+        listener["certificate"] = json!("server.crt");
+        listener["private-key"] = json!("server.key");
+        let ListenerKind::Vless(vless) = one(listener).kind else {
+            panic!("expected VLESS listener");
+        };
+        assert!(matches!(vless.security, TcpSecurity::Tls(_)));
+    }
 }
 
 #[test]

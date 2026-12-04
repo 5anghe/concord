@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::decode::into_map;
+use super::decode::{insert_text, into_map};
 use super::urlx::{Link, unique_name};
 use crate::Map;
 
@@ -78,9 +78,7 @@ pub(super) fn naive(
     if !headers.is_empty() {
         map.insert("headers".into(), Value::Object(headers));
     }
-    if !link.get("sni").is_empty() {
-        map.insert("sni".into(), Value::from(link.get("sni")));
-    }
+    insert_text(&mut map, "sni", link.get("sni"));
     if let Ok(count) = link.get("insecure-concurrency").parse::<u32>() {
         map.insert("insecure-concurrency".into(), Value::from(count));
     }

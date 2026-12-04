@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::{error, one, skipped};
-use crate::listener::{ListenerKind, RealityLimit, RealityServer, Security};
+use crate::listener::{ListenerKind, RealityLimit, RealityServer, Security, TcpSecurity};
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
@@ -14,7 +14,7 @@ fn reality_of(listener: Value) -> RealityServer {
         panic!("vless")
     };
     match server.security {
-        Some(Security::Reality(reality)) => reality,
+        TcpSecurity::Wrapped(Security::Reality(reality)) => reality,
         other => panic!("{other:?}"),
     }
 }

@@ -14,6 +14,19 @@ pub enum SubRuleError<'a> {
     },
 }
 
+/// A named sub-rule takes precedence over a proxy, which gets the caller's empty-list value.
+pub fn resolve_sub_target<T>(
+    list: Option<T>,
+    empty: T,
+    proxy_exists: impl FnOnce() -> bool,
+) -> Option<T> {
+    list.or_else(|| proxy_exists().then_some(empty))
+}
+
+pub fn sub_rule_section(name: &str) -> String {
+    format!("sub-rules[{name}]")
+}
+
 pub fn verify_sub_rules(rules: &IndexMap<String, Vec<RuleDef>>) -> Result<(), SubRuleError<'_>> {
     enum Visit {
         Open,

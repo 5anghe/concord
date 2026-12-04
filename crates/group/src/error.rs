@@ -20,8 +20,6 @@ pub enum GroupError {
     EmptyFallback { group: String, name: String },
     #[error("proxy group {0}: the duplicate name")]
     Duplicate(String),
-    #[error("{group}: duplicate provider name")]
-    DuplicateProvider { group: String },
     #[error("parse proxy provider {provider} error: {message}")]
     Provider { provider: String, message: String },
 }

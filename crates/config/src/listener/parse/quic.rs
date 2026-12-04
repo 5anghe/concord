@@ -18,17 +18,20 @@ pub(super) fn quic_tls(f: &mut Fields<'_>) -> R<ServerTls> {
     let certificate = f.string("certificate")?;
     let private_key = f.string("private-key")?;
     let (client_auth, client_auth_cert) = client_auth(f)?;
-    let ech_key = f.string("ech-key")?;
-    if !ech_key.is_empty() {
-        return skip("option 'ech-key' is not supported on QUIC listeners yet");
+    if let Some(reason) = quic_ech_refusal(f)? {
+        return skip(reason);
     }
     Ok(ServerTls {
         certificate,
         private_key,
         client_auth,
         client_auth_cert,
-        ech_key,
     })
+}
+
+pub(super) fn quic_ech_refusal(f: &mut Fields<'_>) -> Result<Option<&'static str>> {
+    Ok((!f.string("ech-key")?.is_empty())
+        .then_some("option 'ech-key' is not supported on QUIC listeners yet"))
 }
 
 pub(super) fn tuic_server(

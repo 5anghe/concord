@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::decode::{into_map, text};
+use super::decode::{insert_text, into_map, text};
 use super::urlx::{
-    Link, decode_base64_std, decode_base64_url, parse_query, try_decode_base64, unique_name,
+    Link, decode_base64_std, decode_base64_url, query_pairs, try_decode_base64, unique_name,
 };
 use crate::Map;
 
@@ -94,8 +94,9 @@ pub(super) fn decode_ss(
     }
     let plugin = link.get("plugin");
     if plugin.contains(';') {
-        let pairs =
-            parse_query(&format!("pluginName={}", plugin.replace(';', "&"))).unwrap_or_default();
+        let pairs: Vec<_> = query_pairs(&format!("pluginName={}", plugin.replace(';', "&")))
+            .flatten()
+            .collect();
         let get = |key: &str| {
             pairs
                 .iter()
@@ -158,7 +159,7 @@ pub(super) fn decode_ssr(
         return;
     }
     let field = |i: usize| parts.get(i).copied().unwrap_or_default();
-    let Some(query) = parse_query(&url_safe(after)) else {
+    let Some(query) = query_pairs(&url_safe(after)).collect::<Option<Vec<_>>>() else {
         return;
     };
     let get = |key: &str| {
@@ -179,11 +180,7 @@ pub(super) fn decode_ssr(
         "protocol": field(2),
         "udp": true,
     }));
-    if !get("obfsparam").is_empty() {
-        map.insert("obfs-param".into(), text(&get("obfsparam")));
-    }
-    if !get("protoparam").is_empty() {
-        map.insert("protocol-param".into(), text(&get("protoparam")));
-    }
+    insert_text(&mut map, "obfs-param", &get("obfsparam"));
+    insert_text(&mut map, "protocol-param", &get("protoparam"));
     out.push(map);
 }

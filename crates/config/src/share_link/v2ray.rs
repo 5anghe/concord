@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::decode::{into_map, parse_go_bool, split_alpn, text, truthy};
-use super::urlx::{Link, parse_query, try_decode_base64, unique_name};
+use super::decode::{insert_alpn, insert_text, into_map, parse_go_bool, split_alpn, text, truthy};
+use super::urlx::{Link, PathRef, try_decode_base64, unique_name};
 use crate::Map;
 use crate::error::{ConfigError, Result};
 
@@ -19,9 +19,7 @@ fn http_opts(path: &str, host: &str, method: &str) -> Value {
         "path".into(),
         json!([if path.is_empty() { "/" } else { path }]),
     );
-    if !method.is_empty() {
-        opts.insert("method".into(), text(method));
-    }
+    insert_text(&mut opts, "method", method);
     opts.insert("headers".into(), Value::Object(headers));
     Value::Object(opts)
 }
@@ -34,6 +32,24 @@ fn h2_opts(path: &str, host: &str) -> Value {
         opts.insert("host".into(), json!([host]));
     }
     Value::Object(opts)
+}
+
+fn grpc_opts(service_name: impl Into<Value>) -> Value {
+    json!({"grpc-service-name": service_name.into()})
+}
+
+fn client_fingerprint(link: &Link) -> &str {
+    match link.get("fp") {
+        "" => "chrome",
+        fingerprint => fingerprint,
+    }
+}
+
+fn apply_httpupgrade(proxy: &mut Map, opts: &mut Map, network: &str) {
+    if network == "httpupgrade" {
+        proxy.insert("network".into(), text("ws"));
+        opts.insert("v2ray-http-upgrade".into(), Value::Bool(true));
+    }
 }
 
 fn apply_ws_early_data(opts: &mut Map, network: &str, early: i64) {
@@ -66,40 +82,26 @@ pub(super) fn decode_trojan(
         "udp": true,
         "skip-cert-verify": truthy(link.get("allowInsecure")),
     }));
-    if !link.get("sni").is_empty() {
-        map.insert("sni".into(), text(link.get("sni")));
-    }
-    if !link.get("alpn").is_empty() {
-        map.insert("alpn".into(), split_alpn(link.get("alpn")));
-    }
+    insert_text(&mut map, "sni", link.get("sni"));
+    insert_alpn(&mut map, link.get("alpn"));
     let network = link.get("type").to_lowercase();
-    if !network.is_empty() {
-        map.insert("network".into(), text(&network));
-    }
+    insert_text(&mut map, "network", &network);
     match network.as_str() {
         "ws" | "httpupgrade" => {
-            map.insert(
-                "ws-opts".into(),
-                json!({"path": link.get("path"), "headers": {"User-Agent": USER_AGENT}}),
-            );
+            let mut opts = into_map(json!({
+                "path": link.get("path"),
+                "headers": {"User-Agent": USER_AGENT},
+            }));
+            apply_httpupgrade(&mut map, &mut opts, &network);
+            map.insert("ws-opts".into(), Value::Object(opts));
         }
         "grpc" => {
-            map.insert(
-                "grpc-opts".into(),
-                json!({"grpc-service-name": link.get("serviceName")}),
-            );
+            map.insert("grpc-opts".into(), grpc_opts(link.get("serviceName")));
         }
         _ => {}
     }
-    let fingerprint = if link.get("fp").is_empty() {
-        "chrome"
-    } else {
-        link.get("fp")
-    };
-    map.insert("client-fingerprint".into(), text(fingerprint));
-    if !link.get("pcs").is_empty() {
-        map.insert("fingerprint".into(), text(link.get("pcs")));
-    }
+    map.insert("client-fingerprint".into(), text(client_fingerprint(&link)));
+    insert_text(&mut map, "fingerprint", link.get("pcs"));
     out.push(map);
 }
 
@@ -119,12 +121,8 @@ pub(super) fn decode_vless(
     if v_share_link(names, &link, scheme, &mut map).is_err() {
         return;
     }
-    if !link.get("flow").is_empty() {
-        map.insert("flow".into(), text(&link.get("flow").to_lowercase()));
-    }
-    if !link.get("encryption").is_empty() {
-        map.insert("encryption".into(), text(link.get("encryption")));
-    }
+    insert_text(&mut map, "flow", &link.get("flow").to_lowercase());
+    insert_text(&mut map, "encryption", link.get("encryption"));
     out.push(map);
 }
 
@@ -149,22 +147,11 @@ fn v_share_link(
     let security = link.get("security").to_lowercase();
     if security.ends_with("tls") || security == "reality" {
         proxy.insert("tls".into(), Value::Bool(true));
-        let fingerprint = if link.get("fp").is_empty() {
-            "chrome"
-        } else {
-            link.get("fp")
-        };
-        proxy.insert("client-fingerprint".into(), text(fingerprint));
-        if !link.get("alpn").is_empty() {
-            proxy.insert("alpn".into(), split_alpn(link.get("alpn")));
-        }
-        if !link.get("pcs").is_empty() {
-            proxy.insert("fingerprint".into(), text(link.get("pcs")));
-        }
+        proxy.insert("client-fingerprint".into(), text(client_fingerprint(link)));
+        insert_alpn(proxy, link.get("alpn"));
+        insert_text(proxy, "fingerprint", link.get("pcs"));
     }
-    if !link.get("sni").is_empty() {
-        proxy.insert("servername".into(), text(link.get("sni")));
-    }
+    insert_text(proxy, "servername", link.get("sni"));
     if !link.get("pbk").is_empty() {
         let mut reality =
             into_map(json!({"public-key": link.get("pbk"), "short-id": link.get("sid")}));
@@ -214,6 +201,7 @@ fn apply_v_transport(proxy: &mut Map, link: &Link, network: &str) -> Result<()> 
                 "path": link.get("path"),
                 "headers": {"User-Agent": USER_AGENT, "Host": link.get("host")},
             }));
+            apply_httpupgrade(proxy, &mut opts, network);
             if !link.get("ed").is_empty() {
                 let early: i64 = link
                     .get("ed")
@@ -221,23 +209,16 @@ fn apply_v_transport(proxy: &mut Map, link: &Link, network: &str) -> Result<()> 
                     .map_err(|_| ConfigError::new("bad WebSocket max early data size"))?;
                 apply_ws_early_data(&mut opts, network, early);
             }
-            if !link.get("eh").is_empty() {
-                opts.insert("early-data-header-name".into(), text(link.get("eh")));
-            }
+            insert_text(&mut opts, "early-data-header-name", link.get("eh"));
             proxy.insert("ws-opts".into(), Value::Object(opts));
         }
         "grpc" => {
-            proxy.insert(
-                "grpc-opts".into(),
-                json!({"grpc-service-name": link.get("serviceName")}),
-            );
+            proxy.insert("grpc-opts".into(), grpc_opts(link.get("serviceName")));
         }
         "xhttp" => {
             let mut opts = Map::new();
-            for (key, query) in [("path", "path"), ("host", "host"), ("mode", "mode")] {
-                if !link.get(query).is_empty() {
-                    opts.insert(key.into(), text(link.get(query)));
-                }
+            for key in ["path", "host", "mode"] {
+                insert_text(&mut opts, key, link.get(key));
             }
             if let Ok(Value::Object(extra)) = serde_json::from_str::<Value>(link.get("extra")) {
                 super::xhttp::apply_extra(&extra, &mut opts);
@@ -301,10 +282,7 @@ pub(super) fn decode_vmess(
         "cipher".into(),
         text(if cipher.is_empty() { "auto" } else { &cipher }),
     );
-    let sni = str_of("sni");
-    if !sni.is_empty() {
-        vmess.insert("servername".into(), text(&sni));
-    }
+    insert_text(&mut vmess, "servername", &str_of("sni"));
     let mut network = String::new();
     if let Some(Value::String(net)) = values.get("net") {
         network = net.to_lowercase();
@@ -367,9 +345,8 @@ fn apply_vmess_transport(vmess: &mut Map, values: &Map, network: &str, host: &st
         "ws" | "httpupgrade" => {
             let mut headers = Map::new();
             let mut opts = into_map(json!({"path": "/"}));
-            if !host.is_empty() {
-                headers.insert("Host".into(), text(host));
-            }
+            apply_httpupgrade(vmess, &mut opts, network);
+            insert_text(&mut headers, "Host", host);
             if !path.is_empty() {
                 apply_vmess_ws_path(&mut opts, network, path);
             }
@@ -377,10 +354,8 @@ fn apply_vmess_transport(vmess: &mut Map, values: &Map, network: &str, host: &st
             vmess.insert("ws-opts".into(), Value::Object(opts));
         }
         "grpc" => {
-            vmess.insert(
-                "grpc-opts".into(),
-                json!({"grpc-service-name": values.get("path").cloned().unwrap_or(Value::Null)}),
-            );
+            let service_name = values.get("path").cloned().unwrap_or(Value::Null);
+            vmess.insert("grpc-opts".into(), grpc_opts(service_name));
         }
         _ => {}
     }
@@ -388,29 +363,14 @@ fn apply_vmess_transport(vmess: &mut Map, values: &Map, network: &str, host: &st
 
 fn apply_vmess_ws_path(opts: &mut Map, network: &str, path: &str) {
     let mut final_path = path.to_string();
-    if let Some((base, query)) = path.split_once('?')
-        && let Some(pairs) = parse_query(query)
-    {
-        let early = pairs
-            .iter()
-            .find(|(k, _)| k == "ed")
-            .map(|(_, v)| v.clone());
-        if let Some(early) = early.filter(|e| !e.is_empty())
-            && let Ok(size) = early.parse::<i64>()
-        {
+    if let Some(mut url) = PathRef::parse(path) {
+        let early = url.first("ed").filter(|e| !e.is_empty());
+        if let Some(size) = early.and_then(|e| e.parse::<i64>().ok()) {
             apply_ws_early_data(opts, network, size);
-            let rest: Vec<String> = pairs
-                .iter()
-                .filter(|(k, _)| k != "ed")
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            final_path = if rest.is_empty() {
-                base.to_string()
-            } else {
-                format!("{base}?{}", rest.join("&"))
-            };
+            url.query.retain(|(k, _)| k != "ed");
+            final_path = url.to_string();
         }
-        if let Some((_, header)) = pairs.iter().find(|(k, v)| k == "eh" && !v.is_empty()) {
+        if let Some(header) = url.first("eh").filter(|h| !h.is_empty()) {
             opts.insert("early-data-header-name".into(), text(header));
         }
     }

@@ -62,14 +62,10 @@ impl Kept {
 
     fn finish_running(
         &mut self,
-        generation: u64,
         key: &(Arc<str>, String),
         cell: &Arc<OnceCell<DnsScriptAnswer>>,
         answer: Option<&DnsScriptAnswer>,
     ) {
-        if self.generation != generation {
-            return;
-        }
         let remove = match self.running.get_mut(key) {
             Some(slot) if Arc::ptr_eq(&slot.cell, cell) => match answer {
                 Some(_) => true,
@@ -94,7 +90,6 @@ impl Kept {
 
 struct RunningGuard<'a> {
     kept: &'a Mutex<Kept>,
-    generation: u64,
     key: &'a (Arc<str>, String),
     cell: &'a Arc<OnceCell<DnsScriptAnswer>>,
     active: bool,
@@ -105,7 +100,7 @@ impl RunningGuard<'_> {
         self.active = false;
         let mut kept = lock(self.kept);
         kept.follow(current_generation);
-        kept.finish_running(self.generation, self.key, self.cell, Some(answer));
+        kept.finish_running(self.key, self.cell, Some(answer));
     }
 }
 
@@ -114,7 +109,7 @@ impl Drop for RunningGuard<'_> {
         if !self.active {
             return;
         }
-        lock(self.kept).finish_running(self.generation, self.key, self.cell, None);
+        lock(self.kept).finish_running(self.key, self.cell, None);
     }
 }
 
@@ -193,7 +188,7 @@ impl ScriptAnswers {
 
     pub(crate) async fn answer(&self, script: &Arc<str>, domain: &str) -> DnsScriptAnswer {
         let key = (script.clone(), domain.to_ascii_lowercase());
-        let (generation, cell) = {
+        let cell = {
             let mut kept = lock(&self.kept);
             kept.follow(self.hooks.generation());
             let now = Instant::now();
@@ -203,7 +198,7 @@ impl ScriptAnswers {
                 }
                 kept.answers.remove(&key);
             }
-            let cell = match kept.running.get_mut(&key) {
+            match kept.running.get_mut(&key) {
                 Some(slot) => {
                     slot.waiters += 1;
                     slot.cell.clone()
@@ -219,12 +214,10 @@ impl ScriptAnswers {
                     );
                     cell
                 }
-            };
-            (kept.generation, cell)
+            }
         };
         let guard = RunningGuard {
             kept: &self.kept,
-            generation,
             key: &key,
             cell: &cell,
             active: true,

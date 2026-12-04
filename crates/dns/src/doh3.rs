@@ -9,16 +9,13 @@ use concord_tls::TlsOptions;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
-use crate::client::{
-    Client, ClientRef, Params, checked_with_id, decode, encode, timed_out, with_random_id,
-    with_timeout,
-};
+use crate::client::{Client, ClientRef, Params, by_deadline, checked_with_id, decode, encode};
 use crate::dialer::{Connector, Cx};
 use crate::doh::DohTarget;
+use crate::msg::MAX_MESSAGE_BYTES;
 use crate::shared_dial::SharedDial;
 
 const ALPN: &str = "h3";
-const MAX_BODY: usize = 65_535;
 
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
@@ -102,7 +99,7 @@ impl Doh3Client {
         let response = stream.recv_response().await.map_err(io::Error::other)?;
         let mut body = Vec::new();
         while let Some(chunk) = stream.recv_data().await.map_err(io::Error::other)? {
-            if body.len() + chunk.remaining() > MAX_BODY {
+            if body.len() + chunk.remaining() > MAX_MESSAGE_BYTES {
                 return Err(io::Error::other("DoH3 response body too large"));
             }
             body.extend_from_slice(chunk.chunk());
@@ -122,18 +119,21 @@ impl Doh3Client {
 impl Client for Doh3Client {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
-        let mut query = with_random_id(req);
+        let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        let mut resp = with_timeout(self.session.exchange(
-            |session| session.conn.close_reason().is_none(),
-            || self.dial(cx),
-            async |session| {
-                let answer = self.round_trip(session.requests.clone(), &bytes).await?;
-                checked_with_id(&query, answer)
-            },
-            close,
-        ))
+        let mut resp = by_deadline(
+            cx,
+            self.session.exchange(
+                |session| session.conn.close_reason().is_none(),
+                || self.dial(cx),
+                async |session| {
+                    let answer = self.round_trip(session.requests.clone(), &bytes).await?;
+                    checked_with_id(&query, answer)
+                },
+                close,
+            ),
+        )
         .await?;
         resp.metadata.id = original;
         Ok(resp)
@@ -155,8 +155,8 @@ fn close(session: Option<Arc<Session>>) {
 }
 
 /// `prefer-h3`: the first answer decides, as mihomo's probe of QUIC against TLS does.
-/// A failure clears the cached choice so the next query probes again. HTTP/3 also
-/// falls back to HTTP/2 for the current query.
+/// A failure or the query's deadline clears the cached choice so the next query probes
+/// again. An HTTP/3 error also falls back to HTTP/2 while the deadline allows.
 pub(crate) struct PreferH3Client {
     h3: ClientRef,
     h2: ClientRef,
@@ -191,15 +191,14 @@ impl Client for PreferH3Client {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let observed = lock(&self.choice).clone();
         if let Some(chosen) = *observed {
-            let reply = match chosen {
-                Choice::H2 => tokio::time::timeout_at(cx.deadline, self.h2.exchange(req, cx))
-                    .await
-                    .unwrap_or_else(|_| Err(timed_out())),
-                Choice::H3 => self.h3.exchange(req, cx).await,
+            let client = match chosen {
+                Choice::H2 => &self.h2,
+                Choice::H3 => &self.h3,
             };
+            let reply = client.exchange(req, cx).await;
             if let Err(err) = &reply {
                 self.replace_choice(&observed, None);
-                if chosen == Choice::H3 {
+                if chosen == Choice::H3 && tokio::time::Instant::now() < cx.deadline {
                     tracing::debug!("{} fell back to HTTP/2 after {err}", self.h3.address());
                     return self.h2.exchange(req, cx).await;
                 }

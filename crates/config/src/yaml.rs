@@ -36,19 +36,21 @@ pub struct ParsedDocument {
     pub lines: SourceLines,
     /// The first document's top-level plain rule strings; `root` then has none.
     pub rules: Option<RuleLines>,
-    /// Keys whose value defines an anchor, by their dotted path through the mappings above them.
-    pub anchored: HashSet<String>,
+    /// Keys whose value defines an anchor or carries one an alias or merge copied in, by their
+    /// path segments; a list item's segment is its index.
+    pub anchored: HashSet<Vec<String>>,
 }
 
 pub fn parse_document(text: &str) -> Result<ParsedDocument> {
     if u32::try_from(text.len()).is_err() {
         return Err(ConfigError::new("the profile is larger than 4 GiB"));
     }
-    build_with(text, ParseMode::Profile)
+    build_with(text, ParseMode::CompactRules)
 }
 
-pub fn parse_document_slow(text: &str) -> Result<ParsedDocument> {
-    build_with(text, ParseMode::Standard)
+/// The YAML form used by rule-set format detection, with its original merge syntax.
+pub fn parse_document_plain(text: &str) -> Result<ParsedDocument> {
+    build_with(text, ParseMode::Plain)
 }
 
 /// A document whose every list and key two levels deep keeps its lines, as a Stash override
@@ -59,8 +61,8 @@ pub fn parse_override(text: &str) -> Result<ParsedDocument> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParseMode {
-    Profile,
-    Standard,
+    CompactRules,
+    Plain,
     Override,
 }
 
@@ -84,36 +86,40 @@ fn set_rules(slot: &mut Option<RootRules>, value: RootRules, line: usize) -> Res
 enum Key {
     Scalar(String),
     Merge,
+    TaggedMerge,
 }
 
 impl Key {
     fn as_str(&self) -> &str {
         match self {
             Key::Scalar(name) => name,
-            Key::Merge => "<<",
+            Key::Merge | Key::TaggedMerge => "<<",
         }
     }
 }
 
+type Paths = Vec<Vec<String>>;
+
 struct Anchor {
     value: Value,
-    scalar_key: Option<String>,
+    scalar_spelling: Option<String>,
+    templates: Paths,
 }
 
 enum Frame {
     Seq {
         items: Sequence,
         anchor: usize,
-        defines: bool,
+        templates: Paths,
         text: bool,
     },
     Map {
         map: Map,
         rules: Option<RootRules>,
         key: Option<Key>,
-        merges: Vec<Value>,
+        merges: Vec<(Value, Paths)>,
         anchor: usize,
-        defines: bool,
+        templates: Paths,
         text: bool,
     },
 }
@@ -121,7 +127,7 @@ enum Frame {
 struct Builder {
     frames: Vec<Frame>,
     anchors: HashMap<usize, Anchor>,
-    anchored: HashSet<String>,
+    anchored: HashSet<Vec<String>>,
     decoded: usize,
     aliased: usize,
     root: Option<Value>,
@@ -163,7 +169,7 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
                 builder.decoded += 1;
                 builder.record_line(line);
                 let text = builder.child_text();
-                let compact = mode == ParseMode::Profile
+                let compact = mode == ParseMode::CompactRules
                     && style == StructureStyle::Block
                     && anchor == 0
                     && tag.is_none()
@@ -175,7 +181,7 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
                         Sequence::Values(Vec::new())
                     },
                     anchor,
-                    defines: false,
+                    templates: Vec::new(),
                     text,
                 });
             }
@@ -190,7 +196,7 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
                     key: None,
                     merges: Vec::new(),
                     anchor,
-                    defines: false,
+                    templates: Vec::new(),
                     text,
                 });
             }
@@ -198,14 +204,14 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
                 if let Some(Frame::Seq {
                     items,
                     anchor,
-                    defines,
+                    templates,
                     ..
                 }) = builder.frames.pop()
                 {
                     match items {
                         Sequence::Rules(rules) => builder.finish_rules(rules, line)?,
                         Sequence::Values(items) => {
-                            builder.finish(Value::Array(items), anchor, None, defines, line)?;
+                            builder.finish(Value::Array(items), anchor, None, templates, line)?;
                         }
                     }
                 }
@@ -216,11 +222,13 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
                     rules,
                     anchor,
                     merges,
-                    defines,
+                    mut templates,
                     ..
                 }) = builder.frames.pop()
                 {
-                    merge_into(&mut map, merges);
+                    for (source, carried) in merges {
+                        merge_into(&mut map, source, carried, &mut templates);
+                    }
                     if let Some(rules) = rules {
                         map.shift_remove("rules");
                         match rules {
@@ -230,7 +238,7 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
                             }
                         }
                     }
-                    builder.finish(Value::Object(map), anchor, None, defines, line)?;
+                    builder.finish(Value::Object(map), anchor, None, templates, line)?;
                 }
             }
             Event::Alias(id) => builder.alias(id, line)?,
@@ -254,22 +262,42 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
     Ok(parsed)
 }
 
-fn merge_into(map: &mut Map, merges: Vec<Value>) {
-    for source in merges {
-        let sources = match source {
-            Value::Array(items) => items,
-            other => vec![other],
-        };
-        for item in sources {
-            if let Value::Object(inner) = item {
-                for (key, value) in inner {
-                    if !map.contains_key(&key) {
-                        map.insert(key, value);
-                    }
+/// Moves into `templates` the paths each merge source carries under the keys it adds.
+fn merge_into(map: &mut Map, source: Value, carried: Paths, templates: &mut Paths) {
+    let listed = source.is_array();
+    let sources = match source {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+    let mut added = HashSet::new();
+    for (index, item) in sources.into_iter().enumerate() {
+        if let Value::Object(inner) = item {
+            for (key, value) in inner {
+                if !map.contains_key(&key) {
+                    added.insert((index, key.clone()));
+                    map.insert(key, value);
                 }
             }
         }
     }
+    templates.extend(carried.into_iter().filter_map(|path| {
+        let (index, rest) = match listed {
+            true => (path.first()?.parse().ok()?, path.get(1..)?),
+            false => (0, path.as_slice()),
+        };
+        added
+            .contains(&(index, rest.first()?.clone()))
+            .then(|| rest.to_vec())
+    }));
+}
+
+/// `inner` under `key`, with `key` itself first.
+fn nest(key: &str, inner: Paths) -> impl Iterator<Item = Vec<String>> {
+    let key = key.to_string();
+    std::iter::once(vec![key.clone()]).chain(inner.into_iter().map(move |mut path| {
+        path.insert(0, key.clone());
+        path
+    }))
 }
 
 fn allowed_alias_ratio(decoded: usize) -> f64 {
@@ -325,21 +353,6 @@ impl Builder {
             }) => *text || key.as_str() == "short-id",
             _ => false,
         }
-    }
-
-    /// The dotted path of the key whose value ends now, when only mappings lead to it.
-    fn key_path(&self) -> Option<String> {
-        let mut path = String::new();
-        for frame in &self.frames {
-            let Frame::Map { key: Some(key), .. } = frame else {
-                return None;
-            };
-            if !path.is_empty() {
-                path.push('.');
-            }
-            path.push_str(key.as_str());
-        }
-        (!path.is_empty()).then_some(path)
     }
 
     fn record_key(&mut self, key: &str, line: usize) {
@@ -418,20 +431,18 @@ impl Builder {
             .get(&id)
             .ok_or_else(|| error_at("unknown anchor referenced", line))?;
         if self.expects_key() {
-            let key = anchor
-                .scalar_key
-                .as_deref()
-                .ok_or_else(|| error_at("invalid map key: expected a scalar", line))?;
+            let key = anchor.value.as_str().or(anchor.scalar_spelling.as_deref());
+            let key = key.ok_or_else(|| error_at("invalid map key: expected a scalar", line))?;
             charge_alias(&mut self.decoded, &mut self.aliased, count_text(key), line)?;
             self.set_key(Key::Scalar(key.to_owned()), line);
+            Ok(())
         } else {
             let nodes = count_nodes(&anchor.value);
             charge_alias(&mut self.decoded, &mut self.aliased, nodes, line)?;
-            let value = anchor.value.clone();
+            let (value, templates) = (anchor.value.clone(), anchor.templates.clone());
             self.record_line(line);
-            self.finish(value, 0, None, false, line)?;
+            self.finish(value, 0, None, templates, line)
         }
-        Ok(())
     }
 
     fn finish_rules(&mut self, mut rules: RuleLines, line: usize) -> Result<()> {
@@ -454,50 +465,61 @@ impl Builder {
         tag: Option<&Tag>,
         line: usize,
     ) -> Result<()> {
-        if self.expects_key() {
-            if anchor != 0 {
-                let value = resolve_scalar(text, style, tag, false);
-                self.anchors.insert(
-                    anchor,
-                    Anchor {
-                        value,
-                        scalar_key: Some(text.to_string()),
-                    },
-                );
+        let is_key = self.expects_key();
+        if !is_key {
+            self.record_line(line);
+            if style == ScalarStyle::Plain
+                && anchor == 0
+                && tag.is_none()
+                && let Some(Frame::Seq {
+                    items: Sequence::Rules(rules),
+                    ..
+                }) = self.frames.last_mut()
+                && resolve_plain_non_string(text, false).is_none()
+            {
+                rules.push(text);
+                return Ok(());
             }
-            let key = if style == ScalarStyle::Plain && text == "<<" && tag.is_none() {
-                Key::Merge
-            } else {
-                Key::Scalar(text.to_string())
-            };
-            self.set_key(key, line);
-            return Ok(());
         }
-        self.record_line(line);
-        if style == ScalarStyle::Plain
-            && anchor == 0
-            && tag.is_none()
-            && let Some(Frame::Seq {
-                items: Sequence::Rules(rules),
-                ..
-            }) = self.frames.last_mut()
-            && resolve_plain_non_string(text, false).is_none()
-        {
-            rules.push(text);
-            return Ok(());
+        if !is_key || anchor != 0 {
+            let value = resolve_scalar(text, style, tag, !is_key && self.child_text());
+            let scalar_spelling = (anchor != 0 && !value.is_string()).then(|| text.to_string());
+            if !is_key {
+                return self.finish(value, anchor, scalar_spelling, Vec::new(), line);
+            }
+            self.anchors.insert(
+                anchor,
+                Anchor {
+                    value,
+                    scalar_spelling,
+                    templates: Vec::new(),
+                },
+            );
         }
-        let value = resolve_scalar(text, style, tag, self.child_text());
-        let scalar_key = (anchor != 0).then(|| text.to_string());
-        self.finish(value, anchor, scalar_key, false, line)
+        let key = match text {
+            "<<" if style == ScalarStyle::Plain && tag.is_none() => Key::Merge,
+            "<<" if self.mode != ParseMode::Plain
+                && tag.is_some_and(|tag| {
+                    let (handle, suffix) = tag.parts();
+                    "!!merge".strip_prefix(handle) == Some(suffix)
+                        || tag.suffix_in_namespace("tag:yaml.org,2002:").as_deref() == Some("merge")
+                }) =>
+            {
+                Key::TaggedMerge
+            }
+            _ => Key::Scalar(text.to_string()),
+        };
+        self.set_key(key, line);
+        Ok(())
     }
 
-    /// `inner` says whether an anchor was defined inside `value`.
+    /// `inner` holds the template paths inside `value`, relative to it.
     fn finish(
         &mut self,
         value: Value,
         anchor: usize,
-        scalar_key: Option<String>,
-        inner: bool,
+        scalar_spelling: Option<String>,
+        inner: Paths,
         line: usize,
     ) -> Result<()> {
         if anchor != 0 {
@@ -505,21 +527,28 @@ impl Builder {
                 anchor,
                 Anchor {
                     value: value.clone(),
-                    scalar_key,
+                    scalar_spelling,
+                    templates: inner.clone(),
                 },
             );
         }
-        let defines = anchor != 0 || inner;
-        let path = if defines { self.key_path() } else { None };
+        let defines = anchor != 0 || !inner.is_empty();
         let root = self.frames.len() == 1;
         match self.frames.last_mut() {
-            None => self.root = Some(value),
+            None => {
+                self.root = Some(value);
+                self.anchored = inner.into_iter().collect();
+            }
             Some(Frame::Seq {
-                items,
-                defines: outer,
-                ..
+                items, templates, ..
             }) => {
-                *outer |= defines;
+                if defines {
+                    let index = match items {
+                        Sequence::Values(items) => items.len(),
+                        Sequence::Rules(prior) => prior.len(),
+                    };
+                    templates.extend(nest(&index.to_string(), inner));
+                }
                 match items {
                     Sequence::Values(items) => items.push(value),
                     Sequence::Rules(prior) => {
@@ -537,43 +566,47 @@ impl Builder {
                 rules,
                 key,
                 merges,
-                defines: outer,
+                templates,
                 ..
-            }) => {
-                *outer |= defines;
-                match key.take() {
-                    Some(Key::Merge)
-                        if value.is_object()
-                            || value
-                                .as_array()
-                                .is_some_and(|items| items.iter().all(Value::is_object)) =>
-                    {
-                        merges.push(value);
+            }) => match key.take() {
+                Some(Key::Merge | Key::TaggedMerge)
+                    if value.is_object()
+                        || value
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(Value::is_object)) =>
+                {
+                    if defines {
+                        templates.push(Vec::new());
                     }
-                    Some(Key::Merge) => {
+                    merges.push((value, inner));
+                }
+                Some(Key::Merge) => {
+                    return Err(error_at(
+                        "map merge requires map or sequence of maps as the value",
+                        line,
+                    ));
+                }
+                Some(key) => {
+                    let name = match key {
+                        Key::Scalar(name) => name,
+                        _ => key.as_str().to_owned(),
+                    };
+                    if defines {
+                        templates.extend(nest(&name, inner));
+                    }
+                    if root && name == "rules" {
+                        set_rules(rules, RootRules::Value(map.len(), value), line)?;
+                    } else if map.contains_key(&name) {
                         return Err(error_at(
-                            "map merge requires map or sequence of maps as the value",
+                            format!("mapping key \"{name}\" already defined"),
                             line,
                         ));
+                    } else {
+                        map.insert(name, value);
                     }
-                    Some(Key::Scalar(name)) => {
-                        if root && name == "rules" {
-                            set_rules(rules, RootRules::Value(map.len(), value), line)?;
-                        } else if map.contains_key(&name) {
-                            return Err(error_at(
-                                format!("mapping key \"{name}\" already defined"),
-                                line,
-                            ));
-                        } else {
-                            map.insert(name, value);
-                        }
-                        if let Some(path) = path {
-                            self.anchored.insert(path);
-                        }
-                    }
-                    None => return Err(error_at("invalid map key: expected a scalar", line)),
                 }
-            }
+                None => return Err(error_at("invalid map key: expected a scalar", line)),
+            },
         }
         Ok(())
     }

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
-use concord_common::sync::lock;
+use concord_common::{TestUrl, sync::lock};
 
 const HISTORY: usize = 10;
 pub const NOT_ALIVE: u16 = 0xffff;
@@ -14,34 +14,9 @@ pub struct StatusRanges(Vec<(u16, u16)>);
 
 impl StatusRanges {
     pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
-        if text.is_empty() || text == "*" {
-            return Some(StatusRanges::default());
-        }
-        let normalized = text.replace(',', "/");
-        let parts: Vec<&str> = normalized.split('/').collect();
-        if parts.len() > 28 {
-            return None;
-        }
-        let mut ranges = Vec::new();
-        for part in parts {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let (start, end) = match part.split_once('-') {
-                Some((a, b)) => (a.trim().parse().ok()?, b.trim().parse().ok()?),
-                None => {
-                    let n = part.parse().ok()?;
-                    (n, n)
-                }
-            };
-            if start > end {
-                return None;
-            }
-            ranges.push((start, end));
-        }
-        Some(StatusRanges(ranges))
+        concord_config::net::parse_unsigned_ranges(text)
+            .ok()
+            .map(StatusRanges)
     }
 
     pub fn accepts(&self, status: u16) -> bool {
@@ -93,10 +68,29 @@ impl State {
     }
 }
 
+/// URLs one node keeps a history for beyond those its config checks.
+const MAX_ASKED_URLS: usize = 16;
+
+/// Whose URL a result is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum History {
+    /// One the config tests this node at.
+    Configured,
+    /// One only a caller chose: the one tested longest ago makes room.
+    Manual,
+}
+
+pub(crate) enum ProbeResult {
+    Failed,
+    Completed { delay: u16, matched: bool },
+}
+
 #[derive(Debug)]
 struct Inner {
     global: State,
-    extra: HashMap<String, State>,
+    /// The `Manual` URLs in `extra`, least recently tested first.
+    asked: VecDeque<TestUrl>,
+    extra: HashMap<TestUrl, State>,
 }
 
 /// Per-group health generation and background-refresh dirty flag updated synchronously when any
@@ -140,6 +134,7 @@ impl Default for NodeHealth {
         NodeHealth {
             inner: Mutex::new(Inner {
                 global: State::new(),
+                asked: VecDeque::new(),
                 extra: HashMap::new(),
             }),
             watchers: Mutex::new(Vec::new()),
@@ -157,6 +152,32 @@ pub(crate) fn take_lock_calls() -> usize {
     LOCK_CALLS.with(|calls| calls.replace(0))
 }
 
+impl Inner {
+    /// A URL the config has tested stays; `Manual` ones share `MAX_ASKED_URLS` places.
+    fn admit(&mut self, history: History, url: &TestUrl) {
+        let place = self.asked.iter().position(|asked| asked == url);
+        match (history, place) {
+            (History::Configured, Some(place)) => {
+                self.asked.remove(place);
+            }
+            (History::Configured, None) => {}
+            (History::Manual, Some(place)) => {
+                self.asked.remove(place);
+                self.asked.push_back(url.clone());
+            }
+            (History::Manual, None) if !self.extra.contains_key(url) => {
+                if self.asked.len() >= MAX_ASKED_URLS
+                    && let Some(oldest) = self.asked.pop_front()
+                {
+                    self.extra.remove(&oldest);
+                }
+                self.asked.push_back(url.clone());
+            }
+            (History::Manual, None) => {}
+        }
+    }
+}
+
 impl NodeHealth {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         #[cfg(test)]
@@ -164,7 +185,7 @@ impl NodeHealth {
         lock(&self.inner)
     }
 
-    pub fn alive_for(&self, url: &str) -> bool {
+    pub fn alive_for(&self, url: &TestUrl) -> bool {
         let inner = self.lock();
         match inner.extra.get(url) {
             Some(state) => state.alive,
@@ -174,7 +195,7 @@ impl NodeHealth {
 
     /// `NOT_ALIVE` when the node is dead or has no result at that URL, so the
     /// fastest node is the smallest value.
-    pub fn last_delay_for(&self, url: &str) -> u16 {
+    pub fn last_delay_for(&self, url: &TestUrl) -> u16 {
         let inner = self.lock();
         let Some(state) = inner.extra.get(url) else {
             return NOT_ALIVE;
@@ -186,7 +207,7 @@ impl NodeHealth {
     }
 
     /// The median of the delays this node's tests at `url` got, failed tests left out.
-    pub fn median_delay_for(&self, url: &str) -> Option<u16> {
+    pub fn median_delay_for(&self, url: &TestUrl) -> Option<u16> {
         let inner = self.lock();
         let state = inner.extra.get(url)?;
         let mut buffer = [0u16; HISTORY];
@@ -207,18 +228,6 @@ impl NodeHealth {
         u16::try_from((u32::from(low) + u32::from(high)) / 2).ok()
     }
 
-    pub fn history(&self) -> Vec<DelayRecord> {
-        self.lock().global.history.iter().copied().collect()
-    }
-
-    pub fn history_for(&self, url: &str) -> Vec<DelayRecord> {
-        self.lock()
-            .extra
-            .get(url)
-            .map(|state| state.history.iter().copied().collect())
-            .unwrap_or_default()
-    }
-
     /// The global state and each tested URL's, URLs in sorted order.
     pub fn snapshot(&self) -> HealthSnapshot {
         let inner = self.lock();
@@ -226,7 +235,7 @@ impl NodeHealth {
             .extra
             .iter()
             .map(|(url, state)| UrlHealth {
-                url: url.clone(),
+                url: url.to_string(),
                 alive: state.alive,
                 history: state.history.iter().copied().collect(),
             })
@@ -272,28 +281,26 @@ impl NodeHealth {
         }
     }
 
-    /// `failed` is a test that did not complete; `satisfied` is an expected status
-    /// match, which only the per-URL state cares about.
-    pub fn record(&self, url: &str, delay: u16, failed: bool, satisfied: bool) {
-        let mut record = DelayRecord {
-            time: SystemTime::now(),
-            delay: if failed { 0 } else { delay },
+    pub(crate) fn record(&self, history: History, url: &TestUrl, result: ProbeResult) {
+        let (delay, alive, matched) = match result {
+            ProbeResult::Failed => (0, false, false),
+            ProbeResult::Completed { delay, matched } => (delay, true, matched),
         };
-        let mut alive = !failed;
+        let record = DelayRecord {
+            time: SystemTime::now(),
+            delay,
+        };
         {
             let mut inner = self.lock();
             inner.global.alive = alive;
             inner.global.put(record);
-            let state = inner
-                .extra
-                .entry(url.to_string())
-                .or_insert_with(State::new);
-            if !satisfied {
-                record.delay = 0;
-                alive = false;
-            }
-            state.alive = alive;
-            state.put(record);
+            inner.admit(history, url);
+            let state = inner.extra.entry(url.clone()).or_insert_with(State::new);
+            state.alive = matched;
+            state.put(DelayRecord {
+                delay: if matched { delay } else { 0 },
+                ..record
+            });
         }
         let mut watchers = lock(&self.watchers);
         let mut index = 0;
@@ -328,21 +335,13 @@ impl Outcome {
             Outcome::Failed => -2,
         }
     }
-
-    pub fn from_hook(delay: u16, timed_out: bool) -> Self {
-        if delay > 0 {
-            Outcome::Millis(delay)
-        } else if timed_out {
-            Outcome::TimedOut
-        } else {
-            Outcome::Failed
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::tests::{completed, key};
 
     #[test]
     fn ranges_follow_the_expected_status_grammar() {
@@ -355,13 +354,17 @@ mod tests {
             ("200,204,401-429", 404, true),
             ("200,204,401-429", 430, false),
             (" 200 / 301-302 ", 301, true),
+            ("300-200", 250, true),
+            ("300-200", 301, false),
+            ("[200]", 200, true),
+            ("[200]", 204, false),
         ];
         for (text, status, want) in cases {
             let ranges = StatusRanges::parse(text).unwrap();
             assert_eq!(ranges.accepts(status), want, "{text:?} accepts {status}");
         }
         assert!(StatusRanges::parse("20x").is_none());
-        assert!(StatusRanges::parse("300-200").is_none());
+        assert!(StatusRanges::parse("+200").is_none());
         assert!(StatusRanges::parse("70000").is_none());
     }
 
@@ -370,53 +373,75 @@ mod tests {
         let watch = HealthWatch::new();
         let health = NodeHealth::default();
         health.watch(&watch);
-        assert!(health.alive_for("u"));
-        assert_eq!(health.last_delay_for("u"), NOT_ALIVE);
+        assert!(health.alive_for(&key("u")));
+        assert_eq!(health.last_delay_for(&key("u")), NOT_ALIVE);
 
-        health.record("u", 120, false, true);
-        assert!(health.alive_for("u"));
-        assert_eq!(health.last_delay_for("u"), 120);
+        health.record(History::Configured, &key("u"), completed(120));
+        assert!(health.alive_for(&key("u")));
+        assert_eq!(health.last_delay_for(&key("u")), 120);
         assert!(
-            health.alive_for("other"),
+            health.alive_for(&key("other")),
             "an untested URL follows the global state"
         );
 
-        health.record("u", 0, true, false);
-        assert!(!health.alive_for("u"));
-        assert!(!health.alive_for("other"));
-        assert_eq!(health.last_delay_for("u"), NOT_ALIVE);
+        health.record(History::Configured, &key("u"), ProbeResult::Failed);
+        assert!(!health.alive_for(&key("u")));
+        assert!(!health.alive_for(&key("other")));
+        assert_eq!(health.last_delay_for(&key("u")), NOT_ALIVE);
         assert_eq!(watch.epoch(), 2);
     }
 
     #[test]
     fn an_unexpected_status_kills_only_that_url() {
         let health = NodeHealth::default();
-        health.record("u", 80, false, false);
-        assert!(!health.alive_for("u"));
+        let url = key("u");
+        health.record(
+            History::Configured,
+            &url,
+            ProbeResult::Completed {
+                delay: 80,
+                matched: false,
+            },
+        );
+        assert!(!health.alive_for(&url));
         assert!(
-            health.alive_for("v"),
+            health.alive_for(&key("v")),
             "the global state saw a completed test"
         );
-        assert_eq!(health.history().last().map(|r| r.delay), Some(80));
-        assert_eq!(health.history_for("u").last().map(|r| r.delay), Some(0));
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot.history.last().map(|r| r.delay), Some(80));
+        assert_eq!(snapshot.extra[0].history.last().map(|r| r.delay), Some(0));
+    }
+
+    #[test]
+    fn asked_urls_are_bounded_and_checked_ones_stay() {
+        let health = NodeHealth::default();
+        health.record(History::Configured, &key("checked"), completed(1));
+        health.record(History::Manual, &key("checked"), completed(2));
+        for i in (0..MAX_ASKED_URLS).chain([0, MAX_ASKED_URLS]) {
+            health.record(History::Manual, &key(&format!("asked{i}")), completed(1));
+        }
+        let snapshot = health.snapshot();
+        let has = |url| {
+            snapshot
+                .extra
+                .iter()
+                .any(|entry| entry.url == url && !entry.history.is_empty())
+        };
+        assert_eq!(snapshot.extra.len(), MAX_ASKED_URLS + 1);
+        assert!(has("asked0"));
+        assert!(!has("asked1"));
+        assert!(has("checked"));
     }
 
     #[test]
     fn history_keeps_the_last_ten() {
         let health = NodeHealth::default();
         for i in 1..=15 {
-            health.record("u", i, false, true);
+            health.record(History::Configured, &key("u"), completed(i));
         }
-        let history = health.history();
+        let history = health.snapshot().history;
         assert_eq!(history.len(), 10);
         assert_eq!(history.first().map(|r| r.delay), Some(6));
-    }
-
-    #[test]
-    fn delay_values_keep_timeout_and_failure_apart() {
-        assert_eq!(Outcome::from_hook(35, false).value(), 35);
-        assert_eq!(Outcome::from_hook(0, true).value(), -1);
-        assert_eq!(Outcome::from_hook(0, false).value(), -2);
-        assert_eq!(Outcome::from_hook(7, true).value(), 7);
     }
 }

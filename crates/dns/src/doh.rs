@@ -16,14 +16,12 @@ use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioIo, TokioTimer};
 
-use crate::client::{
-    Client, Params, checked_with_id, decode, encode, with_random_id, with_timeout,
-};
+use crate::client::{Client, Params, by_deadline, checked_with_id, decode, encode};
 use crate::dialer::{Connector, Cx};
 use crate::dot::tls_connector;
+use crate::msg::MAX_MESSAGE_BYTES;
 use crate::resets::{Resets, Ticket, overtaken};
 
-const MAX_BODY: usize = 65_535;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
@@ -90,9 +88,20 @@ pub(crate) struct DohClient {
     target: DohTarget,
     connector: Arc<Connector>,
     tls: Option<TlsConnector>,
-    h2: Mutex<Option<H2Sender>>,
-    h1: Mutex<Vec<http1::SendRequest<Body>>>,
+    pool: Mutex<SenderPool>,
+}
+
+struct SenderPool {
+    h2: Option<H2Sender>,
+    h1: Vec<http1::SendRequest<Body>>,
     resets: Resets,
+}
+
+impl SenderPool {
+    fn live_h2(&mut self) -> &mut Option<H2Sender> {
+        self.h2.take_if(|sender| sender.is_closed());
+        &mut self.h2
+    }
 }
 
 enum Dialed {
@@ -103,6 +112,11 @@ enum Dialed {
 enum Sender {
     H2(H2Sender),
     H1(http1::SendRequest<Body>),
+}
+
+enum Checkout {
+    CacheHit,
+    DialRequired,
 }
 
 impl DohClient {
@@ -120,40 +134,43 @@ impl DohClient {
             target,
             connector,
             tls,
-            h2: Mutex::new(None),
-            h1: Mutex::new(Vec::new()),
-            resets: Resets::new(),
+            pool: Mutex::new(SenderPool {
+                h2: None,
+                h1: Vec::new(),
+                resets: Resets::new(),
+            }),
         })
     }
 
-    async fn sender(&self, cx: Cx, ticket: Ticket) -> io::Result<(Sender, bool)> {
-        if let Some(idle) = self.idle_h1().await {
-            return Ok((idle, true));
-        }
-        if let Some(sender) = lock(&self.h2).as_ref().filter(|sender| !sender.is_closed()) {
-            return Ok((Sender::H2(sender.clone()), true));
-        }
-        let sender = match self.resets.dial(ticket, self.dial(cx)).await? {
+    async fn sender(&self, cx: Cx) -> io::Result<(Sender, Ticket, Checkout)> {
+        let (resets, ticket) = loop {
+            let (mut sender, ticket) = {
+                let mut pool = lock(&self.pool);
+                let ticket = pool.resets.ticket();
+                if let Some(sender) = pool.h1.pop() {
+                    (sender, ticket)
+                } else if let Some(sender) = pool.live_h2() {
+                    return Ok((Sender::H2(sender.clone()), ticket, Checkout::CacheHit));
+                } else {
+                    break (pool.resets.clone(), ticket);
+                }
+            };
+            if sender.ready().await.is_ok() {
+                return Ok((Sender::H1(sender), ticket, Checkout::CacheHit));
+            }
+        };
+        let sender = match resets.dial(ticket, self.dial(cx)).await? {
             Dialed::H2(sender) => {
-                let mut cached = lock(&self.h2);
-                if !self.resets.none_since(ticket) {
+                let mut pool = lock(&self.pool);
+                if !pool.resets.none_since(ticket) {
                     return Err(overtaken());
                 }
-                cached.take_if(|sender| sender.is_closed());
+                let cached = pool.live_h2();
                 Sender::H2(cached.get_or_insert_with(|| Arc::new(sender)).clone())
             }
             Dialed::H1(sender) => Sender::H1(sender),
         };
-        Ok((sender, false))
-    }
-
-    async fn idle_h1(&self) -> Option<Sender> {
-        loop {
-            let mut sender = lock(&self.h1).pop()?;
-            if sender.ready().await.is_ok() {
-                return Some(Sender::H1(sender));
-            }
-        }
+        Ok((sender, ticket, Checkout::DialRequired))
     }
 
     async fn dial(&self, cx: Cx) -> io::Result<Dialed> {
@@ -195,14 +212,6 @@ impl DohClient {
         }
     }
 
-    fn drop_connections(&self) {
-        lock(&self.h2).take();
-        {
-            let mut idle = lock(&self.h1);
-            idle.clear();
-        }
-    }
-
     fn request(&self, query: &[u8], h2: bool) -> io::Result<Request<Body>> {
         self.target.request(query, h2)
     }
@@ -232,9 +241,9 @@ impl DohClient {
         };
         let message = self.read(response).await?;
         if let Some(sender) = keep {
-            let mut idle = lock(&self.h1);
-            if !sender.is_closed() && idle.len() < MAX_IDLE && self.resets.none_since(ticket) {
-                idle.push(sender);
+            let mut pool = lock(&self.pool);
+            if !sender.is_closed() && pool.h1.len() < MAX_IDLE && pool.resets.none_since(ticket) {
+                pool.h1.push(sender);
             }
         }
         Ok(message)
@@ -242,7 +251,7 @@ impl DohClient {
 
     async fn read(&self, response: http::Response<Incoming>) -> io::Result<Message> {
         let status = response.status();
-        let body = Limited::new(response.into_body(), MAX_BODY)
+        let body = Limited::new(response.into_body(), MAX_MESSAGE_BYTES)
             .collect()
             .await
             .map_err(|err| io::Error::other(err.to_string()))?
@@ -264,15 +273,13 @@ impl DohClient {
 impl Client for DohClient {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
-        let mut query = with_random_id(req);
+        let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        with_timeout(async {
-            let mut reused = true;
+        by_deadline(cx, async {
+            let mut can_resend = true;
             loop {
-                let ticket = self.resets.ticket();
-                let (sender, from_pool) = self.sender(cx, ticket).await?;
-                reused &= from_pool;
+                let (sender, ticket, checkout) = self.sender(cx).await?;
                 let h2_sender = match &sender {
                     Sender::H2(sender) => Some(sender.clone()),
                     Sender::H1(_) => None,
@@ -288,12 +295,14 @@ impl Client for DohClient {
                     }
                     Err(err) => {
                         if let Some(sender) = h2_sender {
-                            lock(&self.h2).take_if(|current| Arc::ptr_eq(current, &sender));
+                            lock(&self.pool)
+                                .h2
+                                .take_if(|current| Arc::ptr_eq(current, &sender));
                         }
-                        if !reused {
+                        if !can_resend || matches!(checkout, Checkout::DialRequired) {
                             return Err(err);
                         }
-                        reused = false;
+                        can_resend = false;
                         tracing::debug!("re-creating the DoH connection after {err}");
                     }
                 }
@@ -312,8 +321,10 @@ impl Client for DohClient {
     }
 
     fn reset(&self) {
-        self.resets.bump();
-        self.drop_connections();
+        let mut pool = lock(&self.pool);
+        pool.resets.bump();
+        pool.h2.take();
+        pool.h1.clear();
     }
 }
 

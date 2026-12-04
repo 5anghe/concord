@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +13,7 @@ use concord_platform::is_local_exhaustion;
 use indexmap::IndexMap;
 use tokio::time::Instant;
 
+use crate::TestUrl;
 use crate::check::Check;
 use crate::health::{HealthWatch, NodeHealth, StatusRanges};
 pub use crate::members::{Emptiness, Members};
@@ -79,7 +81,7 @@ impl Pick {
 pub(crate) struct GroupParts {
     pub name: Arc<str>,
     pub policy: Policy,
-    pub url: String,
+    pub url: TestUrl,
     pub expected_text: String,
     pub expected: StatusRanges,
     pub disable_udp: bool,
@@ -184,7 +186,7 @@ impl Group {
         &self.health
     }
 
-    pub fn url(&self) -> &str {
+    pub fn url(&self) -> &TestUrl {
         &self.parts.url
     }
 
@@ -472,20 +474,21 @@ impl Group {
         out
     }
 
-    /// The names the host lists: the members, or the empty fallback standing in
+    /// The members the host lists: the members, or the empty fallback standing in
     /// for none, or nothing when the group refuses.
+    pub(crate) fn listed<'a>(&self, members: &'a Members) -> Cow<'a, [Node]> {
+        match members.emptiness() {
+            Emptiness::NotEmpty => members.nodes().into(),
+            Emptiness::Fallback => vec![Node::Leaf(self.parts.empty_fallback.clone())].into(),
+            Emptiness::Quarantined => Vec::new().into(),
+        }
+    }
+
     pub fn listing(&self, members: &Members) -> Vec<Arc<str>> {
         #[cfg(test)]
         LISTING_CALLS.with(|calls| calls.set(calls.get() + 1));
-        match members.emptiness() {
-            Emptiness::NotEmpty => members
-                .nodes()
-                .iter()
-                .map(|node| node.name().clone())
-                .collect(),
-            Emptiness::Fallback => vec![self.parts.empty_fallback.name().clone()],
-            Emptiness::Quarantined => Vec::new(),
-        }
+        let listed = self.listed(members);
+        listed.iter().map(|node| node.name().clone()).collect()
     }
 
     pub fn pick(self: &Arc<Self>, flow: &FlowMeta, host: Option<&str>, touch: Touch) -> Pick {
@@ -598,7 +601,7 @@ impl Group {
 
     fn url_test_pick(&self, members: &Arc<Members>, tolerance: u16) -> Node {
         let shared = &self.parts.shared;
-        let url = self.parts.url.as_str();
+        let url = &self.parts.url;
         let members_id = members.id();
         let mut state = lock(&self.fast);
         let pin = shared.selections.get(&self.parts.name);
@@ -648,7 +651,7 @@ impl Group {
         previous: &mut Option<Node>,
         nodes: &[Node],
         pin: Option<&str>,
-        url: &str,
+        url: &TestUrl,
         tolerance: u16,
     ) -> Node {
         if let Some(pin) = pin

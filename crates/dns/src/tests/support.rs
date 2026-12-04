@@ -319,6 +319,12 @@ impl concord_platform::Platform for Pressured {
 
 pub struct NoDialerImpl;
 
+impl UpstreamTunnel for NoDialerImpl {
+    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+        self
+    }
+}
+
 #[async_trait::async_trait]
 impl UpstreamDialer for NoDialerImpl {
     fn knows(&self, _via: &str) -> bool {
@@ -347,6 +353,12 @@ pub struct NodeDialer {
     pub server: SocketAddr,
     pub own_server: Option<&'static str>,
     pub resolver: OnceLock<Weak<Resolver>>,
+}
+
+impl UpstreamTunnel for NodeDialer {
+    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -413,6 +425,12 @@ impl HostResolver for NoNames {
         Err(std::io::Error::other(format!(
             "no lookup of {host} in tests"
         )))
+    }
+}
+
+impl UpstreamTunnel for UdpDialer {
+    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+        self
     }
 }
 

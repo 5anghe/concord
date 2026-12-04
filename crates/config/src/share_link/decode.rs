@@ -67,6 +67,18 @@ pub(super) fn split_alpn(value: &str) -> Value {
     Value::Array(value.split(',').map(text).collect())
 }
 
+pub(super) fn insert_text(map: &mut Map, key: &str, value: &str) {
+    if !value.is_empty() {
+        map.insert(key.into(), text(value));
+    }
+}
+
+pub(super) fn insert_alpn(map: &mut Map, value: &str) {
+    if !value.is_empty() {
+        map.insert("alpn".into(), split_alpn(value));
+    }
+}
+
 pub(super) fn into_map(value: Value) -> Map {
     match value {
         Value::Object(map) => map,
@@ -124,9 +136,7 @@ fn decode_hysteria(scheme: &str, line: &str, names: &mut HashMap<String, u32>, o
         "sni": link.get("peer"),
         "obfs": link.get("obfs"),
     }));
-    if !link.get("alpn").is_empty() {
-        map.insert("alpn".into(), split_alpn(link.get("alpn")));
-    }
+    insert_alpn(&mut map, link.get("alpn"));
     map.insert("auth_str".into(), text(link.get("auth")));
     map.insert("protocol".into(), text(link.get("protocol")));
     map.insert("down".into(), text(down));
@@ -155,9 +165,7 @@ fn decode_hysteria2(
         "server": link.host,
         "port": if link.port.is_empty() { "443".to_string() } else { link.port.clone() },
     }));
-    if !ports.is_empty() {
-        map.insert("ports".into(), text(&ports));
-    }
+    insert_text(&mut map, "ports", &ports);
     map.insert("obfs".into(), text(link.get("obfs")));
     map.insert("obfs-password".into(), text(link.get("obfs-password")));
     map.insert("sni".into(), text(link.get("sni")));
@@ -165,41 +173,38 @@ fn decode_hysteria2(
         "skip-cert-verify".into(),
         Value::Bool(truthy(link.get("insecure"))),
     );
-    if !link.get("alpn").is_empty() {
-        map.insert("alpn".into(), split_alpn(link.get("alpn")));
-    }
+    insert_alpn(&mut map, link.get("alpn"));
     map.insert("fingerprint".into(), text(link.get("pinSHA256")));
     map.insert("down".into(), text(link.get("down")));
     map.insert("up".into(), text(link.get("up")));
     if realm {
-        let token = link.user.clone().unwrap_or_default();
-        let realm_id = super::urlx::unescape(link.path.trim_start_matches('/'));
-        let host = if link.port.is_empty() {
-            link.host.clone()
-        } else {
-            format!("{}:{}", link.host, link.port)
+        let token = link
+            .user
+            .as_deref()
+            .map(|user| match &link.password {
+                Some(password) => format!("{user}:{password}"),
+                None => user.to_string(),
+            })
+            .unwrap_or_default();
+        let realm_id = super::urlx::unescape(link.path.strip_prefix('/').unwrap_or(&link.path));
+        let host = match (link.host.contains(':'), link.port.is_empty()) {
+            (true, true) => format!("[{}]", link.host),
+            (true, false) => format!("[{}]:{}", link.host, link.port),
+            (false, true) => link.host.clone(),
+            (false, false) => format!("{}:{}", link.host, link.port),
         };
         let stun: Vec<Value> = link.all("stun").into_iter().map(text).collect();
         let mut opts = into_map(json!({"enable": true, "server-url": format!("https://{host}")}));
-        if !token.is_empty() {
-            opts.insert("token".into(), text(&token));
-        }
-        if !realm_id.is_empty() {
-            opts.insert("realm-id".into(), text(&realm_id));
-        }
+        insert_text(&mut opts, "token", &token);
+        insert_text(&mut opts, "realm-id", &realm_id);
         if !stun.is_empty() {
             opts.insert("stun-servers".into(), Value::Array(stun));
         }
         map.insert("realm-opts".into(), Value::Object(opts));
-        if !link.get("auth").is_empty() {
-            map.insert("password".into(), text(link.get("auth")));
-        }
-    } else if let Some(auth) = link.user.as_deref().filter(|a| !a.is_empty()) {
-        let auth = match &link.password {
-            Some(password) => format!("{auth}:{password}"),
-            None => auth.to_string(),
-        };
-        map.insert("password".into(), text(&auth));
+        insert_text(&mut map, "password", link.get("auth"));
+    } else if let Some(user) = &link.user {
+        let auth = super::urlx::user_text(user, link.password.as_deref());
+        insert_text(&mut map, "password", &auth);
     }
     out.push(map);
 }
@@ -224,24 +229,17 @@ fn decode_tuic(scheme: &str, line: &str, names: &mut HashMap<String, u32>, out: 
             map.insert("token".into(), text(link.username()));
         }
     }
-    if !link.get("congestion_control").is_empty() {
-        map.insert(
-            "congestion-controller".into(),
-            text(link.get("congestion_control")),
-        );
-    }
-    if !link.get("alpn").is_empty() {
-        map.insert("alpn".into(), split_alpn(link.get("alpn")));
-    }
-    if !link.get("sni").is_empty() {
-        map.insert("sni".into(), text(link.get("sni")));
-    }
+    insert_text(
+        &mut map,
+        "congestion-controller",
+        link.get("congestion_control"),
+    );
+    insert_alpn(&mut map, link.get("alpn"));
+    insert_text(&mut map, "sni", link.get("sni"));
     if link.get("disable_sni") == "1" {
         map.insert("disable-sni".into(), Value::Bool(true));
     }
-    if !link.get("udp_relay_mode").is_empty() {
-        map.insert("udp-relay-mode".into(), text(link.get("udp_relay_mode")));
-    }
+    insert_text(&mut map, "udp-relay-mode", link.get("udp_relay_mode"));
     out.push(map);
 }
 
@@ -370,14 +368,8 @@ fn decode_mieru(line: &str, names: &mut HashMap<String, u32>, out: &mut Vec<Map>
                 Err(_) => continue,
             }
         }
-        for (key, query) in [
-            ("multiplexing", "multiplexing"),
-            ("handshake-mode", "handshake-mode"),
-            ("traffic-pattern", "traffic-pattern"),
-        ] {
-            if !link.get(query).is_empty() {
-                map.insert(key.into(), text(link.get(query)));
-            }
+        for key in ["multiplexing", "handshake-mode", "traffic-pattern"] {
+            insert_text(&mut map, key, link.get(key));
         }
         out.push(map);
     }

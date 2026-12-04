@@ -4,7 +4,7 @@ use concord_common::{Address, Network};
 
 use crate::group::{Group, Policy};
 use crate::health::HealthSnapshot;
-use crate::node::{Leaf, Node};
+use crate::node::{Item, Leaf, Node};
 use crate::outbounds::{Entry, Outbounds, dummy_flow};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +48,14 @@ enum Routable<'a> {
     Group(&'a Arc<Group>),
 }
 
+fn node_view(leaf: &Leaf) -> NodeView {
+    NodeView {
+        name: leaf.name().clone(),
+        kind: leaf.info().kind.wire_name(),
+        provider: leaf.provider().cloned(),
+    }
+}
+
 impl Outbounds {
     fn group_view(&self, group: &Arc<Group>) -> GroupView {
         let flow = dummy_flow(Address::new("", 0), Network::Tcp);
@@ -55,7 +63,6 @@ impl Outbounds {
         let listing = group.listing(&members);
         let load_balance = matches!(group.policy(), Policy::LoadBalance(_));
         let is_select = matches!(group.policy(), Policy::Select { .. });
-        let default_url = self.shared.default_url();
         let hidden = group.hidden() || (self.builtin_global() && group.name().as_ref() == "GLOBAL");
         GroupView {
             name: group.name().clone(),
@@ -66,7 +73,7 @@ impl Outbounds {
             } else {
                 Some(listing)
             },
-            test_url: if is_select && group.url() == default_url {
+            test_url: if is_select && *group.url() == self.shared.default_url {
                 String::new()
             } else {
                 group.url().to_string()
@@ -88,7 +95,7 @@ impl Outbounds {
         let mut from_providers = Vec::new();
         for provider in self.providers() {
             for item in provider.nodes().items() {
-                if let crate::node::Item::Live(Node::Leaf(leaf)) = item
+                if let Item::Live(Node::Leaf(leaf)) = item
                     && shadowed.insert(leaf.name().clone())
                 {
                     from_providers.push(leaf.clone());
@@ -147,14 +154,9 @@ impl Outbounds {
 
         let mut proxies: Vec<(Arc<str>, ProxyView)> = Vec::new();
         self.visit_routable(|item| match item {
-            Routable::Leaf(leaf) => proxies.push((
-                leaf.name().clone(),
-                ProxyView::Node(NodeView {
-                    name: leaf.name().clone(),
-                    kind: leaf.info().kind.wire_name(),
-                    provider: leaf.provider().cloned(),
-                }),
-            )),
+            Routable::Leaf(leaf) => {
+                proxies.push((leaf.name().clone(), ProxyView::Node(node_view(leaf))))
+            }
             Routable::Group(group) => proxies.push((
                 group.name().clone(),
                 ProxyView::Group(self.group_view(group)),
@@ -182,11 +184,41 @@ impl Outbounds {
             .into_iter()
             .filter_map(|name| {
                 let node = self.node(&name)?;
-                Some(NodeStateView {
-                    udp: self.udp_of(&node),
-                    health: node.health().snapshot(),
-                    name,
-                })
+                Some(self.state_of(&node))
+            })
+            .collect()
+    }
+
+    fn state_of(&self, node: &Node) -> NodeStateView {
+        NodeStateView {
+            udp: self.udp_of(node),
+            health: node.health().snapshot(),
+            name: node.name().clone(),
+        }
+    }
+
+    pub(crate) fn provider_leaf(&self, provider: &str, name: &str) -> Option<Arc<Leaf>> {
+        self.provider(provider)?.nodes().get(name).cloned()
+    }
+
+    pub fn provider_member(&self, provider: &str, name: &str) -> Option<(NodeView, NodeStateView)> {
+        let leaf = self.provider_leaf(provider, name)?;
+        let state = self.state_of(&Node::Leaf(leaf.clone()));
+        Some((node_view(&leaf), state))
+    }
+
+    /// One provider's own nodes, including those whose name another node hides in `views`.
+    pub fn provider_members(&self, provider: &str) -> Vec<(NodeView, NodeStateView)> {
+        let Some(provider) = self.provider(provider) else {
+            return Vec::new();
+        };
+        let nodes = provider.nodes();
+        nodes
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Live(node @ Node::Leaf(leaf)) => Some((node_view(leaf), self.state_of(node))),
+                _ => None,
             })
             .collect()
     }

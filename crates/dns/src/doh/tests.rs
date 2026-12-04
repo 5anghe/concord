@@ -10,9 +10,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, DuplexStre
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::client::EXCHANGE_TIMEOUT;
 use crate::dialer::{Shared, Via};
 use crate::msg::{answer_ips, build_query};
+use crate::resolver::DNS_TIMEOUT;
 use crate::tests::support::{Sink, answer_with, deps};
 
 struct PauseAfterResponse<R> {
@@ -35,7 +35,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for PauseAfterResponse<R> {
                 && let Some((paused, resume)) = self.gate.take()
             {
                 let _ = paused.send(());
-                let _ = resume.recv_timeout(EXCHANGE_TIMEOUT);
+                let _ = resume.recv_timeout(DNS_TIMEOUT);
             }
             self.saw_idle_read = true;
         }
@@ -72,6 +72,29 @@ async fn answer_request(stream: &mut BufReader<DuplexStream>, response: &[u8]) -
     }
 }
 
+fn client_with_pool(h1: Vec<http1::SendRequest<Body>>, h2: Option<H2Sender>) -> DohClient {
+    let deps = deps(&Arc::new(Sink::default()));
+    DohClient {
+        target: DohTarget {
+            secure: false,
+            host: "localhost".to_string(),
+            port: 80,
+            path: "/dns-query".to_string(),
+        },
+        connector: Arc::new(Connector::new(
+            Arc::new(Shared::of(&deps)),
+            Via::Named("unavailable".to_string()),
+            None,
+        )),
+        tls: None,
+        pool: Mutex::new(SenderPool {
+            h1,
+            h2,
+            resets: Resets::new(),
+        }),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn immediate_http1_reuse_waits_for_the_same_connection() {
     let first = build_query("first.test", RecordType::A).unwrap();
@@ -94,25 +117,7 @@ async fn immediate_http1_reuse_waits_for_the_same_connection() {
     let (spare_socket, _spare_peer) = tokio::io::duplex(64);
     let (spare, _spare_connection) = http1::handshake(TokioIo::new(spare_socket)).await.unwrap();
     tokio::spawn(connection);
-    let deps = deps(&Arc::new(Sink::default()));
-    let connector = Arc::new(Connector::new(
-        Arc::new(Shared::of(&deps)),
-        Via::Named("unavailable".to_string()),
-        None,
-    ));
-    let client = DohClient {
-        target: DohTarget {
-            secure: false,
-            host: "localhost".to_string(),
-            port: 80,
-            path: "/dns-query".to_string(),
-        },
-        connector,
-        tls: None,
-        h2: Mutex::new(None),
-        h1: Mutex::new(vec![spare, sender]),
-        resets: crate::resets::Resets::new(),
-    };
+    let client = client_with_pool(vec![spare, sender], None);
 
     let cx = Cx::new(Initiator::App);
     let mut peer = BufReader::new(peer);
@@ -123,11 +128,11 @@ async fn immediate_http1_reuse_waits_for_the_same_connection() {
     .unwrap();
     assert_eq!(answer_ips(&first), [IpAddr::V4(ip)]);
 
-    tokio::time::timeout(EXCHANGE_TIMEOUT, at_idle_read)
+    tokio::time::timeout(DNS_TIMEOUT, at_idle_read)
         .await
         .unwrap()
         .unwrap();
-    assert!(!lock(&client.h1).last().unwrap().is_ready());
+    assert!(!lock(&client.pool).h1.last().unwrap().is_ready());
     let next = client.exchange(&second, cx);
     tokio::pin!(next);
     let waiting = poll!(&mut next);
@@ -139,7 +144,50 @@ async fn immediate_http1_reuse_waits_for_the_same_connection() {
     let wire = response(&second, ip);
     let (reply, ()) = tokio::try_join!(next, answer_request(&mut peer, &wire)).unwrap();
     assert_eq!(answer_ips(&reply), [IpAddr::V4(ip)]);
-    assert_eq!(lock(&client.h1).len(), 2);
+    assert_eq!(lock(&client.pool).h1.len(), 2);
+}
+
+#[tokio::test]
+async fn reset_cannot_publish_with_old_h1_available() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Wake, Waker};
+
+    struct Observer(DohClient, AtomicBool);
+    impl Wake for Observer {
+        fn wake(self: Arc<Self>) {
+            // The reset notification runs synchronously. Simulate a competing checkout
+            // without blocking if the reset still owns the pool.
+            if let Ok(pool) = self.0.pool.try_lock() {
+                assert!(pool.h1.is_empty(), "reset exposed an old H1 sender");
+            }
+            self.1.store(true, Ordering::Relaxed);
+        }
+    }
+    let (socket, _peer) = tokio::io::duplex(64);
+    let (sender, _connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
+    let client = client_with_pool(vec![sender], None);
+    let observer = Arc::new(Observer(client, AtomicBool::new(false)));
+    let resets = lock(&observer.0.pool).resets.clone();
+    let mut dial =
+        std::pin::pin!(resets.dial(resets.ticket(), std::future::pending::<io::Result<()>>()));
+    let waker = Waker::from(observer.clone());
+    let state = dial.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(state.is_pending());
+    observer.0.reset();
+    assert!(observer.1.load(Ordering::Relaxed));
+    assert!(lock(&observer.0.pool).h1.is_empty());
+}
+
+#[tokio::test]
+async fn reset_drops_the_pooled_h2_connection() {
+    let (socket, _peer) = tokio::io::duplex(1024);
+    let (h2, _connection) =
+        http2::handshake(hyper_util::rt::TokioExecutor::new(), TokioIo::new(socket))
+            .await
+            .unwrap();
+    let client = client_with_pool(Vec::new(), Some(Arc::new(h2)));
+    client.reset();
+    assert!(lock(&client.pool).h2.is_none());
 }
 
 #[tokio::test]
@@ -221,30 +269,12 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         .unwrap();
     tokio::spawn(h2_conn_b);
 
-    let deps = deps(&Arc::new(Sink::default()));
-    let connector = Arc::new(Connector::new(
-        Arc::new(Shared::of(&deps)),
-        Via::Named("unavailable".to_string()),
-        None,
-    ));
     let h2_a = Arc::new(h2_a);
     let h2_b = Arc::new(h2_b);
-    let client = Arc::new(DohClient {
-        target: DohTarget {
-            secure: false,
-            host: "localhost".to_string(),
-            port: 80,
-            path: "/dns-query".to_string(),
-        },
-        connector,
-        tls: None,
-        h2: Mutex::new(Some(h2_a.clone())),
-        h1: Mutex::new(vec![spare_h1, bad_h1]),
-        resets: crate::resets::Resets::new(),
-    });
+    let client = Arc::new(client_with_pool(vec![spare_h1, bad_h1], Some(h2_a.clone())));
 
     // 1. Read the actual HTTP/1 request on bad_h1_peer before dropping it so bad_h1 fails in-flight
-    // (not in idle_h1().ready()); retry must reuse spare_h1 and leave cached H2 #1 untouched.
+    // (not while awaiting readiness); retry must reuse spare_h1 and leave cached H2 #1 untouched.
     let bad_h1_failer = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut buf = [0u8; 256];
@@ -267,19 +297,19 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
     bad_h1_failer.await.unwrap();
     assert_eq!(answer_ips(&reply), [IpAddr::V4(ok_ip)]);
     assert_eq!(
-        lock(&client.h1).len(),
+        lock(&client.pool).h1.len(),
         1,
         "healthy spare H1 sender must return to the pool"
     );
     assert!(
-        Arc::ptr_eq(lock(&client.h2).as_ref().unwrap(), &h2_a),
+        Arc::ptr_eq(lock(&client.pool).h2.as_ref().unwrap(), &h2_a),
         "cached H2 sender must not be evicted by an H1 failure"
     );
 
     // 2. Drain idle H1 so the next exchange runs over H2 #1, wait until H2 #1's server receives
     // the request, replace the cached slot with H2 #2, then fail H2 #1 via HTTP 500.
     // The exchange must leave H2 #2 intact and retry on it.
-    lock(&client.h1).clear();
+    lock(&client.pool).h1.clear();
     let late_h2_task = tokio::spawn({
         let client = Arc::clone(&client);
         let req_h2 = req_h2.clone();
@@ -289,7 +319,7 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         .await
         .expect("H2 #1 server must receive request before replacement")
         .unwrap();
-    *lock(&client.h2) = Some(h2_b.clone());
+    lock(&client.pool).h2 = Some(h2_b.clone());
     let _ = h2_a_fail_tx.send(());
     let h2_reply = tokio::time::timeout(std::time::Duration::from_secs(2), late_h2_task)
         .await
@@ -298,7 +328,7 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
         .expect("retry on replacement H2 #2 must succeed");
     assert_eq!(answer_ips(&h2_reply), [IpAddr::V4(h2_ok_ip)]);
     assert!(
-        Arc::ptr_eq(lock(&client.h2).as_ref().unwrap(), &h2_b),
+        Arc::ptr_eq(lock(&client.pool).h2.as_ref().unwrap(), &h2_b),
         "late H2 #1 exchange failure must not evict replacement H2 #2"
     );
 }

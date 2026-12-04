@@ -297,6 +297,15 @@ impl TestDefaults for Defaults {
 pub enum FakeBody {
     Bytes(Vec<u8>),
     Repeat { byte: u8, len: u64 },
+    Held(Arc<Held>),
+}
+
+/// A reply that waits for `release` after announcing the request on `entered`.
+#[derive(Default)]
+pub struct Held {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    body: Vec<u8>,
 }
 
 type Reply = Result<(u16, Vec<(String, String)>, FakeBody), FetchError>;
@@ -317,6 +326,16 @@ impl FakeFetcher {
             url.to_string(),
             Ok((status, headers, FakeBody::Bytes(body.as_bytes().to_vec()))),
         );
+    }
+
+    pub fn serve_held(&self, url: &str, body: &str) -> Arc<Held> {
+        let held = Arc::new(Held {
+            body: body.as_bytes().to_vec(),
+            ..Held::default()
+        });
+        let reply = (200, Vec::new(), FakeBody::Held(held.clone()));
+        lock(&self.replies).insert(url.to_string(), Ok(reply));
+        held
     }
 
     pub fn serve_repeated(&self, url: &str, status: u16, byte: u8, len: u64) {
@@ -353,6 +372,14 @@ impl Fetcher for FakeFetcher {
                         .map_err(FetchError::from_io)?;
                     left -= take as u64;
                 }
+                Ok(FetchHead { status, headers })
+            }
+            Some(Ok((status, headers, FakeBody::Held(held)))) => {
+                held.entered.notify_one();
+                held.release.notified().await;
+                sink.write_all(&held.body)
+                    .await
+                    .map_err(FetchError::from_io)?;
                 Ok(FetchHead { status, headers })
             }
             Some(Err(err)) => Err(err),
@@ -413,6 +440,17 @@ pub struct Rig {
 }
 
 pub const TEST_URL: &str = "http://probe.test/generate_204";
+
+pub(crate) fn completed(delay: u16) -> crate::health::ProbeResult {
+    crate::health::ProbeResult::Completed {
+        delay,
+        matched: true,
+    }
+}
+
+pub(crate) fn key(url: &str) -> crate::TestUrl {
+    crate::TestUrl::new(url).unwrap()
+}
 
 pub fn profile(yaml: &str) -> Profile {
     load_str(yaml, &LoadOptions::default()).unwrap_or_else(|err| panic!("config: {err}"))
@@ -514,6 +552,7 @@ impl Rig {
             events: events.clone(),
             route: moved.clone(),
             options: defaults.clone(),
+            default_url: Default::default(),
             home: home.clone(),
             trust: TrustStore::new(b"", Vec::new()),
             factory,
@@ -571,7 +610,7 @@ impl Rig {
 
     pub async fn test(&self, name: &str) -> i32 {
         self.out
-            .test_delay(name, TEST_URL, Duration::from_secs(5))
+            .test_delay(name, key(TEST_URL), Duration::from_secs(5))
             .await
             .value
     }
@@ -597,4 +636,26 @@ pub async fn ended_within(tracker: &tokio_util::task::TaskTracker, bound: Durati
     let ended = tokio::time::timeout(bound, tracker.wait()).await.is_ok();
     tracker.reopen();
     ended
+}
+
+pub(crate) trait TestDelay {
+    async fn test_delay(
+        &self,
+        name: &str,
+        url: crate::TestUrl,
+        timeout: Duration,
+    ) -> concord_common::DelayResult;
+}
+
+impl TestDelay for Arc<crate::Outbounds> {
+    async fn test_delay(
+        &self,
+        name: &str,
+        url: crate::TestUrl,
+        timeout: Duration,
+    ) -> concord_common::DelayResult {
+        crate::DelayTest::new(Some(self.clone()), url, Default::default(), timeout)
+            .run(&crate::DelayTarget::Named, name)
+            .await
+    }
 }

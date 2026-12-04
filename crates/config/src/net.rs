@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::IpAddr;
+use std::str::FromStr;
 
 use crate::error::{ConfigError, Result};
 
@@ -55,6 +56,14 @@ impl fmt::Display for IpCidr {
     }
 }
 
+impl FromStr for IpCidr {
+    type Err = ConfigError;
+
+    fn from_str(text: &str) -> Result<Self> {
+        parse_cidr(text)
+    }
+}
+
 pub fn parse_cidr(text: &str) -> Result<IpCidr> {
     IpCidr::parse(text.trim())
         .ok_or_else(|| ConfigError::new(format!("netip.ParsePrefix(\"{text}\"): invalid prefix")))
@@ -82,7 +91,8 @@ impl fmt::Display for PortRange {
     }
 }
 
-pub fn parse_unsigned_ranges(text: &str, max: u64) -> Result<Vec<(u64, u64)>> {
+/// Each bound must fit `T`, as mihomo's `utils.NewUnsignedRanges[T]` requires.
+pub fn parse_unsigned_ranges<T: TryFrom<u64> + Ord + Copy>(text: &str) -> Result<Vec<(T, T)>> {
     let text = text.trim();
     if text.is_empty() || text == "*" {
         return Ok(Vec::new());
@@ -101,9 +111,9 @@ pub fn parse_unsigned_ranges(text: &str, max: u64) -> Result<Vec<(u64, u64)>> {
             continue;
         }
         let (start, end) = match part.split_once('-') {
-            Some((a, b)) => (parse_bounded(a, max)?, parse_bounded(b, max)?),
+            Some((a, b)) => (parse_bounded::<T>(a)?, parse_bounded(b)?),
             None => {
-                let n = parse_bounded(part, max)?;
+                let n: T = parse_bounded(part)?;
                 (n, n)
             }
         };
@@ -112,29 +122,20 @@ pub fn parse_unsigned_ranges(text: &str, max: u64) -> Result<Vec<(u64, u64)>> {
     Ok(ranges)
 }
 
-fn parse_bounded(text: &str, max: u64) -> Result<u64> {
+fn parse_bounded<T: TryFrom<u64>>(text: &str) -> Result<T> {
     let text = text.trim_matches(['[', ']', ' ']);
     let value: u64 = (!text.starts_with('+'))
         .then(|| text.parse().ok())
         .flatten()
         .ok_or_else(|| ConfigError::new(format!("intRanges error, can't parse {text:?}")))?;
-    if value > max {
-        return Err(ConfigError::new(format!(
-            "intRanges error, {value} is out of range"
-        )));
-    }
-    Ok(value)
+    T::try_from(value)
+        .map_err(|_| ConfigError::new(format!("intRanges error, {value} is out of range")))
 }
 
 pub fn parse_port_ranges(text: &str) -> Result<Vec<PortRange>> {
-    Ok(parse_unsigned_ranges(text, u64::from(u16::MAX))?
+    Ok(parse_unsigned_ranges(text)?
         .into_iter()
-        .filter_map(|(start, end)| {
-            Some(PortRange {
-                start: u16::try_from(start).ok()?,
-                end: u16::try_from(end).ok()?,
-            })
-        })
+        .map(|(start, end)| PortRange { start, end })
         .collect())
 }
 
@@ -148,16 +149,16 @@ mod tests {
 
     #[test]
     fn ranges_follow_go_int_ranges() {
-        assert_eq!(parse_unsigned_ranges("443-80", 65535).unwrap(), [(80, 443)]);
-        assert_eq!(parse_unsigned_ranges("[80]", 65535).unwrap(), [(80, 80)]);
+        assert_eq!(parse_unsigned_ranges::<u16>("443-80").unwrap(), [(80, 443)]);
+        assert_eq!(parse_unsigned_ranges::<u16>("[80]").unwrap(), [(80, 80)]);
         assert_eq!(
-            parse_unsigned_ranges("[ 80 ]-[443]", 65535).unwrap(),
+            parse_unsigned_ranges::<u16>("[ 80 ]-[443]").unwrap(),
             [(80, 443)]
         );
-        assert!(parse_unsigned_ranges("+5", 65535).is_err());
-        assert!(parse_unsigned_ranges("1-+5", 65535).is_err());
-        assert!(parse_unsigned_ranges("1-2-3", 65535).is_err());
-        assert!(parse_unsigned_ranges("70000", 65535).is_err());
+        assert!(parse_unsigned_ranges::<u16>("+5").is_err());
+        assert!(parse_unsigned_ranges::<u16>("1-+5").is_err());
+        assert!(parse_unsigned_ranges::<u16>("1-2-3").is_err());
+        assert!(parse_unsigned_ranges::<u16>("70000").is_err());
     }
 
     #[test]

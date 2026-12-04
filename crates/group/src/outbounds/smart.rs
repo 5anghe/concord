@@ -138,22 +138,25 @@ impl Outbounds {
     /// `epochs` is `smart_epochs` from before the round; a group whose network changed since drops them.
     pub(crate) fn feed_smart(
         &self,
-        url: &str,
-        results: &[(Arc<str>, bool)],
+        url: &crate::TestUrl,
+        results: &[(&Node, bool)],
         epochs: &[Option<u64>],
     ) {
         let now = Stamp::now();
         for (group, epoch) in self.groups.iter().zip(epochs) {
-            let (Some(owner), Some(epoch)) =
-                (group.smart().filter(|_| group.url().trim() == url), epoch)
+            let (Some(owner), Some(epoch)) = (group.smart().filter(|_| group.url() == url), epoch)
             else {
                 continue;
             };
             let members = group.members();
             let own: Vec<(Arc<str>, bool)> = results
                 .iter()
-                .filter(|(name, _)| members.find(name).is_some())
-                .cloned()
+                .filter(|(node, _)| {
+                    members
+                        .find(node.name())
+                        .is_some_and(|member| member.same(node))
+                })
+                .map(|(node, answered)| (node.name().clone(), *answered))
                 .collect();
             if !own.is_empty() {
                 run(group, owner.state().probed(*epoch, now, &own));

@@ -71,7 +71,7 @@ impl Strategy {
         nodes: &[Node],
         flow: &FlowMeta,
         host: Option<&str>,
-        url: &str,
+        url: &concord_common::TestUrl,
         touch: bool,
     ) -> usize {
         let alive = |index: usize| nodes.get(index).is_some_and(|n| n.health().alive_for(url));

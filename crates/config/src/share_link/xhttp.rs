@@ -62,29 +62,41 @@ fn reuse(xmux: &Map) -> Map {
     out
 }
 
-pub fn apply_extra(extra: &Map, opts: &mut Map) {
-    if let Some(Value::Object(headers)) = extra
-        .get("headers")
-        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-    {
-        opts.insert("headers".into(), Value::Object(headers.clone()));
+fn insert_non_empty(dst: &mut Map, key: &str, map: Map) {
+    if !map.is_empty() {
+        dst.insert(key.into(), Value::Object(map));
     }
+}
+
+fn copy_headers(src: &Map, dst: &mut Map) {
+    if let Some(Value::Object(headers)) = src.get("headers") {
+        insert_non_empty(dst, "headers", headers.clone());
+    }
+}
+
+fn copy_xmux_reuse(src: &Map, dst: &mut Map) {
+    if let Some(Value::Object(xmux)) = src.get("xmux") {
+        insert_non_empty(dst, "reuse-settings", reuse(xmux));
+    }
+}
+
+pub fn apply_extra(extra: &Map, opts: &mut Map) {
+    copy_headers(extra, opts);
     if extra.get("noGRPCHeader") == Some(&Value::Bool(true)) {
         opts.insert("no-grpc-header".into(), Value::Bool(true));
     }
     if let Some(Value::Bool(mode)) = extra.get("xPaddingObfsMode") {
         opts.insert("x-padding-obfs-mode".into(), Value::Bool(*mode));
     }
-    for (src, dst) in TEXT_FIELDS {
-        let value = non_empty(extra, src).or_else(|| match *src {
-            "sessionIDPlacement" => non_empty(extra, "sessionPlacement"),
-            "sessionIDKey" => non_empty(extra, "sessionKey"),
-            _ => None,
-        });
-        if let Some(value) = value {
-            opts.insert((*dst).into(), json!(value));
-        }
-    }
+    copy_text_fields(
+        extra,
+        opts,
+        &[
+            ("sessionPlacement", "session-placement"),
+            ("sessionKey", "session-key"),
+        ],
+    );
+    copy_text_fields(extra, opts, TEXT_FIELDS);
     match extra.get("sessionIDLength") {
         Some(Value::String(text)) if !text.is_empty() => {
             opts.insert("session-length".into(), json!(text));
@@ -101,29 +113,71 @@ pub fn apply_extra(extra: &Map, opts: &mut Map) {
             opts.insert((*dst).into(), json!(n));
         }
     }
-    if let Some(Value::Object(xmux)) = extra.get("xmux") {
-        let reuse = reuse(xmux);
-        if !reuse.is_empty() {
-            opts.insert("reuse-settings".into(), Value::Object(reuse));
+    copy_xmux_reuse(extra, opts);
+    if let Some(Value::Object(settings)) = extra.get("downloadSettings") {
+        insert_non_empty(opts, "download-settings", download_settings(settings));
+    }
+}
+
+fn copy_text_fields(src: &Map, dst: &mut Map, pairs: &[(&str, &str)]) {
+    for (from, to) in pairs {
+        if let Some(value) = non_empty(src, from) {
+            dst.insert((*to).into(), json!(value));
         }
     }
-    if let Some(Value::Object(settings)) = extra.get("downloadSettings") {
-        let mut download = Map::new();
-        if let Some(address) = non_empty(settings, "address") {
-            download.insert("server".into(), json!(address));
-        }
-        if let Some(port) = settings.get("port").and_then(whole) {
-            download.insert("port".into(), json!(port));
-        }
-        if let Some(Value::Object(xhttp)) = settings.get("xhttpSettings") {
-            for key in ["path", "host"] {
-                if let Some(value) = non_empty(xhttp, key) {
-                    download.insert(key.into(), json!(value));
+}
+
+fn download_settings(settings: &Map) -> Map {
+    let mut download = Map::new();
+    copy_text_fields(settings, &mut download, &[("address", "server")]);
+    if let Some(port) = settings.get("port").and_then(whole) {
+        download.insert("port".into(), json!(port));
+    }
+    let sec = non_empty(settings, "security")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if sec == "tls" || sec == "reality" {
+        download.insert("tls".into(), Value::Bool(true));
+        if let Some(Value::Object(tls)) = settings.get("tlsSettings") {
+            copy_text_fields(
+                tls,
+                &mut download,
+                &[
+                    ("serverName", "servername"),
+                    ("fingerprint", "client-fingerprint"),
+                ],
+            );
+            if let Some(Value::Array(items)) = tls.get("alpn") {
+                let alpn: Vec<_> = items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(Value::from))
+                    .collect();
+                if !alpn.is_empty() {
+                    download.insert("alpn".into(), Value::Array(alpn));
                 }
             }
+            if tls.get("allowInsecure") == Some(&Value::Bool(true)) {
+                download.insert("skip-cert-verify".into(), Value::Bool(true));
+            }
         }
-        if !download.is_empty() {
-            opts.insert("download-settings".into(), Value::Object(download));
+        if sec == "reality"
+            && let Some(Value::Object(reality)) = settings.get("realitySettings")
+        {
+            let mut opts = Map::new();
+            copy_text_fields(
+                reality,
+                &mut opts,
+                &[("publicKey", "public-key"), ("shortId", "short-id")],
+            );
+            insert_non_empty(&mut download, "reality-opts", opts);
         }
     }
+    if let Some(Value::Object(xhttp)) = settings.get("xhttpSettings") {
+        copy_text_fields(xhttp, &mut download, &[("path", "path"), ("host", "host")]);
+        copy_headers(xhttp, &mut download);
+        if let Some(Value::Object(ds_extra)) = xhttp.get("extra") {
+            copy_xmux_reuse(ds_extra, &mut download);
+        }
+    }
+    download
 }

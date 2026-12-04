@@ -9,7 +9,7 @@ use futures_util::future::{Either, join_all, select};
 
 use super::{Actions, Arbitrate, DEFAULT_HALF_LIFE, FlowEnd, FlowTap, Settings, SmartState, Stamp};
 use crate::group::{Group, Members, Touch};
-use crate::health::Outcome;
+use crate::health::{History, Outcome};
 use crate::node::Node;
 use crate::outbounds::Outbounds;
 
@@ -213,13 +213,19 @@ impl Owner {
 }
 
 /// Whether a test of `node` got an answer the group counts as one.
-pub(crate) fn answered(node: &Node, url: &str, outcome: Outcome) -> bool {
+pub(crate) fn answered(node: &Node, url: &crate::TestUrl, outcome: Outcome) -> bool {
     matches!(outcome, Outcome::Millis(_)) && node.health().alive_for(url)
 }
 
 async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> bool {
     let outcome = outbounds
-        .url_test_node(node, group.url(), group.expected(), group.test_timeout())
+        .url_test_node(
+            node,
+            group.url(),
+            group.expected(),
+            group.test_timeout(),
+            History::Configured,
+        )
         .await;
     answered(node, group.url(), outcome)
 }

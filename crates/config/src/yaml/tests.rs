@@ -31,6 +31,58 @@ fn merge_keys_and_anchors_expand() {
 }
 
 #[test]
+fn explicit_merge_keys_follow_the_yaml_tag() {
+    for key in [
+        "!!merge '<<'",
+        "!<!!merge> '<<'",
+        "!<tag:yaml.org,2002:merge> '<<'",
+    ] {
+        let root = parse(&format!(
+            "base: &b {{a: 1, b: 2}}\nitem: {{{key}: *b, a: 3}}\n"
+        ));
+        assert_eq!(root["item"], serde_json::json!({"a": 3, "b": 2}));
+    }
+    let root = parse("item: {'<<': 7}\n");
+    assert_eq!(root["item"]["<<"], 7);
+    let root = parse("key: &key '<<'\nitem: {*key : 7, <<: {a: 1}}\n");
+    assert_eq!(root["item"], serde_json::json!({"<<": 7, "a": 1}));
+}
+
+#[test]
+fn merge_tag_directive_uses_the_resolved_prefix() {
+    let input =
+        "%TAG !m! !!\n---\nproxy-providers:\n  p: {!m!merge '<<': {type: file, path: p.yaml}}\n";
+    let config = crate::load_str(input, &crate::LoadOptions::default()).unwrap();
+    assert!(
+        config
+            .proxy_providers
+            .iter()
+            .any(|provider| provider.name == "p")
+    );
+
+    let literal = input.replace("!m! !!", "!m! tag:example.test,2026:");
+    let root = parse(&literal);
+    assert_eq!(root["proxy-providers"]["p"]["<<"]["type"], "file");
+}
+
+#[test]
+fn invalid_explicit_merge_source_stays_a_literal_key_in_extra() {
+    let input = "rules:\n  - MATCH,DIRECT\nx-note: {!!merge '<<': 7}\n";
+    crate::load_str(input, &crate::LoadOptions::default()).unwrap();
+    let config = crate::raw::parse_raw_str(input).unwrap();
+    assert_eq!(config.extra["x-note"], serde_json::json!({"<<": 7}));
+    let invalid_implicit = input.replace("!!merge '<<'", "<<");
+    assert!(crate::raw::parse_raw_str(&invalid_implicit).is_err());
+}
+
+#[test]
+fn ordinary_merge_sources_keep_their_existing_acceptance_and_order() {
+    let root = parse("x-note: {<<: {a: 1}, <<: {a: 2, b: 3}}\ns: &s [{c: 4}]\nitem: {<<: *s}\n");
+    assert_eq!(root["x-note"], serde_json::json!({"a": 1, "b": 3}));
+    assert_eq!(root["item"], serde_json::json!({"c": 4}));
+}
+
+#[test]
 fn aliasing_is_held_to_go_yaml_ratio() {
     let list = format!("[{}]", vec!["x"; 1000].join(", "));
     let refs = |count: usize| vec!["*a"; count].join(", ");
@@ -54,6 +106,12 @@ fn aliases_of_scalar_keys_and_values_can_be_used_as_keys() {
     assert_eq!(root["field"], "val");
     assert_eq!(root["other"], 1);
     assert_eq!(root["copy"], "other");
+    let root =
+        parse("a: &a TRUE\n*a : value\nnumber: &number 1.5\ncopy: *number\n*number : other\n");
+    assert_eq!(root["a"], true);
+    assert_eq!(root["TRUE"], "value");
+    assert_eq!(root["copy"], 1.5);
+    assert_eq!(root["1.5"], "other");
 }
 
 #[test]
@@ -88,7 +146,7 @@ fn compact_rules_take_precedence_over_merge_and_still_reject_duplicate_keys() {
 fn ordinary_root_rules_keep_their_position_and_override_merges() {
     let text =
         "first: &base {rules: ['MATCH,REJECT']}\n<<: *base\nrules: ['MATCH,DIRECT']\nlast: true\n";
-    for parse in [parse_document, parse_document_slow, parse_override] {
+    for parse in [parse_document, parse_document_plain, parse_override] {
         let parsed = parse(text).unwrap();
         assert!(parsed.rules.is_none());
         assert_eq!(
@@ -115,15 +173,15 @@ fn composite_mapping_keys_are_rejected() {
 #[test]
 fn a_continuation_of_a_quoted_scalar_does_not_supply_rules() {
     let text = "note: \"starting\n  rules:\n  - MATCH,DIRECT\n  ending\"\n";
-    let slow = parse_document_slow(text).unwrap();
+    let plain = parse_document_plain(text).unwrap();
     let parsed = parse_document(text).unwrap();
-    assert_eq!(parsed.root, slow.root);
+    assert_eq!(parsed.root, plain.root);
     assert!(parsed.rules.is_none());
 
     let invalid = text.replace("\n  rules:", "\nrules:");
-    let slow = parse_document_slow(&invalid).unwrap_err();
+    let plain = parse_document_plain(&invalid).unwrap_err();
     let parsed = parse_document(&invalid).unwrap_err();
-    assert_eq!(parsed.message(), slow.message());
+    assert_eq!(parsed.message(), plain.message());
 }
 
 #[test]
@@ -139,7 +197,7 @@ fn rules_text_in_a_quoted_flow_mapping_value_stays_in_the_value() {
     let text = "{note: \"starting\nrules:\n- MATCH,DIRECT\nending\"}\n";
     let parsed = parse_document(text).unwrap();
     assert_eq!(parsed.root["note"], "starting rules: - MATCH,DIRECT ending");
-    assert_eq!(parsed.root, parse_document_slow(text).unwrap().root);
+    assert_eq!(parsed.root, parse_document_plain(text).unwrap().root);
     assert!(parsed.rules.is_none());
     assert!(parsed.lines.rules.is_empty());
 }
@@ -174,19 +232,19 @@ fn short_ids_stay_text_in_every_position() {
 }
 
 #[test]
-fn the_rules_fast_path_matches_the_full_parse() {
+fn compact_rules_match_the_plain_parse() {
     let text = "mixed-port: 7890\nrules:\n  - DOMAIN,a.com,DIRECT # note\n  # comment\n\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - MATCH,PROXY\nmode: rule\n";
-    let fast = parse_document(text).unwrap();
-    let slow = parse_document_slow(text).unwrap();
-    assert!(!fast.root.contains_key("rules"));
-    let fast_rules: Vec<&str> = fast.rules.as_ref().unwrap().iter().collect();
-    assert_eq!(serde_json::json!(fast_rules), slow.root["rules"]);
-    assert_eq!(fast.root["mode"], slow.root["mode"]);
-    assert_eq!(fast.lines.rules, vec![3, 6, 7]);
+    let compact = parse_document(text).unwrap();
+    let plain = parse_document_plain(text).unwrap();
+    assert!(!compact.root.contains_key("rules"));
+    let compact_rules: Vec<&str> = compact.rules.as_ref().unwrap().iter().collect();
+    assert_eq!(serde_json::json!(compact_rules), plain.root["rules"]);
+    assert_eq!(compact.root["mode"], plain.root["mode"]);
+    assert_eq!(compact.lines.rules, vec![3, 6, 7]);
 }
 
 #[test]
-fn the_rules_fast_path_falls_back_on_quotes_and_flow() {
+fn compact_rules_fall_back_on_quotes_and_flow() {
     for text in [
         "rules:\n  - \"DOMAIN,a.com,DIRECT\"\n  - MATCH,P\n",
         "rules: [MATCH,P]\n",
@@ -216,11 +274,36 @@ fn written_yaml_parses_back_to_the_same_tree() {
         "dns": {"nameserver": ["https://doh.pub/dns-query", "tls://223.5.5.5:853"]},
         "rule": ["DOMAIN,a,b"],
         "hosts": {},
-        "list": [[1, 2], [3]]
+        "list": [[1, 2], [3], [], {}]
     });
     let text = to_yaml(&value);
-    let parsed = parse_document_slow(&text).unwrap();
+    assert!(text.contains("- []\n  - {}\n"), "{text}");
+    let parsed = parse_document_plain(&text).unwrap();
     assert_eq!(Value::Object(parsed.root), value, "{text}");
+}
+
+#[test]
+fn emitted_yaml_uses_the_same_layout_in_each_container() {
+    let items = [
+        Map::new(),
+        serde_json::from_value(serde_json::json!({"nested":[[1], {}, []]})).unwrap(),
+    ];
+    let mut typed = String::new();
+    write_map_list(&mut typed, "items", &items);
+    assert_eq!(
+        typed,
+        "items:\n  - {}\n  - nested:\n      - - 1\n      - {}\n      - []\n"
+    );
+    assert_eq!(typed, to_yaml(&serde_json::json!({"items": items})));
+    assert_eq!(to_yaml(&serde_json::json!({})), "");
+    assert_eq!(to_yaml(&serde_json::json!([[], [{}]])), "- []\n- - {}\n");
+    assert_eq!(to_yaml(&Value::Null), "null\n");
+
+    for lines in [vec![], vec!["MATCH,DIRECT", "quoted:\ntext"]] {
+        let mut compact = String::new();
+        write_rules(&mut compact, "rules", &lines.iter().copied().collect());
+        assert_eq!(compact, to_yaml(&serde_json::json!({"rules": lines})));
+    }
 }
 
 #[test]
@@ -235,7 +318,57 @@ fn keys_whose_value_defines_an_anchor_are_marked_by_path() {
         "a: &a {x: 1}\nb:\n  c: {d: &d [1]}\n  e: *a\nf: [&f 1]\ng: *a\nh: {<<: *a}\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
-    let mut marked: Vec<&str> = parsed.anchored.iter().map(String::as_str).collect();
+    let mut marked: Vec<Vec<&str>> = parsed
+        .anchored
+        .iter()
+        .map(|p| p.iter().map(String::as_str).collect())
+        .collect();
     marked.sort_unstable();
-    assert_eq!(marked, ["a", "b", "b.c", "b.c.d", "f"]);
+    assert_eq!(
+        marked,
+        vec![
+            vec!["a"],
+            vec!["b"],
+            vec!["b", "c"],
+            vec!["b", "c", "d"],
+            vec!["f"],
+            vec!["f", "0"],
+        ]
+    );
+}
+
+#[test]
+fn aliases_and_merges_carry_the_templates_inside_what_they_copy() {
+    let parsed = parse_document(
+        "x: &x {t: &t 1, u: 2}
+l: [*x]
+m: {<<: *x, t: 3}
+n: {<<: [{}, *x]}
+",
+    )
+    .unwrap();
+    let mut marked: Vec<String> = parsed.anchored.iter().map(|p| p.join("/")).collect();
+    marked.sort_unstable();
+    assert_eq!(marked, ["l", "l/0", "l/0/t", "m", "n", "n/t", "x", "x/t"]);
+}
+
+#[test]
+fn yaml_emission_round_trips_control_chars_del_and_long_keys() {
+    let long_key = "k".repeat(1030);
+    let seq_long_key = "s".repeat(1030);
+    let special = "a\0\x07\x08\t\n\x0b\x0c\r\x1b\x1f\x7f\u{0085}\u{009f}\u{00a0}\u{2028}\u{2029}\u{fffe}\u{ffff}z";
+    let mut root = Map::new();
+    root.insert("special".into(), Value::String(special.into()));
+    root.insert(long_key.clone(), Value::String("top-val".into()));
+    root.insert("a\nb".into(), Value::String("lf".into()));
+    root.insert("c\rd".into(), Value::String("cr".into()));
+    let mut item = Map::new();
+    item.insert(seq_long_key.clone(), Value::String("seq-val".into()));
+    root.insert("list".into(), Value::Array(vec![Value::Object(item)]));
+    let text = to_yaml(&Value::Object(root.clone()));
+    assert!(!text.contains('\x7f'), "raw DEL must be escaped: {text:?}");
+    assert!(text.contains("? \"a\\nb\"\n:"), "{text}");
+    assert!(text.contains("? \"c\\rd\"\n:"), "{text}");
+    let parsed = parse_document_plain(&text).unwrap();
+    assert_eq!(parsed.root, root, "{text}");
 }

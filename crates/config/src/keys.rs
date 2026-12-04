@@ -509,6 +509,54 @@ pub fn profile_defaults() -> Map {
 }
 
 /// mihomo's other experimental keys tune quic-go, or, as `fingerprints`, are read by nothing.
+pub const EXPERIMENTAL_UNREAD: [&str; 3] =
+    ["fingerprints", "quic-go-disable-gso", "quic-go-disable-ecn"];
+
+type IsField = fn(&str) -> bool;
+
+/// The sections outside `SECTIONS`, each with whether a key is one of its fields, as the reader
+/// of the section defines them.
+pub(crate) const FIELD_SECTIONS: [(&str, IsField); 3] = [
+    ("tls", |key| {
+        tls_defaults().contains_key(key) || crate::tls::CUSTOM_CERTIFICATES.contains(&key)
+    }),
+    ("mitm", |key| {
+        struct_fields::<crate::mitm::MitmSection>().contains(&key)
+    }),
+    ("experimental", |key| {
+        experimental_defaults().contains_key(key) || EXPERIMENTAL_UNREAD.contains(&key)
+    }),
+];
+
+/// The keys a derived `Deserialize` struct reads, aliases included, as serde lists them.
+fn struct_fields<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    use serde::de::{Error, Visitor, value};
+    struct Fields<'a>(&'a mut &'static [&'static str]);
+    impl<'de> serde::Deserializer<'de> for Fields<'_> {
+        type Error = value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, value::Error> {
+            Err(value::Error::custom("not a struct"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, value::Error> {
+            *self.0 = fields;
+            Err(value::Error::custom("fields taken"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+            ignored_any
+        }
+    }
+    let mut fields: &'static [&'static str] = &[];
+    let _ = T::deserialize(Fields(&mut fields));
+    fields
+}
+
 pub fn experimental_defaults() -> Map {
     into_map(json!({
         "dialer-ip4p-convert": false,

@@ -63,7 +63,7 @@ fn ts_mask() -> u32 {
 }
 
 #[inline]
-pub(crate) fn now_unix_secs() -> i64 {
+fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -174,7 +174,15 @@ impl RuleStats {
     }
 
     #[inline]
-    pub(crate) fn encode_ts(&self, secs: i64) -> u32 {
+    pub(crate) fn cached_now(&self, cached: &mut u32) -> u32 {
+        if *cached == 0 {
+            *cached = self.encode_ts(now_unix_secs());
+        }
+        *cached
+    }
+
+    #[inline]
+    fn encode_ts(&self, secs: i64) -> u32 {
         let delta = secs.saturating_sub(self.base_secs);
         if delta <= 0 {
             1
@@ -390,7 +398,6 @@ pub(crate) struct Track<'a> {
     pub(crate) count: bool,
     has_disabled: bool,
     pass_target: Option<u16>,
-    explicit_now: Option<i64>,
     pub(crate) encoded_now: u32,
     pub(crate) seg_start: u32,
     miss_from: u32,
@@ -402,21 +409,15 @@ impl<'a> Track<'a> {
         stats: &'a RuleStats,
         count: bool,
         pass_target: Option<u16>,
-        explicit_now: Option<i64>,
         cached: u32,
         seg_start: u32,
     ) -> Self {
-        let encoded_now = match explicit_now {
-            Some(ts) if count => stats.encode_ts(ts),
-            _ => cached,
-        };
         Track {
             stats,
             count,
             has_disabled: stats.has_disabled(),
             pass_target,
-            explicit_now,
-            encoded_now,
+            encoded_now: cached,
             seg_start,
             miss_from: 0,
             miss_to: 0,
@@ -425,11 +426,7 @@ impl<'a> Track<'a> {
 
     #[inline]
     pub(crate) fn now(&mut self) -> u32 {
-        if self.encoded_now == 0 {
-            let secs = self.explicit_now.unwrap_or_else(now_unix_secs);
-            self.encoded_now = self.stats.encode_ts(secs);
-        }
-        self.encoded_now
+        self.stats.cached_now(&mut self.encoded_now)
     }
 
     #[inline]
@@ -689,7 +686,6 @@ mod tests {
         program: &RouteProgram,
         kit: &Kit,
         flow: &Flow,
-        now: i64,
         counted: bool,
         skip_targets: &[&str],
     ) -> (Option<(usize, String)>, u32, u32, bool) {
@@ -714,8 +710,8 @@ mod tests {
         let mut ip_lookups = 0;
         let mut proc_lookups = 0;
         loop {
-            match run.step_at(&meta, &state, &ctx, now) {
-                Step::Done => return (None, ip_lookups, proc_lookups, run.http_pending()),
+            match run.step(&meta, &state, &ctx) {
+                Step::Done => return (None, ip_lookups, proc_lookups, run.finish().1),
                 Step::NeedIp => {
                     ip_lookups += 1;
                     state.ip = flow.resolves_to;
@@ -741,12 +737,18 @@ mod tests {
                     t if skip_targets.contains(&t) => run.skip(),
                     t => {
                         let accepted = Some((rule.index(), t.to_string()));
-                        let _ = run.take_observed();
-                        return (accepted, ip_lookups, proc_lookups, run.http_pending());
+                        return (accepted, ip_lookups, proc_lookups, run.finish().1);
                     }
                 },
             }
         }
+    }
+
+    #[test]
+    fn cached_timestamp_keeps_its_encoding() {
+        let stats = RuleStats::with_base(0, 100);
+        let mut cached = stats.encode_ts(110);
+        assert_eq!(stats.decode_ts(stats.cached_now(&mut cached)), 110);
     }
 
     #[test]
@@ -758,19 +760,16 @@ mod tests {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let program = kit.compile(&refs, 8);
 
-        assert!(!program.stats_enabled());
         let mem_without = program.memory_estimate();
         assert_eq!(program.rules_activity().len(), 1000);
-        assert!(!program.stats_enabled());
+        assert_eq!(program.memory_estimate(), mem_without);
 
         assert!(!program.set_stats_enabled(true));
-        assert!(program.stats_enabled());
         let mem_with = program.memory_estimate();
         assert_eq!(mem_with - mem_without, 1000 * 24);
 
         assert!(program.set_disabled([(0, true)]));
         assert!(program.set_stats_enabled(false));
-        assert!(!program.stats_enabled());
         assert_eq!(program.memory_estimate(), mem_without);
     }
 
@@ -787,39 +786,42 @@ mod tests {
             100,
         );
         program.set_stats_enabled(true);
-        let t0 = now_unix_secs();
 
         let mut flow = Flow::domain("a.test");
         flow.resolves_to = Some("10.1.2.3".parse().unwrap());
-        let (acc, ips, procs, _) = run_flow(&program, &kit, &flow, t0 + 10, true, &[]);
+        let started = now_unix_secs();
+        let (acc, ips, procs, _) = run_flow(&program, &kit, &flow, true, &[]);
         assert_eq!(acc, Some((1, "P1".to_string())));
         assert_eq!((ips, procs), (1, 1));
         let snap = program.rules_activity();
+        let first_match_at = snap[1].hit_at;
+        assert!((started..=now_unix_secs()).contains(&first_match_at));
         assert_eq!(snap[0].miss_count, 1);
-        assert_eq!(snap[0].miss_at, t0 + 10);
+        assert_eq!(snap[0].miss_at, first_match_at);
         assert_eq!(snap[1].hit_count, 1);
-        assert_eq!(snap[1].hit_at, t0 + 10);
         assert_eq!(snap[2].hit_count, 0);
         assert_eq!(snap[2].miss_count, 0);
         assert_eq!(snap[3].hit_count, 0);
 
         assert!(program.set_disabled([(0, true), (1, true)]));
-        let (acc, ips, procs, _) = run_flow(&program, &kit, &flow, t0 + 20, true, &[]);
+        let started = now_unix_secs();
+        let (acc, ips, procs, _) = run_flow(&program, &kit, &flow, true, &[]);
         assert_eq!(acc, Some((2, "P2".to_string())));
         assert_eq!((ips, procs), (0, 0));
         let snap = program.rules_activity();
+        let second_match_at = snap[2].hit_at;
+        assert!((started..=now_unix_secs()).contains(&second_match_at));
         assert!(snap[0].disabled && snap[1].disabled);
         assert_eq!(snap[0].miss_count, 1);
-        assert_eq!(snap[0].miss_at, t0 + 10);
+        assert_eq!(snap[0].miss_at, first_match_at);
         assert_eq!(snap[1].hit_count, 1);
         assert_eq!(snap[1].miss_count, 0);
         assert_eq!(snap[2].hit_count, 1);
-        assert_eq!(snap[2].hit_at, t0 + 20);
 
-        let (acc, _, _, _) = run_flow(&program, &kit, &flow, t0 + 30, false, &[]);
+        let (acc, _, _, _) = run_flow(&program, &kit, &flow, false, &[]);
         assert_eq!(acc, Some((2, "P2".to_string())));
         assert_eq!(program.rules_activity()[2].hit_count, 1);
-        assert_eq!(program.rules_activity()[2].hit_at, t0 + 20);
+        assert_eq!(program.rules_activity()[2].hit_at, second_match_at);
     }
 
     #[test]
@@ -837,44 +839,39 @@ mod tests {
             2,
         );
         program.set_stats_enabled(true);
-        let t0 = now_unix_secs();
 
-        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("r2.test"), t0 + 10, true, &[]);
+        let started = now_unix_secs();
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("r2.test"), true, &[]);
         assert_eq!(acc, Some((2, "T2".to_string())));
         let snap = program.rules_activity();
-        assert_eq!((snap[0].miss_count, snap[0].miss_at), (1, t0 + 10));
-        assert_eq!((snap[1].miss_count, snap[1].miss_at), (1, t0 + 10));
-        assert_eq!(
-            (snap[2].hit_count, snap[2].hit_at, snap[2].miss_count),
-            (1, t0 + 10, 0)
-        );
+        let first_match_at = snap[2].hit_at;
+        assert!((started..=now_unix_secs()).contains(&first_match_at));
+        assert_eq!((snap[0].miss_count, snap[0].miss_at), (1, first_match_at));
+        assert_eq!((snap[1].miss_count, snap[1].miss_at), (1, first_match_at));
+        assert_eq!((snap[2].hit_count, snap[2].miss_count), (1, 0));
         assert_eq!(
             (snap[3].miss_count, snap[4].miss_count, snap[5].hit_count),
             (0, 0, 0)
         );
 
         assert!(program.set_disabled([(2, true)]));
-        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("r2.test"), t0 + 20, true, &[]);
+        let started = now_unix_secs();
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("r2.test"), true, &[]);
         assert_eq!(acc, Some((4, "T4".to_string())));
         let snap = program.rules_activity();
+        let second_match_at = snap[4].hit_at;
+        assert!((started..=now_unix_secs()).contains(&second_match_at));
         assert!(snap[2].disabled);
-        assert_eq!((snap[0].miss_count, snap[0].miss_at), (2, t0 + 20));
-        assert_eq!((snap[1].miss_count, snap[1].miss_at), (2, t0 + 20));
+        assert_eq!((snap[0].miss_count, snap[0].miss_at), (2, second_match_at));
+        assert_eq!((snap[1].miss_count, snap[1].miss_at), (2, second_match_at));
         assert_eq!(
             (snap[2].hit_count, snap[2].miss_count, snap[2].miss_at),
             (1, 0, 0)
         );
-        assert_eq!((snap[3].miss_count, snap[3].miss_at), (1, t0 + 20));
-        assert_eq!((snap[4].hit_count, snap[4].hit_at), (1, t0 + 20));
+        assert_eq!((snap[3].miss_count, snap[3].miss_at), (1, second_match_at));
+        assert_eq!(snap[4].hit_count, 1);
 
-        let (acc, _, _, _) = run_flow(
-            &program,
-            &kit,
-            &Flow::domain("other.test"),
-            t0 + 30,
-            true,
-            &[],
-        );
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("other.test"), true, &[]);
         assert_eq!(acc, Some((5, "FINAL".to_string())));
         let snap = program.rules_activity();
         assert_eq!((snap[2].miss_count, snap[2].miss_at), (0, 0));
@@ -885,38 +882,23 @@ mod tests {
         assert!(!snap[2].disabled);
         assert_eq!((snap[2].miss_count, snap[2].miss_at), (0, 0));
 
-        let _ = run_flow(
-            &program,
-            &kit,
-            &Flow::domain("other.test"),
-            t0 + 40,
-            true,
-            &[],
-        );
+        let started = now_unix_secs();
+        let _ = run_flow(&program, &kit, &Flow::domain("other.test"), true, &[]);
         let snap = program.rules_activity();
-        assert_eq!((snap[2].miss_count, snap[2].miss_at), (1, t0 + 40));
+        let miss_before_disabling = snap[2].miss_at;
+        assert!((started..=now_unix_secs()).contains(&miss_before_disabling));
+        assert_eq!(snap[2].miss_count, 1);
 
         assert!(program.set_disabled([(2, true)]));
-        let _ = run_flow(
-            &program,
-            &kit,
-            &Flow::domain("other.test"),
-            t0 + 50,
-            true,
-            &[],
-        );
+        let _ = run_flow(&program, &kit, &Flow::domain("other.test"), true, &[]);
         assert!(program.set_disabled([(2, false)]));
         let snap = program.rules_activity();
-        assert_eq!((snap[2].miss_count, snap[2].miss_at), (1, t0 + 40));
-
-        let (acc, _, _, _) = run_flow(
-            &program,
-            &kit,
-            &Flow::domain("r2.test"),
-            t0 + 60,
-            true,
-            &["T2"],
+        assert_eq!(
+            (snap[2].miss_count, snap[2].miss_at),
+            (1, miss_before_disabling)
         );
+
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("r2.test"), true, &["T2"]);
         assert_eq!(acc, Some((4, "T4".to_string())));
         let snap = program.rules_activity();
         assert_eq!(snap[2].hit_count, 2);
@@ -941,9 +923,8 @@ mod tests {
             2,
         );
         program.set_stats_enabled(true);
-        let t0 = now_unix_secs();
 
-        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("b.test"), t0 + 10, true, &[]);
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("b.test"), true, &[]);
         assert_eq!(acc, Some((2, "T2".to_string())));
         let snap = program.rules_activity();
         assert_eq!(
@@ -955,7 +936,7 @@ mod tests {
         assert!(program.set_disabled([(3, true), (4, true), (5, true), (6, true)]));
         let mut flow = Flow::domain("other.test");
         flow.resolves_to = Some("10.0.0.1".parse().unwrap());
-        let (acc, ips, _, http_pending) = run_flow(&program, &kit, &flow, t0 + 20, true, &[]);
+        let (acc, ips, _, http_pending) = run_flow(&program, &kit, &flow, true, &[]);
         assert_eq!(acc, Some((7, "FINAL".to_string())));
         assert_eq!(ips, 0);
         assert!(!http_pending);
@@ -981,28 +962,13 @@ mod tests {
             8,
         );
         program.set_stats_enabled(true);
-        let t0 = now_unix_secs();
 
-        let (acc, _, _, _) = run_flow(
-            &program,
-            &kit,
-            &Flow::domain("other.test"),
-            t0 + 10,
-            true,
-            &[],
-        );
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("other.test"), true, &[]);
         assert_eq!(acc, Some((1, "FINAL".to_string())));
         assert_eq!(program.rules_activity()[0].miss_count, 1);
         assert_eq!(program.rules_activity()[0].hit_count, 0);
 
-        let (acc, _, _, _) = run_flow(
-            &program,
-            &kit,
-            &Flow::domain("hit.sub.test"),
-            t0 + 20,
-            true,
-            &[],
-        );
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("hit.sub.test"), true, &[]);
         assert_eq!(acc, Some((0, "SUBTARGET".to_string())));
         assert_eq!(program.rules_activity()[0].hit_count, 1);
         assert_eq!(program.rules_activity()[0].miss_count, 1);
@@ -1011,7 +977,6 @@ mod tests {
             &program,
             &kit,
             &Flow::domain("passrule.sub.test"),
-            t0 + 30,
             true,
             &[],
         );
@@ -1019,27 +984,13 @@ mod tests {
         assert_eq!(program.rules_activity()[0].hit_count, 1);
         assert_eq!(program.rules_activity()[0].miss_count, 2);
 
-        let (acc, _, _, _) = run_flow(
-            &program,
-            &kit,
-            &Flow::domain("pass.sub.test"),
-            t0 + 40,
-            true,
-            &[],
-        );
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("pass.sub.test"), true, &[]);
         assert_eq!(acc, Some((1, "FINAL".to_string())));
         assert_eq!(program.rules_activity()[0].hit_count, 2);
         assert_eq!(program.rules_activity()[0].miss_count, 2);
 
         assert!(program.set_disabled([(0, true)]));
-        let (acc, _, _, _) = run_flow(
-            &program,
-            &kit,
-            &Flow::domain("hit.sub.test"),
-            t0 + 50,
-            true,
-            &[],
-        );
+        let (acc, _, _, _) = run_flow(&program, &kit, &Flow::domain("hit.sub.test"), true, &[]);
         assert_eq!(acc, Some((1, "FINAL".to_string())));
         assert_eq!(program.rules_activity()[0].hit_count, 2);
         assert_eq!(program.rules_activity()[0].miss_count, 2);
@@ -1060,40 +1011,45 @@ mod tests {
             8,
         );
         program.set_stats_enabled(true);
-        let t0 = now_unix_secs();
 
         let mut f1 = Flow::domain("other.test");
         f1.resolves_to = Some("192.0.2.1".parse().unwrap());
-        let (acc, ips, _, _) = run_flow(&program, &kit, &f1, t0 + 10, true, &[]);
+        let started = now_unix_secs();
+        let (acc, ips, _, _) = run_flow(&program, &kit, &f1, true, &[]);
         assert_eq!(acc, Some((5, "FINAL".to_string())));
         assert_eq!(ips, 1);
         let snap = program.rules_activity();
+        let first_match_at = snap[5].hit_at;
+        assert!((started..=now_unix_secs()).contains(&first_match_at));
         for entry in &snap[0..5] {
-            assert_eq!((entry.miss_count, entry.miss_at), (1, t0 + 10));
+            assert_eq!((entry.miss_count, entry.miss_at), (1, first_match_at));
         }
-        assert_eq!((snap[5].hit_count, snap[5].hit_at), (1, t0 + 10));
+        assert_eq!(snap[5].hit_count, 1);
 
         let mut f2 = Flow::domain("pass.test");
         f2.resolves_to = Some("192.0.2.2".parse().unwrap());
-        let (acc, _, _, _) = run_flow(&program, &kit, &f2, t0 + 20, true, &[]);
+        let started = now_unix_secs();
+        let (acc, _, _, _) = run_flow(&program, &kit, &f2, true, &[]);
         assert_eq!(acc, Some((5, "FINAL".to_string())));
         let snap = program.rules_activity();
-        assert_eq!((snap[3].hit_count, snap[3].hit_at), (1, t0 + 20));
-        assert_eq!((snap[3].miss_count, snap[3].miss_at), (1, t0 + 10));
-        assert_eq!((snap[4].miss_count, snap[4].miss_at), (2, t0 + 20));
+        let second_match_at = snap[3].hit_at;
+        assert!((started..=now_unix_secs()).contains(&second_match_at));
+        assert_eq!(snap[3].hit_count, 1);
+        assert_eq!((snap[3].miss_count, snap[3].miss_at), (1, first_match_at));
+        assert_eq!((snap[4].miss_count, snap[4].miss_at), (2, second_match_at));
 
         assert!(program.set_disabled([(2, true)]));
-        let (acc, _, _, _) = run_flow(&program, &kit, &f1, t0 + 30, true, &[]);
+        let (acc, _, _, _) = run_flow(&program, &kit, &f1, true, &[]);
         assert_eq!(acc, Some((5, "FINAL".to_string())));
         let snap = program.rules_activity();
         assert_eq!((snap[0].miss_count, snap[1].miss_count), (3, 3));
-        assert_eq!((snap[2].miss_count, snap[2].miss_at), (2, t0 + 20));
+        assert_eq!((snap[2].miss_count, snap[2].miss_at), (2, second_match_at));
         assert_eq!(snap[3].miss_count, 2);
         assert_eq!(snap[4].miss_count, 3);
 
         assert!(program.set_disabled([(2, false)]));
         let snap = program.rules_activity();
-        assert_eq!((snap[2].miss_count, snap[2].miss_at), (2, t0 + 20));
+        assert_eq!((snap[2].miss_count, snap[2].miss_at), (2, second_match_at));
     }
 
     #[test]
@@ -1109,30 +1065,32 @@ mod tests {
             8,
         );
         program.set_stats_enabled(true);
-        let t0 = now_unix_secs();
 
         let mut f1 = Flow::domain("d2.test");
         f1.resolves_to = Some("192.0.2.1".parse().unwrap());
-        let (acc, ips, _, _) = run_flow(&program, &kit, &f1, t0 + 10, true, &[]);
+        let started = now_unix_secs();
+        let (acc, ips, _, _) = run_flow(&program, &kit, &f1, true, &[]);
         assert_eq!(acc, Some((2, "T2".to_string())));
         assert_eq!(ips, 1);
         let snap = program.rules_activity();
-        assert_eq!((snap[0].miss_count, snap[0].miss_at), (1, t0 + 10));
-        assert_eq!((snap[1].miss_count, snap[1].miss_at), (1, t0 + 10));
-        assert_eq!(
-            (snap[2].hit_count, snap[2].hit_at, snap[2].miss_count),
-            (1, t0 + 10, 0)
-        );
+        let first_match_at = snap[2].hit_at;
+        assert!((started..=now_unix_secs()).contains(&first_match_at));
+        assert_eq!((snap[0].miss_count, snap[0].miss_at), (1, first_match_at));
+        assert_eq!((snap[1].miss_count, snap[1].miss_at), (1, first_match_at));
+        assert_eq!((snap[2].hit_count, snap[2].miss_count), (1, 0));
 
-        let (acc, _, _, _) = run_flow(&program, &kit, &f1, t0 + 20, true, &["T2"]);
+        let started = now_unix_secs();
+        let (acc, _, _, _) = run_flow(&program, &kit, &f1, true, &["T2"]);
         assert_eq!(acc, None);
         let snap = program.rules_activity();
+        let second_match_at = snap[2].hit_at;
+        assert!((started..=now_unix_secs()).contains(&second_match_at));
         assert_eq!(snap[0].miss_count, 2);
         assert_eq!(snap[1].miss_count, 2);
         assert_eq!((snap[2].hit_count, snap[2].miss_count), (2, 0));
-        assert_eq!((snap[3].miss_count, snap[3].miss_at), (1, t0 + 20));
+        assert_eq!((snap[3].miss_count, snap[3].miss_at), (1, second_match_at));
 
-        let (acc, _, _, _) = run_flow(&program, &kit, &f1, t0 + 30, false, &[]);
+        let (acc, _, _, _) = run_flow(&program, &kit, &f1, false, &[]);
         assert_eq!(acc, Some((2, "T2".to_string())));
         let snap2 = program.rules_activity();
         assert_eq!(snap2, snap);

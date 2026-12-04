@@ -13,7 +13,7 @@ use concord_config::group::{GroupDef, GroupKind, LbStrategy};
 use concord_config::profile::Profile;
 
 use super::{Entry, Outbounds, PickCache};
-use crate::check::{Check, CheckParams, Source, Supervisor};
+use crate::check::{Check, CheckParams, Source};
 use crate::deps::{Builtin, DEFAULT_TEST_TIMEOUT, GroupDeps};
 use crate::error::GroupError;
 use crate::group::{Group, GroupParts, Policy};
@@ -157,20 +157,6 @@ impl Builder<'_> {
         Ok(uses)
     }
 
-    fn refuse_provider_name(&self, def: &GroupDef) -> Result<(), GroupError> {
-        if !def.proxies.is_empty()
-            && self
-                .providers
-                .iter()
-                .any(|provider| provider.name().as_ref() == def.name.as_str())
-        {
-            return Err(GroupError::DuplicateProvider {
-                group: def.name.clone(),
-            });
-        }
-        Ok(())
-    }
-
     fn empty_fallback(&self, def: &GroupDef) -> Result<EmptyFallback, GroupError> {
         let fallback_leaf = match self.table.get(def.empty_fallback.as_str()) {
             Some(Entry::Leaf(leaf)) => Some(leaf.clone()),
@@ -193,17 +179,14 @@ impl Builder<'_> {
     fn build_group(&mut self, def: &GroupDef) -> Result<Arc<Group>, GroupError> {
         let own = self.own_members(def)?;
         let uses = self.resolve_providers(def)?;
-        self.refuse_provider_name(def)?;
 
         let shared = self.shared.clone();
-        let url = if let Some(explicit_url) = &def.explicit_url {
-            explicit_url.clone()
-        } else {
-            uses.iter()
-                .map(|provider| provider.health_check_url().to_string())
-                .find(|url| !url.is_empty())
-                .unwrap_or_else(|| shared.default_url())
-        };
+        let url = def
+            .url
+            .as_ref()
+            .or_else(|| uses.iter().find_map(|provider| provider.health_check_url()))
+            .unwrap_or(&shared.default_url)
+            .clone();
         let expected = StatusRanges::parse(&def.expected_status).unwrap_or_default();
 
         let empty_fallback = self.empty_fallback(def)?;
@@ -221,8 +204,7 @@ impl Builder<'_> {
                 .collect();
             Some(Check::new(
                 CheckParams {
-                    id: format!("group:{}", def.name),
-                    url: url.clone(),
+                    url: Some(url.clone()),
                     timeout_ms: def.timeout,
                     interval_secs: def.interval,
                     lazy: def.lazy,
@@ -231,9 +213,7 @@ impl Builder<'_> {
                 Source::static_nodes(nodes),
             ))
         };
-        if let Some(explicit_url) = &def.explicit_url
-            && !uses.is_empty()
-        {
+        if let Some(explicit_url) = &def.url {
             let interval =
                 if !own.is_empty() && def.kind != GroupKind::Select && def.interval_is_zero {
                     0
@@ -395,7 +375,6 @@ impl Outbounds {
                 node_order,
                 providers,
                 checks,
-                supervisor: Mutex::new(Supervisor::default()),
                 last_picks: Mutex::new(PickCache::default()),
                 background: AtomicBool::new(false),
             }

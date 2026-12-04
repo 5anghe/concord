@@ -18,6 +18,7 @@ pub mod mitm;
 pub mod net;
 pub mod ntp;
 pub mod profile;
+pub mod protocol;
 pub mod provider;
 pub mod proxy;
 pub mod raw;

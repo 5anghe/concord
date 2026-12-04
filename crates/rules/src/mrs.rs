@@ -1,13 +1,13 @@
 //! The `.mrs` container: a zstd stream holding a header and a domain or IP-CIDR set.
 
-use std::io::Read;
+use std::io::{self, ErrorKind, Read};
 
 use concord_common::budget::{
     BoundedReader, BudgetExceeded, DEFAULT_MRS_INFLATE_LIMIT, max_slice_bytes,
 };
 use concord_common::cidr::IpCidrSet;
-use ruzstd::decoding::errors::FrameDecoderError;
-use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
 use crate::cidr_set;
@@ -108,7 +108,7 @@ impl<'a> Cursor<'a> {
 }
 
 pub fn is_zstd(buf: &[u8]) -> bool {
-    buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+    buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) || matches!(buf, [0x50..=0x5F, 0x2A, 0x4D, 0x18, ..])
 }
 
 fn read_err(err: std::io::Error) -> FormatError {
@@ -138,6 +138,92 @@ pub fn decode(buf: &[u8], expected: MrsBehavior) -> Result<Mrs, FormatError> {
     decode_bounded(buf, expected, DEFAULT_MRS_INFLATE_LIMIT)
 }
 
+struct ZstdStream<'a> {
+    source: &'a [u8],
+    decoder: FrameDecoder,
+    output_limit: u64,
+    frame_declared: Option<u64>,
+    frame_emitted: u64,
+}
+
+fn invalid_data(err: impl std::fmt::Display) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, err.to_string())
+}
+
+impl ZstdStream<'_> {
+    fn next_frame(&mut self) -> io::Result<bool> {
+        while !self.source.is_empty() {
+            let mut has_fcs = false;
+            if let [0x28, 0xB5, 0x2F, 0xFD, desc, ..] = self.source {
+                if (desc & 0x08) != 0 {
+                    return Err(invalid_data("zstd frame reserved bit set"));
+                }
+                has_fcs = (desc >> 6) != 0 || (desc & 0x20) != 0;
+            }
+            match self.decoder.reset(&mut self.source) {
+                Ok(()) => {
+                    let declared = has_fcs.then(|| self.decoder.content_size());
+                    if let Some(attempted) = declared.filter(|s| *s > self.output_limit) {
+                        let limit = self.output_limit;
+                        return Err(BudgetExceeded { limit, attempted }.into_io());
+                    }
+                    self.frame_declared = declared;
+                    self.frame_emitted = 0;
+                    return Ok(true);
+                }
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    let len =
+                        usize::try_from(length).map_err(|_| invalid_data("skip too large"))?;
+                    let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated skip");
+                    self.source = self.source.get(len..).ok_or_else(eof)?;
+                }
+                Err(FrameDecoderError::WindowSizeTooBig {
+                    requested: attempted,
+                    max: limit,
+                }) => return Err(BudgetExceeded { limit, attempted }.into_io()),
+                Err(other) => return Err(invalid_data(other)),
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Read for ZstdStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.decoder.is_finished() && self.decoder.can_collect() == 0 {
+                if self.frame_declared.is_some_and(|n| self.frame_emitted != n) {
+                    return Err(invalid_data("zstd frame content size mismatch"));
+                }
+                if let Some(sum) = self.decoder.get_checksum_from_data()
+                    && self.decoder.get_calculated_checksum() != Some(sum)
+                {
+                    return Err(invalid_data("zstd content checksum mismatch"));
+                }
+                if !self.next_frame()? {
+                    return Ok(0);
+                }
+            }
+            while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
+                self.decoder
+                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
+                    .map_err(invalid_data)?;
+            }
+            if self.decoder.can_collect() > 0 {
+                let n = self.decoder.read(buf)?;
+                self.frame_emitted = self.frame_emitted.saturating_add(n as u64);
+                return Ok(n);
+            }
+        }
+    }
+}
+
 /// Reads an `.mrs` file whose header must declare `expected`, capping ruzstd's internal
 /// window at `min(128 MiB, max_uncompressed)` and capping declared frame size and actual
 /// uncompressed output at `min(max_uncompressed, isize::MAX)`.
@@ -147,28 +233,22 @@ pub fn decode_bounded(
     max_uncompressed: u64,
 ) -> Result<Mrs, FormatError> {
     let output_limit = max_uncompressed.min(max_slice_bytes());
-    let window_limit = FrameDecoder::new()
+    let mut decoder = FrameDecoder::new();
+    let window_limit = decoder
         .max_window_size()
         .min(DEFAULT_MRS_INFLATE_LIMIT)
         .min(output_limit);
-    let decoder =
-        StreamingDecoder::new_with_max_window_size(buf, window_limit).map_err(|err| match err {
-            FrameDecoderError::WindowSizeTooBig { requested, .. } => {
-                FormatError::Budget(BudgetExceeded {
-                    limit: window_limit,
-                    attempted: requested,
-                })
-            }
-            other => FormatError::new(other.to_string()),
-        })?;
-    let declared = decoder.decoder.content_size();
-    if declared > output_limit {
-        return Err(FormatError::Budget(BudgetExceeded {
-            limit: output_limit,
-            attempted: declared,
-        }));
-    }
-    let mut reader = BoundedReader::new(decoder, output_limit);
+    decoder.set_max_window_size(window_limit);
+    let mut reader = BoundedReader::new(
+        ZstdStream {
+            source: buf,
+            decoder,
+            output_limit,
+            frame_declared: None,
+            frame_emitted: 0,
+        },
+        output_limit,
+    );
     let mut header = [0u8; 4 + 1 + 8 + 8];
     reader.read_exact(&mut header).map_err(read_err)?;
     let mut cur = Cursor::new(&header);
@@ -195,10 +275,17 @@ pub fn decode_bounded(
         }
     }
     let body = reader.read_to_vec().map_err(read_err)?;
-    let payload = match expected {
-        MrsBehavior::Domain => MrsPayload::Domain(DomainSet::read_bin(&body)?.0),
-        MrsBehavior::IpCidr => MrsPayload::IpCidr(cidr_set::read_bin(&body)?.0),
+    let (payload, consumed) = match expected {
+        MrsBehavior::Domain => {
+            DomainSet::read_bin(&body).map(|(s, n)| (MrsPayload::Domain(s), n))?
+        }
+        MrsBehavior::IpCidr => {
+            cidr_set::read_bin(&body).map(|(s, n)| (MrsPayload::IpCidr(s), n))?
+        }
     };
+    if consumed != body.len() {
+        return Err(FormatError::new("trailing bytes in MRS payload"));
+    }
     Ok(Mrs {
         count: u64::try_from(count).unwrap_or(0),
         payload,
@@ -346,6 +433,157 @@ mod tests {
                 }) if limit == baseline_window
             ),
             "{cap_err}"
+        );
+    }
+
+    fn raw_mrs(count: u64, payload: &MrsPayload) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&MAGIC);
+        let behavior = match payload {
+            MrsPayload::Domain(_) => MrsBehavior::Domain,
+            MrsPayload::IpCidr(_) => MrsBehavior::IpCidr,
+        };
+        raw.push(behavior.byte());
+        raw.extend_from_slice(&(count as i64).to_be_bytes());
+        raw.extend_from_slice(&0i64.to_be_bytes());
+        match payload {
+            MrsPayload::Domain(set) => set.write_bin(&mut raw),
+            MrsPayload::IpCidr(set) => cidr_set::write_bin(set, &mut raw),
+        }
+        raw
+    }
+
+    fn skippable_frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn decode_handles_multiframe_skippable_checksum_budget_and_trailing_bytes() {
+        let mut builder = DomainSetBuilder::new();
+        builder.insert("+.example.com").unwrap();
+        builder.insert("exact.org").unwrap();
+        let raw = raw_mrs(2, &MrsPayload::Domain(builder.build().unwrap()));
+        let split = raw.len() / 2;
+
+        // 1. Multi-frame stream with leading, interleaved, and trailing skippable frames.
+        let mut multi = skippable_frame(b"lead");
+        multi.extend_from_slice(&compress_to_vec(&raw[..split], CompressionLevel::Fastest));
+        multi.extend_from_slice(&skippable_frame(b"mid"));
+        multi.extend_from_slice(&compress_to_vec(&raw[split..], CompressionLevel::Fastest));
+        multi.extend_from_slice(&skippable_frame(b"end"));
+        assert!(is_zstd(&multi));
+        let decoded = decode(&multi, MrsBehavior::Domain).unwrap();
+        assert_eq!(decoded.count, 2);
+        let MrsPayload::Domain(set) = decoded.payload else {
+            panic!("not a domain set");
+        };
+        assert!(set.has("www.example.com") && set.has("exact.org"));
+
+        // 2. Corrupted content checksum in a frame is rejected.
+        let mut bad_checksum = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+        *bad_checksum.last_mut().unwrap() ^= 0xff;
+        let cksum_err = decode(&bad_checksum, MrsBehavior::Domain).unwrap_err();
+        assert!(
+            cksum_err.to_string().contains("checksum"),
+            "expected checksum error, got {cksum_err}"
+        );
+
+        // 3. Compressed trailing garbage after a valid frame is rejected.
+        let mut trailing_compressed = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+        trailing_compressed.extend_from_slice(b"junk");
+        assert!(decode(&trailing_compressed, MrsBehavior::Domain).is_err());
+
+        // 4. Truncated skippable frame is rejected.
+        let mut truncated_skip = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+        truncated_skip.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        truncated_skip.extend_from_slice(&10u32.to_le_bytes());
+        truncated_skip.extend_from_slice(b"short");
+        assert!(decode(&truncated_skip, MrsBehavior::Domain).is_err());
+
+        // 5. Uncompressed trailing bytes after the MRS payload are rejected (Domain and IpCidr).
+        let mut with_trailing = raw.clone();
+        with_trailing.push(0x42);
+        let trailing_uncompressed =
+            compress_to_vec(with_trailing.as_slice(), CompressionLevel::Fastest);
+        let trail_err = decode(&trailing_uncompressed, MrsBehavior::Domain).unwrap_err();
+        assert!(
+            trail_err.to_string().contains("trailing bytes"),
+            "expected trailing bytes error, got {trail_err}"
+        );
+        let mut ip_set = IpCidrSet::new();
+        ip_set.add_str("10.0.0.0/8");
+        ip_set.merge();
+        let mut ip_trailing = raw_mrs(1, &MrsPayload::IpCidr(ip_set));
+        ip_trailing.push(0x99);
+        let ip_trail_err = decode(
+            &compress_to_vec(ip_trailing.as_slice(), CompressionLevel::Fastest),
+            MrsBehavior::IpCidr,
+        )
+        .unwrap_err();
+        assert!(
+            ip_trail_err.to_string().contains("trailing bytes"),
+            "{ip_trail_err}"
+        );
+
+        // 5b. Frame header reserved bit set is rejected.
+        let mut reserved_bit = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+        reserved_bit[4] |= 0x08;
+        let res_err = decode(&reserved_bit, MrsBehavior::Domain).unwrap_err();
+        assert!(res_err.to_string().contains("reserved bit"), "{res_err}");
+
+        // 5c. Declared frame_content_size mismatch in a multi-frame stream is rejected.
+        // Single-segment raw-block frame declaring size = 2 while actually containing 1 byte.
+        let mut bad_fcs = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x02]; // Single_Segment=1, FCS=2
+        bad_fcs.extend_from_slice(&[(1u8 << 3) | 1, 0x00, 0x00]); // last raw block, len=1
+        bad_fcs.push(raw[0]);
+        bad_fcs.extend_from_slice(&compress_to_vec(&raw[1..], CompressionLevel::Fastest));
+        let fcs_err = decode(&bad_fcs, MrsBehavior::Domain).unwrap_err();
+        assert!(
+            fcs_err.to_string().contains("content size mismatch"),
+            "{fcs_err}"
+        );
+
+        // 6. One cumulative output budget covers concatenated frames.
+        let mut frame1 = Vec::new();
+        frame1.extend_from_slice(&MAGIC);
+        frame1.push(MrsBehavior::Domain.byte());
+        frame1.extend_from_slice(&0i64.to_be_bytes());
+        frame1.extend_from_slice(&0i64.to_be_bytes());
+        frame1.resize(100 * 1024, 0);
+        let frame2 = vec![0u8; 100 * 1024];
+        let mut two_frames = compress_to_vec(frame1.as_slice(), CompressionLevel::Fastest);
+        two_frames.extend_from_slice(&compress_to_vec(
+            frame2.as_slice(),
+            CompressionLevel::Fastest,
+        ));
+        let over_err = decode_bounded(&two_frames, MrsBehavior::Domain, 160 * 1024).unwrap_err();
+        assert!(
+            matches!(
+                over_err,
+                FormatError::Budget(BudgetExceeded { limit: 163_840, .. })
+            ),
+            "expected budget error, got {over_err}"
+        );
+
+        // 7. A later frame declaring more than the whole budget fails at its header.
+        let mut declared_second = compress_to_vec(frame1.as_slice(), CompressionLevel::Fastest);
+        declared_second.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x80, 0x00]);
+        declared_second.extend_from_slice(&(200u32 * 1024).to_le_bytes());
+        let decl2_err =
+            decode_bounded(&declared_second, MrsBehavior::Domain, 160 * 1024).unwrap_err();
+        assert!(
+            matches!(
+                decl2_err,
+                FormatError::Budget(BudgetExceeded {
+                    limit: 163_840,
+                    attempted: 204_800,
+                })
+            ),
+            "expected declared budget error, got {decl2_err}"
         );
     }
 }

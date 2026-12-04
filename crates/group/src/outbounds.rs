@@ -19,7 +19,7 @@ use futures_util::future::join_all;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::check::{Check, Supervisor};
+use crate::check::{self, Check};
 use crate::error::GroupError;
 use crate::first_write::FirstWrite;
 use crate::group::{Group, Pick, Policy, Touch};
@@ -99,7 +99,6 @@ pub struct Outbounds {
     node_order: Vec<Arc<str>>,
     providers: Vec<Arc<ProxyProvider>>,
     checks: Vec<Arc<Check>>,
-    supervisor: Mutex<Supervisor>,
     last_picks: Mutex<PickCache>,
     background: AtomicBool,
 }
@@ -448,12 +447,16 @@ impl Outbounds {
                 answered.clone(),
             ));
         }
-        lock(&self.supervisor).reconcile(&self.checks, &weak, &stop, &self.shared.tasks);
-    }
-
-    pub fn reconcile_checks(self: &Arc<Self>, stop: &CancellationToken) {
-        let tasks = &self.shared.tasks;
-        lock(&self.supervisor).reconcile(&self.checks, &Arc::downgrade(self), stop, tasks);
+        for check in &self.checks {
+            if let Some(period) = check.period() {
+                self.shared.tasks.spawn(check::process(
+                    check.clone(),
+                    weak.clone(),
+                    stop.clone(),
+                    period,
+                ));
+            }
+        }
     }
 
     /// Counts a failed dial against the groups it went through, which test

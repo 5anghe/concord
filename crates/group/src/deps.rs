@@ -9,20 +9,13 @@ use serde_json::{Map, Value};
 
 use crate::selection::SelectionStore;
 
-pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 pub const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub trait RouteMoved: Send + Sync {
     fn moved(&self);
 }
 
-/// What the host last asked for. `None` means it asked for nothing, and the
-/// built-in default applies.
 pub trait TestDefaults: Send + Sync {
-    fn test_url(&self) -> Option<String> {
-        None
-    }
-
     fn delay_timeout(&self) -> Option<Duration> {
         None
     }
@@ -81,6 +74,7 @@ pub struct GroupDeps {
     pub events: Arc<dyn EventSink>,
     pub route: Arc<dyn RouteMoved>,
     pub options: Arc<dyn TestDefaults>,
+    pub default_url: concord_common::TestUrl,
     pub home: Arc<HomeDir>,
     pub trust: Arc<TrustStore>,
     pub factory: Arc<dyn NodeFactory>,

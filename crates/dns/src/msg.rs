@@ -13,6 +13,8 @@ use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder};
 
 pub const SERVER_FAILURE_TTL: u32 = 5;
+/// Largest DNS message: its length travels in 16 bits.
+pub(crate) const MAX_MESSAGE_BYTES: usize = 65_535;
 const HEADER_BYTES: usize = 12;
 const MIN_QUESTION_BYTES: usize = 5;
 
@@ -732,7 +734,8 @@ mod tests {
     #[test]
     fn decode_rejects_impossible_qdcount_without_panicking() {
         let header_only = [0x12, 0x34, 0x01, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
-        assert!(decode(&header_only).is_err());
+        let err = decode(&header_only).unwrap_err();
+        assert!(err.to_string().contains("question count exceeds"), "{err}");
         let notimp = [0x12, 0x34, 0x20, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
         let reply = reply_of(admit(&notimp));
         assert_eq!(reply.metadata.response_code, ResponseCode::NotImp);

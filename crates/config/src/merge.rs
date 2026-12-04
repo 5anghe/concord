@@ -181,7 +181,8 @@ pub fn merge_profile(
     overlay: &str,
     age_secret_key: Option<&str>,
 ) -> Result<String> {
-    let merged = merge_document(profile, overlay, age_secret_key)?;
+    let mut merged = merge_document(profile, overlay, age_secret_key)?;
+    crate::raw::strip_anchored_templates(&mut merged.root, &merged.anchored);
     let mut out = String::new();
     yaml::write_map(&mut out, &merged.root);
     if let Some(rules) = &merged.rules {
@@ -337,5 +338,50 @@ rules:
     fn match_rules_are_found_by_their_first_field() {
         assert!(is_match_rule(" match ,DIRECT"));
         assert!(!is_match_rule("DOMAIN,match,DIRECT"));
+    }
+
+    #[test]
+    fn merge_profile_and_raw_to_yaml_strip_templates_and_round_trip_del_and_long_keys() {
+        let long_key = "x".repeat(1030);
+        let overlay = format!(
+            "x-tpl: &tpl\n  nameserver: [1.1.1.1]\ndns.x-dns-tpl: keep-top\ndns:\n  x-dns-tpl: &d [8.8.8.8]\n  <<: *tpl\n  fallback: *d\nexperimental:\n  x-exp-tpl: &exp true\n  dialer-ip4p-convert: *exp\nfoo: \"bar\\x7fbaz\"\n? {long_key}\n: ok\n"
+        );
+        let built = merge_profile(BASE.as_bytes(), &overlay, None).unwrap();
+        let again = parse_raw_str(&built).unwrap();
+        assert_eq!(again.dns["nameserver"], json!(["1.1.1.1"]));
+        assert_eq!(again.dns["fallback"], json!(["8.8.8.8"]));
+        assert!(
+            !again.dns.contains_key("x-dns-tpl"),
+            "nested dns template must be stripped"
+        );
+        assert_eq!(again.extra["dns.x-dns-tpl"], json!("keep-top"));
+        assert_eq!(again.experimental["dialer-ip4p-convert"], json!(true));
+        assert!(
+            !again.experimental.contains_key("x-exp-tpl"),
+            "experimental template must be stripped"
+        );
+        assert_eq!(again.extra["foo"], json!("bar\x7fbaz"));
+        assert_eq!(again.extra[&long_key], json!("ok"));
+        let unknown: Vec<&str> = again
+            .report
+            .warnings
+            .iter()
+            .filter(|w| w.code == "unknown_key")
+            .map(|w| w.path.as_str())
+            .collect();
+        assert!(
+            !unknown.contains(&"x-tpl"),
+            "top-level template must not survive merge_profile: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&"dns.x-dns-tpl")
+                && unknown.contains(&"foo")
+                && unknown.contains(&long_key.as_str())
+        );
+
+        let emitted = raw_to_yaml(&again);
+        let reparsed = parse_raw_str(&emitted).unwrap();
+        assert_eq!(reparsed.extra["foo"], json!("bar\x7fbaz"));
+        assert_eq!(reparsed.extra[&long_key], json!("ok"));
     }
 }

@@ -374,21 +374,43 @@ async fn has_smart_sees_a_smart_group_outside_the_leaf_only() {
 async fn a_test_round_begun_before_a_network_change_books_nothing() {
     let rig = Rig::new(&config());
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
-    let results = [
-        (Arc::from("a"), false),
-        (Arc::from("b"), true),
-        (Arc::from("c"), true),
-    ];
+    let [a, b, c] = ["a", "b", "c"].map(|name| rig.out.node(name).unwrap());
+    let results = [(&a, false), (&b, true), (&c, true)];
     let before = rig.out.smart_epochs();
     rig.out.network_changed();
     tokio::time::sleep(Duration::from_secs(1)).await;
     for _ in 0..5 {
-        rig.out.feed_smart(TEST_URL, &results, &before);
+        rig.out.feed_smart(&key(TEST_URL), &results, &before);
     }
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
     let now = rig.out.smart_epochs();
     for _ in 0..5 {
-        rig.out.feed_smart(TEST_URL, &results, &now);
+        rig.out.feed_smart(&key(TEST_URL), &results, &now);
     }
     assert_ne!(rig.leaf_at("s", "three.org"), "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_round_keeps_a_namesakes_failure_out_of_a_smart_group() {
+    let rig = Rig::new(&format!(
+        "proxy-providers:
+  a:
+    type: inline
+    health-check: {{enable: true, url: '{TEST_URL}'}}
+    payload: [{{name: n, type: direct}}]
+  b:
+    type: inline
+    health-check: {{enable: true, url: '{TEST_URL}'}}
+    payload: [{{name: n, type: direct}}]
+proxy-groups:
+  - {{name: s, type: smart, use: [b]}}
+"
+    ));
+    let group = rig.out.group("s").unwrap();
+    let state = group.smart().unwrap().state();
+    rig.book.get("n").fail.store(true, Ordering::SeqCst);
+    rig.out.provider("a").unwrap().health_check(&rig.out).await;
+    assert_eq!(state.held().0, 0);
+    rig.out.provider("b").unwrap().health_check(&rig.out).await;
+    assert_eq!(state.held().0, 1);
 }

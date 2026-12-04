@@ -74,7 +74,6 @@ enum Vehicle {
 #[derive(Default)]
 struct State {
     updated_at: Option<SystemTime>,
-    hash: Option<Hash>,
     info: Option<SubscriptionInfo>,
     failures: u32,
 }
@@ -208,7 +207,7 @@ impl ProxyProvider {
                             values.iter().map(move |value| (key.clone(), value.clone()))
                         })
                         .collect(),
-                    budget: FetchBudget::for_provider(http.size_limit),
+                    budget: FetchBudget::for_provider(http.limit()),
                 }
             }
             ProxySource::Inline { payload } => Vehicle::Inline {
@@ -227,7 +226,6 @@ impl ProxyProvider {
         };
         let health = &def.health_check;
         let params = CheckParams {
-            id: format!("provider:{}", def.name),
             url: health.url.clone(),
             timeout_ms: health.timeout,
             interval_secs: if health.enable { health.interval } else { 0 },
@@ -286,7 +284,7 @@ impl ProxyProvider {
         &self.check
     }
 
-    pub fn health_check_url(&self) -> &str {
+    pub fn health_check_url(&self) -> Option<&crate::TestUrl> {
         self.check.url()
     }
 
@@ -411,7 +409,7 @@ impl ProxyProvider {
         let version = self.nodes.load().version().wrapping_add(1);
         self.nodes
             .store(Arc::new(ProviderNodes::new(version, items)));
-        if self.check.is_auto() {
+        if self.check.period().is_some() {
             self.check.kick();
         }
         self.shared.route.moved();
@@ -429,7 +427,7 @@ impl ProxyProvider {
         source: PayloadSource,
         updated_at: Option<SystemTime>,
     ) -> Result<Refresh, ProviderError> {
-        let current = self.state().hash;
+        let current = gate.committed();
         source
             .prepare(current, async |payload| self.parse_source(payload).await)
             .await?
@@ -442,11 +440,9 @@ impl ProxyProvider {
                         self.state().updated_at = Some(SystemTime::now());
                         Refresh::Unchanged
                     }
-                    CacheSync::Updated { hash, value: items } => {
+                    CacheSync::Updated(items) => {
                         self.apply(items);
-                        let mut state = self.state();
-                        state.updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
-                        state.hash = Some(hash);
+                        self.state().updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
                         Refresh::Updated
                     }
                 },
@@ -456,59 +452,62 @@ impl ProxyProvider {
     }
 
     async fn pull(&self) -> Result<Refresh, ProviderError> {
-        match &self.vehicle {
-            Vehicle::File { path } => {
-                let gate = self.gate.clone().lock_owned().await;
-                let (home, path, limit) = (
-                    self.shared.home.clone(),
-                    path.clone(),
-                    self.budget().decoded_bytes,
-                );
-                let (gate, res) = with_cache_gate(gate, move || home.read_bounded(&path, limit))
-                    .await
-                    .map_err(|err| ProviderError::Io(err.to_string()))?;
-                let bytes = res.map_err(ProviderError::from_io)?;
-                self.load_source_locked(gate, PayloadSource::local(bytes), None)
-                    .await
-            }
-            Vehicle::Inline { .. } => Err(ProviderError::Io(
+        let Vehicle::File { path } = &self.vehicle else {
+            let body = self.download().await?;
+            return self.load_source(body).await;
+        };
+        let gate = self.gate.clone().lock_owned().await;
+        let (home, path, limit) = (
+            self.shared.home.clone(),
+            path.clone(),
+            self.budget().decoded_bytes,
+        );
+        let (gate, res) = with_cache_gate(gate, move || home.read_bounded(&path, limit))
+            .await
+            .map_err(|err| ProviderError::Io(err.to_string()))?;
+        let bytes = res.map_err(ProviderError::from_io)?;
+        self.load_source_locked(gate, PayloadSource::local(bytes), None)
+            .await
+    }
+
+    async fn download(&self) -> Result<PayloadSource, ProviderError> {
+        let Vehicle::Http {
+            url,
+            path,
+            proxy,
+            headers,
+            budget,
+        } = &self.vehicle
+        else {
+            return Err(ProviderError::Io(
                 "an inline provider has no content to read".into(),
-            )),
-            Vehicle::Http {
-                url,
-                path,
-                proxy,
-                headers,
-                budget,
-            } => {
-                let request = FetchRequest {
-                    url: url.clone(),
-                    headers: headers.clone(),
-                    via_proxy: Some(proxy.clone()).filter(|proxy| !proxy.is_empty()),
-                    budget: *budget,
-                    timeout: HTTP_TIMEOUT,
-                };
-                let (head, spilled) = download_spilled(
-                    &*self.shared.fetcher,
-                    request,
-                    &self.shared.home,
-                    self.shared.home.root(),
-                )
-                .await
-                .map_err(ProviderError::Fetch)?;
-                if let Some(userinfo) = head
-                    .header("subscription-userinfo")
-                    .filter(|text| !text.is_empty())
-                {
-                    self.save_info(userinfo);
-                }
-                if !head.is_success() {
-                    return Err(ProviderError::status(head.status));
-                }
-                self.load_source(PayloadSource::downloaded(spilled, path.clone()))
-                    .await
-            }
+            ));
+        };
+        let request = FetchRequest {
+            url: url.clone(),
+            headers: headers.clone(),
+            via_proxy: Some(proxy.clone()).filter(|proxy| !proxy.is_empty()),
+            budget: *budget,
+            timeout: HTTP_TIMEOUT,
+        };
+        let (head, spilled) = download_spilled(
+            &*self.shared.fetcher,
+            request,
+            &self.shared.home,
+            self.shared.home.root(),
+        )
+        .await
+        .map_err(ProviderError::Fetch)?;
+        if let Some(userinfo) = head
+            .header("subscription-userinfo")
+            .filter(|text| !text.is_empty())
+        {
+            self.save_info(userinfo);
         }
+        if !head.is_success() {
+            return Err(ProviderError::status(head.status));
+        }
+        Ok(PayloadSource::downloaded(spilled, path.clone()))
     }
 
     /// Reads and publishes the local cache under `gate`. Blocking-task `JoinError` is treated as
@@ -535,7 +534,7 @@ impl ProxyProvider {
     async fn initial_once(&self) -> Result<bool, ProviderError> {
         if let Some(path) = self.file_path().cloned() {
             let gate = self.gate.clone().lock_owned().await;
-            if self.state().hash.is_some() {
+            if self.updated_at().is_some() {
                 return Ok(false);
             }
             self.restore_info();
@@ -549,7 +548,12 @@ impl ProxyProvider {
                 }
             }
         }
-        self.pull().await.map(|_| false)
+        let body = self.download().await?;
+        let gate = self.gate.clone().lock_owned().await;
+        if self.updated_at().is_none() {
+            self.load_source_locked(gate, body, None).await?;
+        }
+        Ok(false)
     }
 
     /// Loads what is on disk, then the network if there is nothing usable.

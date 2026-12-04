@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_config::dns::Upstream;
@@ -14,10 +13,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::dialer::Cx;
 use crate::msg;
 
-pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
-
 #[async_trait]
 pub(crate) trait Client: Send + Sync {
+    /// Answers or fails by `cx.deadline`. A transport holds that deadline itself, with
+    /// [`by_deadline`]; a client made of others only forwards `cx` and sets no timer.
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message>;
 
     fn address(&self) -> String;
@@ -37,8 +36,13 @@ pub(crate) fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)
 }
 
-pub(crate) async fn with_timeout<T>(fut: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    concord_common::timeout::with_timeout(EXCHANGE_TIMEOUT, fut, TIMED_OUT).await
+pub(crate) async fn by_deadline<T>(
+    cx: Cx,
+    fut: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout_at(cx.deadline, fut)
+        .await
+        .unwrap_or_else(|_| Err(timed_out()))
 }
 
 pub(crate) fn with_random_id(req: &Message) -> Message {

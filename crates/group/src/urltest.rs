@@ -9,9 +9,10 @@ use concord_common::{CoreEvent, DelayResult, DialCx, Initiator, Network};
 use futures_util::stream::{self, StreamExt};
 use tokio::time::Instant;
 
-use crate::check::Check;
+use crate::TestUrl;
+use crate::check::{Check, PlanRow};
 use crate::group::Touch;
-use crate::health::{Outcome, StatusRanges};
+use crate::health::{History, Outcome, ProbeResult, StatusRanges};
 use crate::http::{self, Target, TlsSettings};
 use crate::node::Node;
 use crate::outbounds::{Outbounds, Resolved, dummy_flow};
@@ -25,22 +26,111 @@ fn head_headers() -> [(String, String); 1] {
     [("user-agent".into(), "Go-http-client/1.1".into())]
 }
 
+/// Which node a delay test is of, and whose deadline it runs under.
+pub enum DelayTarget {
+    /// What a rule reaches by the name, under the config's timeout for the URL.
+    Named,
+    /// What a rule reaches by the name, under the caller's timeout.
+    Direct,
+    /// This node, under the caller's timeout.
+    Exact(Node),
+    /// This group member, under the config's timeout for the URL.
+    Member(Node),
+}
+
+pub struct DelayTest {
+    outbounds: Option<Arc<Outbounds>>,
+    rows: Vec<(Arc<Check>, Arc<PlanRow>)>,
+    url: TestUrl,
+    expected: StatusRanges,
+    timeout: Duration,
+}
+
+impl DelayTest {
+    pub fn new(
+        outbounds: Option<Arc<Outbounds>>,
+        url: TestUrl,
+        expected: StatusRanges,
+        timeout: Duration,
+    ) -> Self {
+        let rows = outbounds
+            .iter()
+            .flat_map(|outbounds| outbounds.checks())
+            .filter_map(|check| check.row(&url).map(|row| (check.clone(), row)))
+            .collect();
+        Self {
+            outbounds,
+            rows,
+            url,
+            expected,
+            timeout,
+        }
+    }
+
+    pub async fn run(&self, target: &DelayTarget, name: &str) -> DelayResult {
+        let mut result = DelayResult {
+            url: self.url.to_string(),
+            name: name.to_string(),
+            value: Outcome::Failed.value(),
+        };
+        let Some(outbounds) = &self.outbounds else {
+            return result;
+        };
+        let node = match target {
+            DelayTarget::Named | DelayTarget::Direct => outbounds.node(name),
+            DelayTarget::Exact(node) | DelayTarget::Member(node) => Some(node.clone()),
+        };
+        let Some(node) = node else {
+            outbounds.report_missing(name);
+            return result;
+        };
+        let under_config = matches!(target, DelayTarget::Named | DelayTarget::Member(_));
+        let (mut history, mut configured) = (History::Manual, None);
+        for (check, row) in &self.rows {
+            if check.covers(&node) {
+                if row.matches(node.name()) {
+                    history = History::Configured;
+                }
+                // The longest wins, so no scheduled check passes a node the manual test fails.
+                if under_config {
+                    configured = configured.max(check.timeout());
+                }
+            }
+        }
+        let outcome = outbounds
+            .url_test_node(
+                &node,
+                &self.url,
+                &self.expected,
+                configured.unwrap_or(self.timeout),
+                history,
+            )
+            .await;
+        outbounds.shared.request_refresh();
+        result.value = outcome.value();
+        result
+    }
+}
+
 impl Outbounds {
     pub(crate) async fn url_test_node(
         &self,
         node: &Node,
-        url: &str,
+        url: &TestUrl,
         expected: &StatusRanges,
         timeout: Duration,
+        history: History,
     ) -> Outcome {
-        let tested = tokio::time::timeout(timeout, self.probe(node, url, expected, timeout)).await;
-        let timed_out = tested.is_err();
-        let (delay, failed, satisfied) = match tested {
-            Ok(Ok((delay, satisfied))) => (delay, false, satisfied),
-            _ => (0, true, false),
-        };
-        node.health().record(url, delay, failed, satisfied);
-        let outcome = Outcome::from_hook(delay, timed_out);
+        let (record, outcome) =
+            match tokio::time::timeout(timeout, self.probe(node, url, expected, timeout)).await {
+                Ok(Ok((delay, matched))) => (
+                    ProbeResult::Completed { delay, matched },
+                    Outcome::Millis(delay),
+                ),
+                Ok(Err(_)) => (ProbeResult::Failed, Outcome::Failed),
+                Err(_) => (ProbeResult::Failed, Outcome::TimedOut),
+            };
+        node.health().record(history, url, record);
         self.shared.emit(|| {
             CoreEvent::Delay(DelayResult {
                 url: url.to_string(),
@@ -129,54 +219,23 @@ impl Outbounds {
         Ok((delay, expected.accepts(status)))
     }
 
-    /// The longest wins, so no scheduled check passes a node the manual test fails.
-    fn configured_timeout(&self, name: &str, url: &str) -> Option<Duration> {
-        self.checks()
+    pub fn provider_target(&self, provider: &str, name: &str) -> Option<DelayTarget> {
+        let leaf = self.provider_leaf(provider, name)?;
+        Some(DelayTarget::Exact(Node::Leaf(leaf)))
+    }
+
+    /// Every node the group lists, each under its name; namesakes are tested each.
+    pub fn group_targets(&self, group: &str) -> Vec<(String, DelayTarget)> {
+        let Some(group) = self.group(group) else {
+            return Vec::new();
+        };
+        let members = group.members();
+        let targets = group.listed(&members);
+        targets
             .iter()
-            .filter(|check| check.covers(name))
-            .filter_map(|check| check.timeout_for(url))
-            .max()
-    }
-
-    /// `None` means no slot came free in time, which says nothing about the node.
-    pub async fn test_delay(&self, name: &str, url: &str, timeout: Duration) -> DelayResult {
-        self.test_delay_expecting(name, url, &StatusRanges::default(), timeout)
-            .await
-    }
-
-    /// A response outside `expected` counts as a failure, as in a health check.
-    pub async fn test_delay_expecting(
-        &self,
-        name: &str,
-        url: &str,
-        expected: &StatusRanges,
-        timeout: Duration,
-    ) -> DelayResult {
-        let url = if url.is_empty() {
-            self.shared.default_url()
-        } else {
-            url.to_string()
-        };
-        let mut result = DelayResult {
-            url: url.clone(),
-            name: name.to_string(),
-            value: Outcome::Failed.value(),
-        };
-        let Some(node) = self.node(name) else {
-            self.report_missing(name);
-            return result;
-        };
-        let timeout = self
-            .configured_timeout(name, &url)
-            .unwrap_or(if timeout.is_zero() {
-                self.shared.default_timeout()
-            } else {
-                timeout
-            });
-        let outcome = self.url_test_node(&node, &url, expected, timeout).await;
-        self.shared.request_refresh();
-        result.value = outcome.value();
-        result
+            .cloned()
+            .map(|node| (node.name().to_string(), DelayTarget::Member(node)))
+            .collect()
     }
 
     /// Every node of the profile misses when the apply fell back to another config, so one
@@ -193,31 +252,25 @@ impl Outbounds {
             .timeout()
             .unwrap_or_else(|| self.shared.default_timeout());
         let epochs = self.smart_epochs();
-        for (url, expected, matcher) in check.plan() {
-            let url = url.trim().to_string();
-            if url.is_empty() {
-                continue;
-            }
-            let selected = nodes.iter().filter(|node| {
-                matcher
-                    .as_ref()
-                    .is_none_or(|matcher| matcher.is_match(node.name()))
-            });
+        for row in check.plan() {
+            let (url, expected) = (&row.url, &row.expected);
+            let selected = nodes.iter().filter(|node| row.matches(node.name()));
             let results = Mutex::new(Vec::new());
             stream::iter(selected)
                 .for_each_concurrent(ROUND_CONCURRENCY, |node| {
-                    let (url, expected, results) = (&url, &expected, &results);
+                    let results = &results;
                     async move {
                         if check.version() == version {
-                            let outcome = self.url_test_node(node, url, expected, timeout).await;
-                            lock(results).push((node.name().clone(), answered(node, url, outcome)));
+                            let outcome = self
+                                .url_test_node(node, url, expected, timeout, History::Configured)
+                                .await;
+                            lock(results).push((node, answered(node, url, outcome)));
                         }
                     }
                 })
                 .await;
-            let results: Vec<(Arc<str>, bool)> =
-                results.into_inner().unwrap_or_else(PoisonError::into_inner);
-            self.feed_smart(&url, &results, &epochs);
+            let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+            self.feed_smart(url, &results, &epochs);
         }
         self.shared.request_refresh();
     }

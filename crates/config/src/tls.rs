@@ -8,10 +8,12 @@ pub struct TlsConfig {
     pub custom_certificates: Vec<String>,
 }
 
+/// mihomo reads the misspelt `custom-certifactes`; the correct spelling is taken too.
+pub const CUSTOM_CERTIFICATES: [&str; 2] = ["custom-certifactes", "custom-certificates"];
+
 impl TlsConfig {
-    /// mihomo reads the misspelt `custom-certifactes`; the correct spelling is taken too.
     pub fn from_map(map: &Map) -> TlsConfig {
-        let custom_certificates = ["custom-certifactes", "custom-certificates"]
+        let custom_certificates = CUSTOM_CERTIFICATES
             .into_iter()
             .filter_map(|key| map.get(key))
             .filter_map(Value::as_array)

@@ -16,10 +16,9 @@ pub(super) fn shadow_tls(f: &mut Fields<'_>) -> Result<Option<R<ShadowTlsServer>
     let enable = block.boolean("enable")?;
     let version = block.loose::<i64>("version", 0)?;
     let password = block.string("password")?;
-    let users = user_list(&mut block, "users", &["name", "password"])?
-        .into_iter()
-        .map(|mut user| (user.remove(0), user.remove(0)))
-        .collect::<Vec<_>>();
+    let users = user_list(&mut block, "users", |u| {
+        Ok((u.string("name")?, u.string("password")?))
+    })?;
     let handshake = match block.sub("handshake")? {
         Some(mut fields) => shadow_tls_handshake(&mut fields)?,
         None => ShadowTlsHandshake::default(),

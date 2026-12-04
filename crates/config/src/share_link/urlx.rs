@@ -31,8 +31,101 @@ pub fn unescape(text: &str) -> String {
     percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
 
-pub fn query_unescape(text: &str) -> String {
-    unescape(&text.replace('+', " "))
+/// Whether every `%` starts an escape, as Go's `url.PathUnescape` and `QueryUnescape` require.
+fn escapes_valid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().all(|(i, b)| {
+        *b != b'%'
+            || bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+fn unescape_checked(text: &str) -> Option<String> {
+    escapes_valid(text).then(|| unescape(text))
+}
+
+pub fn user_text(user: &str, password: Option<&str>) -> String {
+    let user = escape(user, EscapeMode::UserPassword);
+    match password {
+        Some(password) => format!("{user}:{}", escape(password, EscapeMode::UserPassword)),
+        None => user,
+    }
+}
+
+/// The non-empty pairs of `query` as Go's `parseQuery` reads each: `None` where it holds a `;` or
+/// a bad escape. `URL.Query` skips those; a caller that checks `ParseQuery`'s error refuses all.
+pub fn query_pairs(query: &str) -> impl Iterator<Item = Option<(String, String)>> + '_ {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            if pair.contains(';') {
+                return None;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let unescape = |s: &str| unescape_checked(&s.replace('+', " "));
+            Some((unescape(key)?, unescape(value)?))
+        })
+}
+
+/// A path-only URL reference split the way Go's `url.Parse` splits it and written back the way
+/// `URL.String` writes it: query pairs with a bad escape or `;` are skipped, keys sorted.
+pub struct PathRef<'a> {
+    path: &'a str,
+    pub query: Vec<(String, String)>,
+    fragment: &'a str,
+}
+
+impl<'a> PathRef<'a> {
+    pub fn parse(text: &'a str) -> Option<Self> {
+        if text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        let (rest, fragment) = text.split_once('#').unwrap_or((text, ""));
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        if !escapes_valid(path) || !escapes_valid(fragment) {
+            return None;
+        }
+        Some(PathRef {
+            path,
+            query: query_pairs(query).flatten().collect(),
+            fragment,
+        })
+    }
+
+    pub fn first(&self, key: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+impl std::fmt::Display for PathRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let as_written = |raw: &str, mode| {
+            let valid = raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:@[]%/?".contains(&b));
+            if valid {
+                raw.to_string()
+            } else {
+                escape(&unescape(raw), mode)
+            }
+        };
+        f.write_str(&as_written(self.path, EscapeMode::Path))?;
+        let mut pairs: Vec<_> = self.query.iter().map(|(k, v)| (k, v)).collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        if !pairs.is_empty() {
+            write!(f, "?{}", write_pairs(pairs))?;
+        }
+        if !self.fragment.is_empty() {
+            write!(f, "#{}", as_written(self.fragment, EscapeMode::Fragment))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,8 +169,10 @@ impl Link {
         };
         let (user, password) = match userinfo {
             Some(info) => match info.split_once(':') {
-                Some((user, pass)) => (Some(unescape(user)), Some(unescape(pass))),
-                None => (Some(unescape(info)), None),
+                Some((user, pass)) => {
+                    (Some(unescape_checked(user)?), Some(unescape_checked(pass)?))
+                }
+                None => (Some(unescape_checked(info)?), None),
             },
             None => (None, None),
         };
@@ -86,7 +181,7 @@ impl Link {
             return None;
         }
         let query = match query_text {
-            Some(query) => parse_query(query)?,
+            Some(query) => query_pairs(query).flatten().collect(),
             None => Vec::new(),
         };
         Some(Link {
@@ -144,21 +239,6 @@ fn split_host_port(hostport: &str) -> Option<(String, String)> {
     }
 }
 
-pub fn parse_query(query: &str) -> Option<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        if pair.contains(';') {
-            return None;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        out.push((query_unescape(key), query_unescape(value)));
-    }
-    Some(out)
-}
-
 pub fn unique_name(names: &mut std::collections::HashMap<String, u32>, name: &str) -> String {
     match names.get_mut(name) {
         Some(index) => {
@@ -174,6 +254,7 @@ pub fn unique_name(names: &mut std::collections::HashMap<String, u32>, name: &st
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EscapeMode {
+    Path,
     UserPassword,
     Fragment,
     Query,
@@ -185,6 +266,7 @@ pub fn escape(text: &str, mode: EscapeMode) -> String {
         let keep = match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => true,
             b'$' | b'&' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'?' | b'@' => match mode {
+                EscapeMode::Path => byte != b'?',
                 EscapeMode::UserPassword => !matches!(byte, b'@' | b'/' | b'?' | b':'),
                 EscapeMode::Fragment => true,
                 EscapeMode::Query => false,
@@ -204,8 +286,12 @@ pub fn escape(text: &str, mode: EscapeMode) -> String {
 }
 
 pub fn encode_query(pairs: &std::collections::BTreeMap<String, String>) -> String {
+    write_pairs(pairs)
+}
+
+fn write_pairs<'p>(pairs: impl IntoIterator<Item = (&'p String, &'p String)>) -> String {
     pairs
-        .iter()
+        .into_iter()
         .map(|(k, v)| {
             format!(
                 "{}={}",

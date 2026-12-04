@@ -5,6 +5,7 @@ use tokio::sync::watch;
 
 /// Counts a client's network resets, so that a connection dialled or in use
 /// across one is not kept: it went out on the network the reset left.
+#[derive(Clone)]
 pub(crate) struct Resets(watch::Sender<u64>);
 
 /// The resets a connection was taken or dialled after.
@@ -29,8 +30,7 @@ impl Resets {
         *self.0.borrow() == ticket.0
     }
 
-    /// `dial`, dropped once a reset runs, as sing-box's DNS `ConnPool.Reset`
-    /// cancels the dials it overtakes.
+    /// `dial`, dropped once a reset runs: one begun on the old network may never finish.
     pub(crate) async fn dial<T>(
         &self,
         ticket: Ticket,

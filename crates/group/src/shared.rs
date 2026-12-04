@@ -10,9 +10,7 @@ use concord_tls::TrustStore;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::deps::{
-    DEFAULT_TEST_TIMEOUT, DEFAULT_TEST_URL, GroupDeps, NodeFactory, RouteMoved, TestDefaults,
-};
+use crate::deps::{DEFAULT_TEST_TIMEOUT, GroupDeps, NodeFactory, RouteMoved, TestDefaults};
 use crate::fetch::Fetcher;
 use crate::selection::SelectionStore;
 
@@ -22,6 +20,7 @@ pub(crate) struct Shared {
     pub events: Arc<dyn EventSink>,
     pub route: Arc<dyn RouteMoved>,
     pub defaults: Arc<dyn TestDefaults>,
+    pub default_url: concord_common::TestUrl,
     pub selections: Arc<SelectionStore>,
     pub home: Arc<HomeDir>,
     pub fetcher: Arc<dyn Fetcher>,
@@ -39,6 +38,7 @@ impl Shared {
             events: deps.events.clone(),
             route: deps.route.clone(),
             defaults: deps.options.clone(),
+            default_url: deps.default_url.clone(),
             selections: deps.selections.clone(),
             home: deps.home.clone(),
             fetcher: deps.fetcher.clone(),
@@ -49,13 +49,6 @@ impl Shared {
             loop_reports: Mutex::new(HashMap::new()),
             missing_reported: AtomicBool::new(false),
         })
-    }
-
-    pub fn default_url(&self) -> String {
-        self.defaults
-            .test_url()
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| DEFAULT_TEST_URL.to_string())
     }
 
     pub fn default_timeout(&self) -> Duration {

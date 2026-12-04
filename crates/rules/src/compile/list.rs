@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use concord_config::rule::{Cond, RuleDef};
 
-use super::{Cx, Loc, check_target, node_for_def, regex, url_regex};
+use super::{Cx, Loc, node_for_cond, node_for_def, regex, rule_target, url_regex};
 use crate::eval::Node;
 use crate::kind::RuleKind;
 use crate::payload::rule_payload;
@@ -141,13 +141,19 @@ impl ListBuilder {
             index,
             line: &def.text,
         };
-        self.nodes
-            .push(Node::extended(node_for_def(cx, def, &loc)?, def.extended));
+        self.push_node(
+            Node::extended(node_for_def(cx, def, &loc)?, def.extended),
+            idx,
+        );
+        Ok(())
+    }
+
+    fn push_node(&mut self, node: Node, idx: u32) {
+        self.nodes.push(node);
         self.ops.push(Op::Leaf {
             idx,
             node: self.nodes.len() as u32 - 1,
         });
-        Ok(())
     }
 
     fn close<D: Borrow<RuleDef>>(
@@ -166,11 +172,7 @@ impl ListBuilder {
                         index: idx as usize,
                         line: &line,
                     };
-                    self.nodes.push(Node::Url(cx.add_url_leaf(url, &loc)?));
-                    self.ops.push(Op::Leaf {
-                        idx,
-                        node: self.nodes.len() as u32 - 1,
-                    });
+                    self.push_node(Node::Url(cx.add_url_leaf(url, &loc)?), idx);
                 }
             } else {
                 let built = UrlRun::build(start, end, run.urls).map_err(|err| {
@@ -222,8 +224,9 @@ impl ListBuilder {
 pub(super) fn compile_list<D: Borrow<RuleDef>>(
     cx: &mut Cx<'_>,
     defs: impl Iterator<Item = Result<D, CompileError>>,
-    section: &str,
 ) -> Result<Prog, CompileError> {
+    let section = cx.mode.section();
+    let section = section.as_ref();
     let merge_min = cx.env.merge_min.max(1);
     let mut list = ListBuilder::default();
     let mut open: Option<OpenRun<D>> = None;
@@ -235,13 +238,8 @@ pub(super) fn compile_list<D: Borrow<RuleDef>>(
             index,
             line: &rule.text,
         };
-        rule.cond
-            .validate_nesting()
-            .map_err(|err| loc.invalid(err.to_string()))?;
         let target = cx.intern(&rule.target)?;
-        if matches!(cx.mode, super::CompileMode::Program(_)) {
-            check_target(cx, rule, &loc)?;
-        }
+        let sub = rule_target(cx, rule, &loc)?;
         list.table.push(
             RuleKind::of(&rule.cond, rule.src),
             target,
@@ -255,7 +253,13 @@ pub(super) fn compile_list<D: Borrow<RuleDef>>(
         if let Some(run) = open.take_if(|run| run.class != class) {
             list.close(cx, run, merge_min, section)?;
         }
-        if class == Class::Other {
+        if let Some((inner, sub)) = sub {
+            let cond = Box::new(node_for_cond(cx, inner, false, true, &loc)?);
+            list.push_node(
+                Node::extended(Node::SubRule { cond, sub }, rule.extended),
+                index as u32,
+            );
+        } else if class == Class::Other {
             list.leaf(cx, rule, index, section)?;
         } else {
             open.get_or_insert_with(|| OpenRun::new(class, index, cx))

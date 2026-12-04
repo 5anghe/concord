@@ -12,11 +12,14 @@ mod reality;
 mod shadow_tls;
 mod shadowquic;
 mod snell;
+mod unsupported;
 mod xhttp;
 
 use self::jls::jls;
 use self::mieru::mieru_server;
-use self::quic::{hysteria2_realm_server, hysteria2_server, quic_tls, tuic_server};
+use self::quic::{
+    hysteria2_realm_server, hysteria2_server, quic_ech_refusal, quic_tls, tuic_server,
+};
 use self::reality::reality;
 use self::shadow_tls::shadow_tls;
 use self::shadowquic::shadowquic_server;
@@ -55,26 +58,6 @@ pub const LISTENER_TYPES: &[&str] = &[
 ];
 
 const UNSUPPORTED_TYPES: &[&str] = &["tun", "sudoku", "trusttunnel"];
-
-/// The listener options that pick another security layer than plain TLS; mihomo allows one.
-const SECURITY_KEYS: &[&str] = &[
-    "reality-config",
-    "shadow-tls",
-    "res-tls",
-    "jls-config",
-    "tlsmirror-config",
-];
-
-/// `listener/anytls/server.go:86-97`, `listener/sing_shadowsocks/server.go:88-100`.
-const SHADOW_TLS_SECURITY_KEYS: &[&str] = &["shadow-tls", "res-tls", "jls-config"];
-
-const UNSUPPORTED_KEYS: &[&str] = &[
-    "res-tls",
-    "tlsmirror-config",
-    "mkcp-config",
-    "mekya-config",
-    "kcp-tun",
-];
 
 /// Why a listener stays closed while the rest of the profile loads.
 struct Skip(String);
@@ -157,18 +140,14 @@ fn default_tuic(f: &mut Fields<'_>) -> Result<Option<ListenerDef>> {
         .split(',')
         .map(bind_addr)
         .collect::<Result<Vec<SocketAddr>>>()?;
-    let ech_key = f.string("ech-key")?;
-    if !ech_key.is_empty() {
-        return Err(ConfigError::new(
-            "option 'ech-key' is not supported on QUIC listeners yet",
-        ));
+    if let Some(reason) = quic_ech_refusal(f)? {
+        return Err(ConfigError::new(reason));
     }
     let tls = ServerTls {
         certificate: f.string("certificate")?,
         private_key: f.string("private-key")?,
         client_auth: ClientAuth::None,
         client_auth_cert: String::new(),
-        ech_key,
     };
     let server = tuic_server(f, tls, String::new(), MuxServer::default())?;
     Ok(Some(ListenerDef {
@@ -267,8 +246,7 @@ fn global_vmess(username: String, uuid: String) -> ListenerKind {
             uuid,
             alter_id: 1,
         }],
-        tls: None,
-        security: None,
+        security: TcpSecurity::Plain,
         carriers: HttpCarriers::default(),
         mux: MuxServer::default(),
     })
@@ -330,10 +308,8 @@ fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<String>)> {
             "listener type '{type_name}' is not supported by this core"
         ));
     }
-    for key in UNSUPPORTED_KEYS {
-        if asks_for(&f, key) {
-            return skip(format!("option '{key}' is not supported by this core"));
-        }
+    if let Some(key) = unsupported::blocked_option(&mut f) {
+        return skip(format!("option '{key}' is not supported by this core"));
     }
     let kind = match type_name.as_str() {
         "http" => ListenerKind::Http(proxy_server(&mut f, false)?),
@@ -392,83 +368,65 @@ fn base_binds(f: &mut Fields<'_>) -> Result<Binds> {
     Ok(Binds::Ports { ip, ports })
 }
 
-fn asks_for(f: &Fields<'_>, key: &str) -> bool {
-    match f.raw(key) {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Object(map)) => match map.get("enable") {
-            Some(enable) => enable.as_bool().unwrap_or(true),
-            None => !map.is_empty(),
-        },
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(_) => true,
-    }
+type SecurityMode<T> = (&'static str, Option<R<T>>);
+
+/// `securityModes` (`sing_vmess/server.go:138-163`), in diagnostic order.
+fn tcp_security(f: &mut Fields<'_>) -> R<TcpSecurity> {
+    let tls = server_tls(f)?;
+    let reality = reality(f)?.map(|mode| mode.map(|r| TcpSecurity::Wrapped(Security::Reality(r))));
+    let [shadow, jls] = user_security_modes(f)?.map(tcp_wrap);
+    choose_tcp_security(tls, [("reality-config", reality), shadow, jls])
 }
 
-/// `securityModes` (`sing_vmess/server.go:138-163`), of which ShadowTLS, REALITY and JLS are served.
-fn security(f: &mut Fields<'_>, tls: &Option<ServerTls>) -> R<Option<Security>> {
-    let reality = reality(f)?;
-    let jls = jls(f)?;
-    let shadow_tls = shadow_tls(f)?;
-    match chosen_security(f, tls, SECURITY_KEYS, reality.is_some())? {
-        Some("reality-config") => Ok(reality.transpose()?.map(Security::Reality)),
-        chosen => served_non_reality(chosen, jls, shadow_tls),
-    }
+fn choose_tcp_security(
+    tls: Option<TcpTls>,
+    modes: impl IntoIterator<Item = SecurityMode<TcpSecurity>>,
+) -> R<TcpSecurity> {
+    let certificate = ("certificate", tls.map(|tls| Ok(TcpSecurity::Tls(tls))));
+    select_security(std::iter::once(certificate).chain(modes))
+        .map(|security| security.unwrap_or(TcpSecurity::Plain))
 }
 
-fn non_reality_security(f: &mut Fields<'_>, tls: &Option<ServerTls>) -> R<Option<Security>> {
-    let jls = jls(f)?;
-    let shadow_tls = shadow_tls(f)?;
-    let chosen = chosen_security(f, tls, SHADOW_TLS_SECURITY_KEYS, false)?;
-    served_non_reality(chosen, jls, shadow_tls)
+fn non_reality_security(f: &mut Fields<'_>) -> R<Option<UserSecurity>> {
+    select_security(user_security_modes(f)?)
 }
 
-fn served_non_reality(
-    chosen: Option<&str>,
-    jls: Option<R<JlsServer>>,
-    shadow_tls: Option<R<ShadowTlsServer>>,
-) -> R<Option<Security>> {
-    match chosen {
-        Some("jls-config") => Ok(jls.transpose()?.map(Security::Jls)),
-        Some("shadow-tls") => Ok(shadow_tls.transpose()?.map(Security::ShadowTls)),
-        Some(key) => skip(format!("option '{key}' is not served yet")),
-        None => Ok(None),
-    }
+fn tcp_wrap((key, mode): SecurityMode<UserSecurity>) -> SecurityMode<TcpSecurity> {
+    (
+        key,
+        mode.map(|mode| mode.map(|wrap| TcpSecurity::Wrapped(Security::WithUser(wrap)))),
+    )
 }
 
-/// REALITY is asked for by its private key alone (`sing_vless/server.go:131`).
-fn chosen_security<'k>(
-    f: &Fields<'_>,
-    tls: &Option<ServerTls>,
-    keys: &[&'k str],
-    reality: bool,
-) -> R<Option<&'k str>> {
-    let mut chosen: Vec<&str> = keys
-        .iter()
-        .copied()
-        .filter(|&key| match key {
-            "reality-config" => reality,
-            key => asks_for(f, key),
-        })
-        .collect();
-    if tls.is_some() {
-        chosen.insert(0, "certificate");
-    }
-    if chosen.len() > 1 {
+fn user_security_modes(f: &mut Fields<'_>) -> R<[SecurityMode<UserSecurity>; 2]> {
+    let jls = jls(f)?.map(|mode| mode.map(UserSecurity::Jls));
+    let shadow = shadow_tls(f)?.map(|mode| mode.map(UserSecurity::ShadowTls));
+    Ok([("shadow-tls", shadow), ("jls-config", jls)])
+}
+
+fn select_security<T>(modes: impl IntoIterator<Item = SecurityMode<T>>) -> R<Option<T>> {
+    let mut modes = modes
+        .into_iter()
+        .filter_map(|(key, mode)| mode.map(|mode| (key, mode)));
+    let Some((key, mode)) = modes.next() else {
+        return Ok(None);
+    };
+    if let Some(second) = modes.next() {
+        let keys = std::iter::once(key)
+            .chain(std::iter::once(second.0))
+            .chain(modes.map(|(key, _)| key))
+            .map(|key| key.trim_end_matches("-config"))
+            .collect::<Vec<_>>();
         return Err(ConfigError::new(format!(
             "security modes are mutually exclusive: {}",
-            chosen
-                .iter()
-                .map(|key| key.trim_end_matches("-config"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            keys.join(", ")
         ))
         .into());
     }
-    Ok(chosen.first().copied().filter(|&key| key != "certificate"))
+    mode.map(Some)
 }
 
-fn server_tls(f: &mut Fields<'_>) -> R<Option<ServerTls>> {
+fn server_tls(f: &mut Fields<'_>) -> R<Option<TcpTls>> {
     let certificate = f.string("certificate")?;
     let private_key = f.string("private-key")?;
     let (client_auth, client_auth_cert) = client_auth(f)?;
@@ -488,11 +446,13 @@ fn server_tls(f: &mut Fields<'_>) -> R<Option<ServerTls>> {
         }
         return Ok(None);
     }
-    Ok(Some(ServerTls {
-        certificate,
-        private_key,
-        client_auth,
-        client_auth_cert,
+    Ok(Some(TcpTls {
+        tls: ServerTls {
+            certificate,
+            private_key,
+            client_auth,
+            client_auth_cert,
+        },
         ech_key,
     }))
 }
@@ -551,16 +511,13 @@ fn proxy_server(f: &mut Fields<'_>, has_udp: bool) -> R<ProxyServer> {
     let users = match f.raw("users") {
         None | Some(Value::Null) => ProxyUsers::Global,
         Some(_) => {
-            let pairs = user_list(f, "users", &["!username", "!password"])?;
+            let pairs = user_list(f, "users", |u| {
+                Ok((u.req_string("username")?, u.req_string("password")?))
+            })?;
             if pairs.is_empty() {
                 ProxyUsers::Open
             } else {
-                ProxyUsers::Own(
-                    pairs
-                        .into_iter()
-                        .map(|mut user| (user.remove(0), user.remove(0)))
-                        .collect(),
-                )
+                ProxyUsers::Own(pairs)
             }
         }
     };
@@ -575,12 +532,16 @@ fn proxy_server(f: &mut Fields<'_>, has_udp: bool) -> R<ProxyServer> {
     if tls.is_some() {
         return skip("TLS on an HTTP or SOCKS listener is not served yet");
     }
-    Ok(ProxyServer { users, udp, tls })
+    Ok(ProxyServer { users, udp })
 }
 
-/// Each item of a list of maps, with `fields` read as strings in order; a field without
-/// `omitempty` in mihomo's struct is required there.
-fn user_list(f: &mut Fields<'_>, key: &str, fields: &[&str]) -> Result<Vec<Vec<String>>> {
+/// Each item of a list of maps. A field without `omitempty` in mihomo's struct is required,
+/// so `read` takes it with `req_string`.
+fn user_list<T>(
+    f: &mut Fields<'_>,
+    key: &str,
+    mut read: impl FnMut(&mut Fields<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
     let items = match f.raw(key) {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(items)) => items,
@@ -592,17 +553,9 @@ fn user_list(f: &mut Fields<'_>, key: &str, fields: &[&str]) -> Result<Vec<Vec<S
             return Err(ConfigError::new(format!("'{key}[{index}]' expected a map")));
         };
         let mut u = Fields::new(map, &format!("{key}[{index}]"), true);
-        let mut values = Vec::with_capacity(fields.len());
-        for field in fields {
-            if let Some(required) = field.strip_prefix('!') {
-                u.require(required);
-                values.push(u.string(required)?);
-            } else {
-                values.push(u.string(field)?);
-            }
-        }
+        let user = read(&mut u)?;
         u.finish()?;
-        users.push(values);
+        users.push(user);
     }
     Ok(users)
 }
@@ -652,7 +605,7 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
         }
         None => None,
     };
-    let security = non_reality_security(f, &None)?;
+    let security = non_reality_security(f)?;
     let mux = mux_option(f)?;
     Ok(SsServer {
         cipher,
@@ -667,30 +620,33 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
 
 fn vmess_server(f: &mut Fields<'_>) -> R<VmessServer> {
     f.require("users");
-    let users = user_list(f, "users", &["username", "!uuid", "alterId"])?
-        .into_iter()
-        .map(|mut user| {
-            let alter = user.remove(2);
-            let alter_id = if alter.is_empty() {
-                0
-            } else {
-                alter
-                    .parse()
-                    .map_err(|_| ConfigError::new(format!("invalid alterId {alter}")))?
-            };
-            Ok(VmessUser {
-                username: user.remove(0),
-                uuid: user.remove(0),
-                alter_id,
-            })
+    let users = user_list(f, "users", |u| {
+        Ok((
+            u.string("username")?,
+            u.req_string("uuid")?,
+            u.string("alterId")?,
+        ))
+    })?
+    .into_iter()
+    .map(|(username, uuid, alter)| {
+        let alter_id = if alter.is_empty() {
+            0
+        } else {
+            alter
+                .parse()
+                .map_err(|_| ConfigError::new(format!("invalid alterId {alter}")))?
+        };
+        Ok(VmessUser {
+            username,
+            uuid,
+            alter_id,
         })
-        .collect::<Result<Vec<_>>>()?;
-    let tls = server_tls(f)?;
-    let security = security(f, &tls)?;
+    })
+    .collect::<Result<Vec<_>>>()?;
+    let security = tcp_security(f)?;
     let mux = mux_option(f)?;
     Ok(VmessServer {
         users,
-        tls,
         security,
         carriers: carriers(f)?,
         mux,
@@ -699,21 +655,18 @@ fn vmess_server(f: &mut Fields<'_>) -> R<VmessServer> {
 
 fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
     f.require("users");
-    let users: Vec<VlessUser> = user_list(f, "users", &["username", "!uuid", "flow"])?
-        .into_iter()
-        .map(|mut user| VlessUser {
-            username: user.remove(0),
-            uuid: user.remove(0),
-            flow: user.remove(0),
+    let users = user_list(f, "users", |u| {
+        Ok(VlessUser {
+            username: u.string("username")?,
+            uuid: u.req_string("uuid")?,
+            flow: u.string("flow")?,
         })
-        .collect();
+    })?;
     let decryption = f.string("decryption")?;
     let decryption = (!decryption.is_empty() && decryption != "none").then_some(decryption);
     let xhttp = xhttp::xhttp(f)?;
-    let tls = server_tls(f)?;
-    let security = security(f, &tls)?;
-    if tls.is_none()
-        && security.is_none()
+    let security = tcp_security(f)?;
+    if matches!(security, TcpSecurity::Plain)
         && decryption.is_none()
         && !f.boolean("allow-insecure")?
     {
@@ -727,7 +680,6 @@ fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
     Ok(VlessServer {
         users,
         decryption,
-        tls,
         security,
         carriers,
         mux,
@@ -736,13 +688,12 @@ fn vless_server(f: &mut Fields<'_>) -> R<VlessServer> {
 
 fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
     f.require("users");
-    let users = user_list(f, "users", &["username", "!password"])?
-        .into_iter()
-        .map(|mut user| TrojanUser {
-            username: user.remove(0),
-            password: user.remove(0),
+    let users = user_list(f, "users", |u| {
+        Ok(TrojanUser {
+            username: u.string("username")?,
+            password: u.req_string("password")?,
         })
-        .collect();
+    })?;
     let ss = match f.sub("ss-option")? {
         Some(mut ss) => {
             let enabled = ss.boolean("enabled")?;
@@ -760,9 +711,8 @@ fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
         }
         None => None,
     };
-    let tls = server_tls(f)?;
-    let security = security(f, &tls)?;
-    if tls.is_none() && security.is_none() && ss.is_none() && !f.boolean("allow-insecure")? {
+    let security = tcp_security(f)?;
+    if matches!(security, TcpSecurity::Plain) && ss.is_none() && !f.boolean("allow-insecure")? {
         return skip(
             "disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config",
         );
@@ -770,7 +720,6 @@ fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
     let mux = mux_option(f)?;
     Ok(TrojanServer {
         users,
-        tls,
         security,
         ss,
         carriers: carriers(f)?,
@@ -778,14 +727,13 @@ fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
     })
 }
 
-/// anytls has no `reality-config`, `tlsmirror-config` or `mux-option`
-/// (`listener/inbound/anytls.go:12-25`), so they are not read.
+/// AnyTLS does not parse `reality-config` or `mux-option` (`listener/inbound/anytls.go:12-25`).
 fn anytls_server(f: &mut Fields<'_>) -> R<AnyTlsServer> {
     let users = f.string_map("users")?;
     let padding_scheme = f.string("padding-scheme")?;
     let tls = server_tls(f)?;
-    let security = non_reality_security(f, &tls)?;
-    if tls.is_none() && security.is_none() && !f.boolean("allow-insecure")? {
+    let security = choose_tcp_security(tls, user_security_modes(f)?.map(tcp_wrap))?;
+    if matches!(security, TcpSecurity::Plain) && !f.boolean("allow-insecure")? {
         return skip(
             "disallow using AnyTLS without certificates/shadow-tls/res-tls/jls/allow-insecure config",
         );
@@ -793,7 +741,6 @@ fn anytls_server(f: &mut Fields<'_>) -> R<AnyTlsServer> {
     Ok(AnyTlsServer {
         users,
         padding_scheme,
-        tls,
         security,
     })
 }

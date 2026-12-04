@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
-use super::urlx::{EscapeMode, escape, parse_query};
+use super::urlx::{EscapeMode, escape, query_pairs, user_text};
 use crate::Map;
 use crate::lenient::scalar_text;
 
@@ -60,14 +60,6 @@ fn set_if(query: &mut Query, key: &str, value: String) {
 
 fn set(query: &mut Query, key: &str, value: &str) {
     query.insert(key.to_string(), value.to_string());
-}
-
-fn user_text(user: &str, password: Option<&str>) -> String {
-    let user = escape(user, EscapeMode::UserPassword);
-    match password {
-        Some(password) => format!("{user}:{}", escape(password, EscapeMode::UserPassword)),
-        None => user,
-    }
 }
 
 fn share_url(scheme: &str, user: Option<String>, host: &str, query: &Query, name: &str) -> String {
@@ -206,7 +198,7 @@ fn ws_early_data_path(network: &str, opts: Fields<'_>) -> String {
     }
     let path = path.as_str();
     let (base, query) = path.split_once('?').unwrap_or((path, ""));
-    let Some(mut pairs) = parse_query(query) else {
+    let Some(mut pairs) = query_pairs(query).collect::<Option<Vec<_>>>() else {
         return path.to_string();
     };
     pairs.retain(|(key, _)| key != "ed");

@@ -48,6 +48,10 @@ impl MeshClaims for Tailnet {
         held.then(|| Arc::from("peer"))
     }
 
+    fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
     fn completions(&self, host: &str) -> Vec<String> {
         match host.contains('.') {
             true => Vec::new(),
@@ -547,6 +551,10 @@ async fn post_deadline_empty_view_still_returns_timed_out_with_zero_upstream_que
             None
         }
 
+        fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
         fn has_subnets(&self) -> bool {
             false
         }
@@ -613,6 +621,10 @@ async fn simultaneous_deadline_and_settled_returns_timed_out_with_zero_upstream_
         }
 
         fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
             None
         }
 
@@ -721,6 +733,10 @@ async fn waited_guarded_name_withdrawn_on_settle_fails_while_cold_start_unsettle
         }
 
         fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
             None
         }
 

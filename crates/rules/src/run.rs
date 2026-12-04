@@ -8,7 +8,7 @@ use crate::observed::Observed;
 use crate::prog::{Op, Prog, host_holds};
 use crate::program::{MatchCtx, RouteProgram, RuleRef, Step};
 use crate::runs::{DomainRun, IpRun, UrlCache, UrlRun};
-use crate::stats::{NoTrack, RuleStats, Track, Tracker, now_unix_secs, op_bounds};
+use crate::stats::{NoTrack, RuleStats, Track, Tracker, op_bounds};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Frame {
@@ -44,9 +44,9 @@ enum Outcome<'p> {
 /// The execution cursor over a program. It allocates only when `SUB-RULE`
 /// nesting goes deeper than four lists.
 ///
-/// Callers that accept a `Step::Candidate` must call [`Run::take_observed`] so
-/// any pending top-level `SUB-RULE` hit is flushed (`Run` intentionally omits
-/// `Drop` so the inactive-stats path carries no drop glue).
+/// `Run` omits `Drop` so the inactive-stats path carries no drop glue; [`Run::finish`] does
+/// what ending a run takes.
+#[must_use = "a run counts an accepted SUB-RULE hit only when it is finished"]
 pub struct Run<'p> {
     program: &'p RouteProgram,
     frames: SmallVec<[Frame; 4]>,
@@ -90,18 +90,18 @@ impl<'p> Run<'p> {
         self.url_hits.is_some()
     }
 
-    /// A rule passed over so far was left undecided for want of an HTTP request: with the
-    /// request read, matching could stop earlier.
-    pub fn http_pending(&self) -> bool {
-        self.http_pending
+    #[inline]
+    fn settle_sub_hit(&mut self) {
+        if self.pending_sub_hit != 0 {
+            self.flush_sub_hit();
+        }
     }
 
     #[cold]
     #[inline(never)]
     fn flush_sub_hit(&mut self) {
         let encoded = std::mem::replace(&mut self.pending_sub_hit, 0);
-        if encoded != 0
-            && self.program.stats_active.load(Ordering::Relaxed)
+        if self.program.stats_active.load(Ordering::Relaxed)
             && let Some(stats) = self.program.stats.load().as_deref()
         {
             stats.record_hit(self.root, encoded);
@@ -115,9 +115,7 @@ impl<'p> Run<'p> {
 
     /// Restarts at a named list; unknown names use the main list, as `getRules` does.
     pub fn restart(&mut self, sub_rule: Option<&str>) {
-        if self.pending_sub_hit != 0 {
-            self.flush_sub_hit();
-        }
+        self.settle_sub_hit();
         let prog = sub_rule
             .and_then(|name| {
                 self.program
@@ -139,32 +137,17 @@ impl<'p> Run<'p> {
         self.seg_start = 0;
     }
 
-    /// Leaves an empty record behind and flushes any pending top-level `SUB-RULE` hit.
-    /// Callers accepting a `Step::Candidate` must invoke this method.
-    pub fn take_observed(&mut self) -> Observed {
-        if self.pending_sub_hit != 0 {
-            self.flush_sub_hit();
-        }
-        std::mem::take(&mut self.observed)
+    /// Ends the run, accepting the candidate yielded last if there was one: what matching
+    /// observed, and whether a rule passed over was left undecided for want of an HTTP
+    /// request, so that with the request read matching could stop earlier.
+    pub fn finish(mut self) -> (Observed, bool) {
+        self.settle_sub_hit();
+        (self.observed, self.http_pending)
     }
 
     pub fn step(&mut self, flow: &FlowMeta, state: &RouteState, ctx: &MatchCtx<'_>) -> Step<'p> {
         if self.program.stats_active.load(Ordering::Relaxed) {
-            return self.step_with_stats(flow, state, ctx, None);
-        }
-        self.step_with(flow, state, ctx, &mut NoTrack)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn step_at(
-        &mut self,
-        flow: &FlowMeta,
-        state: &RouteState,
-        ctx: &MatchCtx<'_>,
-        now: i64,
-    ) -> Step<'p> {
-        if self.program.stats_active.load(Ordering::Relaxed) {
-            return self.step_with_stats(flow, state, ctx, Some(now));
+            return self.step_with_stats(flow, state, ctx);
         }
         self.step_with(flow, state, ctx, &mut NoTrack)
     }
@@ -175,7 +158,6 @@ impl<'p> Run<'p> {
         flow: &FlowMeta,
         state: &RouteState,
         ctx: &MatchCtx<'_>,
-        explicit_now: Option<i64>,
     ) -> Step<'p> {
         let program = self.program;
         let guard = program.stats.load();
@@ -186,35 +168,24 @@ impl<'p> Run<'p> {
                 || self.frames.len() != 1
                 || !self.frames.first().is_some_and(|f| f.prog == 0))
         {
-            return self.step_with_tracked(stats, flow, state, ctx, explicit_now);
+            return self.step_with_tracked(stats, flow, state, ctx);
         }
         let main = program.progs.first();
-        let start = if self.count && guard.is_some() {
-            main.map(|m| self.cursor_index(m))
-        } else {
-            None
-        };
+        let start = main
+            .filter(|_| self.count && guard.is_some())
+            .map(|p| self.cursor_index(p));
         let step = self.step_with(flow, state, ctx, &mut NoTrack);
         if let (Some(stats), Some(start_idx), Some(main)) = (guard.as_deref(), start, main) {
-            match step {
-                Step::Candidate { rule, .. } => {
-                    let ts = self.resolve_now(stats, explicit_now);
-                    stats.record_run_miss(0, start_idx, rule.0, ts);
-                    stats.record_hit(rule.0, ts);
-                }
-                Step::Done => {
-                    let end_idx = program.len() as u32;
-                    if end_idx > start_idx {
-                        let ts = self.resolve_now(stats, explicit_now);
-                        stats.record_run_miss(0, start_idx, end_idx, ts);
-                    }
-                }
-                Step::NeedIp | Step::NeedProcess | Step::NeedScript { .. } => {
-                    let end_idx = self.cursor_index(main);
-                    if end_idx > start_idx {
-                        let ts = self.resolve_now(stats, explicit_now);
-                        stats.record_run_miss(0, start_idx, end_idx, ts);
-                    }
+            let (end, hit) = match step {
+                Step::Candidate { rule, .. } => (rule.0, Some(rule.0)),
+                Step::Done => (program.len() as u32, None),
+                _ => (self.cursor_index(main), None),
+            };
+            if end > start_idx || hit.is_some() {
+                let ts = stats.cached_now(&mut self.now_encoded);
+                stats.record_run_miss(0, start_idx, end, ts);
+                if let Some(rule) = hit {
+                    stats.record_hit(rule, ts);
                 }
             }
         }
@@ -228,22 +199,18 @@ impl<'p> Run<'p> {
         flow: &FlowMeta,
         state: &RouteState,
         ctx: &MatchCtx<'_>,
-        explicit_now: Option<i64>,
     ) -> Step<'p> {
         let mut track = Track::new(
             stats,
             self.count,
             self.program.pass_target,
-            explicit_now,
             self.now_encoded,
             self.seg_start,
         );
         let step = self.step_with(flow, state, ctx, &mut track);
         track.flush_misses();
         self.seg_start = track.seg_start;
-        if explicit_now.is_none() && track.encoded_now != 0 {
-            self.now_encoded = track.encoded_now;
-        }
+        self.now_encoded = track.encoded_now;
         step
     }
 
@@ -259,16 +226,6 @@ impl<'p> Run<'p> {
             Some((start, _)) => frame.pos.max(start),
             None => self.program.len() as u32,
         }
-    }
-
-    fn resolve_now(&mut self, stats: &RuleStats, explicit: Option<i64>) -> u32 {
-        if let Some(ts) = explicit {
-            return stats.encode_ts(ts);
-        }
-        if self.now_encoded == 0 {
-            self.now_encoded = stats.encode_ts(now_unix_secs());
-        }
-        self.now_encoded
     }
 
     #[inline]
@@ -607,9 +564,7 @@ impl<'p> Run<'p> {
     /// The candidate cannot carry the flow (its target is `PASS`, or UDP is not
     /// supported): the main list goes on with its next rule.
     pub fn skip(&mut self) {
-        if self.pending_sub_hit != 0 {
-            self.flush_sub_hit();
-        }
+        self.settle_sub_hit();
         if self.frames.len() > 1 {
             self.frames.truncate(1);
             self.pending = None;
@@ -628,5 +583,47 @@ impl<'p> Run<'p> {
     pub fn skip_pass_rule(&mut self) {
         self.pending_sub_hit = 0;
         self.advance_top();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::{Flow, Kit};
+
+    #[test]
+    fn step_reuses_the_run_timestamp_for_plain_and_tracked_stats() {
+        let kit = Kit::new();
+        for target in ["PROXY", "PASS"] {
+            let rule = format!("DOMAIN,x.test,{target}");
+            let program = kit.compile(&[&rule, "MATCH,FINAL"], 8);
+            program.set_stats_enabled(true);
+            let mut run = program.start();
+            assert_eq!(run.now_encoded, 0);
+            let meta = Flow::domain("x.test").meta();
+            let state = RouteState::seed(&meta.dst);
+            let ctx = MatchCtx {
+                geo: &kit.geo,
+                dscp: 0,
+            };
+            assert!(matches!(
+                run.step(&meta, &state, &ctx),
+                Step::Candidate { target: matched, .. } if matched == target
+            ));
+            let cached = run.now_encoded;
+            assert_ne!(cached, 0, "first {target} step must cache its timestamp");
+            run.skip();
+            assert!(matches!(
+                run.step(&meta, &state, &ctx),
+                Step::Candidate {
+                    target: "FINAL",
+                    ..
+                }
+            ));
+            assert_eq!(run.now_encoded, cached);
+            let activity = program.rules_activity();
+            assert_ne!(activity[0].hit_at, 0);
+            assert_eq!(activity[1].hit_at, activity[0].hit_at);
+        }
     }
 }

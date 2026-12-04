@@ -117,6 +117,7 @@ async fn doq_rejects_zero_length_prefix_and_short_frame() {
 
     let err_zero = client.exchange(&req, cx).await.unwrap_err();
     assert_eq!(err_zero.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err_zero.to_string(), "empty DoQ response");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     mode.store(1, Ordering::SeqCst);
@@ -434,11 +435,14 @@ impl SwitchClient {
 
 #[async_trait]
 impl Client for SwitchClient {
-    async fn exchange(&self, req: &Message, _cx: Cx) -> io::Result<Message> {
+    async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         self.hits.fetch_add(1, Ordering::SeqCst);
         match self.mode.load(Ordering::SeqCst) {
             MODE_FAST => Ok(answer_with(self.ip)(req).unwrap()),
-            MODE_SILENT => std::future::pending().await,
+            MODE_SILENT => {
+                tokio::time::sleep_until(cx.deadline).await;
+                Err(io::ErrorKind::TimedOut.into())
+            }
             _ => Err(io::Error::new(io::ErrorKind::ConnectionReset, "boom")),
         }
     }
@@ -512,6 +516,28 @@ async fn prefer_h3_reset_reprobes_both_directions_including_silent_h3() {
     );
     let recovered = client.exchange(&req, cx).await.unwrap();
     assert_eq!(msg::answer_ips(&recovered), vec![ip("10.0.56.3")]);
+}
+
+#[tokio::test]
+async fn a_silent_preferred_h3_is_cleared_at_the_deadline() {
+    use crate::resolver::batch_exchange;
+
+    let h3 = SwitchClient::new("https://h3.test/dns-query", 3, MODE_FAST);
+    let h2 = SwitchClient::new("https://h2.test/dns-query", 2, MODE_SILENT);
+    let prefer: [ClientRef; 1] = [Arc::new(PreferH3Client::new(h3.clone(), h2.clone()))];
+    let req = msg::build_query("prefer.test", RecordType::A).unwrap();
+    let soon = || {
+        let mut cx = Cx::new(Initiator::App);
+        cx.deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        cx
+    };
+    batch_exchange(&prefer, &req, soon()).await.unwrap();
+
+    h3.mode.store(MODE_SILENT, Ordering::SeqCst);
+    h2.mode.store(MODE_FAST, Ordering::SeqCst);
+    assert!(batch_exchange(&prefer, &req, soon()).await.is_err());
+    let next = batch_exchange(&prefer, &req, soon()).await.unwrap();
+    assert_eq!(msg::answer_ips(&next.msg), vec![ip("10.0.56.2")]);
 }
 
 #[tokio::test]

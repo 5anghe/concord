@@ -138,41 +138,73 @@ pub(crate) fn asks_for_something(value: &Value) -> bool {
     }
 }
 
-fn mesh_section(report: &mut LoadReport, value: Value, templates: &HashSet<String>) -> Result<Map> {
-    let mut mesh = expect_map(value, "mesh")?;
-    section_user_keys(report, "mesh", &mut mesh, &keys::MESH, templates);
-    if let Some(Value::Object(tailscale)) = mesh.get_mut("tailscale") {
-        let tiers = &keys::MESH_TAILSCALE;
-        section_user_keys(report, "mesh.tailscale", tailscale, tiers, templates);
-    }
-    Ok(mesh)
+/// The segments of a `keys::SECTIONS` name; a key holding a dot is never one of them.
+fn section_path(name: &str) -> impl Iterator<Item = &str> {
+    name.split('.').filter(|part| !part.is_empty())
 }
 
-/// An unknown key whose value defines an anchor is a template, which mihomo ignores once its
-/// aliases are expanded, so it is dropped without a warning.
-fn section_user_keys(
-    report: &mut LoadReport,
-    name: &str,
-    user: &mut Map,
-    tiers: &Tiers,
-    templates: &HashSet<String>,
-) {
-    user.retain(|key, value| match tiers.of(key) {
-        Some(Tier::T2) if asks_for_something(value) => {
-            report.warn(
-                "unsupported_key",
-                format!("{name}.{key}"),
-                unsupported_message(name, key),
-            );
-            true
+/// Whether `key` is a field of the fixed section at `path`; `None` where names are the user's.
+fn known_section_key(path: &[String], key: &str) -> Option<bool> {
+    let at = |name: &str| section_path(name).eq(path.iter().map(String::as_str));
+    if let Some((_, tiers)) = keys::SECTIONS.iter().find(|(name, _)| at(name)) {
+        return Some(tiers.of(key).is_some());
+    }
+    let (_, is_field) = keys::FIELD_SECTIONS.iter().find(|(name, _)| at(name))?;
+    Some(is_field(key))
+}
+
+/// Reports the keys of `user`, the section `top`, and of the sections nested in it.
+fn section_warnings(report: &mut LoadReport, top: &str, user: &Map) {
+    for (name, tiers) in keys::SECTIONS {
+        let mut parts = section_path(name);
+        if parts.next() != Some(top) {
+            continue;
         }
-        None if templates.contains(&format!("{name}.{key}")) => false,
-        None => {
-            report.warn("unknown_key", format!("{name}.{key}"), "unknown key");
-            true
+        let nested = parts.try_fold(user, |map, part| match map.get(part) {
+            Some(Value::Object(inner)) => Some(inner),
+            _ => None,
+        });
+        if let Some(map) = nested {
+            section_user_keys(report, name, map, tiers);
         }
-        _ => true,
-    });
+    }
+}
+
+/// Drops unknown keys whose value defined an anchor, once aliases have expanded.
+pub(crate) fn strip_anchored_templates(root: &mut Map, templates: &HashSet<Vec<String>>) {
+    fn walk(map: &mut Map, path: &mut Vec<String>, templates: &HashSet<Vec<String>>) {
+        map.retain(|key, value| {
+            let Some(known) = known_section_key(path, key) else {
+                return true;
+            };
+            path.push(key.clone());
+            let keep = known || !templates.contains(path);
+            if keep && let Value::Object(child) = value {
+                walk(child, path, templates);
+            }
+            path.pop();
+            keep
+        });
+    }
+    if !templates.is_empty() {
+        walk(root, &mut Vec::with_capacity(3), templates);
+    }
+}
+
+fn section_user_keys(report: &mut LoadReport, name: &str, user: &Map, tiers: &Tiers) {
+    for (key, value) in user {
+        match tiers.of(key) {
+            Some(Tier::T2) if asks_for_something(value) => {
+                report.warn(
+                    "unsupported_key",
+                    format!("{name}.{key}"),
+                    unsupported_message(name, key),
+                );
+            }
+            None => report.warn("unknown_key", format!("{name}.{key}"), "unknown key"),
+            _ => {}
+        }
+    }
 }
 
 fn unsupported_message(section: &str, key: &str) -> &'static str {
@@ -219,7 +251,8 @@ impl RawConfig {
         }
     }
 
-    pub fn from_document(doc: ParsedDocument) -> Result<RawConfig> {
+    pub fn from_document(mut doc: ParsedDocument) -> Result<RawConfig> {
+        strip_anchored_templates(&mut doc.root, &doc.anchored);
         let mut raw = RawConfig::bare();
         let mut scalars = Map::new();
         raw.lines = doc.lines;
@@ -253,9 +286,12 @@ impl RawConfig {
                 }
                 "hosts" => raw.hosts = expect_map(value, "hosts")?,
                 name @ ("dns" | "tun" | "sniffer" | "ntp" | "geox-url" | "profile") => {
-                    raw.section(name, value, &doc.anchored)?;
+                    raw.section(name, value)?;
                 }
-                "mesh" => raw.mesh = mesh_section(&mut raw.report, value, &doc.anchored)?,
+                "mesh" => {
+                    raw.mesh = expect_map(value, "mesh")?;
+                    section_warnings(&mut raw.report, "mesh", &raw.mesh);
+                }
                 "experimental" => {
                     let user = expect_map(value, "experimental")?;
                     raw.experimental = keys::overlay(&keys::experimental_defaults(), user);
@@ -282,8 +318,6 @@ impl RawConfig {
                         }
                         raw.extra.insert(key, value);
                     }
-                    // Kept, it would return in the overlay as a plain map that no longer reads as a template.
-                    None if doc.anchored.contains(other) => {}
                     None => {
                         raw.report.warn("unknown_key", other, "unknown key");
                         raw.extra.insert(key, value);
@@ -296,28 +330,17 @@ impl RawConfig {
         Ok(raw)
     }
 
-    fn section(&mut self, name: &str, value: Value, templates: &HashSet<String>) -> Result<()> {
-        let mut user = expect_map(value, name)?;
-        let (slot, defaults, tiers) = match name {
-            "dns" => (&mut self.dns, keys::dns_defaults(), &keys::DNS),
-            "tun" => (&mut self.tun, keys::tun_defaults(), &keys::TUN),
-            "sniffer" => (&mut self.sniffer, keys::sniffer_defaults(), &keys::SNIFFER),
-            "ntp" => (&mut self.ntp, keys::ntp_defaults(), &keys::NTP),
-            "geox-url" => (&mut self.geox_url, keys::geox_defaults(), &keys::GEOX),
-            _ => (&mut self.profile, keys::profile_defaults(), &keys::PROFILE),
+    fn section(&mut self, name: &str, value: Value) -> Result<()> {
+        let user = expect_map(value, name)?;
+        let (slot, defaults) = match name {
+            "dns" => (&mut self.dns, keys::dns_defaults()),
+            "tun" => (&mut self.tun, keys::tun_defaults()),
+            "sniffer" => (&mut self.sniffer, keys::sniffer_defaults()),
+            "ntp" => (&mut self.ntp, keys::ntp_defaults()),
+            "geox-url" => (&mut self.geox_url, keys::geox_defaults()),
+            _ => (&mut self.profile, keys::profile_defaults()),
         };
-        section_user_keys(&mut self.report, name, &mut user, tiers, templates);
-        if name == "dns"
-            && let Some(Value::Object(filter)) = user.get_mut("fallback-filter")
-        {
-            section_user_keys(
-                &mut self.report,
-                "dns.fallback-filter",
-                filter,
-                &keys::FALLBACK_FILTER_TIERS,
-                templates,
-            );
-        }
+        section_warnings(&mut self.report, name, &user);
         *slot = keys::overlay(&defaults, user);
         if name == "sniffer" {
             stringify_sniff_ports(slot);

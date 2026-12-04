@@ -31,7 +31,6 @@ mod rules;
 use rules::{RuleContext, checked_rules};
 
 const RESERVED_PROVIDER: &str = "default";
-const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DEFAULT_GROUP_INTERVAL: u32 = 300;
 
 #[derive(Clone, Debug, Default)]
@@ -313,6 +312,22 @@ fn validate_dialers(proxies: &[ProxyDef], names: &Names) -> Result<()> {
     Ok(())
 }
 
+/// Why `group`'s `use` list is refused, checked in its order as mihomo does.
+fn used_provider_issue(
+    group: &GroupDef,
+    provider_defs: &[ProxyProviderDef],
+    groups: &HashSet<String>,
+) -> Option<String> {
+    group.use_providers.iter().find_map(|provider| {
+        let defined = provider_defs.iter().any(|p| &p.name == provider);
+        if provider == RESERVED_PROVIDER || (!defined && groups.contains(provider)) {
+            Some(format!("proxy group {provider} can't contains in `use`"))
+        } else {
+            (!defined).then(|| format!("{}: '{provider}' not found", group.name))
+        }
+    })
+}
+
 fn resolve_groups(
     raw: &RawConfig,
     names: &mut Names,
@@ -391,16 +406,8 @@ fn resolve_groups(
         if group.proxies.is_empty() && group.use_providers.is_empty() {
             return Err(fail(format!("{}: `use` or `proxies` missing", group.name)));
         }
-        for provider in &group.use_providers {
-            let defined = provider_defs.iter().any(|p| &p.name == provider);
-            if provider == RESERVED_PROVIDER || (!defined && names.groups.contains(provider)) {
-                return Err(fail(format!(
-                    "proxy group {provider} can't contains in `use`"
-                )));
-            }
-            if !defined {
-                return Err(fail(format!("{}: '{provider}' not found", group.name)));
-            }
+        if let Some(issue) = used_provider_issue(group, provider_defs, &names.groups) {
+            return Err(fail(issue));
         }
         let had_proxies = !group.proxies.is_empty();
         let mut kept = Vec::with_capacity(group.proxies.len());
@@ -416,6 +423,9 @@ fn resolve_groups(
             }
         }
         group.proxies = kept;
+        if had_proxies && provider_defs.iter().any(|p| p.name == group.name) {
+            return Err(fail(format!("{}: duplicate provider name", group.name)));
+        }
         if !dropped.is_empty() {
             report.warn(
                 "group_members_dropped",
@@ -441,15 +451,6 @@ fn resolve_groups(
                 ),
             );
             group.default_selected.clear();
-        }
-        if group.url.is_empty() {
-            group.url = group
-                .use_providers
-                .iter()
-                .filter_map(|name| provider_defs.iter().find(|p| &p.name == name))
-                .map(|p| p.health_check.url.clone())
-                .find(|url| !url.is_empty())
-                .unwrap_or_else(|| DEFAULT_TEST_URL.to_string());
         }
         if group.kind != GroupKind::Select && had_proxies && group.interval == 0 {
             group.interval = DEFAULT_GROUP_INTERVAL;
@@ -600,7 +601,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         } else {
             &[]
         };
-        groups.push(GroupDef::global(&proxies, &groups, extra, DEFAULT_TEST_URL));
+        groups.push(GroupDef::global(&proxies, &groups, extra));
     }
 
     let provider_names: HashSet<&str> = rule_providers.iter().map(|p| p.name.as_str()).collect();
@@ -705,7 +706,7 @@ rules:
             profile.groups[1].proxies,
             ["DIRECT", "REJECT", "a", "b", "g"]
         );
-        assert_eq!(profile.groups[0].url, DEFAULT_TEST_URL);
+        assert_eq!(profile.groups[0].url, None);
         assert!(!profile.report.has_warnings());
     }
 
@@ -1223,7 +1224,7 @@ proxy-groups:
             (format!("{profile:?}"), report.warnings)
         };
         let empty = loaded("");
-        for key in ["quic-go-disable-gso", "quic-go-disable-ecn", "fingerprints"] {
+        for key in crate::keys::EXPERIMENTAL_UNREAD {
             for value in ["true", "false", "bogus", "[a]", "{a: 1}", "null"] {
                 let text = format!("experimental:\n  {key}: {value}\n");
                 assert_eq!(loaded(&text), empty, "{key}: {value}");

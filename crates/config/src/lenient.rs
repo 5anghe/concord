@@ -92,11 +92,6 @@ pub fn to_bool(value: &Value) -> Option<bool> {
     }
 }
 
-enum Lookup<'a> {
-    Direct(&'a Map),
-    Folded(HashMap<String, &'a Value>),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ignored {
     pub code: &'static str,
@@ -111,7 +106,8 @@ impl fmt::Display for Ignored {
 }
 
 pub struct Fields<'a> {
-    lookup: Lookup<'a>,
+    map: &'a Map,
+    folded: Option<HashMap<String, &'a Value>>,
     path: String,
     missing: Vec<String>,
     replace_underscore: bool,
@@ -125,8 +121,8 @@ impl<'a> Fields<'a> {
             !key.bytes()
                 .any(|b| b.is_ascii_uppercase() || (replace_underscore && b == b'_'))
         });
-        let lookup = if clean {
-            Lookup::Direct(map)
+        let folded = if clean {
+            None
         } else {
             let mut folded = HashMap::with_capacity(map.len());
             for (key, value) in map {
@@ -136,10 +132,11 @@ impl<'a> Fields<'a> {
                 }
                 folded.entry(key).or_insert(value);
             }
-            Lookup::Folded(folded)
+            Some(folded)
         };
         Fields {
-            lookup,
+            map,
+            folded,
             path: path.to_string(),
             missing: Vec::new(),
             replace_underscore,
@@ -171,9 +168,9 @@ impl<'a> Fields<'a> {
         } else {
             key
         };
-        match &self.lookup {
-            Lookup::Direct(map) => map.get(key),
-            Lookup::Folded(map) => map.get(key).copied(),
+        match &self.folded {
+            None => self.map.get(key),
+            Some(folded) => folded.get(key).copied(),
         }
     }
 
@@ -207,6 +204,17 @@ impl<'a> Fields<'a> {
                 .map(Some)
                 .ok_or_else(|| self.mismatch(key, "string", value)),
         }
+    }
+
+    pub(crate) fn exact_string(&self, key: &str) -> Result<Option<&'a str>> {
+        let value = match self.lookup(key) {
+            Some(value @ (Value::Array(_) | Value::Object(_))) => {
+                return Err(self.mismatch(key, "string", value));
+            }
+            value if self.folded.is_none() => value,
+            _ => self.map.get(key),
+        };
+        Ok(value.and_then(Value::as_str))
     }
 
     pub fn string(&mut self, key: &str) -> Result<String> {
