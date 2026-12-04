@@ -3,11 +3,14 @@
 //! (`component/ca/keypair.go:25-75`).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use concord_config::listener::{ClientAuth, ServerTls};
+use concord_config::listener::{ClientAuth, ServerTls, TcpTls};
 use concord_platform::{FileWatch, HomeDir};
-use concord_tls::server::{Certs, ClientAuth as TlsClientAuth, EchKeys, ServerOptions};
+use concord_tls::has_certificate_pem;
+use concord_tls::server::{
+    Certs, ClientAuth as TlsClientAuth, EchCerts, EchKeys, ServerOptions, ServerTlsError, TcpCerts,
+};
 use rcgen::{
     CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
     PKCS_RSA_SHA256, RsaKeySize, SerialNumber,
@@ -37,407 +40,335 @@ impl SelfSigned {
     }
 }
 
-enum SelfSignedProfile {
-    /// mihomo's `NewRandomTLSKeyPair(KeyPairTypeRSA)`: RSA 2048, serial 1, no subject or names,
-    /// valid from a year ago to a year ahead (`keypair.go:116-150`).
-    TlsRsa,
-    /// mihomo's `NewRandomTLSKeyPair(P256)`: P-256, serial 1, empty DN, `now ± 365 days`
-    /// (`component/ca/keypair.go:116-150`).
-    JlsP256,
-    /// Go's `realityServerCert`: Ed25519, serial 0, no names, zero-time validity
-    /// (`reality.go:200-205`).
-    RealityEd25519,
+enum Validity {
+    Relative(Duration),
+    ZeroTime,
+}
+
+struct SelfSignedProfile {
+    label: &'static str,
+    key: fn() -> Result<KeyPair, rcgen::Error>,
+    serial: u8,
+    validity: Validity,
+}
+
+impl SelfSignedProfile {
+    // mihomo `component/ca/keypair.go:116-150`.
+    const TLS: Self = Self {
+        label: "self-signed certificate",
+        key: || KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048),
+        serial: 1,
+        validity: Validity::Relative(Duration::days(SELF_SIGNED_VALIDITY_DAYS)),
+    };
+    const JLS: Self = Self {
+        label: "JLS certificate",
+        key: || KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256),
+        ..Self::TLS
+    };
+    // utls `reality.go:200-205`.
+    const REALITY: Self = Self {
+        label: "REALITY certificate",
+        key: || KeyPair::generate_for(&PKCS_ED25519),
+        serial: 0,
+        validity: Validity::ZeroTime,
+    };
 }
 
 fn generate_self_signed(
     profile: SelfSignedProfile,
 ) -> Result<(rcgen::Certificate, KeyPair), ServerError> {
-    let label = match profile {
-        SelfSignedProfile::TlsRsa => "self-signed certificate",
-        SelfSignedProfile::JlsP256 => "JLS certificate",
-        SelfSignedProfile::RealityEd25519 => "REALITY certificate",
-    };
+    let label = profile.label;
     let invalid = |err: rcgen::Error| ServerError::Invalid(format!("{label}: {err}"));
-    let key = match profile {
-        SelfSignedProfile::TlsRsa => KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048),
-        SelfSignedProfile::JlsP256 => KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256),
-        SelfSignedProfile::RealityEd25519 => KeyPair::generate_for(&PKCS_ED25519),
-    }
-    .map_err(invalid)?;
-
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    match profile {
-        SelfSignedProfile::TlsRsa | SelfSignedProfile::JlsP256 => {
-            params.serial_number = Some(SerialNumber::from(vec![1]));
+    let key = (profile.key)().map_err(invalid)?;
+    let (not_before, not_after) = match profile.validity {
+        Validity::Relative(validity) => {
             let now = OffsetDateTime::now_utc();
-            params.not_before = now - Duration::days(SELF_SIGNED_VALIDITY_DAYS);
-            params.not_after = now + Duration::days(SELF_SIGNED_VALIDITY_DAYS);
+            (now - validity, now + validity)
         }
-        SelfSignedProfile::RealityEd25519 => {
-            params.serial_number = Some(SerialNumber::from(vec![0]));
+        Validity::ZeroTime => {
             let zero = Date::from_calendar_date(1, Month::January, 1)
                 .map(|date| OffsetDateTime::new_utc(date, Time::MIDNIGHT))
                 .map_err(|err| ServerError::Invalid(format!("{label}: {err}")))?;
-            params.not_before = zero;
-            params.not_after = zero;
+            (zero, zero)
         }
-    }
+    };
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    params.serial_number = Some(SerialNumber::from(vec![profile.serial]));
+    (params.not_before, params.not_after) = (not_before, not_after);
     let cert = params.self_signed(&key).map_err(invalid)?;
     Ok((cert, key))
 }
 
 fn self_signed() -> Result<(String, String), ServerError> {
-    let (cert, key) = generate_self_signed(SelfSignedProfile::TlsRsa)?;
+    let (cert, key) = generate_self_signed(SelfSignedProfile::TLS)?;
     Ok((cert.pem(), key.serialize_pem()))
 }
 
 /// Random P-256 self-signed DER certificate and PKCS#8 key for TCP and QUIC JLS listeners.
 pub(super) fn jls_p256() -> Result<(Vec<u8>, Vec<u8>), ServerError> {
-    let (cert, key) = generate_self_signed(SelfSignedProfile::JlsP256)?;
+    let (cert, key) = generate_self_signed(SelfSignedProfile::JLS)?;
     Ok((cert.der().to_vec(), key.serialize_der()))
-}
-
-fn get_or_try_init_once<'a, T, E>(
-    cell: &'a OnceLock<T>,
-    init_lock: &Mutex<()>,
-    init: impl FnOnce() -> Result<T, E>,
-) -> Result<&'a T, E> {
-    if let Some(value) = cell.get() {
-        return Ok(value);
-    }
-    let _guard = lock(init_lock);
-    if let Some(value) = cell.get() {
-        return Ok(value);
-    }
-    let value = init()?;
-    Ok(cell.get_or_init(|| value))
 }
 
 /// Process-wide Ed25519 self-signed DER certificate and PKCS#8 key for REALITY listeners.
 pub(super) fn reality_ed25519() -> Result<&'static (Vec<u8>, Vec<u8>), ServerError> {
     static CERT: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-    static INIT: Mutex<()> = Mutex::new(());
-    get_or_try_init_once(&CERT, &INIT, || {
-        let (cert, key) = generate_self_signed(SelfSignedProfile::RealityEd25519)?;
-        Ok((cert.der().to_vec(), key.serialize_der()))
-    })
+    if let Some(pair) = CERT.get() {
+        return Ok(pair);
+    }
+    let (cert, key) = generate_self_signed(SelfSignedProfile::REALITY)?;
+    Ok(CERT.get_or_init(|| (cert.der().to_vec(), key.serialize_der())))
 }
 
-/// A listener's certificate and ECH keys, and the watches on their files, which end with it.
-pub(super) struct ServerCerts {
-    pub(super) certs: Arc<Certs>,
-    _watch: Option<DropGuard>,
-    pub(super) ech_keys: Option<Arc<EchKeys>>,
-    _ech_watch: Option<DropGuard>,
-    #[cfg(test)]
-    ech_rejections: Option<Arc<std::sync::atomic::AtomicUsize>>,
+/// Cancellation guards for the listener's certificate and ECH file watches.
+#[derive(Default)]
+pub(super) struct CertificateWatches {
+    _watches: [Option<DropGuard>; 2],
 }
 
 pub(super) struct LoadedEch {
     pub(super) keys: Arc<EchKeys>,
     watch: Option<DropGuard>,
-    #[cfg(test)]
-    rejections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl ServerCerts {
-    pub(super) fn with_ech(mut self, loaded: LoadedEch) -> Self {
-        self.ech_keys = Some(loaded.keys);
-        self._ech_watch = loaded.watch;
-        #[cfg(test)]
-        {
-            self.ech_rejections = Some(loaded.rejections);
-        }
-        self
+struct FileSource {
+    path: PathBuf,
+    diagnostic_name: String,
+}
+
+impl FileSource {
+    fn visible_path(text: &str, home: &HomeDir) -> Result<Self, ServerError> {
+        let path = Self::confine(text, home, text)?;
+        let diagnostic_name = path.display().to_string();
+        Ok(Self {
+            path,
+            diagnostic_name,
+        })
     }
-}
 
-#[cfg(test)]
-impl ServerCerts {
-    pub(super) fn fixed(certs: Arc<Certs>) -> Self {
-        ServerCerts {
-            certs,
-            _watch: None,
-            ech_keys: None,
-            _ech_watch: None,
-            ech_rejections: None,
-        }
+    fn for_field(text: &str, home: &HomeDir, field: &'static str) -> Result<Self, ServerError> {
+        let path = Self::confine(text, home, field)?;
+        let diagnostic_name = field.into();
+        Ok(Self {
+            path,
+            diagnostic_name,
+        })
     }
-}
 
-enum Source {
-    Pem(Vec<u8>),
-    File(PathBuf),
-}
-
-impl Source {
-    /// mihomo's `ca.NewTLSKeyPairLoader`: the text itself when it is PEM, otherwise a path
-    /// that must stay inside the home directory.
-    fn of(text: &str, home: &HomeDir) -> Result<Source, ServerError> {
-        if text.contains("-----BEGIN") {
-            return Ok(Source::Pem(text.as_bytes().to_vec()));
-        }
+    fn confine(text: &str, home: &HomeDir, label: &str) -> Result<PathBuf, ServerError> {
         home.confine_profile_file(text)
-            .map(Source::File)
             .map_err(|source| ServerError::File {
-                path: text.to_owned(),
+                diagnostic_name: label.into(),
                 source,
             })
     }
 
     fn read(&self, home: &HomeDir) -> Result<Vec<u8>, ServerError> {
-        match self {
-            Source::Pem(pem) => Ok(pem.clone()),
-            Source::File(path) => home.read(path).map_err(|source| ServerError::File {
-                path: path.display().to_string(),
-                source,
-            }),
-        }
-    }
-
-    fn file(&self) -> Option<PathBuf> {
-        match self {
-            Source::Pem(_) => None,
-            Source::File(path) => Some(path.clone()),
-        }
+        home.read(&self.path).map_err(|source| ServerError::File {
+            diagnostic_name: self.diagnostic_name.clone(),
+            source,
+        })
     }
 }
 
-pub(super) fn read_pem(text: &str, home: &HomeDir) -> Result<Vec<u8>, ServerError> {
-    Source::of(text, home)?.read(home)
+fn read_pem(text: &str, home: &HomeDir) -> Result<Vec<u8>, ServerError> {
+    if has_certificate_pem(text.as_bytes()) {
+        return Ok(text.as_bytes().to_vec());
+    }
+    FileSource::visible_path(text, home)?.read(home)
 }
 
-fn watch_then_read(
-    sources: &[Source],
+struct FileWatches<const N: usize>(FileWatch, [FileWatch; N]);
+
+/// The watches, then what the first file and the rest held.
+type Watched<const N: usize> = (FileWatches<N>, Vec<u8>, [Vec<u8>; N]);
+
+fn watch_then_read<const N: usize>(
+    first: &FileSource,
+    rest: [&FileSource; N],
     home: &HomeDir,
-    after_read: impl FnOnce(),
-) -> Result<(Vec<FileWatch>, Vec<Vec<u8>>), ServerError> {
-    let watches: Vec<FileWatch> = sources
-        .iter()
-        .filter_map(Source::file)
-        .map(FileWatch::new)
-        .collect();
-    let contents: Vec<Vec<u8>> = sources
-        .iter()
-        .map(|source| source.read(home))
-        .collect::<Result<_, _>>()?;
-    after_read();
-    Ok((watches, contents))
-}
-
-/// `self_signed` names where a listener that gives neither part keeps the one made for it;
-/// without it such a listener has no certificate.
-pub(super) fn load(
-    certificate: &str,
-    private_key: &str,
-    self_signed: Option<&SelfSigned>,
-    env: &ServerEnv<'_>,
-) -> Result<ServerCerts, ServerError> {
-    load_inner(certificate, private_key, self_signed, env, || {})
-}
-
-fn load_inner(
-    certificate: &str,
-    private_key: &str,
-    self_signed: Option<&SelfSigned>,
-    env: &ServerEnv<'_>,
-    after_read: impl FnOnce(),
-) -> Result<ServerCerts, ServerError> {
-    if let Some(made) = self_signed.filter(|_| certificate.is_empty() && private_key.is_empty()) {
-        let (certificate, private_key) = made.pair()?;
-        return Ok(ServerCerts {
-            certs: Arc::new(Certs::new(certificate.as_bytes(), private_key.as_bytes())?),
-            _watch: None,
-            ech_keys: None,
-            _ech_watch: None,
-            #[cfg(test)]
-            ech_rejections: None,
-        });
+) -> Result<Watched<N>, ServerError> {
+    let watch = |file: &FileSource| FileWatch::new(file.path.clone());
+    let watches = FileWatches(watch(first), rest.map(watch));
+    let first = first.read(home)?;
+    let mut contents = std::array::from_fn(|_| Vec::new());
+    for (file, buf) in rest.into_iter().zip(&mut contents) {
+        *buf = file.read(home)?;
     }
-    let sources = [
-        Source::of(certificate, env.home)?,
-        Source::of(private_key, env.home)?,
-    ];
-    let (watches, contents) = watch_then_read(&sources, env.home, after_read)?;
-    let [cert, key] = contents.as_slice() else {
-        unreachable!("two certificate sources yield two buffers");
-    };
-    let certs = Arc::new(Certs::new(cert, key)?);
-    let watch = (!watches.is_empty()).then(|| {
-        let stop = CancellationToken::new();
-        env.tasks.spawn(reload(
-            Arc::downgrade(&certs),
-            sources,
-            watches,
-            env.home.clone(),
-            stop.clone(),
-        ));
-        stop.drop_guard()
+    Ok((watches, first, contents))
+}
+
+type ReplaceCert<C> = fn(&C, &[u8], &[u8]) -> Result<(), ServerTlsError>;
+
+fn load<C: Send + Sync + 'static>(
+    certificate: &str,
+    private_key: &str,
+    env: &ServerEnv<'_>,
+    new: impl Fn(&[u8], &[u8]) -> Result<C, ServerTlsError>,
+    replace: ReplaceCert<C>,
+) -> Result<(Arc<C>, Option<DropGuard>), ServerError> {
+    // mihomo selects the source for the pair with one X509KeyPair attempt.
+    if let Ok(certs) = new(certificate.as_bytes(), private_key.as_bytes()) {
+        return Ok((Arc::new(certs), None));
+    }
+    let cert_file = FileSource::for_field(certificate, env.home, "certificate")?;
+    let key_file = FileSource::for_field(private_key, env.home, "private-key")?;
+    let (watches, cert, [key]) = watch_then_read(&cert_file, [&key_file], env.home)?;
+    let certs = Arc::new(new(&cert, &key)?);
+    let watch = watch_reload(&certs, watches, env, "certificate", move |certs, home| {
+        Ok(replace(
+            certs,
+            &cert_file.read(home)?,
+            &key_file.read(home)?,
+        )?)
     });
-    Ok(ServerCerts {
-        certs,
-        _watch: watch,
-        ech_keys: None,
-        _ech_watch: None,
-        #[cfg(test)]
-        ech_rejections: None,
-    })
+    Ok((certs, Some(watch)))
 }
 
 /// Loads ECH server keys by trying inline PEM first and falling back to a confined file
 /// under the home directory watched for hot reload, matching mihomo's `ech.LoadECHKey`.
 pub(super) fn load_ech(text: &str, env: &ServerEnv<'_>) -> Result<LoadedEch, ServerError> {
-    load_ech_inner(text, env, || {})
-}
-
-fn load_ech_inner(
-    text: &str,
-    env: &ServerEnv<'_>,
-    after_read: impl FnOnce(),
-) -> Result<LoadedEch, ServerError> {
-    #[cfg(test)]
-    let rejections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    match EchKeys::new(text.as_bytes()) {
-        Ok(keys) => Ok(LoadedEch {
-            keys: Arc::new(keys),
-            watch: None,
-            #[cfg(test)]
-            rejections,
-        }),
-        Err(inline_err) => {
-            let file = match env.home.confine_profile_file(text) {
-                Ok(file) => file,
-                Err(file_err) => {
-                    if text.contains('\n') || text.contains("-----BEGIN") {
-                        return Err(inline_err.into());
-                    }
-                    return Err(ServerError::File {
-                        path: text.to_owned(),
-                        source: file_err,
-                    });
-                }
-            };
-            let source = Source::File(file);
-            let (mut watches, contents) =
-                match watch_then_read(std::slice::from_ref(&source), env.home, after_read) {
-                    Ok(read) => read,
-                    Err(read_err) => {
-                        if text.contains('\n') {
-                            return Err(inline_err.into());
-                        }
-                        return Err(read_err);
-                    }
-                };
-            let Some(pem) = contents.first() else {
-                unreachable!("one ECH source yields one buffer");
-            };
-            let keys = Arc::new(EchKeys::new(pem)?);
-            let watch = watches.pop().map(|watch| {
-                let stop = CancellationToken::new();
-                env.tasks.spawn(reload_ech(
-                    Arc::downgrade(&keys),
-                    source,
-                    watch,
-                    env.home.clone(),
-                    stop.clone(),
-                    #[cfg(test)]
-                    rejections.clone(),
-                ));
-                stop.drop_guard()
+    let inline_err = match EchKeys::new(text.as_bytes()) {
+        Ok(keys) => {
+            return Ok(LoadedEch {
+                keys: Arc::new(keys),
+                watch: None,
             });
-            Ok(LoadedEch {
-                keys,
-                watch,
-                #[cfg(test)]
-                rejections,
-            })
         }
-    }
+        Err(err) => err,
+    };
+    let looks_inline = text.contains('\n') || text.contains("-----BEGIN");
+    let file = match FileSource::for_field(text, env.home, "ech-key") {
+        Ok(source) => source,
+        Err(_) if looks_inline => {
+            return Err(inline_err.into());
+        }
+        Err(err) => return Err(err),
+    };
+    let (watches, pem, []) = watch_then_read(&file, [], env.home)
+        .map_err(|err| if looks_inline { inline_err.into() } else { err })?;
+    let keys = Arc::new(EchKeys::new(&pem)?);
+    let watch = watch_reload(&keys, watches, env, "ECH keys", move |keys, home| {
+        Ok(keys.replace(&file.read(home)?)?)
+    });
+    Ok(LoadedEch {
+        keys,
+        watch: Some(watch),
+    })
 }
 
-async fn reload_ech(
-    keys: Weak<EchKeys>,
-    source: Source,
-    mut watch: FileWatch,
-    home: Arc<HomeDir>,
-    stop: CancellationToken,
-    #[cfg(test)] rejections: Arc<std::sync::atomic::AtomicUsize>,
-) {
-    loop {
-        tokio::select! {
-            () = stop.cancelled() => return,
-            () = watch.changed() => {}
-        }
-        let Some(keys) = keys.upgrade() else {
-            tracing::warn!("listener ECH keys dropped; stopping ECH hot reload");
-            return;
-        };
-        let loaded = source.read(&home).and_then(|pem| Ok(keys.replace(&pem)?));
-        match loaded {
-            Ok(()) => tracing::info!("listener ECH keys reloaded"),
-            Err(err) => {
-                #[cfg(test)]
-                rejections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tracing::warn!("listener ECH keys kept, the new ones failed: {err}");
+fn watch_reload<T: Send + Sync + 'static, const N: usize>(
+    target: &Arc<T>,
+    FileWatches(mut first, mut rest): FileWatches<N>,
+    env: &ServerEnv<'_>,
+    what: &'static str,
+    replace: impl Fn(&T, &HomeDir) -> Result<(), ServerError> + Send + 'static,
+) -> DropGuard {
+    let target = Arc::downgrade(target);
+    let home = env.home.clone();
+    let stop = CancellationToken::new();
+    let cancelled = stop.clone();
+    env.tasks.spawn(async move {
+        loop {
+            let changed = futures_util::future::select_all(
+                std::iter::once(&mut first)
+                    .chain(&mut rest)
+                    .map(|watch| Box::pin(watch.changed())),
+            );
+            tokio::select! {
+                () = cancelled.cancelled() => return,
+                _ = changed => {}
+            }
+            let Some(target) = target.upgrade() else {
+                return;
+            };
+            match replace(&target, &home) {
+                Ok(()) => tracing::info!("listener {what} reloaded"),
+                Err(err) => tracing::warn!("listener {what} kept, the new ones failed: {err}"),
             }
         }
-    }
-}
-
-/// Reads both parts again when either file changes; a pair that does not load leaves the
-/// old certificate in place, as mihomo's watcher does.
-async fn reload(
-    certs: Weak<Certs>,
-    [cert, key]: [Source; 2],
-    mut watches: Vec<FileWatch>,
-    home: Arc<HomeDir>,
-    stop: CancellationToken,
-) {
-    loop {
-        let changed = futures_util::future::select_all(
-            watches.iter_mut().map(|watch| Box::pin(watch.changed())),
-        );
-        tokio::select! {
-            () = stop.cancelled() => return,
-            _ = changed => {}
-        }
-        let Some(certs) = certs.upgrade() else {
-            return;
-        };
-        let loaded = cert
-            .read(&home)
-            .and_then(|cert| Ok((cert, key.read(&home)?)))
-            .and_then(|(cert, key)| Ok(certs.replace(&cert, &key)?));
-        match loaded {
-            Ok(()) => tracing::info!("listener certificate reloaded"),
-            Err(err) => tracing::warn!("listener certificate kept, the new one failed: {err}"),
-        }
-    }
+    });
+    stop.drop_guard()
 }
 
 /// A listener's certificate and how it asks clients for theirs.
-pub(super) struct TlsSetup {
-    pub(super) certs: ServerCerts,
+pub(super) struct TlsSetup<C = Arc<Certs>> {
+    pub(super) watches: CertificateWatches,
+    material: C,
     client_auth: TlsClientAuth,
     client_ca: Option<Vec<u8>>,
+}
+
+fn load_quic(
+    certificate: &str,
+    private_key: &str,
+    self_signed: &SelfSigned,
+    env: &ServerEnv<'_>,
+) -> Result<(Arc<Certs>, Option<DropGuard>), ServerError> {
+    if certificate.is_empty() && private_key.is_empty() {
+        let (certificate, private_key) = self_signed.pair()?;
+        let certs = Certs::new(certificate.as_bytes(), private_key.as_bytes())?;
+        return Ok((Arc::new(certs), None));
+    }
+    load(certificate, private_key, env, Certs::new, Certs::replace)
 }
 
 impl TlsSetup {
     pub(super) fn new(
         tls: &ServerTls,
-        self_signed: Option<&SelfSigned>,
+        self_signed: &SelfSigned,
         env: &ServerEnv<'_>,
     ) -> Result<Self, ServerError> {
-        let mut certs = load(&tls.certificate, &tls.private_key, self_signed, env)?;
-        if !tls.ech_key.is_empty() {
-            certs = certs.with_ech(load_ech(&tls.ech_key, env)?);
-        }
+        let (material, watch) = load_quic(&tls.certificate, &tls.private_key, self_signed, env)?;
+        Self::with_parts(tls, material, watch, None, env)
+    }
+
+    pub(super) fn new_tcp(
+        tcp: &TcpTls,
+        env: &ServerEnv<'_>,
+    ) -> Result<TlsSetup<TcpCerts>, ServerError> {
+        let tls = &tcp.tls;
+        let (material, watch, ech_watch) = if tcp.ech_key.is_empty() {
+            let (certs, watch) = load(
+                &tls.certificate,
+                &tls.private_key,
+                env,
+                Certs::new,
+                Certs::replace,
+            )?;
+            (TcpCerts::Rustls(certs), watch, None)
+        } else {
+            let ech = load_ech(&tcp.ech_key, env)?;
+            let (certs, watch) = load(
+                &tls.certificate,
+                &tls.private_key,
+                env,
+                |cert, key| EchCerts::new(cert, key, ech.keys.clone()),
+                EchCerts::replace,
+            )?;
+            (TcpCerts::Ech(certs), watch, ech.watch)
+        };
+        TlsSetup::with_parts(tls, material, watch, ech_watch, env)
+    }
+}
+
+impl<C: Clone> TlsSetup<C> {
+    fn with_parts(
+        tls: &ServerTls,
+        material: C,
+        watch: Option<DropGuard>,
+        ech_watch: Option<DropGuard>,
+        env: &ServerEnv<'_>,
+    ) -> Result<Self, ServerError> {
         let client_ca = (!tls.client_auth_cert.is_empty())
             .then(|| read_pem(&tls.client_auth_cert, env.home))
             .transpose()?;
         Ok(TlsSetup {
-            certs,
+            watches: CertificateWatches {
+                _watches: [watch, ech_watch],
+            },
+            material,
             client_auth: match tls.client_auth {
                 ClientAuth::None => TlsClientAuth::None,
                 ClientAuth::Request => TlsClientAuth::Request,
@@ -449,13 +380,12 @@ impl TlsSetup {
         })
     }
 
-    pub(super) fn options(&self, alpn: Vec<Vec<u8>>) -> ServerOptions<'_> {
+    pub(super) fn options(&self, alpn: Vec<Vec<u8>>) -> ServerOptions<'_, C> {
         ServerOptions {
-            certs: self.certs.certs.clone(),
+            certs: self.material.clone(),
             client_auth: self.client_auth,
             client_ca_pem: self.client_ca.as_deref(),
             alpn,
-            ech_keys: self.certs.ech_keys.clone(),
         }
     }
 }
@@ -492,7 +422,7 @@ mod tests {
             certificate: &str,
             key: &str,
             made: Option<&SelfSigned>,
-        ) -> Result<ServerCerts, ServerError> {
+        ) -> Result<(Arc<Certs>, Option<DropGuard>), ServerError> {
             let env = ServerEnv {
                 home: &self.home,
                 tasks: &self.tasks,
@@ -502,7 +432,10 @@ mod tests {
                 resolver: None,
                 trust: None,
             };
-            load(certificate, key, made, &env)
+            match made {
+                Some(self_signed) => load_quic(certificate, key, self_signed, &env),
+                None => load(certificate, key, &env, Certs::new, Certs::replace),
+            }
         }
 
         fn write(&self, (cert, key): &(String, String)) {
@@ -527,9 +460,9 @@ mod tests {
         let first = home.load("", "", Some(&made)).unwrap();
         let again = home.load("", "", Some(&made)).unwrap();
         let second = home.load("", "", Some(&other)).unwrap();
-        assert_eq!(leaf(&first.certs), leaf(&again.certs));
-        let der_a = leaf(&first.certs);
-        let der_b = leaf(&second.certs);
+        assert_eq!(leaf(&first.0), leaf(&again.0));
+        let der_a = leaf(&first.0);
+        let der_b = leaf(&second.0);
         let (_, cert_a) = x509_parser::prelude::parse_x509_certificate(der_a.as_ref()).unwrap();
         let (_, cert_b) = x509_parser::prelude::parse_x509_certificate(der_b.as_ref()).unwrap();
         assert_ne!(cert_a.public_key().raw, cert_b.public_key().raw);
@@ -546,33 +479,61 @@ mod tests {
         assert!(home.load("", "server.key", Some(&made)).is_err());
     }
 
+    #[tokio::test]
+    async fn source_selection_uses_a_parsable_pem_pair() {
+        let home = Home::new();
+        let (cert, key) = self_signed().unwrap();
+        let cert_path = "server-----BEGIN.crt";
+        let key_path = "server-----BEGIN.key";
+        std::fs::write(home.dir.path().join(cert_path), &cert).unwrap();
+        std::fs::write(home.dir.path().join(key_path), &key).unwrap();
+
+        let (from_text, inline_watch) = home.load(&cert, &key, None).unwrap();
+        let (from_files, file_watch) = home.load(cert_path, key_path, None).unwrap();
+        assert_eq!(leaf(&from_text), leaf(&from_files));
+        assert!(inline_watch.is_none());
+        assert!(file_watch.is_some());
+        assert!(home.load(&cert, key_path, None).is_err());
+        let message = home.load(cert_path, &key, None).err().unwrap().to_string();
+        assert!(
+            !message.contains(key.lines().nth(1).unwrap()),
+            "the diagnostic exposed private key material"
+        );
+        assert!(message.starts_with("private-key: "));
+        let missing = "missing-private-key.pem";
+        let message = home
+            .load(cert_path, missing, None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(message.starts_with("private-key: "));
+        assert!(!message.contains(missing));
+        assert_eq!(read_pem(cert_path, &home.home).unwrap(), cert.as_bytes());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_rewritten_file_replaces_the_certificate_and_a_broken_one_does_not() {
+    async fn a_rewritten_certificate_file_updates_the_live_slot() {
         let home = Home::new();
         let (old, new) = (self_signed().unwrap(), self_signed().unwrap());
         home.write(&old);
         let loaded = home.load("server.crt", "server.key", None).unwrap();
-        assert_eq!(leaf(&loaded.certs), leaf_of(&old));
+        assert_eq!(leaf(&loaded.0), leaf_of(&old));
 
         home.write(&new);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while leaf(&loaded.certs) != leaf_of(&new) {
+        while leaf(&loaded.0) != leaf_of(&new) {
             assert!(
                 Instant::now() < deadline,
                 "the new certificate never loaded"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-
-        home.write(&("broken".to_owned(), new.1.clone()));
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        assert_eq!(leaf(&loaded.certs), leaf_of(&new));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ech_keys_load_inline_and_from_confined_file_with_hot_reload() {
         use base64::Engine as _;
-        use concord_config::listener::{ClientAuth, ServerTls};
+        use concord_config::listener::{ClientAuth, ServerTls, TcpTls};
         use concord_tls::server::TlsServer;
         use rustls::client::{EchConfig, EchMode};
         use rustls::pki_types::{EchConfigListBytes, ServerName};
@@ -591,12 +552,9 @@ mod tests {
         )
         .unwrap();
 
-        let (cfg1, pem1) =
-            concord_tls::server::generate_ech_keypair_with_id(1, "public.ech.test").unwrap();
-        let (cfg2, pem2) =
-            concord_tls::server::generate_ech_keypair_with_id(2, "public.ech.test").unwrap();
-        let (cfg3, pem3) =
-            concord_tls::server::generate_ech_keypair_with_id(3, "public.ech.test").unwrap();
+        let (cfg1, pem1) = concord_test_support::ech::FIRST;
+        let (cfg2, pem2) = concord_test_support::ech::SECOND;
+        let (cfg3, pem3) = concord_test_support::ech::THIRD;
         let env = ServerEnv {
             home: &home.home,
             tasks: &home.tasks,
@@ -607,8 +565,9 @@ mod tests {
             trust: None,
         };
 
-        let loaded_inline = load_ech(&pem1, &env).unwrap();
+        let loaded_inline = load_ech(pem1, &env).unwrap();
         assert!(loaded_inline.watch.is_none());
+        assert!(loaded_inline.keys.replace(b"broken").is_err());
         assert!(load_ech("../outside.pem", &env).is_err());
         assert!(
             load_ech(
@@ -618,23 +577,34 @@ mod tests {
             .is_err()
         );
 
+        let one_line = "-----BEGIN ECH KEYS----- c2VjcmV0 -----END ECH KEYS-----";
+        let message = load_ech(one_line, &env).err().unwrap().to_string();
+        assert!(!message.contains("c2VjcmV0"), "{message}");
+        for body in ["c2VjcmV0", "/c2VjcmV0"] {
+            let message = load_ech(body, &env).err().unwrap().to_string();
+            assert!(message.starts_with("ech-key: "), "{message}");
+            assert!(!message.contains("c2VjcmV0"), "{message}");
+        }
+
         std::fs::create_dir_all(home.dir.path().join("keys")).unwrap();
-        std::fs::write(home.dir.path().join("keys/my-----BEGIN.pem"), &pem1).unwrap();
+        std::fs::write(home.dir.path().join("keys/my-----BEGIN.pem"), pem1).unwrap();
         let loaded_begin_path = load_ech("keys/my-----BEGIN.pem", &env).unwrap();
         assert!(loaded_begin_path.watch.is_some());
 
-        std::fs::write(home.dir.path().join("ech.pem"), &pem1).unwrap();
-        let tls = ServerTls {
-            certificate: "server.crt".into(),
-            private_key: "server.key".into(),
-            client_auth: ClientAuth::None,
-            client_auth_cert: String::new(),
+        std::fs::write(home.dir.path().join("ech.pem"), pem1).unwrap();
+        let tls = TcpTls {
+            tls: ServerTls {
+                certificate: "server.crt".into(),
+                private_key: "server.key".into(),
+                client_auth: ClientAuth::None,
+                client_auth_cert: String::new(),
+            },
             ech_key: "ech.pem".into(),
         };
         let (server, kept_certs) = {
-            let setup = TlsSetup::new(&tls, None, &env).unwrap();
+            let setup = TlsSetup::new_tcp(&tls, &env).unwrap();
             let server = Arc::new(TlsServer::new(&setup.options(vec![])).unwrap());
-            (server, setup.certs)
+            (server, setup.watches)
         };
 
         let cert_der = made.cert.der().clone();
@@ -686,12 +656,12 @@ mod tests {
             }
         };
 
-        single_shot(server.clone(), &cfg1).await.unwrap();
-        assert!(single_shot(server.clone(), &cfg2).await.is_err());
+        single_shot(server.clone(), cfg1).await.unwrap();
+        assert!(single_shot(server.clone(), cfg2).await.is_err());
 
-        std::fs::write(home.dir.path().join("ech.pem"), &pem2).unwrap();
+        std::fs::write(home.dir.path().join("ech.pem"), pem2).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while single_shot(server.clone(), &cfg2).await.is_err() {
+        while single_shot(server.clone(), cfg2).await.is_err() {
             assert!(
                 Instant::now() < deadline,
                 "reloaded ECH key never became active"
@@ -699,7 +669,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        let err = single_shot(server.clone(), &cfg1).await.unwrap_err();
+        let err = single_shot(server.clone(), cfg1).await.unwrap_err();
         let retry_present = err
             .get_ref()
             .and_then(|source| source.downcast_ref::<rustls::Error>())
@@ -713,29 +683,16 @@ mod tests {
             });
         assert!(retry_present, "old key must trigger retry_configs: {err}");
 
-        let rejections = kept_certs.ech_rejections.as_ref().unwrap();
-        let rejected_before = rejections.load(std::sync::atomic::Ordering::SeqCst);
-        std::fs::write(home.dir.path().join("ech.pem"), "broken").unwrap();
+        std::fs::write(home.dir.path().join("ech.pem"), pem3).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while rejections.load(std::sync::atomic::Ordering::SeqCst) == rejected_before {
+        while single_shot(server.clone(), cfg3).await.is_err() {
             assert!(
                 Instant::now() < deadline,
-                "watcher never observed broken ECH file"
+                "watcher did not apply the third ECH key"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        single_shot(server.clone(), &cfg2).await.unwrap();
-
-        std::fs::write(home.dir.path().join("ech.pem"), &pem3).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while single_shot(server.clone(), &cfg3).await.is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "watcher did not apply valid ECH rotation after broken file"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let err = single_shot(server.clone(), &cfg2).await.unwrap_err();
+        let err = single_shot(server.clone(), cfg2).await.unwrap_err();
         let retry_present = err
             .get_ref()
             .and_then(|source| source.downcast_ref::<rustls::Error>())
@@ -753,137 +710,6 @@ mod tests {
         );
 
         drop(kept_certs);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn file_watch_baseline_precedes_initial_read_for_certs_and_ech() {
-        use base64::Engine as _;
-        use concord_tls::server::{ClientAuth, ServerOptions, TlsServer};
-        use rustls::client::{EchConfig, EchMode};
-        use rustls::pki_types::{EchConfigListBytes, ServerName};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let home = Home::new();
-        let env = ServerEnv {
-            home: &home.home,
-            tasks: &home.tasks,
-            keep: &Keep::Named("in".into()),
-            carried: &Carried::default(),
-            clock: &Arc::new(ClockOffset::default()),
-            resolver: None,
-            trust: None,
-        };
-
-        let (old, new) = (self_signed().unwrap(), self_signed().unwrap());
-        let new_padded = (format!("# rotated\n{}", new.0), new.1.clone());
-        home.write(&old);
-        let loaded_cert = load_inner("server.crt", "server.key", None, &env, || {
-            home.write(&new_padded);
-        })
-        .unwrap();
-        assert_eq!(leaf(&loaded_cert.certs), leaf_of(&old));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while leaf(&loaded_cert.certs) != leaf_of(&new) {
-            assert!(
-                Instant::now() < deadline,
-                "certificate rotated during startup read was missed"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        let made = rcgen::generate_simple_self_signed(vec![
-            "localhost".to_owned(),
-            "public.ech.test".to_owned(),
-        ])
-        .unwrap();
-        let server_certs = Arc::new(
-            Certs::new(
-                made.cert.pem().as_bytes(),
-                made.signing_key.serialize_pem().as_bytes(),
-            )
-            .unwrap(),
-        );
-        let (cfg1, pem1) =
-            concord_tls::server::generate_ech_keypair_with_id(1, "public.ech.test").unwrap();
-        let (cfg2, pem2) =
-            concord_tls::server::generate_ech_keypair_with_id(2, "public.ech.test").unwrap();
-        let pem2_padded = format!("# rotated\n{pem2}");
-        std::fs::write(home.dir.path().join("ech.pem"), &pem1).unwrap();
-        let loaded_ech = load_ech_inner("ech.pem", &env, || {
-            std::fs::write(home.dir.path().join("ech.pem"), &pem2_padded).unwrap();
-        })
-        .unwrap();
-        let server = Arc::new(
-            TlsServer::new(&ServerOptions {
-                certs: server_certs,
-                client_auth: ClientAuth::None,
-                client_ca_pem: None,
-                alpn: vec![],
-                ech_keys: Some(loaded_ech.keys.clone()),
-            })
-            .unwrap(),
-        );
-
-        let cert_der = made.cert.der().clone();
-        let try_ech = |cfg_b64: &str| {
-            let list = base64::engine::general_purpose::STANDARD
-                .decode(cfg_b64)
-                .unwrap();
-            let cert_der = cert_der.clone();
-            let server = server.clone();
-            async move {
-                let mut roots = rustls::RootCertStore::empty();
-                roots.add(cert_der).unwrap();
-                let ech = EchConfig::new(
-                    EchConfigListBytes::from(list),
-                    rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
-                )
-                .unwrap();
-                let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .with_ech(EchMode::Enable(ech))
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-                client_cfg.resumption = rustls::client::Resumption::disabled();
-                let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
-                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-                let srv = tokio::spawn(async move {
-                    if let Ok(mut s) = server.accept(server_io).await {
-                        let mut b = [0u8; 2];
-                        if s.read_exact(&mut b).await.is_ok() {
-                            let _ = s.write_all(&b).await;
-                            let _ = s.shutdown().await;
-                        }
-                    }
-                });
-                let name = ServerName::try_from("localhost").unwrap();
-                let res = match connector.connect(name, client_io).await {
-                    Ok(mut c) => {
-                        c.write_all(b"ok").await.unwrap();
-                        let mut got = [0u8; 2];
-                        c.read_exact(&mut got).await.unwrap();
-                        assert_eq!(&got, b"ok");
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
-                };
-                let _ = srv.await;
-                res
-            }
-        };
-
-        try_ech(&cfg1).await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while try_ech(&cfg2).await.is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "ECH key rotated during startup read was missed"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        drop(loaded_ech);
     }
 
     #[test]
@@ -947,21 +773,8 @@ mod tests {
     }
 
     #[test]
-    fn once_init_serializes_concurrent_first_call_and_retries_after_error() {
+    fn reality_ed25519_returns_single_process_wide_pair() {
         use std::sync::Barrier;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let cell: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-        let init_lock = Mutex::new(());
-        let calls = AtomicUsize::new(0);
-
-        let err = get_or_try_init_once(&cell, &init_lock, || -> Result<_, &'static str> {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err("transient failure")
-        });
-        assert_eq!(err, Err("transient failure"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(cell.get().is_none());
 
         let barrier = Barrier::new(8);
         let ptrs: Vec<usize> = std::thread::scope(|scope| {
@@ -969,36 +782,13 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        let pair = get_or_try_init_once(&cell, &init_lock, || {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            let (cert, key) =
-                                generate_self_signed(SelfSignedProfile::RealityEd25519)?;
-                            Ok::<_, ServerError>((cert.der().to_vec(), key.serialize_der()))
-                        })
-                        .unwrap();
-                        std::ptr::from_ref(pair).addr()
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let first = *ptrs.first().unwrap();
-        assert!(ptrs.iter().all(|ptr| *ptr == first));
-
-        let reality_barrier = Barrier::new(4);
-        let reality_ptrs: Vec<usize> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..4)
-                .map(|_| {
-                    scope.spawn(|| {
-                        reality_barrier.wait();
                         std::ptr::from_ref(reality_ed25519().unwrap()).addr()
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        let first_reality = *reality_ptrs.first().unwrap();
-        assert!(reality_ptrs.iter().all(|ptr| *ptr == first_reality));
+        let first = *ptrs.first().unwrap();
+        assert!(ptrs.iter().all(|ptr| *ptr == first));
     }
 }

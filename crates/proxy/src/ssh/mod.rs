@@ -25,7 +25,7 @@ use russh::keys::{
 };
 use russh::{Preferred, SshId};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 
 use self::rsa_key::{RsaSigner, Sign};
 use crate::ctx::{BuildCtx, BuildError};
@@ -79,7 +79,6 @@ struct Ssh {
     host_keys: Vec<Vec<u8>>,
     config: Arc<client::Config>,
     session: SessionSlot<Handle<HostKeys>>,
-    connecting: Mutex<()>,
     tasks: Tasks,
 }
 
@@ -162,7 +161,6 @@ impl Ssh {
         self.session
             .offer(
                 cx,
-                &self.connecting,
                 |handle| !handle.is_closed(),
                 async |cx| self.establish(cx).await,
                 drop,
@@ -475,7 +473,6 @@ pub(crate) fn build(
         host_keys: host_keys(opts)?,
         config: Arc::new(config),
         session: SessionSlot::default(),
-        connecting: Mutex::new(()),
         tasks: ctx.tasks.clone(),
     }))
 }

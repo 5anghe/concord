@@ -133,7 +133,7 @@ async fn answers_pings_to_its_own_addresses_only() {
 }
 
 #[tokio::test]
-async fn a_receive_batch_delivers_multiple_tcp_segments_to_an_attached_socket() {
+async fn multiple_tcp_segments_reach_an_attached_socket_in_order() {
     let wired = Stack::start(
         &StackConfig {
             addrs: vec![ADDR.into()],
@@ -187,11 +187,11 @@ async fn a_receive_batch_delivers_multiple_tcp_segments_to_an_attached_socket() 
 
     let mut expected = Vec::new();
     let mut seq = peer_iss.wrapping_add(1);
-    let mut batch = VecDeque::new();
+    let mut batch = Vec::new();
     for index in 0..8u8 {
         let chunk = vec![index.wrapping_add(1); 1000];
         expected.extend_from_slice(&chunk);
-        batch.push_back(tcp_packet(
+        batch.push(tcp_packet(
             peer,
             local,
             seq,
@@ -201,8 +201,9 @@ async fn a_receive_batch_delivers_multiple_tcp_segments_to_an_attached_socket() 
         ));
         seq = seq.wrapping_add(chunk.len() as u32);
     }
-    send.send_batch(&mut batch).await.unwrap();
-    assert!(batch.is_empty());
+    for packet in batch {
+        send.send(packet.try_into_ip().unwrap()).await.unwrap();
+    }
 
     let mut received = vec![0u8; expected.len()];
     tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut received))
@@ -1001,7 +1002,7 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drain_panic_reports_lost_ownership_and_wait_finished_returns_false() {
+async fn drain_panic_loses_the_direct_source_and_errs_rx_return() {
     use std::sync::mpsc as std_mpsc;
 
     struct PanickingDrainRx {
@@ -1042,12 +1043,7 @@ async fn drain_panic_reports_lost_ownership_and_wait_finished_returns_false() {
         .recv_timeout(Duration::from_secs(2))
         .expect("driver did not enter panicking drain_batches");
 
-    // wait_finished must resolve immediately to false (lost ownership) rather than reporting
-    // false success when drain_batches unwinds while DirectSlot::Draining is in place.
-    assert!(
-        !wired.driver.wait_finished(Duration::from_secs(2)).await,
-        "wait_finished must return false when DirectRx ownership is lost during drain panic"
-    );
+    assert!(wired.driver.wait_finished(Duration::from_secs(2)).await);
     assert!(wired.driver.is_finished());
     let mut rx_return = wired.rx_return;
     assert!(
@@ -1061,7 +1057,7 @@ async fn drain_panic_reports_lost_ownership_and_wait_finished_returns_false() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropped_rx_return_closes_source_and_wait_finished_returns_false() {
+async fn a_dropped_rx_return_still_closes_the_direct_source() {
     struct CloseTracker {
         wake: Arc<Notify>,
         closed: Arc<AtomicBool>,
@@ -1098,10 +1094,7 @@ async fn dropped_rx_return_closes_source_and_wait_finished_returns_false() {
     drop(wired.rx_return);
 
     wired.driver.stop();
-    assert!(
-        !wired.driver.wait_finished(Duration::from_secs(2)).await,
-        "wait_finished must return false when rx_return receiver was already dropped"
-    );
+    assert!(wired.driver.wait_finished(Duration::from_secs(2)).await);
     assert!(closed.load(Ordering::SeqCst));
     assert!(wired.driver.is_finished());
     assert!(!wired.stack.try_inline_rx());

@@ -1,17 +1,16 @@
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use concord_common::CoreError;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::pool::Pool;
 use super::reader::FrameReader;
-use super::session::{CONTROL_WRITE_TIMEOUT, Session};
+use super::session::{CONTROL_WRITE_TIMEOUT, ClientSide, Role, Session};
 use crate::util::lock;
 
 pub(super) struct SessionCloseGuard(Option<Arc<Session>>);
@@ -106,105 +105,74 @@ pub(super) enum Chunk {
     Lent,
 }
 
-#[repr(u8)]
-enum TicketState {
-    Pending = 0,
-    Started = 1,
-    Cancelled = 2,
-}
+/// RAII lease on one outbound frame a server `sid` still owes, counted in its `StreamSlot`.
+pub(super) struct QueuedLease(Option<(u32, Weak<Session>)>);
 
-pub(super) struct WriteTicket {
-    state: AtomicU8,
-    notify: Notify,
-}
+impl QueuedLease {
+    pub(super) const NONE: Self = Self(None);
 
-impl WriteTicket {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: AtomicU8::new(TicketState::Pending as u8),
-            notify: Notify::new(),
-        })
-    }
-
-    pub(super) fn is_pending(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TicketState::Pending as u8
-    }
-
-    pub(super) fn is_cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TicketState::Cancelled as u8
-    }
-
-    fn cas(&self, to: TicketState) -> bool {
-        self.state
-            .compare_exchange(
-                TicketState::Pending as u8,
-                to as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    pub(super) fn start(&self) -> bool {
-        self.cas(TicketState::Started)
-    }
-
-    pub(super) fn cancel(&self) {
-        if self.cas(TicketState::Cancelled) {
-            self.notify.notify_waiters();
+    /// Clients never reuse a `sid`, so only a server stream's frames hold its slot.
+    fn claim(sid: u32, session: &Arc<Session>, queued: &mut usize) -> QueuedLease {
+        if matches!(&session.role, Role::Client(_)) {
+            return QueuedLease::NONE;
         }
+        *queued += 1;
+        QueuedLease(Some((sid, Arc::downgrade(session))))
     }
+}
 
-    pub(super) async fn cancelled(&self) {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.state.load(Ordering::Acquire) == TicketState::Cancelled as u8 {
-                return;
-            }
-            notified.await;
+impl Drop for QueuedLease {
+    fn drop(&mut self) {
+        if let Some((sid, session)) = self.0.take()
+            && let Some(session) = session.upgrade()
+        {
+            lock(&session.streams).release_queued(sid);
         }
     }
 }
 
-fn cancel_tickets(tickets: impl IntoIterator<Item = Arc<WriteTicket>>) {
-    for ticket in tickets {
-        ticket.cancel();
+pub(super) struct MatchedSlot<'a> {
+    sid: u32,
+    session: &'a Arc<Session>,
+    queued: &'a mut usize,
+}
+
+impl MatchedSlot<'_> {
+    pub(super) fn claim(self) -> QueuedLease {
+        QueuedLease::claim(self.sid, self.session, self.queued)
     }
 }
 
 pub(super) struct Entry {
     pub(super) tx: mpsc::Sender<Chunk>,
     pub(super) flow: Arc<Flow>,
-    data_writes: Vec<Arc<WriteTicket>>,
-    #[cfg(feature = "server")]
-    synack: Option<Arc<WriteTicket>>,
 }
 
 impl Entry {
     pub(super) fn new(tx: mpsc::Sender<Chunk>, flow: Arc<Flow>) -> Self {
-        Entry {
-            tx,
-            flow,
-            data_writes: Vec::new(),
-            #[cfg(feature = "server")]
-            synack: None,
-        }
+        Entry { tx, flow }
+    }
+}
+
+pub(super) enum StreamSlot {
+    Open {
+        entry: Entry,
+        queued: usize,
+    },
+    /// A closed stream whose queued frames still hold its `sid` and admission slot.
+    Draining(usize),
+}
+
+impl StreamSlot {
+    pub(super) fn open(entry: Entry) -> Self {
+        Self::Open { entry, queued: 0 }
     }
 
-    fn cancel_synack(&mut self) {
-        #[cfg(feature = "server")]
-        if let Some(ticket) = self.synack.take() {
-            ticket.cancel();
+    pub(super) fn entry(&self) -> Option<&Entry> {
+        match self {
+            Self::Open { entry, .. } => Some(entry),
+            Self::Draining(_) => None,
         }
-    }
-
-    pub(super) fn add_data(&mut self) -> Arc<WriteTicket> {
-        self.data_writes.retain(|t| t.is_pending());
-        let ticket = WriteTicket::new();
-        self.data_writes.push(ticket.clone());
-        ticket
     }
 }
 
@@ -234,9 +202,6 @@ impl FlowState {
     }
 }
 
-#[cfg(test)]
-pub(super) type SyncPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
-
 /// Single owner of per-stream close state and RX-enqueue commitment.
 #[derive(Default)]
 pub(super) struct Flow {
@@ -245,16 +210,6 @@ pub(super) struct Flow {
     pub(super) reads: OnceLock<ReadBufferOptions>,
     wrote: AtomicBool,
     pub(super) draining: AtomicBool,
-    #[cfg(test)]
-    pub(super) before_permit_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    pub(super) after_read_half_give_back: Mutex<Option<SyncPause>>,
-    #[cfg(test)]
-    pub(super) before_queued_write_send: Mutex<Option<SyncPause>>,
-    #[cfg(test)]
-    pub(super) before_owned_write_commit: Mutex<Option<SyncPause>>,
-    #[cfg(test)]
-    pub(super) after_partial_owned_write: Mutex<Option<SyncPause>>,
 }
 
 impl Flow {
@@ -280,10 +235,6 @@ impl Flow {
         let gate = lock(&self.gate);
         if !gate.is_open() {
             return false;
-        }
-        #[cfg(test)]
-        if let Some(hook) = lock(&self.before_permit_send).take() {
-            hook();
         }
         permit.send(chunk);
         true
@@ -321,7 +272,7 @@ pub(super) enum ReleaseAction {
     #[cfg(feature = "server")]
     None,
     Close,
-    Pool(Weak<Pool>),
+    Pool(Arc<ClientSide>),
 }
 
 /// Completed stream removal carrying the exact post-unlock obligations owned by `StreamTable`.
@@ -334,96 +285,70 @@ pub(super) struct ClosePlan {
 pub(super) enum AcceptStream<R> {
     Accepted(R),
     Ignored,
-    LimitExceeded,
+    Rejected,
 }
 
-pub(super) enum Owner {
-    Pooled(Weak<Pool>),
-    #[cfg(feature = "server")]
-    Server,
-}
+pub(super) type FinRequest = (u32, tokio::time::Instant, QueuedLease);
 
-impl Owner {
-    pub(super) fn pool(&self) -> Option<&Weak<Pool>> {
-        match self {
-            Self::Pooled(pool) => Some(pool),
-            #[cfg(feature = "server")]
-            Self::Server => None,
-        }
-    }
-}
-
-pub(super) type FinRequest = (u32, tokio::time::Instant, Arc<WriteTicket>);
-
-/// Single authoritative table of open streams, client monotonic `sid` allocator,
-/// and session ownership, guarded by `Session.streams`.
+/// Server FIN bound: each queued FIN holds one admission slot until it drains.
+/// The FIN channel's fixed capacity caps all open and draining server slots.
 pub(super) struct StreamTable {
-    pub(super) map: HashMap<u32, Entry>,
+    pub(super) map: HashMap<u32, StreamSlot>,
     pub(super) next_sid: Option<u32>,
     fin_tx: mpsc::Sender<FinRequest>,
-    pub(super) fin_in_flight: usize,
-    pub(super) closing: HashMap<u32, (Vec<Arc<WriteTicket>>, Arc<WriteTicket>)>,
-    pub(super) owner: Owner,
-    #[cfg(test)]
-    pub(super) before_local_close: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl StreamTable {
-    pub(super) fn new(owner: Owner, fin_tx: mpsc::Sender<FinRequest>) -> Self {
+    pub(super) fn new(fin_tx: mpsc::Sender<FinRequest>) -> Self {
         StreamTable {
             map: HashMap::new(),
             next_sid: Some(1),
             fin_tx,
-            fin_in_flight: 0,
-            closing: HashMap::new(),
-            owner,
-            #[cfg(test)]
-            before_local_close: None,
         }
     }
 
-    pub(super) fn is_current(&self, sid: u32, flow: &Arc<Flow>) -> bool {
-        self.map
-            .get(&sid)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.flow, flow))
+    pub(super) fn open_entry(&self, sid: u32) -> Option<&Entry> {
+        self.map.get(&sid).and_then(StreamSlot::entry)
     }
 
-    pub(super) fn current_entry_mut(&mut self, sid: u32, flow: &Arc<Flow>) -> Option<&mut Entry> {
-        self.map
-            .get_mut(&sid)
-            .filter(|entry| Arc::ptr_eq(&entry.flow, flow))
+    pub(super) fn match_open<'a>(
+        &'a mut self,
+        sid: u32,
+        flow: &Arc<Flow>,
+        session: &'a Arc<Session>,
+    ) -> Option<MatchedSlot<'a>> {
+        match self.map.get_mut(&sid)? {
+            StreamSlot::Open { entry, queued } if Arc::ptr_eq(&entry.flow, flow) => {
+                Some(MatchedSlot {
+                    sid,
+                    session,
+                    queued,
+                })
+            }
+            _ => None,
+        }
     }
 
-    pub(super) fn register_data(&mut self, sid: u32, flow: &Arc<Flow>) -> Option<Arc<WriteTicket>> {
-        self.current_entry_mut(sid, flow).map(Entry::add_data)
+    fn release_queued(&mut self, sid: u32) {
+        match self.map.get_mut(&sid) {
+            Some(StreamSlot::Open { queued, .. }) => *queued = queued.saturating_sub(1),
+            Some(StreamSlot::Draining(queued)) => {
+                *queued = queued.saturating_sub(1);
+                if *queued == 0 {
+                    self.map.remove(&sid);
+                }
+            }
+            None => {}
+        }
     }
 
-    #[cfg(feature = "server")]
-    pub(super) fn register_synack(
+    pub(super) fn reserve_write(
         &mut self,
         sid: u32,
         flow: &Arc<Flow>,
-    ) -> Option<Arc<WriteTicket>> {
-        let entry = self.current_entry_mut(sid, flow)?;
-        let ticket = WriteTicket::new();
-        entry.synack = Some(ticket.clone());
-        Some(ticket)
-    }
-
-    pub(super) fn fin_done(&mut self, sid: u32, ticket: &Arc<WriteTicket>) {
-        self.fin_in_flight = self.fin_in_flight.saturating_sub(1);
-        if self
-            .closing
-            .get(&sid)
-            .is_some_and(|(_, fin)| Arc::ptr_eq(fin, ticket))
-        {
-            self.closing.remove(&sid);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn fin_channel_empty(&self) -> bool {
-        self.fin_tx.capacity() == concord_transport::MAX_INCOMING_STREAMS
+        session: &Arc<Session>,
+    ) -> Option<QueuedLease> {
+        Some(self.match_open(sid, flow, session)?.claim())
     }
 
     /// Allocates the next strictly monotonic client stream ID using checked arithmetic;
@@ -434,12 +359,12 @@ impl StreamTable {
         Some(sid)
     }
 
-    fn release_action(&self) -> ReleaseAction {
-        match &self.owner {
-            Owner::Pooled(_) if self.next_sid.is_none() => ReleaseAction::Close,
-            Owner::Pooled(pool) => ReleaseAction::Pool(pool.clone()),
+    fn release_action(&self, role: &Role) -> ReleaseAction {
+        match role {
+            Role::Client(_) if self.next_sid.is_none() => ReleaseAction::Close,
+            Role::Client(side) => ReleaseAction::Pool(side.clone()),
             #[cfg(feature = "server")]
-            Owner::Server => ReleaseAction::None,
+            Role::Server(_) => ReleaseAction::None,
         }
     }
 
@@ -449,88 +374,84 @@ impl StreamTable {
         sid: u32,
         make: impl FnOnce() -> (Entry, R),
     ) -> AcceptStream<R> {
-        if self.map.contains_key(&sid) {
-            tracing::debug!(sid, "anytls: ignoring duplicate active SYN");
-            return AcceptStream::Ignored;
+        match self.map.get(&sid) {
+            Some(StreamSlot::Open { .. }) => {
+                tracing::debug!(sid, "anytls: ignoring duplicate active SYN");
+                return AcceptStream::Ignored;
+            }
+            Some(StreamSlot::Draining(_)) => return AcceptStream::Rejected,
+            None => {}
         }
-        if self.map.len() >= concord_transport::MAX_INCOMING_STREAMS {
-            return AcceptStream::LimitExceeded;
-        }
-        if let Some((data, fin)) = self.closing.remove(&sid) {
-            cancel_tickets(data);
-            fin.cancel();
+        if self.map.len() >= self.fin_tx.max_capacity() {
+            return AcceptStream::Rejected;
         }
         let (entry, out) = make();
-        self.map.insert(sid, entry);
+        self.map.insert(sid, StreamSlot::open(entry));
         AcceptStream::Accepted(out)
     }
 
-    /// Removes `sid`, holding `Entry` alive until AFTER `FlowState` is published so no reader
-    /// observes an aborted channel before clean EOF, and enqueues any FIN with its deadline at
-    /// this same close commit point.
-    fn finish(&mut self, sid: u32, close: FlowClose) -> Option<ClosePlan> {
-        let mut entry = self.map.remove(&sid)?;
-        let is_local = matches!(close, FlowClose::Local);
-        let send_fin = is_local || matches!(close, FlowClose::Remote(RemoteClose::Refused(_)));
-        #[cfg(test)]
-        if is_local && let Some(hook) = self.before_local_close.take() {
-            hook();
-        }
+    /// Removes an open `sid`, holding `Entry` alive until AFTER `FlowState` is published so no
+    /// reader observes an aborted channel before clean EOF, enqueues any FIN at this same close
+    /// commit point, and retains the server admission slot as `Draining` until all queued frames
+    /// finish.
+    fn finish(&mut self, sid: u32, close: FlowClose, session: &Arc<Session>) -> Option<ClosePlan> {
+        let (entry, mut queued) = match self.map.remove(&sid)? {
+            StreamSlot::Open { entry, queued } => (entry, queued),
+            draining @ StreamSlot::Draining(_) => {
+                self.map.insert(sid, draining);
+                return None;
+            }
+        };
+        let send_fin = matches!(
+            close,
+            FlowClose::Local | FlowClose::Remote(RemoteClose::Refused(_))
+        );
         entry.flow.close(close);
-        entry.cancel_synack();
-        let mut release = self.release_action();
-        let mut drain_data = std::mem::take(&mut entry.data_writes);
-        if is_local {
-            drain_data.retain(|t| t.is_pending());
-        } else {
-            cancel_tickets(drain_data.drain(..));
-        }
+        let mut release = self.release_action(&session.role);
         if send_fin && !matches!(release, ReleaseAction::Close) {
             let deadline = tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT;
-            let fin = WriteTicket::new();
-            if self.fin_in_flight < concord_transport::MAX_INCOMING_STREAMS
-                && self.fin_tx.try_send((sid, deadline, fin.clone())).is_ok()
-            {
-                self.fin_in_flight += 1;
-                self.closing
-                    .insert(sid, (std::mem::take(&mut drain_data), fin));
+            if let Ok(permit) = self.fin_tx.try_reserve() {
+                permit.send((sid, deadline, QueuedLease::claim(sid, session, &mut queued)));
             } else {
                 release = ReleaseAction::Close;
             }
         }
-        cancel_tickets(drain_data);
+        if queued > 0 && !matches!(release, ReleaseAction::Close) {
+            self.map.insert(sid, StreamSlot::Draining(queued));
+        }
         Some(ClosePlan { entry, release })
     }
 
-    pub(super) fn finish_local(&mut self, sid: u32, flow: &Arc<Flow>) -> Option<ClosePlan> {
-        self.is_current(sid, flow)
-            .then(|| self.finish(sid, FlowClose::Local))
-            .flatten()
+    pub(super) fn finish_local(
+        &mut self,
+        sid: u32,
+        flow: &Arc<Flow>,
+        session: &Arc<Session>,
+    ) -> Option<ClosePlan> {
+        self.match_open(sid, flow, session)?;
+        self.finish(sid, FlowClose::Local, session)
     }
 
-    pub(super) fn finish_remote(&mut self, sid: u32, close: RemoteClose) -> Option<ClosePlan> {
-        let plan = self.finish(sid, FlowClose::Remote(close));
-        if plan.is_none()
-            && let Some((data, _)) = self.closing.get_mut(&sid)
-        {
-            cancel_tickets(data.drain(..));
-        }
-        plan
+    pub(super) fn finish_remote(
+        &mut self,
+        sid: u32,
+        close: RemoteClose,
+        session: &Arc<Session>,
+    ) -> Option<ClosePlan> {
+        self.finish(sid, FlowClose::Remote(close), session)
     }
 
-    pub(super) fn close_all(&mut self) -> (Vec<Entry>, Option<Weak<Pool>>) {
+    pub(super) fn close_all(&mut self) -> Vec<Entry> {
         let mut removed = Vec::with_capacity(self.map.len());
-        for (_, mut entry) in self.map.drain() {
-            entry.cancel_synack();
-            cancel_tickets(entry.data_writes.drain(..));
-            entry.flow.close(FlowClose::SessionAbort);
-            removed.push(entry);
+        for (_, slot) in self.map.drain() {
+            match slot {
+                StreamSlot::Open { entry, .. } => {
+                    entry.flow.close(FlowClose::SessionAbort);
+                    removed.push(entry);
+                }
+                StreamSlot::Draining(_) => {}
+            }
         }
-        self.fin_in_flight = 0;
-        for (_, (data, fin)) in self.closing.drain() {
-            cancel_tickets(data);
-            fin.cancel();
-        }
-        (removed, self.owner.pool().cloned())
+        removed
     }
 }

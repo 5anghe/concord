@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use concord_common::Tasks;
 use tokio::task::JoinHandle;
 
-use super::session::Session;
+use super::session::ClientSession;
 use crate::session_slot::{Resets, Ticket};
 use crate::util::lock;
 
@@ -17,15 +17,13 @@ pub(super) struct Pool {
     min_idle: usize,
     cleaner: Mutex<Option<JoinHandle<()>>>,
     pub(super) tasks: Tasks,
-    #[cfg(test)]
-    pub(super) pause_open_send: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 #[derive(Default)]
 struct Live {
     resets: Resets,
-    idle: Vec<Arc<Session>>,
-    sessions: HashMap<u64, Arc<Session>>,
+    idle: Vec<(ClientSession, Instant)>,
+    sessions: HashMap<u64, ClientSession>,
 }
 
 impl Drop for Pool {
@@ -45,13 +43,7 @@ impl Pool {
             min_idle,
             cleaner: Mutex::new(None),
             tasks,
-            #[cfg(test)]
-            pause_open_send: Mutex::new(None),
         })
-    }
-
-    pub(super) fn disable_reuse(&self) -> bool {
-        self.disable_reuse
     }
 
     #[cfg(test)]
@@ -65,7 +57,7 @@ impl Pool {
     }
 
     #[cfg(test)]
-    pub(super) fn single_session(&self) -> Option<Arc<Session>> {
+    pub(super) fn single_session(&self) -> Option<ClientSession> {
         let all = lock(&self.all);
         if all.sessions.len() == 1 {
             all.sessions.values().next().cloned()
@@ -75,15 +67,15 @@ impl Pool {
     }
 
     /// The newest idle session.
-    pub(super) fn take_idle(&self) -> Option<Arc<Session>> {
+    pub(super) fn take_idle(&self) -> Option<ClientSession> {
         let mut all = lock(&self.all);
         let newest = all
             .idle
             .iter()
             .enumerate()
-            .max_by_key(|(_, session)| session.seq)
+            .max_by_key(|(_, (session, _))| session.client_seq())
             .map(|(index, _)| index)?;
-        Some(all.idle.swap_remove(newest))
+        Some(all.idle.swap_remove(newest).0)
     }
 
     pub(super) fn ticket(&self) -> Ticket {
@@ -92,30 +84,29 @@ impl Pool {
 
     /// Takes in a session dialled under `ticket`. On false a reset ran since or the session is
     /// already closed, and the caller closes the session.
-    pub(super) fn register(&self, session: Arc<Session>, ticket: Ticket) -> bool {
+    pub(super) fn register(&self, session: ClientSession, ticket: Ticket) -> bool {
         let mut all = lock(&self.all);
         if !all.resets.none_since(ticket) || session.is_closed() {
             return false;
         }
-        all.sessions.insert(session.seq, session);
+        all.sessions.insert(session.client_seq(), session);
         true
     }
 
-    pub(super) fn release(&self, session: &Arc<Session>) {
+    pub(super) fn return_idle(&self, seq: u64, close: impl FnOnce()) {
         if self.disable_reuse {
-            session.close();
+            close();
             return;
         }
-        *lock(&session.idle_since) = Instant::now();
         let mut all = lock(&self.all);
-        if all.sessions.contains_key(&session.seq) && !session.is_closed() {
-            all.idle.push(session.clone());
+        if let Some(session) = all.sessions.get(&seq).filter(|s| !s.is_closed()).cloned() {
+            all.idle.push((session, Instant::now()));
         }
     }
 
     pub(super) fn gone(&self, seq: u64) {
         let mut all = lock(&self.all);
-        all.idle.retain(|session| session.seq != seq);
+        all.idle.retain(|(session, _)| session.client_seq() != seq);
         all.sessions.remove(&seq);
     }
 
@@ -157,21 +148,18 @@ impl Pool {
         {
             let mut all = lock(&self.all);
             all.idle
-                .sort_by_key(|session| std::cmp::Reverse(session.seq));
+                .sort_by_key(|(session, _)| std::cmp::Reverse(session.client_seq()));
             let mut active = 0;
-            all.idle.retain(|session| {
-                let mut since = lock(&session.idle_since);
-                if now.duration_since(*since) <= timeout {
-                    active += 1;
-                    return true;
-                }
-                if active < self.min_idle {
+            all.idle.retain_mut(|(session, since)| {
+                if now.duration_since(*since) > timeout {
+                    if active >= self.min_idle {
+                        expired.push(session.clone());
+                        return false;
+                    }
                     *since = now;
-                    active += 1;
-                    return true;
                 }
-                expired.push(session.clone());
-                false
+                active += 1;
+                true
             });
         }
         for session in expired {
@@ -188,6 +176,51 @@ mod tests {
 
     use super::*;
     use crate::anytls::padding::Padding;
+    use crate::anytls::session::Session;
+
+    #[tokio::test]
+    async fn borrows_the_newest_connection_even_if_an_older_one_returns_last() {
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
+        let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
+        let (near, _older_peer) = tokio::io::duplex(4096);
+        let older = Session::start(Box::new(near), 1, &pool, padding.clone(), "");
+        let (near, _newer_peer) = tokio::io::duplex(4096);
+        let newer = Session::start(Box::new(near), 2, &pool, padding, "");
+        for session in [&newer, &older] {
+            assert!(pool.register(session.clone(), pool.ticket()));
+            pool.return_idle(session.client_seq(), || session.close());
+        }
+        assert_eq!(pool.take_idle().unwrap().client_seq(), 2);
+        assert_eq!(pool.take_idle().unwrap().client_seq(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_idle_session_kept_by_the_pool_floor_gets_a_fresh_timeout() {
+        let pool = Pool::new(false, 1, crate::testing::test_tasks());
+        let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
+        let (near, _older_peer) = tokio::io::duplex(4096);
+        let older = Session::start(Box::new(near), 1, &pool, padding.clone(), "");
+        let (near, _newer_peer) = tokio::io::duplex(4096);
+        let newer = Session::start(Box::new(near), 2, &pool, padding, "");
+        for session in [&older, &newer] {
+            assert!(pool.register(session.clone(), pool.ticket()));
+        }
+
+        let timeout = Duration::from_secs(60);
+        pool.return_idle(older.client_seq(), || older.close());
+        lock(&pool.all).idle[0].1 = Instant::now() - timeout - Duration::from_secs(1);
+        pool.clean(timeout);
+        assert!(!older.is_closed(), "the pool floor keeps the older session");
+
+        pool.return_idle(newer.client_seq(), || newer.close());
+        pool.clean(timeout);
+        assert!(
+            !older.is_closed(),
+            "the older session was kept for a fresh timeout"
+        );
+        assert_eq!(pool.take_idle().unwrap().client_seq(), 2);
+        assert_eq!(pool.take_idle().unwrap().client_seq(), 1);
+    }
 
     #[tokio::test]
     async fn reset_clears_idle_and_stale_release_never_reinserts() {
@@ -197,10 +230,10 @@ mod tests {
         let ticket = pool.ticket();
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         assert!(pool.register(session.clone(), ticket));
-        pool.release(&session);
+        pool.return_idle(session.client_seq(), || session.close());
         pool.close_all();
         assert!(pool.take_idle().is_none());
-        pool.release(&session);
+        pool.return_idle(session.client_seq(), || session.close());
         assert!(pool.take_idle().is_none());
     }
 

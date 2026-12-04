@@ -14,8 +14,8 @@ use concord_common::{
 };
 use concord_config::proxy::{Hysteria2Opts, ProxyDef};
 use concord_quic::{
-    BbrProfile, Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_factory,
-    bbr_window, io_error, or_default,
+    BbrProfile, Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_window,
+    io_error, or_default,
 };
 use quinn::congestion::ControllerFactory;
 
@@ -55,12 +55,6 @@ impl Hy2Conn {
     }
 }
 
-#[cfg(test)]
-struct OfferPause {
-    entered: tokio::sync::mpsc::UnboundedSender<Arc<Hy2Conn>>,
-    release: tokio::sync::Notify,
-}
-
 struct Hysteria2 {
     me: Weak<Hysteria2>,
     info: OutboundInfo,
@@ -72,9 +66,6 @@ struct Hysteria2 {
     udp_mtu: usize,
     handshake_timeout: Option<Duration>,
     current: SessionSlot<Hy2Conn>,
-    connecting: tokio::sync::Mutex<()>,
-    #[cfg(test)]
-    after_offer: std::sync::Mutex<Option<Arc<OfferPause>>>,
 }
 
 struct AuthReply {
@@ -180,7 +171,6 @@ impl Hysteria2 {
                 self.current
                     .offer(
                         cx,
-                        &self.connecting,
                         Hy2Conn::alive,
                         async |cx| self.establish(cx).await,
                         |conn| conn.close(),
@@ -220,18 +210,7 @@ impl Hysteria2 {
         crate::quic::open_bi(
             &self.current,
             cx,
-            || async {
-                let conn = self.offer(cx).await?;
-                #[cfg(test)]
-                {
-                    let pause = crate::util::lock(&self.after_offer).clone();
-                    if let Some(pause) = pause {
-                        let _ = pause.entered.send(conn.clone());
-                        pause.release.notified().await;
-                    }
-                }
-                Ok(conn)
-            },
+            || self.offer(cx),
             |conn| &conn.shared.quic.conn,
         )
         .await
@@ -338,7 +317,7 @@ pub(crate) fn transport(
 }
 
 fn initial_controller(opts: &Hysteria2Opts) -> Arc<dyn ControllerFactory + Send + Sync> {
-    bbr_factory(BbrProfile::parse(&opts.bbr_profile), bbr_window(opts.cwnd))
+    BbrProfile::parse(&opts.bbr_profile).hysteria2_factory(bbr_window(opts.cwnd))
 }
 
 fn obfs_spec(opts: &Hysteria2Opts) -> Result<ObfsSpec, BuildError> {
@@ -450,9 +429,6 @@ fn build_hy2(
         handshake_timeout: (opts.handshake_timeout > 0)
             .then(|| Duration::from_secs(u64::from(opts.handshake_timeout))),
         current: SessionSlot::default(),
-        connecting: tokio::sync::Mutex::new(()),
-        #[cfg(test)]
-        after_offer: std::sync::Mutex::new(None),
     }))
 }
 
@@ -820,19 +796,47 @@ mod tests {
         build_hy2(&def, opts, &ctx).unwrap()
     }
 
-    fn arm_offer_pause(
-        built: &Hysteria2,
+    type Opened = (Arc<Hy2Conn>, quinn::SendStream, quinn::RecvStream);
+
+    /// What `open_stream` does, with each of the first `pauses` offered connections held until
+    /// the test releases it.
+    fn open_pausing(
+        built: &Arc<Hysteria2>,
+        env: DialEnv,
+        deadline: Option<tokio::time::Instant>,
+        pauses: usize,
     ) -> (
-        Arc<OfferPause>,
+        tokio::task::JoinHandle<io::Result<Opened>>,
         tokio::sync::mpsc::UnboundedReceiver<Arc<Hy2Conn>>,
+        Arc<tokio::sync::Notify>,
     ) {
         let (entered, entered_rx) = tokio::sync::mpsc::unbounded_channel();
-        let pause = Arc::new(OfferPause {
-            entered,
-            release: tokio::sync::Notify::new(),
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (built, released) = (built.clone(), release.clone());
+        let opening = tokio::spawn(async move {
+            let cx = DialCx::new(&env, Initiator::Other, deadline);
+            let mut offers = 0;
+            crate::quic::open_bi(
+                &built.current,
+                &cx,
+                || {
+                    offers += 1;
+                    let pause = offers <= pauses;
+                    let (built, cx, entered, released) = (&built, &cx, &entered, &released);
+                    async move {
+                        let conn = built.offer(cx).await?;
+                        if pause {
+                            let _ = entered.send(conn.clone());
+                            released.notified().await;
+                        }
+                        Ok(conn)
+                    }
+                },
+                |conn| &conn.shared.quic.conn,
+            )
+            .await
         });
-        *crate::util::lock(&built.after_offer) = Some(pause.clone());
-        (pause, entered_rx)
+        (opening, entered_rx, release)
     }
 
     async fn recv_bounded<T>(rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
@@ -852,35 +856,31 @@ mod tests {
             serde_json::json!({"handshake-timeout": 5}),
         ] {
             let (authenticated, mut peers) = tokio::sync::mpsc::unbounded_channel();
-            let (port, accepted, _server) = accepting_server(move |peer| {
-                let _ = authenticated.send(peer);
-            });
+            let (port, accepted, _server) = accepting_server_tuned(
+                |transport| {
+                    transport.max_concurrent_bidi_streams(1u32.into());
+                },
+                move |peer| {
+                    let _ = authenticated.send(peer);
+                },
+            );
             let built = loopback_hy2(port, extra.clone());
             let env = crate::testing::test_env();
             let cx = DialCx::new(&env, Initiator::Other, None);
             let dst = Address::new("example.com", 443);
 
-            let _warm = built.connect(&cx, &dst).await.unwrap();
+            let live = built.offer(&cx).await.unwrap();
             let peer1 = recv_bounded(&mut peers).await;
-            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+            // Never written, so the server cannot see it and return the only stream credit.
+            let _held = live.shared.quic.conn.open_bi().await.unwrap();
 
-            let (pause, mut entered_rx) = arm_offer_pause(&built);
-            let retrying = {
-                let (built, env, dst) = (built.clone(), env.clone(), dst.clone());
-                tokio::spawn(async move {
-                    let cx = DialCx::new(&env, Initiator::Other, None);
-                    built.connect(&cx, &dst).await
-                })
-            };
-
-            let stale = recv_bounded(&mut entered_rx).await;
+            let mut connecting = built.connect(&cx, &dst);
+            assert!(futures_util::poll!(&mut connecting).is_pending());
             peer1.close(quinn::VarInt::from_u32(7), b"stale peer");
-            stale.shared.quic.conn.closed().await;
-            *crate::util::lock(&built.after_offer) = None;
-            pause.release.notify_one();
 
-            let mut stream = crate::testing::settled(retrying)
+            let mut stream = tokio::time::timeout(Duration::from_secs(5), connecting)
                 .await
+                .expect("the retry never finished")
                 .unwrap_or_else(|err| panic!("{extra}: expected retry to succeed: {err}"));
             assert_eq!(accepted.load(Ordering::SeqCst), 2, "{extra}");
             stream.write_all(b"ping").await.unwrap();
@@ -907,14 +907,7 @@ mod tests {
         let peer1 = recv_bounded(&mut peers).await;
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-        let (pause, mut entered_rx) = arm_offer_pause(&built);
-        let caller_a = {
-            let (built, env, dst) = (built.clone(), env.clone(), dst.clone());
-            tokio::spawn(async move {
-                let cx = DialCx::new(&env, Initiator::Other, None);
-                built.connect(&cx, &dst).await
-            })
-        };
+        let (caller_a, mut entered_rx, release) = open_pausing(&built, env.clone(), None, 1);
 
         let stale = recv_bounded(&mut entered_rx).await;
         peer1.close(quinn::VarInt::from_u32(7), b"stale peer");
@@ -924,8 +917,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&stale, &fresh));
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
 
-        *crate::util::lock(&built.after_offer) = None;
-        pause.release.notify_one();
+        release.notify_one();
 
         let _stream = crate::testing::settled(caller_a).await.unwrap();
         let cached = built.offer(&cx).await.unwrap();
@@ -952,28 +944,23 @@ mod tests {
         let _warm = built.connect(&cx, &dst).await.unwrap();
         let peer1 = recv_bounded(&mut peers).await;
 
-        let (pause, mut entered_rx) = arm_offer_pause(&built);
-        let failing = {
-            let (built, env, dst) = (built.clone(), env.clone(), dst.clone());
-            tokio::spawn(async move {
-                let cx = DialCx::new(&env, Initiator::Other, None);
-                built.connect(&cx, &dst).await.map(drop)
-            })
-        };
+        let (failing, mut entered_rx, release) = open_pausing(&built, env.clone(), None, 2);
 
         let first = recv_bounded(&mut entered_rx).await;
         peer1.close(quinn::VarInt::from_u32(11), b"first gone");
         first.shared.quic.conn.closed().await;
-        pause.release.notify_one();
+        release.notify_one();
 
         let second = recv_bounded(&mut entered_rx).await;
         let peer2 = recv_bounded(&mut peers).await;
         peer2.close(quinn::VarInt::from_u32(22), b"second gone");
         second.shared.quic.conn.closed().await;
-        *crate::util::lock(&built.after_offer) = None;
-        pause.release.notify_one();
+        release.notify_one();
 
-        let err = crate::testing::settled(failing).await.unwrap_err();
+        let err = crate::testing::settled(failing)
+            .await
+            .map(drop)
+            .unwrap_err();
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         assert!(
             err.to_string().contains("second gone"),
@@ -1002,23 +989,19 @@ mod tests {
             let _warm = built.connect(&cx, &dst).await.unwrap();
             let peer1 = recv_bounded(&mut peers).await;
 
-            let (pause, mut entered_rx) = arm_offer_pause(&built);
             let expired = tokio::time::Instant::now();
-            let timed_out = {
-                let (built, env, dst) = (built.clone(), env.clone(), dst.clone());
-                tokio::spawn(async move {
-                    let cx = DialCx::new(&env, Initiator::Other, Some(expired));
-                    built.connect(&cx, &dst).await.map(drop)
-                })
-            };
+            let (timed_out, mut entered_rx, release) =
+                open_pausing(&built, env.clone(), Some(expired), 1);
 
             let stale = recv_bounded(&mut entered_rx).await;
             peer1.close(quinn::VarInt::from_u32(7), b"stale peer");
             stale.shared.quic.conn.closed().await;
-            *crate::util::lock(&built.after_offer) = None;
-            pause.release.notify_one();
+            release.notify_one();
 
-            let err = crate::testing::settled(timed_out).await.unwrap_err();
+            let err = crate::testing::settled(timed_out)
+                .await
+                .map(drop)
+                .unwrap_err();
             assert!(
                 err.to_string().contains("stale peer"),
                 "{extra}: expected first open_bi error to be preserved, got: {err}"
@@ -1121,13 +1104,7 @@ mod tests {
             cwnd < 20_000,
             "winning IPv4 connection kept initial BBR cwnd ({cwnd}) instead of negotiated Brutal"
         );
-        let metrics = conn
-            .shared
-            .quic
-            .congestion()
-            .expect("switchable hysteria2 connection carries its own factory")
-            .metrics()
-            .expect("winning connection built its controller");
+        let metrics = conn.shared.quic.conn.congestion_state().metrics();
         assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
         assert!(metrics.send_quantum.is_some());
 

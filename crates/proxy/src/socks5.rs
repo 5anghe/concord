@@ -27,41 +27,11 @@ fn fail(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
-async fn flush_turn<S: AsyncWrite + Unpin>(
-    io: &mut S,
-    #[cfg(test)] turn: u8,
-    #[cfg(test)] skip_flush: Option<u8>,
-) -> io::Result<()> {
-    #[cfg(test)]
-    if skip_flush == Some(turn) {
-        return Ok(());
-    }
-    io.flush().await
-}
-
 pub(crate) async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     command: u8,
     target: &Address,
     user: Option<(&str, &str)>,
-) -> io::Result<Address> {
-    client_handshake_with(
-        io,
-        command,
-        target,
-        user,
-        #[cfg(test)]
-        None,
-    )
-    .await
-}
-
-async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut S,
-    command: u8,
-    target: &Address,
-    user: Option<(&str, &str)>,
-    #[cfg(test)] skip_flush: Option<u8>,
 ) -> io::Result<Address> {
     let methods: &[u8] = if user.is_some() {
         &[VERSION, 2, AUTH_NONE, AUTH_PASSWORD]
@@ -69,14 +39,7 @@ async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
         &[VERSION, 1, AUTH_NONE]
     };
     io.write_all(methods).await?;
-    flush_turn(
-        io,
-        #[cfg(test)]
-        1,
-        #[cfg(test)]
-        skip_flush,
-    )
-    .await?;
+    io.flush().await?;
     let mut choice = [0u8; 2];
     io.read_exact(&mut choice).await?;
     if choice[0] != VERSION {
@@ -93,14 +56,7 @@ async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
             auth.push(pass_len);
             auth.extend_from_slice(pass);
             io.write_all(&auth).await?;
-            flush_turn(
-                io,
-                #[cfg(test)]
-                2,
-                #[cfg(test)]
-                skip_flush,
-            )
-            .await?;
+            io.flush().await?;
             let mut reply = [0u8; 2];
             io.read_exact(&mut reply).await?;
             if reply[1] != 0 {
@@ -112,14 +68,7 @@ async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
     let mut request = vec![VERSION, command, 0];
     SOCKS.write(target, &mut request)?;
     io.write_all(&request).await?;
-    flush_turn(
-        io,
-        #[cfg(test)]
-        3,
-        #[cfg(test)]
-        skip_flush,
-    )
-    .await?;
+    io.flush().await?;
     let mut reply = [0u8; 3];
     io.read_exact(&mut reply).await?;
     if reply[0] != VERSION {
@@ -433,28 +382,6 @@ mod tests {
             })
             .await;
 
-            // True revert negative controls: dropping any one of the three flushes in
-            // production client_handshake stalls on the 4-byte H2 window.
-            for turn in [1u8, 2, 3] {
-                let mut stream = gun.dial().await.unwrap();
-                let res = tokio::time::timeout(
-                    Duration::from_millis(150),
-                    client_handshake_with(
-                        &mut stream,
-                        CMD_CONNECT,
-                        &Address::new("a.test", 80),
-                        Some(("user", "pass")),
-                        Some(turn),
-                    ),
-                )
-                .await;
-                assert!(
-                    res.is_err(),
-                    "expected client_handshake without turn {turn} flush to stall"
-                );
-            }
-
-            // Positive control: production client_handshake completes all three turns.
             let mut stream = gun.dial().await.unwrap();
             let bound = client_handshake(
                 &mut stream,

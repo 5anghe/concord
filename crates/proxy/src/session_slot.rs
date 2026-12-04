@@ -72,6 +72,7 @@ pub(crate) struct Dial<T> {
 /// A node's one shared connection.
 pub(crate) struct SessionSlot<T> {
     held: Mutex<Held<T>>,
+    dialing: tokio::sync::Mutex<()>,
 }
 
 struct Held<T> {
@@ -88,6 +89,7 @@ impl<T> Default for SessionSlot<T> {
                 conn: None,
                 detached: None,
             }),
+            dialing: tokio::sync::Mutex::default(),
         }
     }
 }
@@ -124,13 +126,12 @@ impl<T> SessionSlot<T> {
         Ok(conn)
     }
 
-    /// The held connection if `usable` says it still is, or the one `establish` makes. `dialing`
-    /// lets one dial run at a time, so the callers that wait for it take what it made.
+    /// The held connection if `usable` says it still is, or the one `establish` makes. One dial
+    /// runs at a time, so the callers that wait for it take what it made.
     /// A barred dial bypasses the shared slot so it never reuses or seeds pooled carriers.
     pub(crate) async fn offer<F>(
         &self,
         cx: &DialCx<'_>,
-        dialing: &tokio::sync::Mutex<()>,
         usable: impl Fn(&T) -> bool,
         establish: F,
         discard: impl FnOnce(Arc<T>),
@@ -144,7 +145,7 @@ impl<T> SessionSlot<T> {
         if let (Some(conn), _) = self.get(&usable) {
             return Ok(conn);
         }
-        let _turn = dialing.lock().await;
+        let _turn = self.dialing.lock().await;
         let (held, ticket) = self.get(&usable);
         if let Some(conn) = held {
             return Ok(conn);
@@ -282,12 +283,11 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let env = crate::testing::test_env();
         let cx = DialCx::new(&env, concord_common::Initiator::Other, None);
-        let (slot, dialing) = (SessionSlot::default(), tokio::sync::Mutex::new(()));
+        let slot = SessionSlot::default();
         let dials = AtomicUsize::new(0);
         let (first, second) = tokio::join!(
             slot.offer(
                 &cx,
-                &dialing,
                 |_| true,
                 async |_| {
                     dials.fetch_add(1, Ordering::SeqCst);
@@ -298,7 +298,6 @@ mod tests {
             ),
             slot.offer(
                 &cx,
-                &dialing,
                 |_| true,
                 async |_| {
                     dials.fetch_add(1, Ordering::SeqCst);
@@ -317,13 +316,12 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let env = crate::testing::test_env();
         let cx = DialCx::new(&env, concord_common::Initiator::Other, None);
-        let (slot, dialing) = (SessionSlot::default(), tokio::sync::Mutex::new(()));
+        let slot = SessionSlot::default();
         let discarded = AtomicBool::new(false);
         let discard = |_| discarded.store(true, Ordering::SeqCst);
         let err = slot
             .offer(
                 &cx,
-                &dialing,
                 |_| true,
                 async |_| {
                     slot.reset();
@@ -397,15 +395,9 @@ mod tests {
         let env = crate::testing::test_env();
         let open = DialCx::new(&env, concord_common::Initiator::Other, None);
         let barred = DialCx::new(&env, concord_common::Initiator::Other, None).barring(TAILSCALE);
-        let (slot, dialing) = (SessionSlot::default(), tokio::sync::Mutex::new(()));
+        let slot = SessionSlot::default();
         let fresh = slot
-            .offer(
-                &barred,
-                &dialing,
-                |_| true,
-                async |_| Ok(Arc::new(7u8)),
-                |_| {},
-            )
+            .offer(&barred, |_| true, async |_| Ok(Arc::new(7u8)), |_| {})
             .await
             .unwrap();
         assert_eq!(*fresh, 7);
@@ -415,24 +407,12 @@ mod tests {
         );
 
         let warm = slot
-            .offer(
-                &open,
-                &dialing,
-                |_| true,
-                async |_| Ok(Arc::new(9u8)),
-                |_| {},
-            )
+            .offer(&open, |_| true, async |_| Ok(Arc::new(9u8)), |_| {})
             .await
             .unwrap();
         assert_eq!(*warm, 9);
         let bypass = slot
-            .offer(
-                &barred,
-                &dialing,
-                |_| true,
-                async |_| Ok(Arc::new(11u8)),
-                |_| {},
-            )
+            .offer(&barred, |_| true, async |_| Ok(Arc::new(11u8)), |_| {})
             .await
             .unwrap();
         assert_eq!(*bypass, 11, "barred dial must bypass warmed pooled carrier");

@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use concord_common::serve::{InboundCx, Peer};
 use concord_common::{Address, BoxStream, InboundInfo};
 use concord_config::listener::MuxServer;
-use concord_transport::{MuxStreamKind, MuxStreamRequest, OnMuxStream};
+use concord_transport::{BRUTAL_EXCHANGE_DOMAIN, MuxStreamKind, MuxStreamRequest, OnMuxStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::flows;
@@ -15,8 +15,6 @@ use super::packets::{self, LengthFrames};
 use crate::addr_codec::SOCKS;
 use crate::uot::AddrFrames;
 use crate::util::parse_bps;
-
-const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
 
 /// A listener's `mux-option`, with its rates read.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -149,7 +147,8 @@ impl Served {
         let dst = request.destination;
         match request.kind {
             MuxStreamKind::Tcp => {
-                if matches!(&dst, Address::Domain(host, _) if host.as_str() == BRUTAL_EXCHANGE) {
+                if matches!(&dst, Address::Domain(host, _) if host.as_str() == BRUTAL_EXCHANGE_DOMAIN)
+                {
                     self.brutal_exchange(stream).await;
                 } else {
                     flows::tcp(stream, dst, inbound, self.peer, &cx, &self.child_mux);
@@ -218,18 +217,13 @@ mod tests {
     use concord_config::listener::MuxBrutal;
     use concord_transport::{MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
 
-    use super::super::quic_testing::Flows;
+    use super::super::quic_testing::{Flows, inbound_cx, inbound_cx_on};
     use super::*;
 
     const PROTOCOLS: [MuxProtocol; 3] = [MuxProtocol::Smux, MuxProtocol::Yamux, MuxProtocol::H2Mux];
 
     fn client(flows: &Arc<Flows>, mux: MuxServer, options: SingMuxOptions) -> Arc<SingMuxClient> {
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(flows.clone());
         let mux = MuxServe::new(&mux);
         let dial: MuxDialFn = Arc::new(move |_| {
             let (near, far) = tokio::io::duplex(1 << 16);
@@ -359,17 +353,9 @@ mod tests {
         use std::time::Duration;
 
         use concord_common::serve::HANDSHAKE_TIMEOUT;
-        use tokio_util::sync::CancellationToken;
-        use tokio_util::task::TaskTracker;
 
-        let tracker = TaskTracker::new();
-        let token = CancellationToken::new();
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: Arc::new(Flows::default()),
-            tasks: concord_common::Tasks::current(tracker.clone(), token.clone()),
-        });
+        let tracked = crate::testing::Tracked::new();
+        let cx = inbound_cx_on(Arc::new(Flows::default()), tracked.tasks.clone());
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
@@ -412,7 +398,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
-        assert!(tracker.len() >= 2, "sing-mux tasks closed too early");
+        assert!(tracked.running() >= 2, "sing-mux tasks closed too early");
 
         tokio::time::advance(Duration::from_millis(200)).await;
         let mut fin = [0u8; 8];
@@ -432,6 +418,6 @@ mod tests {
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
-        assert!(tracker.is_empty());
+        assert_eq!(tracked.running(), 0);
     }
 }

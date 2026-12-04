@@ -18,7 +18,6 @@ use super::underlay::{Event, Out};
 const MIN_WINDOW: u32 = 16;
 const TREE: usize = 4096;
 const SEND_QUEUE: usize = 1024;
-const MAX_OPEN_PAYLOAD: usize = meta::MAX_OPEN_PAYLOAD;
 const ACK_DELAY: Duration = Duration::from_millis(1);
 const RETRANSMISSION_CHECK: Duration = Duration::from_millis(10);
 const MIN_OUTPUT: Duration = Duration::from_millis(1);
@@ -102,7 +101,7 @@ impl SessionRole for Arc<PacketUnderlay> {
     fn classify_out(&self, out: Out) -> Option<OutAction> {
         Some(match out {
             Out::First { data, .. } => OutAction::First {
-                separate_open: self.low_entropy() || data.len() > MAX_OPEN_PAYLOAD,
+                separate_open: meta::separate_open(self.low_entropy(), data.len()),
                 data,
             },
             Out::Data { data, .. } => OutAction::Data(data),
@@ -182,7 +181,6 @@ pub(crate) struct Session<R: SessionRole> {
     id: u32,
     role: R,
     events: mpsc::Sender<Event>,
-    out_rx: mpsc::Receiver<R::Out>,
     in_rx: mpsc::Receiver<Inbound>,
     send_queue: VecDeque<Seg>,
     send_buf: BTreeMap<u32, Seg>,
@@ -215,7 +213,6 @@ impl<R: SessionRole> Session<R> {
         role: R,
         id: u32,
         events: mpsc::Sender<Event>,
-        out_rx: mpsc::Receiver<R::Out>,
         in_rx: mpsc::Receiver<Inbound>,
     ) -> Session<R> {
         let now = Instant::now();
@@ -223,7 +220,6 @@ impl<R: SessionRole> Session<R> {
             id,
             role,
             events,
-            out_rx,
             in_rx,
             send_queue: VecDeque::new(),
             send_buf: BTreeMap::new(),
@@ -246,8 +242,8 @@ impl<R: SessionRole> Session<R> {
         }
     }
 
-    pub(crate) async fn run(mut self) {
-        let end = self.drive().await;
+    pub(crate) async fn run(mut self, out_rx: mpsc::Receiver<R::Out>) {
+        let end = self.drive(out_rx).await;
         tracing::debug!(
             id = self.id,
             sent = self.stats.sent,
@@ -276,7 +272,9 @@ impl<R: SessionRole> Session<R> {
         self.role.on_remove(self.id);
     }
 
-    async fn drive(&mut self) -> End {
+    /// The send queue lives only as long as this loop, so a later write fails even while what
+    /// the peer sent is still being delivered.
+    async fn drive(&mut self, mut out_rx: mpsc::Receiver<R::Out>) -> End {
         loop {
             if let Err(end) = self.output().await {
                 return end;
@@ -301,7 +299,7 @@ impl<R: SessionRole> Session<R> {
                         }
                     }
                 }
-                out = self.out_rx.recv(), if room => match out {
+                out = out_rx.recv(), if room => match out {
                     Some(out) => self.accept(out),
                     None => self.closing = self.closing.or(Some(Instant::now())),
                 },

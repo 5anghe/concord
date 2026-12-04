@@ -18,15 +18,14 @@ use concord_common::Address;
 use concord_common::serve::InboundCx;
 use quinn::AsyncUdpSocket;
 use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
-use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::super::inner::{self, response_from_upstream};
+use super::classify::{classify_datagram, parse_raw_long_header, sign_cid};
 use super::socket::{UdpRateLimiter, send_raw};
 use super::state::{
-    ForwardState, SpawnJob, canonical_peer, classify_datagram, parse_long_header_cids,
-    prepare_formal_fallback, reserve_formal_slot, sign_cid,
+    CaptureClaim, ForwardPhase, ForwardState, IncomingAction, ReplyOutcome, SpawnJob,
 };
 use crate::util::lock;
 
@@ -101,14 +100,17 @@ pub(super) struct UpstreamTarget {
 /// revokes local CID output permission while the stateless HMAC drain window absorbs trailing packets.
 pub(super) struct AuthHandle {
     fwd: Arc<JlsForwarder>,
-    orig_dcid: Option<Vec<u8>>,
+    orig_dcid: ConnectionId,
     initial_scid: [u8; LOCAL_CID_LEN],
 }
 
 impl Drop for AuthHandle {
     fn drop(&mut self) {
-        self.fwd
-            .release_authenticated(self.orig_dcid.as_deref(), self.initial_scid);
+        lock(&self.fwd.state).release_authenticated(
+            self.orig_dcid,
+            self.initial_scid,
+            Instant::now(),
+        );
     }
 }
 
@@ -118,9 +120,8 @@ pub(in crate::server) struct JlsForwarder {
     local_v6: bool,
     cx: Arc<InboundCx>,
     stop: CancellationToken,
-    cid_mac_key: hmac::Key,
-    authenticated_atomic: AtomicUsize,
-    state: Mutex<ForwardState>,
+    authenticated_count: Arc<AtomicUsize>,
+    state: Arc<Mutex<ForwardState>>,
 }
 
 impl JlsForwarder {
@@ -134,14 +135,23 @@ impl JlsForwarder {
         let mut key_bytes = [0u8; 32];
         rand::fill(&mut key_bytes[..]);
         let cid_mac_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+        let authenticated_count = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new_cyclic(|weak| {
+            Mutex::new(ForwardState::new(
+                weak.clone(),
+                upstream,
+                cid_mac_key,
+                authenticated_count.clone(),
+                Instant::now(),
+            ))
+        });
         let fwd = Arc::new(Self {
             raw: Arc::downgrade(raw),
             local_v6,
             cx: cx.clone(),
             stop: stop.clone(),
-            cid_mac_key: cid_mac_key.clone(),
-            authenticated_atomic: AtomicUsize::new(0),
-            state: Mutex::new(ForwardState::new(upstream, cid_mac_key, Instant::now())),
+            authenticated_count,
+            state,
         });
         let sweeper = fwd.clone();
         cx.tasks.spawn(async move {
@@ -158,328 +168,174 @@ impl JlsForwarder {
         fwd
     }
 
-    pub(super) fn cid_generator(self: &Arc<Self>) -> JlsCidGenerator {
+    pub(super) fn cid_generator(&self) -> JlsCidGenerator {
         JlsCidGenerator {
-            cid_mac_key: self.cid_mac_key.clone(),
+            cid_mac_key: lock(&self.state).cid_mac_key(),
         }
     }
 
-    /// Claims the active capture for `(peer, dcid)` once per session; ambiguous keys fail closed.
-    pub(super) fn claim_capture(&self, dcid: &[u8], peer: SocketAddr) -> Option<u64> {
-        let mut guard = lock(&self.state);
-        let flow = guard.authenticating.get_mut(dcid)?;
-        (!flow.claimed && !flow.ambiguous && flow.peer == canonical_peer(peer)).then(|| {
-            flow.claimed = true;
-            flow.id
-        })
+    /// Claims the active capture for `(peer, orig_dcid, client_scid)` once per generation.
+    pub(super) fn claim_capture(
+        &self,
+        peer: SocketAddr,
+        orig_dcid: ConnectionId,
+        client_scid: ConnectionId,
+    ) -> Option<CaptureClaim> {
+        lock(&self.state).claim_capture(peer, orig_dcid, client_scid)
     }
 
-    /// Marks `(orig_dcid, initial_scid)` authenticated and discards the claimed capture.
+    /// Atomically consumes the claimed capture and registers `(orig_dcid, initial_scid)`.
+    /// Returns `None` if TTL sweep already won the capture.
     pub(super) fn authenticate_claimed(
         self: &Arc<Self>,
-        orig_dcid: &[u8],
+        claim: CaptureClaim,
         initial_scid: [u8; LOCAL_CID_LEN],
-        capture_id: Option<u64>,
-    ) -> AuthHandle {
-        let tracked = self.register_auth(orig_dcid, initial_scid, capture_id);
-        AuthHandle {
-            fwd: self.clone(),
-            orig_dcid: tracked.then(|| orig_dcid.to_vec()),
-            initial_scid,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn authenticate(
-        self: &Arc<Self>,
-        peer: SocketAddr,
-        orig_dcid: &[u8],
-        initial_scid: [u8; LOCAL_CID_LEN],
-    ) -> AuthHandle {
-        let id = self.claim_capture(orig_dcid, peer);
-        self.authenticate_claimed(orig_dcid, initial_scid, id)
-    }
-
-    fn register_auth(&self, dcid: &[u8], scid: [u8; LOCAL_CID_LEN], id: Option<u64>) -> bool {
-        let mut guard = lock(&self.state);
-        if let Some(id) = id {
-            let _ = guard.drop_claimed(dcid, id);
-        }
-        *guard.authenticated_cids.entry(scid).or_insert(0) += 1;
-        let tracked = !guard.authenticating.contains_key(dcid);
-        if tracked {
-            *guard
-                .authenticated_orig_dcids
-                .entry(dcid.to_vec())
-                .or_insert(0) += 1;
-        }
-        guard.authenticated_count += 1;
-        self.authenticated_atomic
-            .store(guard.authenticated_count, Ordering::Release);
-        tracked
-    }
-
-    fn release_authenticated(&self, orig_dcid: Option<&[u8]>, initial_scid: [u8; LOCAL_CID_LEN]) {
-        self.release_authenticated_with(orig_dcid, initial_scid, Instant::now);
-    }
-
-    fn release_authenticated_with(
-        &self,
-        orig_dcid: Option<&[u8]>,
-        initial_scid: [u8; LOCAL_CID_LEN],
-        now: impl FnOnce() -> Instant,
-    ) {
-        let mut guard = lock(&self.state);
-        if let Some(count) = guard.authenticated_cids.get_mut(&initial_scid) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                guard.authenticated_cids.remove(&initial_scid);
-            }
-        }
-        if let Some(dcid) = orig_dcid
-            && let Some(c) = guard.authenticated_orig_dcids.get_mut(dcid)
-        {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                guard.authenticated_orig_dcids.remove(dcid);
-            }
-        }
-        guard.authenticated_count = guard.authenticated_count.saturating_sub(1);
-        self.authenticated_atomic
-            .store(guard.authenticated_count, Ordering::Release);
-        if guard.authenticated_count == 0 {
-            guard.last_auth_closed = Some(now());
-        }
+    ) -> Option<AuthHandle> {
+        lock(&self.state)
+            .authenticate_claimed(claim, initial_scid)
+            .then(|| AuthHandle {
+                fwd: self.clone(),
+                orig_dcid: claim.0,
+                initial_scid,
+            })
     }
 
     /// Discards the claimed capture and installs a one-shot `(canonical_peer, client_scid)` close
     /// permit for `Endpoint::initial_close` (fresh SCID after draining the endpoint's route).
-    pub(super) fn permit_rejected_close(&self, orig_dcid: &[u8], capture_id: u64) {
-        let now = Instant::now();
-        let mut guard = lock(&self.state);
-        if let Some(flow) = guard.drop_claimed(orig_dcid, capture_id) {
-            guard.insert_close_permit(flow.peer, flow.client_scid, flow.started, now);
-        }
+    pub(super) fn permit_rejected_close(&self, claim: CaptureClaim) {
+        lock(&self.state).permit_rejected_close(claim, Instant::now());
     }
 
     /// Activates formal camouflage forwarding for the claimed unauthenticated capture.
-    pub(super) fn fallback_claimed(self: &Arc<Self>, orig_dcid: &[u8], capture_id: u64) {
-        let now = Instant::now();
-        let job = {
-            let mut guard = lock(&self.state);
-            let Some(flow) = guard.drop_claimed(orig_dcid, capture_id) else {
-                return;
-            };
-            if flow.overflow || flow.packets.is_empty() {
-                return;
-            }
-            prepare_formal_fallback(&mut guard, flow.peer, flow.packets, now)
-        };
+    pub(super) fn fallback_claimed(self: &Arc<Self>, claim: CaptureClaim) {
+        let job = lock(&self.state).fallback_claimed(claim, Instant::now());
         if let Some(job) = job {
             self.spawn_forwarder(job);
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn fallback(self: &Arc<Self>, peer: SocketAddr, orig_dcid: &[u8]) {
-        if let Some(id) = self.claim_capture(orig_dcid, peer) {
-            self.fallback_claimed(orig_dcid, id);
-        }
-    }
-
     /// Sweeps expired authenticating captures (sending them to fallback) and expired close permits.
     pub(super) fn sweep_expired(self: &Arc<Self>, now: Instant) {
-        let jobs = {
-            let mut guard = lock(&self.state);
-            guard.close_permits.retain(|_, until| *until > now);
-            let expired: Vec<Vec<u8>> = guard
-                .authenticating
-                .iter()
-                .filter(|(_, f)| now.saturating_duration_since(f.started) >= AUTH_CAPTURE_TTL)
-                .map(|(dcid, _)| dcid.clone())
-                .collect();
-            let mut jobs = Vec::new();
-            for dcid in expired {
-                if let Some(flow) = guard.drop_expired(&dcid, now)
-                    && !flow.overflow
-                    && !flow.packets.is_empty()
-                    && let Some(job) =
-                        prepare_formal_fallback(&mut guard, flow.peer, flow.packets, now)
-                {
-                    jobs.push(job);
-                }
-            }
-            guard.retain_active_clients(now);
-            jobs
-        };
+        let jobs = lock(&self.state).sweep_expired(now);
         for job in jobs {
             self.spawn_forwarder(job);
         }
     }
 
     /// Gates outgoing `quinn` packets before JLS authentication.
-    /// Long headers check `authenticated_cids` or consume a one-shot post-auth close permit
-    /// for a QUIC v1 Initial packet addressed to `(canonical destination, client_scid)` (never
-    /// HMAC, so unmatched unauthenticated `Endpoint::initial_close` is dropped); 1-RTT short
-    /// headers check an atomic counter.
     pub(super) fn allow_outgoing(&self, destination: SocketAddr, contents: &[u8]) -> bool {
         let Some(&first) = contents.first() else {
             return false;
         };
         if first & 0x80 != 0 {
-            let Some(cids) = parse_long_header_cids(contents) else {
+            let Some(hdr) = parse_raw_long_header(contents).filter(|h| {
+                h.version == u32::from_be_bytes(QUIC_V1_BYTES) && h.dcid.len() <= MAX_DCID_LEN
+            }) else {
                 return false;
             };
-            let Some(scid) = cids
-                .scid
-                .and_then(|s| <[u8; LOCAL_CID_LEN]>::try_from(&*s).ok())
-            else {
+            let Ok(scid) = <[u8; LOCAL_CID_LEN]>::try_from(hdr.scid) else {
                 return false;
             };
             let mut guard = lock(&self.state);
-            if guard.authenticated_cids.contains_key(&scid) {
-                return true;
-            }
-            if first & 0xf0 == 0xc0 {
-                return guard.take_close_permit(destination, cids.dcid, Instant::now());
-            }
-            false
+            guard.is_authenticated_cid(&scid)
+                || (first & 0xf0 == 0xc0
+                    && guard.take_close_permit(
+                        destination,
+                        ConnectionId::new(hdr.dcid),
+                        Instant::now(),
+                    ))
         } else {
-            // Short header (1-RTT; bit 6 may be 0 under RFC 9287 QUIC Bit Greasing):
-            // `JlsCidGenerator::validate` disables Stateless Resets, and 1-RTT keys are only
-            // installed after JLS authentication.
-            self.authenticated_atomic.load(Ordering::Acquire) > 0
+            self.authenticated_count.load(Ordering::Acquire) > 0
         }
     }
 
-    /// Classifies one incoming UDP datagram (after GRO segment splitting). Returns `true` to
-    /// deliver to `quinn`, or `false` if intercepted by camouflage forwarding or dropped.
-    pub(super) fn on_incoming(self: &Arc<Self>, peer: SocketAddr, data: &[u8]) -> bool {
-        let now = Instant::now();
-        let (deliver, job, evicted) = {
-            let mut guard = lock(&self.state);
-            classify_datagram(&mut guard, peer, data, now)
-        };
+    /// Classifies one incoming UDP datagram (after GRO segment splitting).
+    pub(super) fn on_incoming(self: &Arc<Self>, peer: SocketAddr, data: &[u8]) -> IncomingAction {
+        let (action, job, evicted) =
+            classify_datagram(&mut lock(&self.state), peer, data, Instant::now());
         if let Some(cancel) = evicted {
             cancel.cancel();
         }
         if let Some(job) = job {
             self.spawn_forwarder(job);
         }
-        deliver
+        action
     }
 
-    fn promote_tentative(
-        &self,
-        peer: SocketAddr,
-        seq: u64,
-        tx: mpsc::Sender<Vec<u8>>,
-        now: Instant,
-    ) -> bool {
-        let mut guard = lock(&self.state);
-        let matches = guard.tentatives.get(&peer).is_some_and(|t| t.seq == seq);
-        if !matches || guard.fallbacks.contains_key(&peer) {
-            return false;
-        }
-        if !reserve_formal_slot(&mut guard, peer, now) {
-            return false;
-        }
-        guard.tentatives.remove(&peer);
-        if let Some(client) = guard.client_get_mut(peer) {
-            client.tentatives = client.tentatives.saturating_sub(1);
-        }
-        guard.fallbacks.insert(peer, tx);
-        true
-    }
-
-    fn finish_tentative(&self, peer: SocketAddr, seq: u64) {
-        let mut guard = lock(&self.state);
-        if guard.tentatives.get(&peer).is_some_and(|t| t.seq == seq) {
-            guard.tentatives.remove(&peer);
-            if let Some(client) = guard.client_get_mut(peer) {
-                client.tentatives = client.tentatives.saturating_sub(1);
+    fn release_forward(&self, peer: SocketAddr, phase: &ForwardPhase) {
+        let _dropped_tx = {
+            let mut guard = lock(&self.state);
+            match phase {
+                ForwardPhase::Formal => guard.remove_fallback(peer),
+                ForwardPhase::Tentative { key, seq, .. } => guard.finish_tentative(key, *seq),
             }
-        }
-    }
-
-    fn finish_fallback(&self, peer: SocketAddr) {
-        let mut guard = lock(&self.state);
-        if guard.fallbacks.remove(&peer).is_some()
-            && let Some(client) = guard.client_get_mut(peer)
-        {
-            client.fallbacks = client.fallbacks.saturating_sub(1);
-        }
+        };
     }
 
     fn spawn_forwarder(self: &Arc<Self>, mut job: SpawnJob) {
         let fwd = self.clone();
         self.cx.tasks.spawn(async move {
-            let Some(dst) = Address::parse(&job.upstream.addr) else {
-                if let Some((seq, _, _)) = job.tentative {
-                    fwd.finish_tentative(job.peer, seq);
-                } else {
-                    fwd.finish_fallback(job.peer);
+            if let Some(dst) = Address::parse(&job.upstream.addr) {
+                let mut udp =
+                    inner::dial_udp(&fwd.cx, dst.clone(), job.upstream.proxy, Some(job.peer));
+                let mut up_limiter = UdpRateLimiter::new(job.upstream.rate_limit);
+                let mut down_limiter = UdpRateLimiter::new(job.upstream.rate_limit);
+
+                // Initial captured packets are replayed verbatim (`jls_forwarder.go:1116-1118`, `:1288-1290`).
+                for pkt in job.initial {
+                    udp.send(&pkt);
                 }
-                return;
-            };
-            let mut udp = inner::dial_udp(&fwd.cx, dst.clone(), job.upstream.proxy, Some(job.peer));
-            let mut up_limiter = UdpRateLimiter::new(job.upstream.rate_limit);
-            let mut down_limiter = UdpRateLimiter::new(job.upstream.rate_limit);
+                drop(job.initial_budget);
 
-            // Initial captured packets are replayed verbatim (`jls_forwarder.go:1116-1118`, `:1288-1290`).
-            for pkt in job.initial {
-                udp.send(&pkt);
-            }
+                let idle = tokio::time::sleep(FORWARD_IDLE_TIMEOUT);
+                tokio::pin!(idle);
 
-            let mut promoted = job.tentative.is_none();
-            let cancel = job
-                .tentative
-                .as_ref()
-                .map_or_else(|| fwd.stop.clone(), |(_, c, _)| c.clone());
-            let idle = tokio::time::sleep(FORWARD_IDLE_TIMEOUT);
-            tokio::pin!(idle);
-
-            loop {
-                tokio::select! {
-                    _ = fwd.stop.cancelled() => break,
-                    _ = cancel.cancelled(), if !promoted => break,
-                    _ = &mut idle => break,
-                    maybe_up = job.rx.recv() => {
-                        let Some(pkt) = maybe_up else { break; };
-                        idle.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
-                        if up_limiter.allow(pkt.len()) {
-                            udp.send(&pkt);
+                loop {
+                    tokio::select! {
+                        _ = fwd.stop.cancelled() => break,
+                        _ = job.phase.cancelled() => break,
+                        _ = &mut idle => break,
+                        maybe_up = job.rx.recv() => {
+                            let Some(pkt) = maybe_up else { break; };
+                            idle.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
+                            if up_limiter.allow(pkt.0.len()) {
+                                udp.send(&pkt.0);
+                                job.phase.on_upload_submitted(&fwd.state, &pkt.1);
+                            }
                         }
-                    }
-                    maybe_down = udp.recv() => {
-                        let Some((pkt, from)) = maybe_down else { break; };
-                        if !response_from_upstream(&from, &dst) {
-                            continue;
-                        }
-                        idle.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
-                        if down_limiter.allow(pkt.len())
-                            && send_raw(&fwd.raw, fwd.local_v6, job.peer, &pkt).await.is_err()
-                        {
-                            break;
-                        }
-                        if !promoted
-                            && let Some((seq, _, tx)) = job.tentative.take()
-                        {
-                            if fwd.promote_tentative(job.peer, seq, tx, Instant::now()) {
-                                promoted = true;
-                            } else {
-                                fwd.finish_tentative(job.peer, seq);
-                                return;
+                        maybe_down = udp.recv() => {
+                            let Some((pkt, from)) = maybe_down else { break; };
+                            if !response_from_upstream(&from, &dst) {
+                                continue;
+                            }
+                            idle.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
+                            let allowed = down_limiter.allow(pkt.len());
+                            let sent = allowed && send_raw(&fwd.raw, fwd.local_v6, job.peer, &pkt).await.is_ok();
+                            match &job.phase {
+                                ForwardPhase::Formal => {
+                                    if allowed && !sent {
+                                        break;
+                                    }
+                                }
+                                ForwardPhase::Tentative { key, seq, .. } => {
+                                    match lock(&fwd.state).on_tentative_reply(
+                                        key,
+                                        *seq,
+                                        &pkt,
+                                        sent,
+                                        Instant::now(),
+                                    ) {
+                                        ReplyOutcome::Stay => {}
+                                        ReplyOutcome::Promoted => job.phase = ForwardPhase::Formal,
+                                        ReplyOutcome::Stop => break,
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            if promoted {
-                fwd.finish_fallback(job.peer);
-            } else if let Some((seq, _, _)) = job.tentative {
-                fwd.finish_tentative(job.peer, seq);
-            }
+            fwd.release_forward(job.peer, &job.phase);
         });
     }
 }
@@ -522,15 +378,15 @@ impl JlsForwarder {
         lock(&self.state).captured_bytes_total
     }
 
-    pub(super) fn authenticating_overflow(&self, orig_dcid: &[u8]) -> Option<bool> {
+    pub(super) fn authenticating_overflow(&self, orig_dcid: ConnectionId) -> Option<bool> {
         lock(&self.state)
             .authenticating
-            .get(orig_dcid)
-            .map(|f| f.overflow)
+            .get(&orig_dcid)
+            .map(|f| f.packets.is_none())
     }
 
     pub(super) fn authenticated_count(&self) -> usize {
-        lock(&self.state).authenticated_count
+        self.authenticated_count.load(Ordering::Acquire)
     }
 
     pub(super) fn tentative_count(&self) -> usize {
@@ -546,52 +402,19 @@ impl JlsForwarder {
     }
 
     pub(super) fn has_tentative(&self, peer: SocketAddr) -> bool {
-        lock(&self.state).tentatives.contains_key(&peer)
+        let peer = super::classify::canonical_peer(peer);
+        lock(&self.state).tentatives.keys().any(|k| k.0 == peer)
     }
 
     pub(super) fn has_fallback(&self, peer: SocketAddr) -> bool {
-        lock(&self.state).fallbacks.contains_key(&peer)
+        lock(&self.state)
+            .fallbacks
+            .contains_key(&super::classify::canonical_peer(peer))
     }
 
-    pub(super) fn release_fallback_for_test(&self, peer: SocketAddr) {
-        self.finish_fallback(peer);
-    }
-
-    pub(super) fn register_authenticated_for_test(
-        &self,
-        peer: SocketAddr,
-        orig_dcid: &[u8],
-        initial_scid: [u8; LOCAL_CID_LEN],
-    ) {
-        let id = self.claim_capture(orig_dcid, peer);
-        let _ = self.register_auth(orig_dcid, initial_scid, id);
-    }
-
-    pub(super) fn release_authenticated_with_for_test(
-        &self,
-        orig_dcid: &[u8],
-        initial_scid: [u8; LOCAL_CID_LEN],
-        now: impl FnOnce() -> Instant,
-    ) {
-        self.release_authenticated_with(Some(orig_dcid), initial_scid, now);
-    }
-
-    pub(super) fn state_is_locked_for_test(&self) -> bool {
-        matches!(
-            self.state.try_lock(),
-            Err(std::sync::TryLockError::WouldBlock)
-        )
-    }
-
-    pub(super) fn last_auth_closed_for_test(&self) -> Option<Instant> {
-        lock(&self.state).last_auth_closed
-    }
-
-    pub(super) fn has_close_permit(&self, peer: SocketAddr, client_scid: &[u8]) -> bool {
-        client_scid.len() <= MAX_DCID_LEN
-            && lock(&self.state).close_permits.contains_key(&(
-                super::state::canonical_peer(peer),
-                ConnectionId::new(client_scid),
-            ))
+    pub(super) fn has_close_permit(&self, peer: SocketAddr, client_scid: ConnectionId) -> bool {
+        lock(&self.state)
+            .close_permits
+            .contains_key(&(super::classify::canonical_peer(peer), client_scid))
     }
 }

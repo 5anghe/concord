@@ -69,8 +69,8 @@ impl Outbound for Shadowsocks {
             return uot::session(Box::new(stream), version, hint, self.link.tasks());
         }
         let server = self.link.server_socket(cx).await?;
-        let codec = SsUdp::new(self.key.kind, self.key.key(), self.clock.clone())?
-            .with_identity(self.key.identity_keys())?;
+        let key = &self.key;
+        let codec = SsUdp::new(key.kind, key.key(), key.identity_keys(), self.clock.clone())?;
         let session = UdpRelay::open(&self.link.egress, cx, server, codec, None).await?;
         Ok(Arc::new(session))
     }

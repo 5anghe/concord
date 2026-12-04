@@ -1,10 +1,12 @@
 use std::io;
 
+use super::meta::MAX_PDU;
+use super::pattern::LowEntropy;
 use rand::seq::SliceRandom;
 use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 
-use super::meta::invalid;
+use super::meta::{LowEntropyMeta, TAG_LEN, invalid};
 
 pub(crate) const CHUNK: usize = 8;
 const RECOMMENDED_ASCII: usize = 24;
@@ -113,6 +115,11 @@ pub(crate) fn encoded_len(extracted: usize, mode: u8) -> io::Result<usize> {
     Ok(chunks * CHUNK)
 }
 
+/// The payload one data segment carries.
+pub(crate) fn fragment_size(low: Option<LowEntropy>) -> usize {
+    low.map_or(MAX_PDU, |low| max_fragment(low.mode))
+}
+
 pub(crate) fn max_fragment(mode: u8) -> usize {
     match params(mode) {
         Ok(params) => {
@@ -213,6 +220,23 @@ pub(super) fn encode_low(
         out.extend_from_slice(&chunk.to_be_bytes());
     }
     Ok(out)
+}
+
+/// The sealed payload a low entropy segment's wire bytes carry: its body decoded, its tag
+/// as sent.
+pub(crate) fn restore_sealed(wire: &[u8], low: LowEntropyMeta) -> io::Result<Vec<u8>> {
+    let (body, tag) = wire
+        .split_last_chunk::<TAG_LEN>()
+        .ok_or_else(|| invalid("low entropy payload length"))?;
+    let mut sealed = decode_low(
+        body,
+        usize::from(low.extracted_len),
+        low.mode,
+        low.mask,
+        low.rotation,
+    )?;
+    sealed.extend_from_slice(tag);
+    Ok(sealed)
 }
 
 pub(crate) fn decode_low(

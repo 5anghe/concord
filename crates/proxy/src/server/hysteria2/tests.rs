@@ -1,15 +1,19 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::serve::{ReloadOutcome, UdpEndpointService};
-use concord_common::{ClockOffset, PacketSession};
+use concord_common::{ClockOffset, PacketSession, Tasks};
 use concord_platform::HomeDir;
 use indexmap::IndexMap;
+use quinn::Runtime;
 
 use super::super::packets::{IdleSession, UDP_IDLE};
-use super::super::quic_testing::{Running, close_and_drain, tls_setup, unnamed_tls};
+use super::super::quic_testing::{
+    Flows, Running, client_endpoint, close_and_drain, inbound_cx_on, tls_setup, unnamed_tls,
+};
 use super::*;
 use crate::hysteria2::wire::{UdpHeader, put_udp_header, put_varint, read_varint, tcp_request};
 use crate::server::{Carried, Keep};
@@ -23,6 +27,10 @@ fn home() -> Arc<HomeDir> {
 }
 
 fn new_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Hysteria2 {
+    try_server(cfg, home).unwrap()
+}
+
+fn try_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Result<Hysteria2, ServerError> {
     let tasks = crate::testing::test_tasks();
     let keep = Keep::Named("hy2-test".into());
     let carried = Carried::default();
@@ -36,7 +44,7 @@ fn new_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Hysteria2 {
         resolver: None,
         trust: None,
     };
-    Hysteria2::new(cfg, tls_setup(), &env).unwrap()
+    Hysteria2::new(cfg, tls_setup(), &env)
 }
 
 fn config(users: &[(&str, &str)]) -> Hysteria2Server {
@@ -83,11 +91,16 @@ async fn h3(conn: &quinn::Connection) -> Requests {
 }
 
 async fn authenticate(requests: &mut Requests, password: &str) -> u16 {
+    authenticate_at(requests, password, "0").await
+}
+
+/// Authentication that declares `rx` as the rate the client receives at.
+async fn authenticate_at(requests: &mut Requests, password: &str, rx: &str) -> u16 {
     let request = http::Request::builder()
         .method(http::Method::POST)
         .uri("https://hysteria/auth")
         .header("Hysteria-Auth", password)
-        .header("Hysteria-CC-RX", "0")
+        .header("Hysteria-CC-RX", rx)
         .body(())
         .unwrap();
     let mut exchange = requests.send_request(request).await.unwrap();
@@ -255,19 +268,27 @@ fn the_client_rate_picks_brutal_or_bbr_as_sing_quic_does() {
     }
 }
 
-#[derive(Debug)]
-struct ObservingSocket {
-    inner: Arc<dyn quinn::AsyncUdpSocket>,
-    seen_ports: Arc<Mutex<Vec<u16>>>,
+/// What a test sees and rewrites of the datagrams on a server's socket.
+trait Tap: std::fmt::Debug + Send + Sync + 'static {
+    fn sending(&self, _transmit: &mut quinn::udp::Transmit<'_>) {}
+    fn received(&self, info: &mut quinn::udp::RecvMeta);
 }
 
-impl quinn::AsyncUdpSocket for ObservingSocket {
+#[derive(Debug)]
+struct Tapped<T> {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    tap: T,
+}
+
+impl<T: Tap> quinn::AsyncUdpSocket for Tapped<T> {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
         self.inner.clone().create_io_poller()
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
-        self.inner.try_send(transmit)
+        let mut transmit = transmit.clone();
+        self.tap.sending(&mut transmit);
+        self.inner.try_send(&transmit)
     }
 
     fn poll_recv(
@@ -277,17 +298,13 @@ impl quinn::AsyncUdpSocket for ObservingSocket {
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
-        let mut seen = lock(&self.seen_ports);
-        for info in meta.iter().take(count) {
-            let port = info.addr.port();
-            if seen.last().copied() != Some(port) {
-                seen.push(port);
-            }
+        for info in meta.iter_mut().take(count) {
+            self.tap.received(info);
         }
         Poll::Ready(Ok(count))
     }
 
-    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
 
@@ -304,6 +321,59 @@ impl quinn::AsyncUdpSocket for ObservingSocket {
     }
 }
 
+/// Each source port the server received from, where it differs from the one before.
+#[derive(Debug)]
+struct SeenPorts(Arc<Mutex<Vec<u16>>>);
+
+impl Tap for SeenPorts {
+    fn received(&self, info: &mut quinn::udp::RecvMeta) {
+        let mut seen = lock(&self.0);
+        let port = info.addr.port();
+        if seen.last().copied() != Some(port) {
+            seen.push(port);
+        }
+    }
+}
+
+/// Shows the server the IPv4 client at this address, once set, as a NAT that moved it would.
+#[derive(Debug)]
+struct NatIp(Arc<Mutex<Option<Ipv4Addr>>>);
+
+impl Tap for NatIp {
+    fn sending(&self, transmit: &mut quinn::udp::Transmit<'_>) {
+        if let Some(ip) = *lock(&self.0)
+            && transmit.destination.ip() == IpAddr::V4(ip)
+        {
+            transmit.destination.set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+    }
+
+    fn received(&self, info: &mut quinn::udp::RecvMeta) {
+        if let Some(ip) = *lock(&self.0) {
+            info.addr.set_ip(IpAddr::V4(ip));
+        }
+    }
+}
+
+fn wrap(socket: std::net::UdpSocket) -> Arc<dyn quinn::AsyncUdpSocket> {
+    quinn::TokioRuntime.wrap_udp_socket(socket).unwrap()
+}
+
+/// A QUIC endpoint of `service` on `socket`; the caller accepts from it.
+fn endpoint_on(
+    service: &Hysteria2,
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    tasks: &Tasks,
+) -> quinn::Endpoint {
+    quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(service.server_config(&())),
+        socket,
+        Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
+    )
+    .unwrap()
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "loopback echo server and QUIC endpoint for port-hopping test"
@@ -312,49 +382,24 @@ impl quinn::AsyncUdpSocket for ObservingSocket {
 async fn client_port_hopping_rotates_source_port_across_two_hops() {
     use concord_common::{DialCx, Initiator};
     use concord_config::{Capabilities, ProxyParse, parse_proxy};
-    use quinn::Runtime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::super::quic_testing::Flows;
     use crate::ctx::BuildCtx;
 
-    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        if let Ok((mut peer, _)) = echo_listener.accept().await {
-            let mut buf = [0u8; 64];
-            while let Ok(n) = peer.read(&mut buf).await {
-                if n == 0 || peer.write_all(&buf[..n]).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
+    let echo_addr = concord_test_support::tcp_echo().await;
     let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
     let raw_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = raw_udp.local_addr().unwrap();
     let seen_ports = Arc::new(Mutex::new(Vec::new()));
-    let wrapped: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(ObservingSocket {
-        inner: quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
-        seen_ports: seen_ports.clone(),
+    let wrapped = Arc::new(Tapped {
+        inner: wrap(raw_udp),
+        tap: SeenPorts(seen_ports.clone()),
     });
     let tasks = crate::testing::test_tasks();
-    let endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(service.server_config(&())),
-        wrapped,
-        Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
-    )
-    .unwrap();
+    let endpoint = endpoint_on(&service, wrapped, &tasks);
     let flows = Arc::new(Flows::default());
     flows.forward();
-    let inbound_cx = Arc::new(InboundCx {
-        name: "in".into(),
-        special: None,
-        handler: flows.clone(),
-        tasks: tasks.clone(),
-    });
+    let inbound_cx = inbound_cx_on(flows.clone(), tasks.clone());
     let accept_task = tasks.spawn({
         let endpoint = endpoint.clone();
         let service = service.clone();
@@ -432,11 +477,124 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
     roundtrip(&mut stream, b"after-hop-2").await;
     let port2 = *lock(&seen_ports).last().unwrap();
     assert_ne!(port2, port1, "second hop must rotate client source port");
+    assert_eq!(
+        flows.opened().len(),
+        1,
+        "a hop must not reopen the TCP flow"
+    );
 
     drop(stream);
     drop(outbound);
     endpoint.close(VarInt::from_u32(0), b"");
     accept_task.abort();
+}
+
+/// A client authenticated at a server whose connection state the test holds.
+struct Migrating {
+    server_conn: Arc<Conn>,
+    client_ep: quinn::Endpoint,
+    client_conn: quinn::Connection,
+    requests: Requests,
+    endpoint: quinn::Endpoint,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl Migrating {
+    async fn start(
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        flows: Arc<Flows>,
+        rx: &str,
+    ) -> Migrating {
+        let server_addr = socket.local_addr().unwrap();
+        let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
+        let tasks = crate::testing::test_tasks();
+        let endpoint = endpoint_on(&service, socket, &tasks);
+        let inbound_cx = inbound_cx_on(flows, tasks.clone());
+
+        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel::<Arc<Conn>>();
+        let accept_task = tasks.spawn({
+            let endpoint = endpoint.clone();
+            async move {
+                let incoming = endpoint.accept().await.unwrap();
+                let peer = Peer {
+                    src: incoming.remote_address(),
+                    local: server_addr,
+                };
+                let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic()));
+                let config = Arc::new(service.connection_config(Some(controllers.clone())));
+                let conn = incoming.accept_with(config).unwrap().await.unwrap();
+                let (routed, for_h3) = mpsc::channel(1);
+                let server_conn = Arc::new(Conn {
+                    server: service,
+                    conn,
+                    peer,
+                    cx: inbound_cx,
+                    controllers,
+                    auth: watch::channel(Auth::Pending).0,
+                    sessions: Sessions::default(),
+                });
+                let _ = conn_tx.send(server_conn.clone());
+                tokio::join!(
+                    server_conn.http(for_h3),
+                    server_conn.streams(routed),
+                    server_conn.datagrams()
+                );
+            }
+        });
+
+        let client_ep = client_endpoint(SocketAddr::new(server_addr.ip(), 0), b"h3");
+        let client_conn = client_ep
+            .connect(server_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let server_conn = tokio::time::timeout(Duration::from_secs(5), conn_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut requests = h3(&client_conn).await;
+        assert_eq!(authenticate_at(&mut requests, "secret", rx).await, AUTH_OK);
+        Migrating {
+            server_conn,
+            client_ep,
+            client_conn,
+            requests,
+            endpoint,
+            accept_task,
+        }
+    }
+
+    /// The pacing negotiated at authentication: Brutal at the declared rate, else BBR.
+    fn assert_pacing(&self, brutal: bool, when: &str) {
+        let conn = &self.server_conn.conn;
+        let metrics = conn.congestion_state().metrics();
+        if brutal {
+            assert_eq!(
+                metrics.pacing_rate,
+                Some(10_000 * 8),
+                "{when}: lost Brutal pacing rate"
+            );
+            assert!(
+                metrics.send_quantum.is_some(),
+                "{when}: lost Brutal send_quantum"
+            );
+            let cwnd = conn.stats().path.cwnd;
+            assert!(cwnd < 20_000, "{when}: server cwnd reverted to {cwnd}");
+        } else {
+            assert!(
+                metrics.pacing_rate.is_some(),
+                "{when}: BBR reverted to cubic (pacing_rate=None)"
+            );
+            assert!(metrics.send_quantum.is_none(), "{when}");
+        }
+    }
+
+    fn close(self) {
+        drop(self.requests);
+        self.client_conn.close(VarInt::from_u32(0), b"");
+        self.endpoint.close(VarInt::from_u32(0), b"");
+        self.accept_task.abort();
+    }
 }
 
 #[allow(
@@ -445,322 +603,53 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
 )]
 #[tokio::test]
 async fn ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr() {
-    use std::net::Ipv6Addr;
-
-    use quinn::Runtime;
-
-    use super::super::quic_testing::Flows;
-
     for (rx_header, expect_brutal) in [("10000", true), ("0", false)] {
-        let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
         let raw_udp = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        let server_addr = raw_udp.local_addr().unwrap();
-        let tasks = crate::testing::test_tasks();
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(service.server_config(&())),
-            quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
-            Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
-        )
-        .unwrap();
         let flows = Arc::new(Flows::default());
-        let inbound_cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: tasks.clone(),
-        });
+        let run = Migrating::start(wrap(raw_udp), flows.clone(), rx_header).await;
+        run.assert_pacing(expect_brutal, "before IPv6 migration");
 
-        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel::<Arc<Conn>>();
-        let accept_task = tasks.spawn({
-            let endpoint = endpoint.clone();
-            let service = service.clone();
-            let inbound_cx = inbound_cx.clone();
-            async move {
-                let incoming = endpoint.accept().await.unwrap();
-                let peer = Peer {
-                    src: incoming.remote_address(),
-                    local: server_addr,
-                };
-                let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic()));
-                let config = Arc::new(service.connection_config(Some(controllers.clone())));
-                let conn = incoming.accept_with(config).unwrap().await.unwrap();
-                let (routed, for_h3) = mpsc::channel(1);
-                let server_conn = Arc::new(Conn {
-                    server: service,
-                    conn,
-                    peer,
-                    cx: inbound_cx,
-                    controllers,
-                    auth: watch::channel(Auth::Pending).0,
-                    sessions: Sessions::default(),
-                });
-                let _ = conn_tx.send(server_conn.clone());
-                tokio::join!(
-                    server_conn.http(for_h3),
-                    server_conn.streams(routed),
-                    server_conn.datagrams()
-                );
-            }
-        });
-
-        let client_ep = super::super::quic_testing::client_endpoint(
-            std::net::SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0),
-            b"h3",
-        );
-        let client_conn = client_ep
-            .connect(server_addr, "localhost")
-            .unwrap()
-            .await
-            .unwrap();
-        let server_conn = tokio::time::timeout(Duration::from_secs(5), conn_rx)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let mut requests = h3(&client_conn).await;
-        let request = http::Request::builder()
-            .method(http::Method::POST)
-            .uri("https://hysteria/auth")
-            .header("Hysteria-Auth", "secret")
-            .header("Hysteria-CC-RX", rx_header)
-            .body(())
-            .unwrap();
-        let mut exchange = requests.send_request(request).await.unwrap();
-        exchange.finish().await.unwrap();
-        let status = exchange.recv_response().await.unwrap().status().as_u16();
-        assert_eq!(status, AUTH_OK);
-
-        let before = server_conn.controllers.metrics().unwrap();
-        if expect_brutal {
-            assert_eq!(before.pacing_rate, Some(10_000 * 8));
-            assert!(before.send_quantum.is_some());
-            assert!(server_conn.conn.stats().path.cwnd < 20_000);
-        } else {
-            assert!(before.pacing_rate.is_some());
-            assert!(before.send_quantum.is_none());
-        }
-
-        let old_port = server_conn.conn.remote_address().port();
+        let old_port = run.server_conn.conn.remote_address().port();
         let next_udp = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let new_port = next_udp.local_addr().unwrap().port();
         assert_ne!(new_port, old_port);
-        client_ep.rebind(next_udp).unwrap();
+        run.client_ep.rebind(next_udp).unwrap();
 
-        requests_tcp(&client_conn).await;
+        requests_tcp(&run.client_conn).await;
         flows.wait_for(1).await;
         assert_eq!(
-            server_conn.conn.remote_address().port(),
+            run.server_conn.conn.remote_address().port(),
             new_port,
             "server must have migrated to the new IPv6 client port"
         );
 
-        let after = server_conn.controllers.metrics().unwrap();
-        if expect_brutal {
-            assert_eq!(
-                after.pacing_rate,
-                Some(10_000 * 8),
-                "IPv6 migration lost Brutal pacing rate"
-            );
-            assert!(
-                after.send_quantum.is_some(),
-                "IPv6 migration lost Brutal send_quantum"
-            );
-            assert!(
-                server_conn.conn.stats().path.cwnd < 20_000,
-                "IPv6 migration reverted server cwnd to {}",
-                server_conn.conn.stats().path.cwnd
-            );
-        } else {
-            assert!(
-                after.pacing_rate.is_some(),
-                "IPv6 migration reverted BBR back to cubic (pacing_rate=None)"
-            );
-            assert!(after.send_quantum.is_none());
-        }
-
-        drop(requests);
-        client_conn.close(VarInt::from_u32(0), b"");
-        endpoint.close(VarInt::from_u32(0), b"");
-        accept_task.abort();
-    }
-}
-
-#[derive(Debug)]
-struct NatIpSocket {
-    inner: Arc<dyn quinn::AsyncUdpSocket>,
-    peer_ip: Arc<Mutex<Option<std::net::Ipv4Addr>>>,
-}
-
-impl quinn::AsyncUdpSocket for NatIpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        self.inner.clone().create_io_poller()
-    }
-
-    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
-        let mut mapped = transmit.clone();
-        if let Some(ip) = *lock(&self.peer_ip)
-            && mapped.destination.ip() == std::net::IpAddr::V4(ip)
-        {
-            mapped
-                .destination
-                .set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        }
-        self.inner.try_send(&mapped)
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [io::IoSliceMut<'_>],
-        meta: &mut [quinn::udp::RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
-        if let Some(ip) = *lock(&self.peer_ip) {
-            for info in meta.iter_mut().take(count) {
-                info.addr.set_ip(std::net::IpAddr::V4(ip));
-            }
-        }
-        Poll::Ready(Ok(count))
-    }
-
-    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
-    }
-
-    fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
+        run.assert_pacing(expect_brutal, "after IPv6 migration");
+        run.close();
     }
 }
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "loopback IPv4 IP-change migration test via NatIpSocket"
+    reason = "loopback IPv4 IP-change migration test via a NAT tap"
 )]
 #[tokio::test]
 async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
-    use std::net::{IpAddr, Ipv4Addr};
-
-    use quinn::Runtime;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    use super::super::quic_testing::Flows;
-
     let migrated_ip = Ipv4Addr::new(198, 51, 100, 2);
 
     for (rx_header, expect_brutal) in [("10000", true), ("0", false)] {
-        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_addr = echo_listener.local_addr().unwrap();
-        let echo_task = tokio::spawn(async move {
-            while let Ok((mut peer, _)) = echo_listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    while let Ok(n) = peer.read(&mut buf).await {
-                        if n == 0 || peer.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-
-        let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
+        let echo_addr = concord_test_support::tcp_echo().await;
         let raw_udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let server_addr = raw_udp.local_addr().unwrap();
         let peer_ip = Arc::new(Mutex::new(None));
-        let wrapped: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(NatIpSocket {
-            inner: quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
-            peer_ip: peer_ip.clone(),
+        let wrapped = Arc::new(Tapped {
+            inner: wrap(raw_udp),
+            tap: NatIp(peer_ip.clone()),
         });
-        let tasks = crate::testing::test_tasks();
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(service.server_config(&())),
-            wrapped,
-            Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
-        )
-        .unwrap();
         let flows = Arc::new(Flows::default());
         flows.forward();
-        let inbound_cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: tasks.clone(),
-        });
-
-        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel::<Arc<Conn>>();
-        let accept_task = tasks.spawn({
-            let endpoint = endpoint.clone();
-            let service = service.clone();
-            let inbound_cx = inbound_cx.clone();
-            async move {
-                let incoming = endpoint.accept().await.unwrap();
-                let peer = Peer {
-                    src: incoming.remote_address(),
-                    local: server_addr,
-                };
-                let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic()));
-                let config = Arc::new(service.connection_config(Some(controllers.clone())));
-                let conn = incoming.accept_with(config).unwrap().await.unwrap();
-                let (routed, for_h3) = mpsc::channel(1);
-                let server_conn = Arc::new(Conn {
-                    server: service,
-                    conn,
-                    peer,
-                    cx: inbound_cx,
-                    controllers,
-                    auth: watch::channel(Auth::Pending).0,
-                    sessions: Sessions::default(),
-                });
-                let _ = conn_tx.send(server_conn.clone());
-                tokio::join!(
-                    server_conn.http(for_h3),
-                    server_conn.streams(routed),
-                    server_conn.datagrams()
-                );
-            }
-        });
-
-        let client_ep = super::super::quic_testing::client_endpoint(
-            std::net::SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
-            b"h3",
-        );
-        let client_conn = client_ep
-            .connect(server_addr, "localhost")
-            .unwrap()
-            .await
-            .unwrap();
-        let server_conn = tokio::time::timeout(Duration::from_secs(5), conn_rx)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let mut requests = h3(&client_conn).await;
-        let request = http::Request::builder()
-            .method(http::Method::POST)
-            .uri("https://hysteria/auth")
-            .header("Hysteria-Auth", "secret")
-            .header("Hysteria-CC-RX", rx_header)
-            .body(())
-            .unwrap();
-        let mut exchange = requests.send_request(request).await.unwrap();
-        exchange.finish().await.unwrap();
-        assert_eq!(
-            exchange.recv_response().await.unwrap().status().as_u16(),
-            AUTH_OK
-        );
+        let run = Migrating::start(wrapped, flows, rx_header).await;
 
         // Exercise a TCP stream before migrating IPv4 address.
-        let (mut send, mut recv) = client_conn.open_bi().await.unwrap();
+        let (mut send, mut recv) = run.client_conn.open_bi().await.unwrap();
         let mut req = tcp_request(&echo_addr.to_string());
         let payload = b"before-ip-change";
         req.extend_from_slice(payload);
@@ -781,15 +670,7 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
             .unwrap();
         assert_eq!(&echoed, payload);
 
-        let before = server_conn.controllers.metrics().unwrap();
-        if expect_brutal {
-            assert_eq!(before.pacing_rate, Some(10_000 * 8));
-            assert!(before.send_quantum.is_some());
-            assert!(server_conn.conn.stats().path.cwnd < 20_000);
-        } else {
-            assert!(before.pacing_rate.is_some());
-            assert!(before.send_quantum.is_none());
-        }
+        run.assert_pacing(expect_brutal, "before IPv4 IP change");
 
         // Flip perceived client IPv4 address to trigger Quinn PathData::new migration.
         *lock(&peer_ip) = Some(migrated_ip);
@@ -801,42 +682,15 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
             .unwrap();
         assert_eq!(&tail, b"after-ip-change");
         assert_eq!(
-            server_conn.conn.remote_address().ip(),
+            run.server_conn.conn.remote_address().ip(),
             IpAddr::V4(migrated_ip),
             "server must have migrated to the new IPv4 address"
         );
 
-        let after = server_conn.controllers.metrics().unwrap();
-        if expect_brutal {
-            assert_eq!(
-                after.pacing_rate,
-                Some(10_000 * 8),
-                "IPv4 IP-change migration lost Brutal pacing rate"
-            );
-            assert!(
-                after.send_quantum.is_some(),
-                "IPv4 IP-change migration lost Brutal send_quantum"
-            );
-            assert!(
-                server_conn.conn.stats().path.cwnd < 20_000,
-                "IPv4 IP-change migration reverted server cwnd to {}",
-                server_conn.conn.stats().path.cwnd
-            );
-        } else {
-            assert!(
-                after.pacing_rate.is_some(),
-                "IPv4 IP-change migration reverted BBR back to cubic (pacing_rate=None)"
-            );
-            assert!(after.send_quantum.is_none());
-        }
-
+        run.assert_pacing(expect_brutal, "after IPv4 IP change");
         drop(send);
         drop(recv);
-        drop(requests);
-        client_conn.close(VarInt::from_u32(0), b"");
-        endpoint.close(VarInt::from_u32(0), b"");
-        accept_task.abort();
-        echo_task.abort();
+        run.close();
     }
 }
 
@@ -880,22 +734,7 @@ fn gecko_rejects_invalid_packet_size_range() {
             min_packet_size: min,
             max_packet_size: max,
         };
-        let home = home();
-        let kept = Carried::default();
-        let keep = Keep::Named(Arc::from("test"));
-        let tasks = crate::testing::test_tasks();
-        let clock = Arc::new(concord_common::ClockOffset::default());
-        let env = ServerEnv {
-            home: &home,
-            tasks: &tasks,
-            keep: &keep,
-            carried: &kept,
-            clock: &clock,
-            trust: None,
-            resolver: None,
-        };
-        let tls = tls_setup();
-        let err = Hysteria2::new(&cfg, tls, &env)
+        let err = try_server(&cfg, &home())
             .err()
             .expect("invalid gecko range must fail");
         assert!(err.to_string().contains("gecko"), "{err}");

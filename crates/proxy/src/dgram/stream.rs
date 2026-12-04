@@ -26,9 +26,6 @@ struct Outbox<S> {
 
 impl<S> Outbox<S> {
     fn register_sender(&mut self, waker: &Waker) {
-        if Waker::noop().will_wake(waker) {
-            return;
-        }
         if !self
             .senders
             .iter()
@@ -1002,28 +999,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn noop_waiters_are_skipped_and_cancelled_waiters_clear_on_drain_and_close() {
+    async fn duplicate_waiters_dedup_and_cancelled_waiters_clear_on_drain_and_close() {
         use std::sync::atomic::AtomicUsize;
         use std::time::Duration;
 
-        // 1. Waker::noop() is never stored; duplicate wakers dedup; cancelled waiters clear on batch take.
+        // 1. Duplicate wakers dedup; cancelled waiters clear on batch take.
         {
             let (state, parked, _exited_rx) = make_gate();
             let tasks = crate::testing::test_tasks();
             let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
             seed_and_park(&outbox, &parked).await;
+            // The noop waker this fills with stays listed, once.
             fill_to_full(&outbox);
-
-            let mut noop = Context::from_waker(Waker::noop());
-            assert!(
-                outbox
-                    .poll_enqueue(&mut noop, |(), frames| {
-                        frames.extend_from_slice(b"n");
-                        Ok(())
-                    })
-                    .is_pending()
-            );
-            assert_eq!(lock(&outbox.inner).senders.len(), 0);
 
             let live_wake = Arc::new(CountingWake(AtomicUsize::new(0)));
             let live_waker = Waker::from(live_wake.clone());
@@ -1038,7 +1025,7 @@ mod tests {
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 1);
+            assert_eq!(lock(&outbox.inner).senders.len(), 2);
 
             for _ in 0..4 {
                 let cancelled = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
@@ -1052,7 +1039,7 @@ mod tests {
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 5);
+            assert_eq!(lock(&outbox.inner).senders.len(), 6);
 
             // Unblock writer so it takes the queued batch; all waiters (including cancelled ones) clear.
             {
@@ -1096,7 +1083,7 @@ mod tests {
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 3);
+            assert_eq!(lock(&outbox.inner).senders.len(), 4);
             outbox.close();
             assert_eq!(lock(&outbox.inner).senders.len(), 0);
         }

@@ -197,7 +197,7 @@ impl Opened {
             H2Body::new(self.send, Incoming::Response(self.response))
                 .with_response_check(check)
                 .without_half_close()
-                .on_drop(move || drop(tunnel)),
+                .holding(tunnel),
         )
     }
 
@@ -212,7 +212,7 @@ impl Opened {
         Ok(Box::new(
             H2Body::new(self.send, Incoming::Body(body))
                 .without_half_close()
-                .on_drop(move || drop(tunnel)),
+                .holding(tunnel),
         ))
     }
 }

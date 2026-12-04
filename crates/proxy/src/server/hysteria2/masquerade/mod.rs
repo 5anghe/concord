@@ -68,7 +68,7 @@ impl Masquerade {
             Some(Config::File(root)) => {
                 Masquerade::Files(file::Files::new(root, home).map_err(|source| {
                     ServerError::File {
-                        path: root.clone(),
+                        diagnostic_name: root.clone(),
                         source,
                     }
                 })?)

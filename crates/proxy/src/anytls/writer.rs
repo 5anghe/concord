@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
@@ -13,8 +14,8 @@ use tokio::time::Instant;
 use super::frame::{
     CMD_FIN, CMD_PSH, CMD_SYN, Framer, HEADER, MAX_FRAME, data_frames, frame, header,
 };
-use super::owner::{FinRequest, SessionCloseGuard, StreamTable, WriteTicket};
-use super::session::Session;
+use super::owner::{FinRequest, QueuedLease, SessionCloseGuard};
+use super::session::{ClientSession, Session};
 use crate::util::lock;
 
 pub(super) enum OwnedWrite {
@@ -24,19 +25,8 @@ pub(super) enum OwnedWrite {
 
 pub(super) enum OwnedWriteTry {
     Done,
-    NotStarted(Arc<WriteTicket>),
-    Partial,
+    Queue(QueuedLease),
     Stale,
-}
-
-/// Generation commit gate; lock order: `Session.streams` -> (`Flow.gate`, `Session.reader`, `Session.writer`) -> leaves (`Session.open_watch`, transport); non-blocking `poll_write` under `Session.streams` -> `Session.writer` (never across `.await` or `poll_flush`).
-pub(super) type StreamGate = Option<Arc<WriteTicket>>;
-
-async fn ticket_cancelled(ticket: Option<&WriteTicket>) {
-    match ticket {
-        Some(ticket) => ticket.cancelled().await,
-        None => std::future::pending().await,
-    }
 }
 
 pub(super) enum ControlEnd {
@@ -44,32 +34,26 @@ pub(super) enum ControlEnd {
     CloseSession,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum WriteOutcome {
-    Sent,
-    Stale,
-}
-
 pub(super) struct ControlOut {
     bytes: Vec<u8>,
     deadline: Instant,
-    done: oneshot::Sender<WriteOutcome>,
+    done: oneshot::Sender<()>,
     end: ControlEnd,
-    gate: StreamGate,
+    queued: QueuedLease,
 }
 
 pub(super) enum Payload {
     Open {
         sid: u32,
         head: Vec<u8>,
+        client: ClientSession,
     },
-    Data(Vec<u8>, Arc<WriteTicket>),
+    Data(Vec<u8>, QueuedLease),
     OwnedFrame {
         frame: StreamBuffer,
         kind: OwnedWrite,
-        ticket: Arc<WriteTicket>,
+        queued: QueuedLease,
     },
-    OwnedTail(StreamBuffer),
 }
 
 pub(super) enum Out {
@@ -163,125 +147,44 @@ impl FrameWriter {
         self.sink.flush().await
     }
 
-    async fn write_first_slice(
-        &mut self,
-        bytes: &[u8],
-        ticket: Option<&WriteTicket>,
-        streams: &Mutex<StreamTable>,
-    ) -> io::Result<WriteOutcome> {
-        if bytes.is_empty() {
-            return Ok(WriteOutcome::Sent);
+    async fn write_passthrough(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if !bytes.is_empty() {
+            self.sink.write_all(bytes).await?;
         }
-        let first = match ticket {
-            None => 0,
-            Some(ticket) => tokio::select! {
-                biased;
-                () = ticket.cancelled() => return Ok(WriteOutcome::Stale),
-                res = poll_fn(|cx| {
-                    let _table = lock(streams);
-                    if !ticket.is_pending() {
-                        return Poll::Ready(Ok(None));
-                    }
-                    match Pin::new(&mut *self.sink).poll_write(cx, bytes) {
-                        Poll::Pending => Poll::Pending,
-                        Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                        Poll::Ready(Ok(n)) => {
-                            let _ = ticket.start();
-                            Poll::Ready(Ok(Some(n)))
-                        }
-                        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                    }
-                }) => match res? {
-                    Some(n) => n,
-                    None => return Ok(WriteOutcome::Stale),
-                },
-            },
-        };
-        if let Some(rest) = bytes.get(first..).filter(|rest| !rest.is_empty()) {
-            self.sink.write_all(rest).await?;
-        }
-        Ok(WriteOutcome::Sent)
+        self.sink.flush().await
     }
 
-    async fn write_passthrough(
-        &mut self,
-        bytes: &[u8],
-        ticket: Option<&WriteTicket>,
-        streams: &Mutex<StreamTable>,
-    ) -> io::Result<WriteOutcome> {
-        let outcome = self.write_first_slice(bytes, ticket, streams).await?;
-        if matches!(outcome, WriteOutcome::Sent) {
-            self.sink.flush().await?;
-        }
-        Ok(outcome)
-    }
-
-    async fn write_framed(
-        &mut self,
-        bytes: Vec<u8>,
-        ticket: Option<&WriteTicket>,
-        streams: &Mutex<StreamTable>,
-        flush_buffer: bool,
-    ) -> io::Result<WriteOutcome> {
-        if ticket.is_some_and(|t| !t.is_pending()) {
-            return Ok(WriteOutcome::Stale);
-        }
-        let saved = self.framer.clone();
-        if flush_buffer {
-            self.framer.buffering = false;
-        }
-        let mut writes = self.framer.push(bytes);
-        if let Some(head) = writes.next() {
-            if matches!(
-                self.write_first_slice(&head, ticket, streams).await?,
-                WriteOutcome::Stale
-            ) {
-                self.framer = saved;
-                return Ok(WriteOutcome::Stale);
-            }
-            for write in writes {
-                self.sink.write_all(&write).await?;
-            }
+    async fn write_framed(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        for write in self.framer.push(bytes) {
+            self.sink.write_all(&write).await?;
         }
         if !self.framer.buffering {
             self.sink.flush().await?;
         }
-        Ok(WriteOutcome::Sent)
+        Ok(())
     }
 
-    pub(super) async fn send_payload(
-        &mut self,
-        payload: Payload,
-        session: &Arc<Session>,
-    ) -> io::Result<WriteOutcome> {
-        let streams = &session.streams;
-        let (bytes, ticket) = match payload {
-            Payload::Open { sid, head } => {
-                if !session.arm_synack_watch(sid) {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                self.send_open(sid, head).await?;
-                return Ok(WriteOutcome::Sent);
+    async fn write_data(&mut self, bytes: Cow<'_, [u8]>) -> io::Result<()> {
+        if self.framer.passes_through() {
+            self.write_passthrough(&bytes).await
+        } else {
+            self.write_framed(bytes.into_owned()).await
+        }
+    }
+
+    pub(super) async fn send_payload(&mut self, payload: Payload) -> io::Result<()> {
+        match payload {
+            Payload::Open { sid, head, client } => {
+                client.arm_synack_watch(sid);
+                self.send_open(sid, head).await
             }
-            Payload::OwnedFrame { frame, ticket, .. } if self.framer.passes_through() => {
-                return self
-                    .write_passthrough(frame.as_slice(), Some(&ticket), streams)
-                    .await;
-            }
-            Payload::OwnedTail(frame) if self.framer.passes_through() => {
-                return self
-                    .write_passthrough(frame.as_slice(), None, streams)
-                    .await;
-            }
-            Payload::Data(bytes, ticket) if self.framer.passes_through() => {
-                return self.write_passthrough(&bytes, Some(&ticket), streams).await;
-            }
-            Payload::OwnedFrame { frame, ticket, .. } => (frame.as_slice().to_vec(), Some(ticket)),
-            Payload::OwnedTail(frame) => (frame.as_slice().to_vec(), None),
-            Payload::Data(bytes, ticket) => (bytes, Some(ticket)),
-        };
-        self.write_framed(bytes, ticket.as_deref(), streams, false)
-            .await
+            Payload::OwnedFrame {
+                frame,
+                queued: _queued,
+                ..
+            } => self.write_data(Cow::Borrowed(frame.as_slice())).await,
+            Payload::Data(bytes, _queued) => self.write_data(Cow::Owned(bytes)).await,
+        }
     }
 }
 
@@ -290,64 +193,36 @@ impl Session {
         self: &Arc<Self>,
         bytes: Vec<u8>,
         end: ControlEnd,
-        gate: StreamGate,
+        queued: QueuedLease,
         deadline: Instant,
-    ) -> Option<WriteOutcome> {
-        if gate.as_deref().is_some_and(WriteTicket::is_cancelled) {
-            return Some(WriteOutcome::Stale);
-        }
+    ) -> bool {
         let guard = SessionCloseGuard::new(self.clone());
-        if Instant::now() >= deadline {
-            return None;
-        }
-        let ticket = gate.clone();
         let (done_tx, done_rx) = oneshot::channel();
         let out = Out::Control(ControlOut {
             bytes,
             deadline,
             done: done_tx,
             end,
-            gate,
+            queued,
         });
-        let outcome = tokio::time::timeout_at(deadline, async {
+        let sent = tokio::time::timeout_at(deadline, async {
             let permit = tokio::select! {
                 biased;
-                () = self.die.cancelled() => return None,
-                () = ticket_cancelled(ticket.as_deref()) => return Some(WriteOutcome::Stale),
-                permit = async {
-                    match self.out.try_reserve() {
-                        Ok(permit) => Some(permit),
-                        Err(mpsc::error::TrySendError::Closed(())) => None,
-                        Err(mpsc::error::TrySendError::Full(())) => {
-                            #[cfg(test)]
-                            self.control_send_parked.notify_waiters();
-                            self.out.reserve().await.ok()
-                        }
-                    }
-                } => permit?,
+                () = self.die.cancelled() => return false,
+                permit = self.out.reserve() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return false,
+                },
             };
             permit.send(out);
-            #[cfg(test)]
-            self.control_queued.notify_waiters();
-            tokio::select! {
-                biased;
-                res = done_rx => res.ok(),
-                () = ticket_cancelled(ticket.as_deref()) => Some(WriteOutcome::Stale),
-            }
+            done_rx.await.is_ok()
         })
         .await
-        .ok()
-        .flatten()
-        .or_else(|| {
-            ticket
-                .as_deref()
-                .is_some_and(WriteTicket::is_cancelled)
-                .then_some(WriteOutcome::Stale)
-        });
-        if outcome.is_some() {
+        .unwrap_or(false);
+        if sent {
             guard.disarm();
         }
-        outcome
+        sent
     }
 }
 
@@ -357,37 +232,26 @@ async fn write_control(writer: &mut FrameWriter, ctrl: ControlOut, session: &Ses
         deadline,
         done,
         end,
-        gate,
+        queued,
     } = ctrl;
-    let outcome = tokio::select! {
+    let ok = tokio::select! {
         biased;
-        () = session.die.cancelled() => None,
+        () = session.die.cancelled() => false,
         res = tokio::time::timeout_at(deadline, async {
-            let outcome = if writer.framer.passes_through() {
-                writer
-                    .write_passthrough(&bytes, gate.as_deref(), &session.streams)
-                    .await?
-            } else {
-                writer
-                    .write_framed(bytes, gate.as_deref(), &session.streams, true)
-                    .await?
-            };
-            if matches!(outcome, WriteOutcome::Sent) && matches!(end, ControlEnd::CloseSession) {
+            writer.framer.buffering = false;
+            writer.write_data(Cow::Owned(bytes)).await?;
+            if matches!(end, ControlEnd::CloseSession) {
                 writer.sink.shutdown().await?;
             }
-            io::Result::Ok(outcome)
-        }) => res.ok().and_then(Result::ok),
+            io::Result::Ok(())
+        }) => res.is_ok_and(|res| res.is_ok()),
     };
-    let outcome = outcome.or_else(|| {
-        (!session.die.is_cancelled() && gate.as_deref().is_some_and(WriteTicket::is_cancelled))
-            .then_some(WriteOutcome::Stale)
-    });
-    match outcome {
-        Some(result) => {
-            let _ = done.send(result);
-            matches!(end, ControlEnd::KeepOpen)
-        }
-        None => false,
+    drop(queued);
+    if ok {
+        let _ = done.send(());
+        matches!(end, ControlEnd::KeepOpen)
+    } else {
+        false
     }
 }
 
@@ -415,21 +279,18 @@ pub(super) async fn run_fin_loop(session: Arc<Session>, mut fin_rx: mpsc::Receiv
             () = session.die.cancelled() => None,
             next = fin_rx.recv() => next,
         };
-        let Some((sid, deadline, ticket)) = next else {
+        let Some((sid, deadline, queued)) = next else {
             return;
         };
-        let outcome = session
+        let sent = session
             .send_control(
                 frame(CMD_FIN, sid, &[]),
                 ControlEnd::KeepOpen,
-                Some(ticket.clone()),
+                queued,
                 deadline,
             )
             .await;
-        lock(&session.streams).fin_done(sid, &ticket);
-        #[cfg(test)]
-        session.fin_settled.notify_waiters();
-        if outcome.is_none() {
+        if !sent {
             return;
         }
     }
@@ -464,20 +325,17 @@ pub(super) async fn run_write_loop(
                     Payload::OwnedFrame {
                         kind: OwnedWrite::Continued,
                         ..
-                    } | Payload::OwnedTail(_)
+                    }
                 );
                 let sent = tokio::select! {
                     biased;
                     () = session.die.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
-                    res = writer.send_payload(payload, &session) => res,
+                    res = writer.send_payload(payload) => res,
                 };
-                let Ok(outcome) = sent else {
+                if sent.is_err() {
                     return;
-                };
-                if matches!(outcome, WriteOutcome::Sent)
-                    && continued
-                    && writer.framer.passes_through()
-                {
+                }
+                if continued && writer.framer.passes_through() {
                     let _table = lock(&session.streams);
                     if !session.die.is_cancelled() {
                         *lock(&session.writer) = Some(writer);

@@ -107,7 +107,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
 
-    use super::super::quic_testing::{Flows, SHADOW_TLS_V1_RECORDS as RECORDS};
+    use super::super::quic_testing::{Flows, SHADOW_TLS_V1_RECORDS as RECORDS, inbound_cx};
     use super::*;
 
     #[tokio::test(start_paused = true)]
@@ -115,12 +115,7 @@ mod tests {
         let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let flows = Arc::new(Flows::default());
         flows.forward();
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows,
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(flows);
         let front = ShadowFront::new(&ShadowTlsDef {
             version: 1,
             password: String::new(),

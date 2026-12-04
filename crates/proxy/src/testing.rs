@@ -237,6 +237,10 @@ pub(crate) fn joined_env(nodes: Arc<dyn NodeDialer>) -> DialEnv {
             held.then(|| Arc::from("peer"))
         }
 
+        fn subnet(&self, _ip: std::net::IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
         fn has_subnets(&self) -> bool {
             false
         }

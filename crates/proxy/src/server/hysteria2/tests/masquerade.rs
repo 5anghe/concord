@@ -178,22 +178,6 @@ async fn a_masquerade_proxy_goes_through_the_tunnel_with_the_clients_host() {
 }
 
 #[tokio::test]
-async fn a_masquerade_proxy_that_reaches_nothing_answers_502() {
-    let running = Running::start(proxied("http://127.0.0.1:9/"));
-    let conn = running.connect(b"h3").await;
-    let mut requests = h3(&conn).await;
-    let (status, _, body) = fetch(
-        &mut requests,
-        http::Method::GET,
-        "https://masq.test/",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!((status, body.len()), (502, 0));
-}
-
-#[tokio::test]
 async fn slow_masquerade_post_and_silent_upstream_return_502_at_handshake_timeout() {
     use concord_common::serve::HANDSHAKE_TIMEOUT;
 
@@ -505,13 +489,14 @@ async fn masquerade_answers_and_the_authentication_carry_quic_go_s_date_and_leng
             .unwrap()
             .to_owned()
     };
-    for (running, length_wanted) in [
-        (Running::start(server(&[("alice", "secret")])), "19"),
-        (Running::start(proxied("http://127.0.0.1:9/")), "0"),
+    // The second proxies to a port nothing listens on.
+    for (running, status_wanted, length_wanted) in [
+        (Running::start(server(&[("alice", "secret")])), 404, "19"),
+        (Running::start(proxied("http://127.0.0.1:9/")), 502, "0"),
     ] {
         let conn = running.connect(b"h3").await;
         let mut requests = h3(&conn).await;
-        let (_, headers, _) = fetch(
+        let (status, headers, body) = fetch(
             &mut requests,
             http::Method::GET,
             "https://masq.test/",
@@ -519,7 +504,9 @@ async fn masquerade_answers_and_the_authentication_carry_quic_go_s_date_and_leng
             b"",
         )
         .await;
+        assert_eq!(status, status_wanted);
         assert_eq!(length(&headers), length_wanted);
+        assert_eq!(body.len().to_string(), length_wanted);
     }
 
     let running = Running::start(server(&[("alice", "secret")]));

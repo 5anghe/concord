@@ -1,3 +1,4 @@
+use crate::mieru::sessions::{Farewell, SendGate};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -367,15 +368,10 @@ fn payload(
     let Some(low) = low else {
         return cipher.open(nonce, sealed);
     };
-    let extracted = usize::from(low.extracted_len);
-    if padding::encoded_len(extracted, low.mode)? != len {
-        return Err(invalid("low entropy payload length"));
-    }
-    let (body, tag) = sealed.split_at(len);
-    let mut plain = padding::decode_low(body, extracted, low.mode, low.mask, low.rotation)?;
-    plain.extend_from_slice(tag);
-    cipher.open(nonce, &plain)
+    cipher.open(nonce, &padding::restore_sealed(sealed, low)?)
 }
+
+impl SendGate<Out> for PacketUnderlay {}
 
 impl Wire for PacketUnderlay {
     fn open_session(&self, id: u32) -> io::Result<mpsc::Receiver<Event>> {
@@ -397,7 +393,7 @@ impl Wire for PacketUnderlay {
         drop(sessions);
         *lock(&self.last_used) = Instant::now();
         self.tasks
-            .spawn(Session::new(me, id, events, out_rx, inbound_rx).run());
+            .spawn(Session::new(me, id, events, inbound_rx).run(out_rx));
         Ok(events_rx)
     }
 
@@ -408,21 +404,22 @@ impl Wire for PacketUnderlay {
         }
     }
 
-    fn queue(&self, id: u32, out: Out) {
+    fn release(&self, id: u32, farewell: Farewell) {
+        if !farewell.packet_close() {
+            return;
+        }
         let Some(sender) = lock(&self.sessions)
             .get(&id)
             .map(|handle| handle.out.clone())
         else {
             return;
         };
-        if let Err(mpsc::error::TrySendError::Full(out)) = sender.try_send(out) {
+        if let Err(mpsc::error::TrySendError::Full(out)) = sender.try_send(Out::Close { id }) {
             self.tasks.spawn_detached(async move {
                 let _ = sender.send(out).await;
             });
         }
     }
-
-    fn forget(&self, _id: u32) {}
 
     fn is_closed(&self) -> bool {
         self.die.is_cancelled()

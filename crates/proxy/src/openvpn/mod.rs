@@ -40,7 +40,6 @@ pub(crate) struct Shared {
     egress: Egress,
     config: Arc<Config>,
     slot: SessionSlot<Tunnel>,
-    init: tokio::sync::Mutex<()>,
     tasks: Tasks,
 }
 
@@ -74,7 +73,6 @@ impl Shared {
         self.slot
             .offer(
                 cx,
-                &self.init,
                 Tunnel::usable,
                 async |cx| {
                     bounded(
@@ -216,7 +214,6 @@ pub(crate) fn build(
             egress: Egress::new(&def.name, &def.common),
             config: Arc::new(config),
             slot: SessionSlot::default(),
-            init: tokio::sync::Mutex::new(()),
             tasks: ctx.tasks.clone(),
         }),
     }))

@@ -294,7 +294,7 @@ pub(super) fn build_tls(
                 concord_tls::has_certificate_pem,
             )
             .map_err(|source| ServerError::File {
-                path: opts.certificate.clone(),
+                diagnostic_name: opts.certificate.clone(),
                 source,
             })?,
         );
@@ -305,7 +305,7 @@ pub(super) fn build_tls(
                 concord_tls::has_private_key_pem,
             )
             .map_err(|source| ServerError::File {
-                path: opts.private_key.clone(),
+                diagnostic_name: opts.private_key.clone(),
                 source,
             })?,
         );

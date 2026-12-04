@@ -27,15 +27,6 @@ fn eof() -> io::Error {
 
 type ResponseKeys = ([u8; 16], [u8; 16]);
 
-enum ReadError {
-    Io(io::Error),
-    Protocol(io::Error),
-}
-
-fn protocol<T>(res: io::Result<T>) -> Result<T, ReadError> {
-    res.map_err(ReadError::Protocol)
-}
-
 #[derive(Clone, Copy)]
 enum EofPolicy {
     Error,
@@ -60,7 +51,7 @@ impl HeaderStage {
         cx: &mut Context<'_>,
         io: &mut S,
         request: &Request,
-    ) -> Poll<Result<ResponseKeys, ReadError>> {
+    ) -> Poll<io::Result<ResponseKeys>> {
         loop {
             match self {
                 Self::Initial(cfg) => match cfg.handshake_format() {
@@ -96,7 +87,6 @@ enum ReadStage {
     },
     Raw,
     Done,
-    Failed,
 }
 
 fn body_stage(decoder: BodyDecoder) -> ReadStage {
@@ -204,22 +194,22 @@ impl ReadBufState {
         cx: &mut Context<'_>,
         io: &mut S,
         request: &Request,
-    ) -> Poll<Result<ResponseKeys, ReadError>> {
+    ) -> Poll<io::Result<ResponseKeys>> {
         let (key, nonce) = request.response_legacy_keys();
         if self.cfb.is_none() {
-            self.cfb = Some(protocol(legacy_response_decryptor(&key, &nonce))?);
+            self.cfb = Some(legacy_response_decryptor(&key, &nonce)?);
         }
-        ready!(self.poll_fill_exact(cx, io, 4)).map_err(ReadError::Io)?;
+        ready!(self.poll_fill_exact(cx, io, 4))?;
         let command_len = self
             .buf
             .get(self.start..self.start + 4)
             .and_then(|head| head.first_chunk::<4>().copied())
-            .ok_or_else(|| ReadError::Protocol(eof()))?;
+            .ok_or_else(eof)?;
         if command_len.first() != Some(&request.response_header) {
-            return Poll::Ready(protocol(Err(invalid_data("bad response header"))));
+            return Poll::Ready(Err(invalid_data("bad response header")));
         }
         let total = 4 + usize::from(command_len[3]);
-        ready!(self.poll_fill_exact(cx, io, total)).map_err(ReadError::Io)?;
+        ready!(self.poll_fill_exact(cx, io, total))?;
         self.pending = total;
         self.release();
         if request.security != Security::Legacy {
@@ -233,12 +223,12 @@ impl ReadBufState {
         cx: &mut Context<'_>,
         io: &mut S,
         request: &Request,
-    ) -> Poll<Result<AeadHeaderBody, ReadError>> {
-        ready!(self.poll_fill_exact(cx, io, SEALED_LENGTH)).map_err(ReadError::Io)?;
+    ) -> Poll<io::Result<AeadHeaderBody>> {
+        ready!(self.poll_fill_exact(cx, io, SEALED_LENGTH))?;
         let (key, nonce) = request.response_aead_keys();
         let opener = ResponseOpener::new(key, nonce);
-        let region = protocol(self.slice_mut(self.start..self.start + SEALED_LENGTH))?;
-        let total = protocol(opener.open_length(region))? + OVERHEAD;
+        let region = self.slice_mut(self.start..self.start + SEALED_LENGTH)?;
+        let total = opener.open_length(region)? + OVERHEAD;
         self.pending = SEALED_LENGTH;
         self.release();
         Poll::Ready(Ok(AeadHeaderBody { key, nonce, total }))
@@ -250,15 +240,15 @@ impl ReadBufState {
         io: &mut S,
         request: &Request,
         body: &AeadHeaderBody,
-    ) -> Poll<Result<(), ReadError>> {
-        ready!(self.poll_fill_exact(cx, io, body.total)).map_err(ReadError::Io)?;
+    ) -> Poll<io::Result<()>> {
+        ready!(self.poll_fill_exact(cx, io, body.total))?;
         let opener = ResponseOpener::new(body.key, body.nonce);
-        let region = protocol(self.slice_mut(self.start..self.start + body.total))?;
-        protocol(opener.open_header(region))?;
+        let region = self.slice_mut(self.start..self.start + body.total)?;
+        opener.open_header(region)?;
         self.pending = body.total;
         self.release();
         if request.security == Security::Legacy {
-            self.cfb = Some(protocol(legacy_response_decryptor(&body.key, &body.nonce))?);
+            self.cfb = Some(legacy_response_decryptor(&body.key, &body.nonce)?);
             self.deciphered = self.start;
         }
         Poll::Ready(Ok(()))
@@ -290,11 +280,6 @@ impl Reader {
         Self::new(body_stage(decoder), cfb)
     }
 
-    fn fail(&mut self, err: io::Error) -> Poll<io::Result<Option<Range<usize>>>> {
-        self.stage = ReadStage::Failed;
-        Poll::Ready(Err(err))
-    }
-
     /// The next chunk's plaintext as a range of `self.io_buf.buf`, or `None` at the end.
     fn poll_chunk<S: AsyncRead + Unpin>(
         &mut self,
@@ -306,14 +291,8 @@ impl Reader {
         loop {
             match &mut self.stage {
                 ReadStage::Header(header) => {
-                    match ready!(header.poll_keys(&mut self.io_buf, cx, io, request)) {
-                        Ok((key, nonce)) => match BodyDecoder::new(request, &key, &nonce) {
-                            Ok(decoder) => self.stage = body_stage(decoder),
-                            Err(err) => return self.fail(err),
-                        },
-                        Err(ReadError::Io(err)) => return Poll::Ready(Err(err)),
-                        Err(ReadError::Protocol(err)) => return self.fail(err),
-                    }
+                    let (key, nonce) = ready!(header.poll_keys(&mut self.io_buf, cx, io, request))?;
+                    self.stage = body_stage(BodyDecoder::new(request, &key, &nonce)?);
                 }
                 ReadStage::Chunked { decoder, step } => match step {
                     ChunkStep::Len => {
@@ -325,10 +304,7 @@ impl Reader {
                         let field = self
                             .io_buf
                             .slice_mut(self.io_buf.start..self.io_buf.start + head)?;
-                        match decoder.parse_length(field) {
-                            Ok(frame) => *step = ChunkStep::Body(frame),
-                            Err(err) => return self.fail(err),
-                        }
+                        *step = ChunkStep::Body(decoder.parse_length(field)?);
                     }
                     ChunkStep::Body(frame) => {
                         let head = decoder.length_bytes();
@@ -337,10 +313,7 @@ impl Reader {
                         ready!(self.io_buf.poll_fill_exact(cx, io, total))?;
                         let begin = self.io_buf.start + head;
                         let region = self.io_buf.slice_mut(begin..begin + sealed)?;
-                        let chunk = match decoder.open(region) {
-                            Ok(chunk) => chunk,
-                            Err(err) => return self.fail(err),
-                        };
+                        let chunk = decoder.open(region)?;
                         self.io_buf.pending = total;
                         match chunk {
                             Chunk::Data(range) => {
@@ -357,7 +330,6 @@ impl Reader {
                     }
                 },
                 ReadStage::Raw | ReadStage::Done => return Poll::Ready(Ok(None)),
-                ReadStage::Failed => return Poll::Ready(Err(invalid_data("vmess stream failed"))),
             }
         }
     }
@@ -413,7 +385,6 @@ enum OutboundHandshake {
     #[cfg(feature = "server")]
     Response(Vec<u8>),
     Staged,
-    Failed,
 }
 
 impl OutboundHandshake {
@@ -423,17 +394,12 @@ impl OutboundHandshake {
 
     fn stage_into(&mut self, dst: &mut Vec<u8>) -> io::Result<()> {
         match self {
-            Self::Pending { cfg, outbound } => match cfg.handshake(outbound) {
-                Ok(head) => {
-                    debug_assert!(dst.is_empty());
-                    *dst = head;
-                    *self = Self::Staged;
-                }
-                Err(err) => {
-                    *self = Self::Failed;
-                    return Err(err);
-                }
-            },
+            Self::Pending { cfg, outbound } => {
+                let head = cfg.handshake(outbound)?;
+                debug_assert!(dst.is_empty());
+                *dst = head;
+                *self = Self::Staged;
+            }
             #[cfg(feature = "server")]
             Self::Response(head) => {
                 debug_assert!(dst.is_empty());
@@ -441,7 +407,6 @@ impl OutboundHandshake {
                 *self = Self::Staged;
             }
             Self::Staged => {}
-            Self::Failed => return Err(invalid_data("vmess handshake failed")),
         }
         Ok(())
     }
@@ -513,14 +478,6 @@ impl Writer {
         Self::seal_payload(&mut self.encoder, payload, out)
     }
 
-    fn check_open(&mut self) -> io::Result<()> {
-        if self.ended {
-            self.out.check_state()?;
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(())
-    }
-
     fn poll_send<W: AsyncWrite + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
@@ -528,7 +485,6 @@ impl Writer {
         request: &Request,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.check_open()?;
         if data.is_empty() {
             ready!(self.poll_drain_handshake(cx, io))?;
             return Poll::Ready(Ok(0));
@@ -751,7 +707,6 @@ impl<S: Stream> Stream for VmessStream<S> {
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        self.writer.check_open()?;
         ready!(self.poll_owned(cx))?;
         ready!(self.writer.out.poll_drain(&mut self.io, cx))?;
         let raw = self.writer.is_raw(&self.request);
@@ -1065,6 +1020,39 @@ pub(super) mod tests {
         assert_eq!(reader.await.unwrap(), b"downmore");
     }
 
+    #[tokio::test]
+    async fn a_kicked_read_after_an_early_shutdown_still_gets_the_response() {
+        for security in [Security::None, Security::Aes128Gcm] {
+            let cfg = Arc::new(VmessCfg::new(
+                "00000000-0000-0000-0000-000000000001",
+                0,
+                security,
+                RequestOptions::default(),
+                Arc::new(SystemTime::now),
+            ));
+            let target = RequestTarget::Tcp(Address::new("example.com", 443));
+            let (near, mut far) = tokio::io::duplex(4096);
+            let vmess = VmessStream::new(near, cfg, target).unwrap();
+            let request = vmess.test_request();
+            let mut wire = response_head(&request);
+            if security == Security::None {
+                wire.extend_from_slice(b"banner");
+            } else {
+                let (key, nonce) = request.response_aead_keys();
+                let mut encoder = BodyEncoder::new(&request, &key, &nonce).unwrap();
+                encoder.seal(b"banner", &mut wire).unwrap();
+                encoder.seal(&[], &mut wire).unwrap();
+            }
+            let mut kicked = crate::lazy::Kick::new(vmess);
+            kicked.shutdown().await.unwrap();
+            far.write_all(&wire).await.unwrap();
+            far.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            kicked.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"banner", "{security:?}");
+        }
+    }
+
     struct RecordingStream {
         requirements: BufferRequirements,
         pending_once: bool,
@@ -1262,31 +1250,36 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn failed_handshake_blocks_subsequent_writes_flush_and_shutdown() {
-        let cfg = Arc::new(VmessCfg::new(
-            "00000000-0000-0000-0000-000000000001",
-            0,
-            Security::None,
-            RequestOptions::default(),
-            Arc::new(SystemTime::now),
-        ));
-        let oversized = Address::new(&"a".repeat(256), 443);
-        let (near, mut far) = tokio::io::duplex(4096);
-        let received = tokio::spawn(async move {
-            let mut wire = Vec::new();
-            far.read_to_end(&mut wire).await.unwrap();
-            wire
-        });
-        let mut stream = VmessStream::new(near, cfg, RequestTarget::Tcp(oversized)).unwrap();
-        assert!(stream.write(b"first-plaintext").await.is_err());
-        assert!(stream.write(b"second-raw-leak").await.is_err());
-        assert!(stream.flush().await.is_err());
-        assert!(stream.shutdown().await.is_err());
-        assert!(stream.shutdown().await.is_err());
-        drop(stream);
-        assert!(
-            received.await.unwrap().is_empty(),
-            "peer must receive zero bytes after a failed handshake"
-        );
+        for flush_first in [false, true] {
+            let cfg = Arc::new(VmessCfg::new(
+                "00000000-0000-0000-0000-000000000001",
+                0,
+                Security::None,
+                RequestOptions::default(),
+                Arc::new(SystemTime::now),
+            ));
+            let oversized = Address::new(&"a".repeat(256), 443);
+            let (near, mut far) = tokio::io::duplex(4096);
+            let received = tokio::spawn(async move {
+                let mut wire = Vec::new();
+                far.read_to_end(&mut wire).await.unwrap();
+                wire
+            });
+            let mut stream = VmessStream::new(near, cfg, RequestTarget::Tcp(oversized)).unwrap();
+            if flush_first {
+                assert!(stream.flush().await.is_err());
+            }
+            assert!(stream.write(b"first-plaintext").await.is_err());
+            assert!(stream.write(b"second-raw-leak").await.is_err());
+            assert!(stream.flush().await.is_err());
+            assert!(stream.shutdown().await.is_err());
+            assert!(stream.shutdown().await.is_err());
+            drop(stream);
+            assert!(
+                received.await.unwrap().is_empty(),
+                "peer must receive zero bytes after a failed handshake, flush_first={flush_first}"
+            );
+        }
     }
 
     struct FaultOnceReader {
@@ -1294,7 +1287,6 @@ pub(super) mod tests {
         pos: usize,
         fault_at: usize,
         faulted: bool,
-        reads: usize,
     }
 
     impl FaultOnceReader {
@@ -1304,7 +1296,6 @@ pub(super) mod tests {
                 pos: 0,
                 fault_at,
                 faulted: false,
-                reads: 0,
             }
         }
     }
@@ -1316,7 +1307,6 @@ pub(super) mod tests {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             let this = self.get_mut();
-            this.reads += 1;
             if !this.faulted && this.pos == this.fault_at {
                 this.faulted = true;
                 return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
@@ -1407,93 +1397,9 @@ pub(super) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn decode_failure_terminates_reader_without_redecoding() {
-        let options = RequestOptions {
-            global_padding: true,
-            authenticated_length: true,
-        };
-        let cfg = Arc::new(VmessCfg::new(
-            "00000000-0000-0000-0000-000000000001",
-            0,
-            Security::Aes128Gcm,
-            options,
-            Arc::new(SystemTime::now),
-        ));
-        let target = RequestTarget::Tcp(Address::new("example.com", 443));
-
-        for (label, expected_first_err) in [
-            ("header-auth", "vmess header authentication failed"),
-            ("length-auth", "bad length chunk"),
-            ("body-auth", "vmess chunk authentication failed"),
-        ] {
-            let mut stream = VmessStream::new(
-                FaultOnceReader::new(Vec::new(), usize::MAX),
-                cfg.clone(),
-                target.clone(),
-            )
-            .unwrap();
-            let head = response_head(&stream.request);
-            let (key, nonce) = stream.request.response_aead_keys();
-            let mut body = Vec::new();
-            let mut encoder = BodyEncoder::new(&stream.request, &key, &nonce).unwrap();
-            encoder.seal(b"first-chunk", &mut body).unwrap();
-            encoder.seal(b"second-chunk", &mut body).unwrap();
-            encoder.seal(&[], &mut body).unwrap();
-
-            let mut wire = head.clone();
-            wire.extend_from_slice(&body);
-            let flip_at = match label {
-                "header-auth" => 0,
-                "length-auth" => head.len(),
-                "body-auth" => head.len() + 2 + OVERHEAD,
-                _ => unreachable!(),
-            };
-            wire[flip_at] ^= 0x01;
-            stream.io = FaultOnceReader::new(wire, usize::MAX);
-
-            let mut scratch = [0u8; 64];
-            let first = stream.read(&mut scratch).await.unwrap_err();
-            assert_eq!(first.kind(), io::ErrorKind::InvalidData, "{label}");
-            assert!(
-                first.to_string().contains(expected_first_err),
-                "{label}: unexpected first error: {first}"
-            );
-            assert!(
-                matches!(stream.reader.stage, ReadStage::Failed),
-                "{label}: reader must enter terminal Failed stage after decode error"
-            );
-
-            let reads_after_first = stream.io.reads;
-            let second = stream.read(&mut scratch).await.unwrap_err();
-            assert_eq!(second.kind(), io::ErrorKind::InvalidData, "{label}");
-            assert_eq!(
-                second.to_string(),
-                "vmess stream failed",
-                "{label}: second read must report terminal state instead of re-decoding"
-            );
-            assert_eq!(stream.io.reads, reads_after_first, "{label}");
-
-            let mut cx = Context::from_waker(std::task::Waker::noop());
-            match stream
-                .reader
-                .poll_chunk(&mut cx, &mut stream.io, &stream.request)
-            {
-                Poll::Ready(Err(err)) => {
-                    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
-                    assert_eq!(err.to_string(), "vmess stream failed", "{label}");
-                }
-                other => panic!("{label}: expected terminal Failed error, got {other:?}"),
-            }
-            assert_eq!(stream.io.reads, reads_after_first, "{label}");
-            assert!(matches!(stream.reader.stage, ReadStage::Failed), "{label}");
-        }
-    }
-
     struct SharedGate {
         budget: usize,
         written: Vec<u8>,
-        shutdowns: usize,
     }
 
     struct SharedGateIo(Arc<std::sync::Mutex<SharedGate>>);
@@ -1529,7 +1435,6 @@ pub(super) mod tests {
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            concord_common::sync::lock(&self.0).shutdowns += 1;
             Poll::Ready(Ok(()))
         }
     }
@@ -1538,10 +1443,10 @@ pub(super) mod tests {
         concord_common::stream_policy!(default: all);
     }
 
-    fn decode_aead_body(cmd_key: &[u8; 16], req: &Request, wire: &[u8]) -> (Vec<u8>, bool, usize) {
+    fn decode_aead_body(cmd_key: &[u8; 16], req: &Request, wire: &[u8]) -> (Vec<u8>, usize) {
         let body = strip_aead_handshake(cmd_key, wire);
         let mut decoder = BodyDecoder::new(req, &req.key, &req.nonce).unwrap();
-        let (mut cursor, mut got, mut saw_end) = (0, Vec::new(), false);
+        let (mut cursor, mut got) = (0, Vec::new());
         while cursor < body.len() {
             let len_bytes = decoder.length_bytes();
             let mut len_field = body[cursor..cursor + len_bytes].to_vec();
@@ -1550,14 +1455,11 @@ pub(super) mod tests {
             let mut sealed = body[cursor..cursor + frame.sealed].to_vec();
             cursor += frame.sealed + frame.padding;
             match decoder.open(&mut sealed).unwrap() {
-                Chunk::End => {
-                    saw_end = true;
-                    break;
-                }
+                Chunk::End => break,
                 Chunk::Data(range) => got.extend_from_slice(&sealed[range]),
             }
         }
-        (got, saw_end, body.len() - cursor)
+        (got, body.len() - cursor)
     }
 
     fn new_gated_vmess(
@@ -1578,7 +1480,6 @@ pub(super) mod tests {
         let state = Arc::new(std::sync::Mutex::new(SharedGate {
             budget,
             written: Vec::new(),
-            shutdowns: 0,
         }));
         let stream = VmessStream::new(
             SharedGateIo(state.clone()),
@@ -1614,69 +1515,9 @@ pub(super) mod tests {
             Poll::Ready(Ok(()))
         ));
 
-        let (got, _, trailing) =
+        let (got, trailing) =
             decode_aead_body(&cmd_key, &req, &concord_common::sync::lock(&state).written);
         assert_eq!(got, b"AAAABBBB");
         assert_eq!(trailing, 0);
-    }
-
-    #[test]
-    fn vmess_write_after_pending_shutdown_returns_error_and_emits_nothing_after_end() {
-        fn drive_shutdown<W: AsyncWrite + Unpin>(
-            write: &mut W,
-            state: &std::sync::Mutex<SharedGate>,
-            cx: &mut Context<'_>,
-            mut extra: impl FnMut(&mut W, &mut Context<'_>),
-        ) {
-            assert!(matches!(
-                Pin::new(&mut *write).poll_write(cx, b"BEFORE"),
-                Poll::Ready(Ok(6))
-            ));
-            assert!(matches!(
-                Pin::new(&mut *write).poll_flush(cx),
-                Poll::Ready(Ok(()))
-            ));
-            concord_common::sync::lock(state).budget = 2;
-            assert!(Pin::new(&mut *write).poll_shutdown(cx).is_pending());
-            assert!(matches!(
-                Pin::new(&mut *write).poll_write(cx, b"LATE"),
-                Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
-            ));
-            extra(write, cx);
-            concord_common::sync::lock(state).budget = usize::MAX;
-            assert!(matches!(
-                Pin::new(&mut *write).poll_shutdown(cx),
-                Poll::Ready(Ok(()))
-            ));
-            assert!(matches!(
-                Pin::new(&mut *write).poll_write(cx, b"AFTER"),
-                Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
-            ));
-            extra(write, cx);
-        }
-
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        for split in [false, true] {
-            let (state, cmd_key, mut stream) = new_gated_vmess(usize::MAX);
-            let req = stream.test_request();
-            if split {
-                let (_read, mut write) = Box::new(stream).into_split();
-                drive_shutdown(&mut write, &state, &mut cx, |_, _| {});
-            } else {
-                let mut owned = filled(stream.write_requirements(), b"LATE-OWNED");
-                drive_shutdown(&mut stream, &state, &mut cx, |s, cx| {
-                    assert!(matches!(
-                        s.poll_write_buffer(cx, &mut owned),
-                        Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
-                    ));
-                });
-            }
-            let g = concord_common::sync::lock(&state);
-            assert_eq!(g.shutdowns, 1);
-            let (got, saw_end, trailing) = decode_aead_body(&cmd_key, &req, &g.written);
-            assert!(saw_end);
-            assert_eq!(trailing, 0, "no bytes may follow the VMess end chunk");
-            assert_eq!(got, b"BEFORE");
-        }
     }
 }

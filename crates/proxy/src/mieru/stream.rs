@@ -2,19 +2,21 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::task::{Context, Poll, ready};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxWrite, CoreError, Stream};
+use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, Sleep, sleep_until};
 use tokio_util::sync::PollSender;
 
-use super::meta::{MAX_PDU, invalid};
+use super::meta::MAX_PDU;
+use super::sessions::{Farewell, finish_write, poll_close, poll_send};
 use super::underlay::{Event, Out, Wire};
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,55 +70,124 @@ impl Response {
     }
 }
 
+/// The unsent stage owns the first segment and the reservation shared by both halves.
+enum Stage {
+    NotSent(First),
+    Sent(Instant),
+    /// Shut down after the first segment; the peer's data still arrives.
+    ShutDown(Instant),
+    /// Shut down before it, so the peer never learns of the session.
+    ClosedUnsent,
+}
+
+/// Wakes both halves, since either may be the one waiting on the reservation.
+#[derive(Default)]
+struct Halves {
+    read: AtomicWaker,
+    write: AtomicWaker,
+}
+
+impl Wake for Halves {
+    fn wake(self: Arc<Self>) {
+        self.read.wake();
+        self.write.wake();
+    }
+}
+
+struct First {
+    head: Vec<u8>,
+    sender: PollSender<Out>,
+    halves: Arc<Halves>,
+}
+
+impl First {
+    /// The caller has registered its half's waker in `halves`.
+    fn poll(&mut self, shared: &Shared, data: &[u8]) -> Poll<io::Result<()>> {
+        let waker = Waker::from(Arc::clone(&self.halves));
+        let frame = || {
+            let mut data_with_head = std::mem::take(&mut self.head);
+            data_with_head.extend_from_slice(data);
+            Out::First {
+                id: shared.id,
+                data: data_with_head,
+            }
+        };
+        poll_send(
+            &*shared.underlay,
+            shared.id,
+            &mut self.sender,
+            &mut Context::from_waker(&waker),
+            Some(frame),
+        )
+    }
+}
+
+impl Stage {
+    fn complete_first(stage: MutexGuard<'_, Self>, sent: io::Result<()>) -> io::Result<Instant> {
+        let started = sent.map(|()| Instant::now());
+        let next = started
+            .as_ref()
+            .map_or(Self::ClosedUnsent, |&at| Self::Sent(at));
+        Self::transition(stage, next);
+        started
+    }
+
+    fn transition(mut stage: MutexGuard<'_, Self>, next: Self) {
+        let previous = std::mem::replace(&mut *stage, next);
+        drop(stage);
+        if let Self::NotSent(first) = previous {
+            drop(first.sender);
+            Wake::wake(first.halves);
+        }
+    }
+}
+
 struct Shared {
     id: u32,
     underlay: Arc<dyn Wire>,
     close_on_drop: bool,
-    opened: AtomicBool,
-    head: Mutex<Vec<u8>>,
-    closed: AtomicBool,
+    stage: Mutex<Stage>,
     ended: AtomicBool,
-    started: OnceLock<Instant>,
 }
 
 impl Shared {
-    fn head(&self) -> MutexGuard<'_, Vec<u8>> {
-        lock(&self.head)
+    fn stage(&self) -> MutexGuard<'_, Stage> {
+        lock(&self.stage)
     }
 
-    fn open(&self) {
-        self.opened.store(true, Ordering::Release);
-        let _ = self.started.set(Instant::now());
-    }
-
-    fn send_close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            self.underlay.queue(self.id, Out::Close { id: self.id });
-        }
+    /// A half going away may leave nobody to use the place it asked for, so the place goes
+    /// back to the queue and the other half, if it is waiting, asks again.
+    fn half_gone(&self) {
+        let halves = match &mut *self.stage() {
+            Stage::NotSent(first) => {
+                first.sender.abort_send();
+                Arc::clone(&first.halves)
+            }
+            _ => return,
+        };
+        Wake::wake(halves);
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if *self.opened.get_mut() && !*self.ended.get_mut() {
-            self.send_close();
-        }
-        self.underlay.forget(self.id);
+        let sent = matches!(*self.stage(), Stage::Sent(_));
+        let farewell = if sent {
+            Farewell::after_read(*self.ended.get_mut())
+        } else {
+            Farewell::Silent
+        };
+        self.underlay.release(self.id, farewell);
         if self.close_on_drop {
             self.underlay.close();
         }
     }
 }
 
-fn broken<T>(_: T) -> io::Error {
-    io::ErrorKind::BrokenPipe.into()
-}
-
 struct ReadPart {
     shared: Arc<Shared>,
     events: mpsc::Receiver<Event>,
     pending: Bytes,
-    sink: PollSender<Out>,
     response: Response,
     deadline: Option<Pin<Box<Sleep>>>,
     deadline_spent: bool,
@@ -126,6 +197,18 @@ struct WritePart {
     shared: Arc<Shared>,
     sink: PollSender<Out>,
     fragment: usize,
+}
+
+impl Drop for ReadPart {
+    fn drop(&mut self) {
+        self.shared.half_gone();
+    }
+}
+
+impl Drop for WritePart {
+    fn drop(&mut self) {
+        self.shared.half_gone();
+    }
 }
 
 pub(super) struct MieruStream {
@@ -140,24 +223,25 @@ impl MieruStream {
         close_on_drop: bool,
         events: mpsc::Receiver<Event>,
         fragment: usize,
+        request: Vec<u8>,
     ) -> Self {
         let sink = PollSender::new(underlay.sender(id));
         let shared = Arc::new(Shared {
             id,
             underlay,
             close_on_drop,
-            opened: AtomicBool::new(false),
-            head: Mutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
+            stage: Mutex::new(Stage::NotSent(First {
+                head: request,
+                sender: sink.clone(),
+                halves: Arc::default(),
+            })),
             ended: AtomicBool::new(false),
-            started: OnceLock::new(),
         });
         MieruStream {
             read: ReadPart {
                 shared: shared.clone(),
                 events,
                 pending: Bytes::new(),
-                sink: sink.clone(),
                 response: Response::new(),
                 deadline: None,
                 deadline_spent: false,
@@ -170,23 +254,8 @@ impl MieruStream {
         }
     }
 
-    /// The request goes out in the session's first segment, together with the first write.
-    pub(super) fn set_head(&mut self, request: Vec<u8>) {
-        *self.read.shared.head() = request;
-    }
-
-    pub(super) async fn handshake(&mut self, request: Vec<u8>) -> io::Result<()> {
-        let shared = self.read.shared.clone();
-        shared.open();
-        shared
-            .underlay
-            .sender(shared.id)
-            .send(Out::First {
-                id: shared.id,
-                data: request,
-            })
-            .await
-            .map_err(broken)?;
+    pub(super) async fn handshake(&mut self) -> io::Result<()> {
+        poll_fn(|cx| self.read.poll_open(cx)).await?;
         let wait = poll_fn(|cx| self.read.poll_response(cx));
         tokio::time::timeout(RESPONSE_TIMEOUT, wait)
             .await
@@ -230,24 +299,18 @@ impl ReadPart {
         }
     }
 
-    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.sink.poll_reserve(cx)).map_err(broken)?;
+    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Instant>> {
         let shared = &self.shared;
-        let mut head = shared.head();
-        if shared.opened.load(Ordering::Acquire) {
-            drop(head);
-            self.sink.abort_send();
-            return Poll::Ready(Ok(()));
+        let mut stage = shared.stage();
+        match &mut *stage {
+            Stage::NotSent(first) => {
+                first.halves.read.register(cx.waker());
+                let sent = ready!(first.poll(shared, &[]));
+                Poll::Ready(Stage::complete_first(stage, sent))
+            }
+            Stage::Sent(started) | Stage::ShutDown(started) => Poll::Ready(Ok(*started)),
+            Stage::ClosedUnsent => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
-        let data = std::mem::take(&mut *head);
-        self.sink
-            .send_item(Out::First {
-                id: shared.id,
-                data,
-            })
-            .map_err(broken)?;
-        shared.open();
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -258,9 +321,7 @@ impl AsyncRead for ReadPart {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.shared.opened.load(Ordering::Acquire) {
-            ready!(this.poll_open(cx))?;
-        }
+        let started = ready!(this.poll_open(cx))?;
         loop {
             if !this.pending.is_empty() {
                 if !this.response.done {
@@ -275,11 +336,8 @@ impl AsyncRead for ReadPart {
                 this.deadline = None;
                 this.deadline_spent = true;
             }
-            if this.deadline.is_none()
-                && !this.deadline_spent
-                && let Some(started) = this.shared.started.get()
-            {
-                this.deadline = Some(Box::pin(sleep_until(*started + RESPONSE_TIMEOUT)));
+            if this.deadline.is_none() && !this.deadline_spent {
+                this.deadline = Some(Box::pin(sleep_until(started + RESPONSE_TIMEOUT)));
             }
             if let Some(deadline) = this.deadline.as_mut()
                 && deadline.as_mut().poll(cx).is_ready()
@@ -303,7 +361,7 @@ impl AsyncRead for ReadPart {
                 Some(Event::Closed) => this.shared.ended.store(true, Ordering::Release),
                 None => {
                     this.shared.ended.store(true, Ordering::Release);
-                    if this.shared.closed.load(Ordering::Acquire) {
+                    if matches!(*this.shared.stage(), Stage::ShutDown(_)) {
                         continue;
                     }
                     return Poll::Ready(Err(io::Error::new(
@@ -324,38 +382,34 @@ impl AsyncWrite for WritePart {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let shared = &this.shared;
-        if shared.closed.load(Ordering::Acquire) {
+        let mut stage = shared.stage();
+        if matches!(*stage, Stage::ShutDown(_) | Stage::ClosedUnsent) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        ready!(this.sink.poll_reserve(cx)).map_err(broken)?;
-        if !shared.opened.load(Ordering::Acquire) {
-            let mut head = shared.head();
-            if !shared.opened.load(Ordering::Acquire) {
-                let take = data.len().min(MAX_PDU - head.len()).min(this.fragment);
-                let mut first = std::mem::take(&mut *head);
-                first.extend_from_slice(data.get(..take).unwrap_or_default());
-                this.sink
-                    .send_item(Out::First {
-                        id: shared.id,
-                        data: first,
-                    })
-                    .map_err(broken)?;
-                shared.open();
-                return Poll::Ready(Ok(take));
-            }
-        }
-        let take = data.len().min(this.fragment);
-        let body = data.get(..take).unwrap_or_default().to_vec();
-        this.sink
-            .send_item(Out::Data {
+        let gate = &*shared.underlay;
+        let (take, sent) = if !data.is_empty()
+            && let Stage::NotSent(first) = &mut *stage
+        {
+            let take = data
+                .len()
+                .min(MAX_PDU - first.head.len())
+                .min(this.fragment);
+            first.halves.write.register(cx.waker());
+            let sent = ready!(first.poll(shared, data.get(..take).unwrap_or_default()));
+            (take, Stage::complete_first(stage, sent).map(|_| ()))
+        } else {
+            drop(stage);
+            let take = data.len().min(this.fragment);
+            let frame = (take != 0).then_some(|| Out::Data {
                 id: shared.id,
-                data: body,
-            })
-            .map_err(broken)?;
-        Poll::Ready(Ok(take))
+                data: data.get(..take).unwrap_or_default().to_vec(),
+            });
+            (
+                take,
+                ready!(poll_send(gate, shared.id, &mut this.sink, cx, frame)),
+            )
+        };
+        finish_write(&mut this.sink, sent, take)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -365,16 +419,28 @@ impl AsyncWrite for WritePart {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let shared = &this.shared;
-        if shared.closed.load(Ordering::Acquire) {
-            return Poll::Ready(Ok(()));
+        let stage = shared.stage();
+        let started = match *stage {
+            Stage::NotSent(_) => {
+                Stage::transition(stage, Stage::ClosedUnsent);
+                this.sink.abort_send();
+                return Poll::Ready(Ok(()));
+            }
+            Stage::Sent(started) => started,
+            Stage::ShutDown(_) | Stage::ClosedUnsent => return Poll::Ready(Ok(())),
+        };
+        drop(stage);
+        let id = shared.id;
+        let by = shared.underlay.close_session(
+            id,
+            Farewell::after_read(shared.ended.load(Ordering::Acquire)),
+        );
+        ready!(poll_close(by, &mut this.sink, || Out::Close { id }, cx))?;
+        // A queue found closed means the session ended by itself. `ShutDown` would turn the
+        // read side's report of a lost session into a clean end.
+        if !this.sink.is_closed() {
+            *shared.stage() = Stage::ShutDown(started);
         }
-        if shared.opened.load(Ordering::Acquire) && !shared.ended.load(Ordering::Acquire) {
-            ready!(this.sink.poll_reserve(cx)).map_err(broken)?;
-            this.sink
-                .send_item(Out::Close { id: shared.id })
-                .map_err(|_| invalid("connection closed"))?;
-        }
-        shared.closed.store(true, Ordering::Release);
         Poll::Ready(Ok(()))
     }
 }
@@ -436,5 +502,260 @@ mod response_tests {
             .feed(&mut Bytes::from_static(&[4]))
             .unwrap_err();
         assert!(CoreError::of(&err).is_none());
+    }
+}
+
+#[cfg(test)]
+mod abandon_tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    struct Full {
+        out: mpsc::Sender<Out>,
+        marked: Mutex<usize>,
+    }
+
+    impl super::super::sessions::SendGate<Out> for Full {}
+
+    impl Wire for Full {
+        fn open_session(&self, _: u32) -> io::Result<mpsc::Receiver<Event>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn sender(&self, _: u32) -> mpsc::Sender<Out> {
+            self.out.clone()
+        }
+
+        fn close_session(&self, _: u32, _farewell: Farewell) -> super::super::sessions::CloseBy {
+            super::super::sessions::CloseBy::Handled(Ok(()))
+        }
+
+        fn release(&self, _: u32, farewell: Farewell) {
+            *lock(&self.marked) += usize::from(farewell.packet_close());
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn close(&self) {}
+
+        fn usable(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handshake_dropped_before_its_request_is_queued_closes_nothing() {
+        let (out, _queue) = mpsc::channel(1);
+        out.try_send(Out::Close { id: 9 }).ok().unwrap();
+        let wire = Arc::new(Full {
+            out,
+            marked: Mutex::new(0),
+        });
+        let (_tx, events) = mpsc::channel(1);
+        let mut stream = MieruStream::new(1, wire.clone(), false, events, 1024, vec![5]);
+        let handshake = stream.handshake();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), handshake)
+                .await
+                .is_err()
+        );
+        drop(stream);
+        assert_eq!(*lock(&wire.marked), 0);
+    }
+
+    fn full(
+        places: usize,
+    ) -> (
+        MieruStream,
+        mpsc::Receiver<Out>,
+        Arc<Full>,
+        mpsc::Sender<Event>,
+    ) {
+        let (out, queue) = mpsc::channel(places);
+        let wire = Arc::new(Full {
+            out,
+            marked: Mutex::new(0),
+        });
+        let (keep, events) = mpsc::channel(1);
+        let stream = MieruStream::new(1, wire.clone(), false, events, 1024, vec![5]);
+        (stream, queue, wire, keep)
+    }
+
+    fn fill(wire: &Full, places: usize) {
+        for _ in 0..places {
+            assert!(wire.out.try_send(Out::Close { id: 9 }).is_ok());
+        }
+    }
+
+    fn drain(queue: &mut mpsc::Receiver<Out>) {
+        while queue.try_recv().is_ok() {}
+    }
+
+    type Half = Box<dyn FnMut(&mut Context<'_>) -> Poll<io::Result<()>>>;
+
+    /// The half to drop and the one that stays; each polls its side of the first segment.
+    fn split(stream: MieruStream, read_leaves: bool) -> (Half, Half) {
+        let MieruStream {
+            mut read,
+            mut write,
+        } = stream;
+        let read: Half = Box::new(move |cx| read.poll_open(cx).map_ok(drop));
+        let write: Half =
+            Box::new(move |cx| Pin::new(&mut write).poll_write(cx, b"x").map_ok(drop));
+        if read_leaves {
+            (read, write)
+        } else {
+            (write, read)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_half_that_goes_away_gives_back_the_place_it_was_waiting_for() {
+        for read_leaves in [true, false] {
+            let (stream, mut queue, wire, _events) = full(1);
+            fill(&wire, 1);
+            let (mut leaving, mut staying) = split(stream, read_leaves);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(leaving(&mut cx).is_pending());
+            drop(leaving);
+            drain(&mut queue);
+            fill(&wire, 1);
+            drain(&mut queue);
+            assert!(matches!(staying(&mut cx), Poll::Ready(Ok(()))));
+            let first = queue.try_recv();
+            assert!(
+                matches!(&first, Ok(Out::First { data, .. }) if data.first() == Some(&5)),
+                "{read_leaves}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_half_that_goes_away_wakes_the_other_to_ask_again() {
+        for read_leaves in [true, false] {
+            let (stream, mut queue, wire, _events) = full(1);
+            fill(&wire, 1);
+            let (mut leaving, mut staying) = split(stream, read_leaves);
+            let notified = Arc::new(Notified(AtomicBool::new(false)));
+            let waker = Waker::from(notified.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(leaving(&mut Context::from_waker(Waker::noop())).is_pending());
+            assert!(staying(&mut cx).is_pending());
+            notified.0.store(false, Ordering::Relaxed);
+            drop(leaving);
+            assert!(notified.0.load(Ordering::Relaxed), "{read_leaves}");
+            assert!(staying(&mut cx).is_pending());
+            notified.0.store(false, Ordering::Relaxed);
+            drain(&mut queue);
+            assert!(notified.0.load(Ordering::Relaxed), "{read_leaves}");
+            assert!(matches!(staying(&mut cx), Poll::Ready(Ok(()))));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_gives_back_the_place_a_cancelled_write_was_waiting_for() {
+        let (mut stream, mut queue, wire, _events) = full(1);
+        stream.write_all(b"x").await.unwrap();
+        let write = stream.write_all(b"y");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), write)
+                .await
+                .is_err()
+        );
+        stream.shutdown().await.unwrap();
+        drain(&mut queue);
+        fill(&wire, 1);
+    }
+
+    #[tokio::test]
+    async fn a_writer_uses_the_first_send_place_after_the_read_is_cancelled() {
+        let (mut stream, mut queue, wire, _events) = full(1);
+        fill(&wire, 1);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(stream.read.poll_open(&mut cx).is_pending());
+        drain(&mut queue);
+        assert!(matches!(
+            Pin::new(&mut stream.write).poll_write(&mut cx, b"x"),
+            Poll::Ready(Ok(1))
+        ));
+        assert!(matches!(queue.try_recv(), Ok(Out::First { .. })));
+        fill(&wire, 1);
+    }
+
+    struct Notified(AtomicBool);
+    impl Wake for Notified {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_first_send_reservation_wakes_both_waiters() {
+        let (mut stream, mut queue, wire, _events) = full(1);
+        fill(&wire, 1);
+        let writer = Arc::new(Notified(AtomicBool::new(false)));
+        let reader = Arc::new(Notified(AtomicBool::new(false)));
+        let write_waker = Waker::from(writer.clone());
+        let read_waker = Waker::from(reader.clone());
+        assert!(
+            Pin::new(&mut stream.write)
+                .poll_write(&mut Context::from_waker(&write_waker), b"x")
+                .is_pending()
+        );
+        assert!(
+            stream
+                .read
+                .poll_open(&mut Context::from_waker(&read_waker))
+                .is_pending()
+        );
+        writer.0.store(false, Ordering::Relaxed);
+        reader.0.store(false, Ordering::Relaxed);
+        drain(&mut queue);
+        assert!(writer.0.load(Ordering::Relaxed));
+        assert!(reader.0.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_the_cancelled_read_reservation() {
+        let (mut stream, mut queue, wire, _events) = full(1);
+        fill(&wire, 1);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(stream.read.poll_open(&mut cx).is_pending());
+        stream.shutdown().await.unwrap();
+        drain(&mut queue);
+        fill(&wire, 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_the_reader_waiting_for_its_first_segment() {
+        let (mut stream, mut queue, wire, _events) = full(1);
+        fill(&wire, 1);
+        let notified = Arc::new(Notified(AtomicBool::new(false)));
+        let waker = Waker::from(notified.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut buf = [0; 8];
+        let mut buf = ReadBuf::new(&mut buf);
+        assert!(
+            Pin::new(&mut stream.read)
+                .poll_read(&mut cx, &mut buf)
+                .is_pending()
+        );
+        notified.0.store(false, Ordering::Relaxed);
+
+        stream.shutdown().await.unwrap();
+        assert!(notified.0.load(Ordering::Relaxed));
+        drain(&mut queue);
+        assert!(
+            matches!(Pin::new(&mut stream.read).poll_read(&mut cx, &mut buf), Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe)
+        );
+        assert!(matches!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(stream);
+        assert_eq!(*lock(&wire.marked), 0);
     }
 }

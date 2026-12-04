@@ -24,6 +24,12 @@ use super::IpOnly;
 
 struct NoTunnel;
 
+impl UpstreamTunnel for NoTunnel {
+    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+        self
+    }
+}
+
 #[async_trait]
 impl UpstreamDialer for NoTunnel {
     fn knows(&self, _via: &str) -> bool {

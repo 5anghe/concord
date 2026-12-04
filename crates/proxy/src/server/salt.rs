@@ -46,21 +46,14 @@ impl SaltFilter {
 
     /// Records an authenticated salt. Returns `false` if the salt was already seen.
     pub(super) fn record(&self, salt: &[u8]) -> bool {
-        self.record_with_cap(salt, MAX_SALTS)
-    }
-
-    fn record_with_cap(&self, salt: &[u8], cap: usize) -> bool {
         let Some(entry) = Entry::from_slice(salt) else {
             return true;
         };
-        if cap == 0 {
-            return true;
-        }
         let mut guard = lock(&self.0);
         if guard.set.contains(&entry) {
             return false;
         }
-        while guard.order.len() >= cap {
+        while guard.order.len() >= MAX_SALTS {
             if let Some(oldest) = guard.order.pop_front() {
                 guard.set.remove(&oldest);
             }
@@ -77,16 +70,22 @@ mod tests {
 
     #[test]
     fn salt_filter_rejects_duplicates_and_evicts_oldest_at_cap() {
+        let salt = |n: usize| {
+            let mut salt = [0u8; 16];
+            salt[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+            salt
+        };
         let filter = SaltFilter::default();
-        assert!(!filter.seen(&[1; 16]));
-        assert!(filter.record_with_cap(&[1; 16], 2));
-        assert!(filter.seen(&[1; 16]));
-        assert!(!filter.record_with_cap(&[1; 16], 2));
+        assert!(!filter.seen(&salt(0)));
+        assert!(filter.record(&salt(0)));
+        assert!(filter.seen(&salt(0)));
+        assert!(!filter.record(&salt(0)));
 
-        assert!(filter.record_with_cap(&[2; 16], 2));
-        assert!(filter.record_with_cap(&[3; 16], 2));
-        assert!(!filter.seen(&[1; 16]));
-        assert!(filter.seen(&[2; 16]));
-        assert!(filter.seen(&[3; 16]));
+        for n in 1..=MAX_SALTS {
+            assert!(filter.record(&salt(n)));
+        }
+        assert!(!filter.seen(&salt(0)));
+        assert!(filter.seen(&salt(1)));
+        assert!(filter.seen(&salt(MAX_SALTS)));
     }
 }

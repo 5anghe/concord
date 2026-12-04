@@ -196,8 +196,11 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::Notify;
 
+    use concord_transport::server::AuthHandle;
+
     use super::*;
     use crate::server::mux::MuxServe;
+    use crate::server::quic_testing::{inbound_cx, inbound_cx_on, smux_frame};
 
     #[derive(Default)]
     struct SeenUdp {
@@ -247,12 +250,7 @@ mod tests {
         let mux_serve = MuxServe::new(&MuxServer::default());
 
         let seen = Arc::new(SeenUdp::default());
-        let cx = Arc::new(InboundCx {
-            name: "ss".into(),
-            special: None,
-            handler: seen.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(seen.clone());
 
         let ss_mux = Mux::sing_mux_uot(mux_serve.clone());
         let (mut uot_v2, far) = tokio::io::duplex(4096);
@@ -301,16 +299,7 @@ mod tests {
             );
             Box::pin(async move { Ok(Box::new(near) as BoxStream) })
         });
-        let smux = SingMuxClient::new(
-            SingMuxOptions {
-                protocol: MuxProtocol::Smux,
-                padding: false,
-                max_connections: 1,
-                ..SingMuxOptions::default()
-            },
-            dial,
-            crate::testing::test_tasks(),
-        );
+        let smux = smux_client(dial);
         let mut smux_udp = smux.connect_udp(&target).await.unwrap();
         smux_udp.write_all(&[0, 1, b'x']).await.unwrap();
 
@@ -327,17 +316,9 @@ mod tests {
     async fn uot_v2_half_head_closes_after_handshake_timeout() {
         use concord_common::serve::HANDSHAKE_TIMEOUT;
         use tokio::io::AsyncReadExt;
-        use tokio_util::sync::CancellationToken;
-        use tokio_util::task::TaskTracker;
 
-        let tracker = TaskTracker::new();
-        let token = CancellationToken::new();
-        let cx = Arc::new(InboundCx {
-            name: "ss".into(),
-            special: None,
-            handler: Arc::new(SeenUdp::default()),
-            tasks: concord_common::Tasks::current(tracker.clone(), token.clone()),
-        });
+        let tracked = crate::testing::Tracked::new();
+        let cx = inbound_cx_on(Arc::new(SeenUdp::default()), tracked.tasks.clone());
         let peer = Peer {
             src: "127.0.0.1:41234".parse().unwrap(),
             local: "127.0.0.1:8388".parse().unwrap(),
@@ -359,7 +340,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
-        assert!(!tracker.is_empty(), "UoT v2 half-head closed too early");
+        assert!(tracked.running() > 0, "UoT v2 half-head closed too early");
 
         tokio::time::advance(Duration::from_millis(200)).await;
         let mut buf = [0u8; 8];
@@ -372,7 +353,7 @@ mod tests {
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        assert!(tracker.is_empty());
+        assert_eq!(tracked.running(), 0);
     }
 
     type UdpRecord = (InboundKind, bool, Address, Vec<u8>);
@@ -415,14 +396,18 @@ mod tests {
         }
     }
 
-    fn smux_frame_bytes(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + payload.len());
-        out.push(1);
-        out.push(cmd);
-        out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-        out.extend_from_slice(&sid.to_le_bytes());
-        out.extend_from_slice(payload);
-        out
+    /// A smux client on one connection `dial` opens, without padding.
+    fn smux_client(dial: MuxDialFn) -> Arc<SingMuxClient> {
+        SingMuxClient::new(
+            SingMuxOptions {
+                protocol: MuxProtocol::Smux,
+                padding: false,
+                max_connections: 1,
+                ..SingMuxOptions::default()
+            },
+            dial,
+            crate::testing::test_tasks(),
+        )
     }
 
     fn singmux_valid_echo_wire(target: &Address, payload: &[u8]) -> Vec<u8> {
@@ -430,8 +415,8 @@ mod tests {
         SOCKS.write(target, &mut req).unwrap();
         req.extend_from_slice(payload);
         let mut wire = vec![0, 0]; // v0, smux
-        wire.extend_from_slice(&smux_frame_bytes(0, 3, &[]));
-        wire.extend_from_slice(&smux_frame_bytes(2, 3, &req));
+        wire.extend_from_slice(&smux_frame(0, 3, &[]));
+        wire.extend_from_slice(&smux_frame(2, 3, &req));
         wire
     }
 
@@ -541,12 +526,7 @@ mod tests {
         //        inside sing-mux: nested sing-mux & v1.mux.cool rejected, UoT & normal allowed) ---
         let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
         let vmess_handler = Arc::new(MatrixHandler::default());
-        let vmess_cx = Arc::new(InboundCx {
-            name: "vmess".into(),
-            special: None,
-            handler: vmess_handler.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let vmess_cx = inbound_cx(vmess_handler.clone());
         let vmess_srv = Arc::new(Vmess::new(
             &[VmessUser {
                 username: "u".into(),
@@ -563,12 +543,12 @@ mod tests {
             RequestOptions::default(),
             Arc::new(SystemTime::now),
         ));
-        let open_vmess = |dst: Address| {
+        let open_vmess = move |dst: Address| {
             let (srv, cx, cfg) = (vmess_srv.clone(), vmess_cx.clone(), vmess_cfg.clone());
             async move {
                 let (c, s) = tokio::io::duplex(1 << 16);
                 let mux = srv.mux();
-                tokio::spawn(srv.handle(Box::new(s), peer, cx, mux));
+                tokio::spawn(srv.handle(Box::new(s), AuthHandle::noop(), peer, cx, mux));
                 VmessStream::new(c, cfg, RequestTarget::Tcp(dst)).unwrap()
             }
         };
@@ -596,36 +576,13 @@ mod tests {
         verify_uot_echo(&mut ul, false, &udp_target).await;
 
         // Real VMess sing-mux (:444): sibling normal + UoT succeed; nested sing-mux & v1.mux.cool close
-        let vmess_mux_client = {
-            let dial: MuxDialFn = Arc::new({
-                let (srv, cx, cfg) = (vmess_srv.clone(), vmess_cx.clone(), vmess_cfg.clone());
-                move |_| {
-                    let (srv, cx, cfg) = (srv.clone(), cx.clone(), cfg.clone());
-                    Box::pin(async move {
-                        let (c, s) = tokio::io::duplex(1 << 16);
-                        let mux = srv.mux();
-                        tokio::spawn(srv.handle(Box::new(s), peer, cx, mux));
-                        let stream = VmessStream::new(
-                            c,
-                            cfg,
-                            RequestTarget::Tcp(Address::new(SING_MUX_HOST, SING_MUX_PORT)),
-                        )
-                        .unwrap();
-                        Ok(Box::new(stream) as BoxStream)
-                    })
-                }
-            });
-            SingMuxClient::new(
-                SingMuxOptions {
-                    protocol: MuxProtocol::Smux,
-                    padding: false,
-                    max_connections: 1,
-                    ..SingMuxOptions::default()
-                },
-                dial,
-                crate::testing::test_tasks(),
-            )
-        };
+        let vmess_mux_client = smux_client(Arc::new({
+            let open_vmess = open_vmess.clone();
+            move |_| {
+                let stream = open_vmess(Address::new(SING_MUX_HOST, SING_MUX_PORT));
+                Box::pin(async move { Ok(Box::new(stream.await) as BoxStream) })
+            }
+        }));
         let mut nested_mux = vmess_mux_client
             .connect_tcp(&Address::new(SING_MUX_HOST, SING_MUX_PORT))
             .await
@@ -672,12 +629,7 @@ mod tests {
 
         // --- 2. Real VLESS inbound: ordinary TCP v1.mux.cool rejected, normal TCP & UoT allowed ---
         let vless_handler = Arc::new(MatrixHandler::default());
-        let vless_cx = Arc::new(InboundCx {
-            name: "vless".into(),
-            special: None,
-            handler: vless_handler.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let vless_cx = inbound_cx(vless_handler.clone());
         let vless_srv = Arc::new(Vless::new(&[VlessUser {
             username: "u".into(),
             uuid: uuid.into(),
@@ -688,7 +640,7 @@ mod tests {
             async move {
                 let (mut c, s) = tokio::io::duplex(1 << 16);
                 let mux = srv.mux();
-                tokio::spawn(srv.handle(Box::new(s), peer, cx, mux));
+                tokio::spawn(srv.handle(Box::new(s), AuthHandle::noop(), peer, cx, mux));
                 let mut hdr = vec![0u8];
                 hdr.extend_from_slice(&user_id(uuid));
                 hdr.push(0); // addons len
@@ -717,22 +669,17 @@ mod tests {
         // --- 3. Real Trojan inbound (sing-mux allowed; UoT v2/legacy & v1.mux.cool rejected;
         //        inside sing-mux: nested sing-mux, v1.mux.cool, UoT v2/legacy all rejected) ---
         let trojan_handler = Arc::new(MatrixHandler::default());
-        let trojan_cx = Arc::new(InboundCx {
-            name: "trojan".into(),
-            special: None,
-            handler: trojan_handler.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let trojan_cx = inbound_cx(trojan_handler.clone());
         let trojan_srv = Arc::new(Trojan::new(&[TrojanUser {
             username: "t".into(),
             password: "pw".into(),
         }]));
-        let open_trojan = |dst: Address| {
+        let open_trojan = move |dst: Address| {
             let (srv, cx) = (trojan_srv.clone(), trojan_cx.clone());
             async move {
                 let (mut c, s) = tokio::io::duplex(1 << 16);
                 let mux = srv.mux();
-                tokio::spawn(srv.handle(Box::new(s), peer, cx, mux));
+                tokio::spawn(srv.handle(Box::new(s), AuthHandle::noop(), peer, cx, mux));
                 let mut hdr = password_key("pw").to_vec();
                 hdr.extend_from_slice(b"\r\n");
                 hdr.push(TROJAN_TCP);
@@ -751,38 +698,13 @@ mod tests {
         let mut tr_wp = open_trojan(Address::new(SING_MUX_HOST, 80)).await;
         assert_rejected_eof(&mut tr_wp, &nested_wire).await;
 
-        let trojan_mux_client = {
-            let dial: MuxDialFn = Arc::new({
-                let (srv, cx) = (trojan_srv.clone(), trojan_cx.clone());
-                move |_| {
-                    let (srv, cx) = (srv.clone(), cx.clone());
-                    Box::pin(async move {
-                        let (mut c, s) = tokio::io::duplex(1 << 16);
-                        let mux = srv.mux();
-                        tokio::spawn(srv.handle(Box::new(s), peer, cx, mux));
-                        let mut hdr = password_key("pw").to_vec();
-                        hdr.extend_from_slice(b"\r\n");
-                        hdr.push(TROJAN_TCP);
-                        SOCKS
-                            .write(&Address::new(SING_MUX_HOST, SING_MUX_PORT), &mut hdr)
-                            .unwrap();
-                        hdr.extend_from_slice(b"\r\n");
-                        c.write_all(&hdr).await.unwrap();
-                        Ok(Box::new(c) as BoxStream)
-                    })
-                }
-            });
-            SingMuxClient::new(
-                SingMuxOptions {
-                    protocol: MuxProtocol::Smux,
-                    padding: false,
-                    max_connections: 1,
-                    ..SingMuxOptions::default()
-                },
-                dial,
-                crate::testing::test_tasks(),
-            )
-        };
+        let trojan_mux_client = smux_client(Arc::new({
+            let open_trojan = open_trojan.clone();
+            move |_| {
+                let stream = open_trojan(Address::new(SING_MUX_HOST, SING_MUX_PORT));
+                Box::pin(async move { Ok(Box::new(stream.await) as BoxStream) })
+            }
+        }));
         let mut tr_nested_mux = trojan_mux_client
             .connect_tcp(&Address::new(SING_MUX_HOST, SING_MUX_PORT))
             .await
@@ -815,24 +737,18 @@ mod tests {
 
         // --- 4. Real AnyTLS inbound (sing-mux & v1.mux.cool rejected; UoT v2/legacy & normal allowed) ---
         let any_handler = Arc::new(MatrixHandler::default());
-        let any_cx = Arc::new(InboundCx {
-            name: "anytls".into(),
-            special: None,
-            handler: any_handler.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let any_cx = inbound_cx(any_handler.clone());
         let any_srv = Arc::new(
             AnyTls::new(&AnyTlsServer {
                 users: IndexMap::from([("a".to_string(), "pw".to_string())]),
                 padding_scheme: String::new(),
-                tls: None,
-                security: None,
+                security: concord_config::listener::TcpSecurity::Plain,
             })
             .unwrap(),
         );
         let (mut any_c, any_s) = tokio::io::duplex(1 << 16);
         let any_mux = any_srv.mux();
-        tokio::spawn(any_srv.handle(Box::new(any_s), peer, any_cx, any_mux));
+        tokio::spawn(any_srv.handle(Box::new(any_s), AuthHandle::noop(), peer, any_cx, any_mux));
 
         let mut wire = Sha256::digest("pw").to_vec();
         wire.extend_from_slice(&0u16.to_be_bytes());
@@ -973,17 +889,12 @@ mod tests {
             };
             let ss_srv = ss::build(&ss_cfg, &Arc::default(), &Arc::default()).unwrap();
             let ss_handler = Arc::new(MatrixHandler::default());
-            let ss_cx = Arc::new(InboundCx {
-                name: "ss-real".into(),
-                special: None,
-                handler: ss_handler.clone(),
-                tasks: crate::testing::test_tasks(),
-            });
+            let ss_cx = inbound_cx(ss_handler.clone());
             let ss_client_cfg =
                 ServerConfig::new(("127.0.0.1", 8388), "secret", CipherKind::AES_128_GCM).unwrap();
             let ss_ctx = SsContext::new_shared(ServerType::Local);
 
-            let open_ss = |dst: Address| {
+            let open_ss = move |dst: Address| {
                 let ss_srv = ss_srv.clone();
                 let ss_cx = ss_cx.clone();
                 let ss_client_cfg = ss_client_cfg.clone();
@@ -1010,43 +921,13 @@ mod tests {
                 verify_uot_echo(&mut u, v2, &udp_target).await;
             }
             // sing-mux:444 accepted, nested sing-mux rejected, sibling normal TCP works
-            let dial_ss: MuxDialFn = Arc::new({
-                let ss_srv = ss_srv.clone();
-                let ss_cx = ss_cx.clone();
-                let ss_client_cfg = ss_client_cfg.clone();
-                let ss_ctx = ss_ctx.clone();
+            let ss_client = smux_client(Arc::new({
+                let open_ss = open_ss.clone();
                 move |dst| {
-                    let ss_srv = ss_srv.clone();
-                    let ss_cx = ss_cx.clone();
-                    let ss_client_cfg = ss_client_cfg.clone();
-                    let ss_ctx = ss_ctx.clone();
-                    Box::pin(async move {
-                        let (client_tcp, server_tcp) = tcp_pair().await;
-                        tokio::spawn(ss_srv.serve(server_tcp, peer, ss_cx));
-                        let ss_dst = match dst {
-                            Address::Socket(s) => SsAddr::SocketAddress(s),
-                            Address::Domain(h, p) => SsAddr::DomainNameAddress(h.to_string(), p),
-                        };
-                        let stream = ProxyClientStream::from_stream(
-                            ss_ctx,
-                            client_tcp,
-                            &ss_client_cfg,
-                            ss_dst,
-                        );
-                        Ok(Box::new(SsClientBox(stream)) as BoxStream)
-                    })
+                    let stream = open_ss(dst);
+                    Box::pin(async move { Ok(Box::new(SsClientBox(stream.await)) as BoxStream) })
                 }
-            });
-            let ss_client = SingMuxClient::new(
-                SingMuxOptions {
-                    protocol: MuxProtocol::Smux,
-                    padding: false,
-                    max_connections: 1,
-                    ..SingMuxOptions::default()
-                },
-                dial_ss,
-                crate::testing::test_tasks(),
-            );
+            }));
             let mut nested = ss_client
                 .connect_tcp(&Address::new(SING_MUX_HOST, SING_MUX_PORT))
                 .await

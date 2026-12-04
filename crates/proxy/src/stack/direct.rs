@@ -32,49 +32,17 @@ pub trait DirectRx: Send + 'static {
     fn unpark(&mut self) {}
 }
 
-pub(super) enum DirectSlot {
-    None,
-    Open {
-        source: Box<dyn DirectRx>,
-        return_tx: RxReturnTx,
-    },
-    Draining,
-    Closed,
+/// The `DirectRx` a driver holds, with the sender that hands it back. A panic mid-drain drops
+/// both, which `RxReturn` reports as an error.
+pub(super) struct Direct {
+    pub(super) source: Box<dyn DirectRx>,
+    pub(super) return_tx: RxReturnTx,
 }
 
-impl DirectSlot {
-    pub(super) fn as_open_mut(&mut self) -> Option<&mut dyn DirectRx> {
-        match self {
-            DirectSlot::Open { source, .. } => Some(source.as_mut()),
-            DirectSlot::None | DirectSlot::Draining | DirectSlot::Closed => None,
-        }
-    }
-
-    pub(super) fn take_for_drain(&mut self) -> Option<(Box<dyn DirectRx>, RxReturnTx)> {
-        match std::mem::replace(self, DirectSlot::Draining) {
-            DirectSlot::Open { source, return_tx } => Some((source, return_tx)),
-            other => {
-                *self = other;
-                None
-            }
-        }
-    }
-
-    /// Closes and returns any open `DirectRx`. Returns `true` when ownership was cleanly closed
-    /// and returned (or no direct source existed), and `false` when ownership was lost (such as
-    /// unwinding out of an in-progress drain).
-    pub(super) fn close_and_return(&mut self) -> bool {
-        match std::mem::replace(self, DirectSlot::Closed) {
-            DirectSlot::Open {
-                mut source,
-                return_tx,
-            } => {
-                source.close();
-                return_tx.send(Some(source)).is_ok()
-            }
-            DirectSlot::None => true,
-            DirectSlot::Draining | DirectSlot::Closed => false,
-        }
+impl Direct {
+    pub(super) fn close_and_return(mut self) {
+        self.source.close();
+        let _ = self.return_tx.send(Some(self.source));
     }
 }
 

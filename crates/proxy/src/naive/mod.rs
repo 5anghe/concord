@@ -31,12 +31,6 @@ use crate::util::lock;
 /// Chrome's ALPN list; the server must pick h2, there is no HTTP/1.1 fallback.
 const ALPN: [&str; 2] = ["h2", "http/1.1"];
 
-#[derive(Default)]
-struct Slot {
-    session: SessionSlot<Conn>,
-    dialing: tokio::sync::Mutex<()>,
-}
-
 /// Connections a slot moved off while they still carry streams, for a reset to close. `resets`
 /// lets a slot that moved off one while a reset ran close it rather than keep it past the reset.
 #[derive(Default)]
@@ -51,7 +45,7 @@ struct Naive {
     template: Template,
     negotiated: Arc<Negotiated>,
     /// Made as the turns reach them, up to `concurrency`.
-    slots: Mutex<Vec<Arc<Slot>>>,
+    slots: Mutex<Vec<Arc<SessionSlot<Conn>>>>,
     concurrency: usize,
     retired: Mutex<Retirement>,
     next: AtomicUsize,
@@ -83,7 +77,7 @@ impl Naive {
                 Some(slot) => slot.clone(),
                 None => {
                     slots.resize_with(turn, Arc::default);
-                    let slot = Arc::<Slot>::default();
+                    let slot = Arc::<SessionSlot<Conn>>::default();
                     slots.push(slot.clone());
                     slot
                 }
@@ -91,14 +85,12 @@ impl Naive {
         };
         let (held, since) = {
             let retired = lock(&self.retired);
-            (slot.session.get(|_| true).0, retired.resets.ticket())
+            (slot.get(|_| true).0, retired.resets.ticket())
         };
         let limit = cx.remaining();
         let conn = slot
-            .session
             .offer(
                 cx,
-                &slot.dialing,
                 Conn::usable,
                 async |cx| bounded(limit, self.dialer.connect(cx)).await,
                 |conn| conn.close(),
@@ -202,7 +194,7 @@ impl Outbound for Naive {
         let mut retired = lock(&self.retired);
         retired.resets.bump();
         for slot in lock(&self.slots).iter() {
-            if let Some(session) = slot.session.reset() {
+            if let Some(session) = slot.reset() {
                 session.close();
             }
         }

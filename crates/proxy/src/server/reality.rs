@@ -1,21 +1,23 @@
 //! A listener's `reality-config` in front of its protocol (`listener/reality/reality.go`).
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx};
-use concord_common::{Address, ClockOffset};
+use concord_common::{Address, ClockOffset, addr::split_inner_host_port};
 use concord_config::listener::{RealityLimit, RealityServer as RealityDef};
 use concord_tls::Tls13Stream;
 use concord_tls::server::{FallbackLimit, RealityReplays, RealityServer, RealityServerOptions};
 use tokio::net::TcpStream;
 
+use super::front::authenticated;
 use super::{ServerError, certs, inner};
 
 pub(super) struct RealityFront {
     server: RealityServer,
-    dest: String,
+    dest: Option<Address>,
     proxy: Option<Arc<str>>,
 }
 
@@ -40,7 +42,7 @@ impl RealityFront {
             .map_err(|err| ServerError::Invalid(err.to_string()))?;
         Ok(Arc::new(RealityFront {
             server,
-            dest: def.dest.clone(),
+            dest: split_inner_host_port(&def.dest).map(|(host, port)| Address::new(host, port)),
             proxy: (!def.proxy.is_empty()).then(|| Arc::from(def.proxy.as_str())),
         }))
     }
@@ -60,16 +62,14 @@ impl RealityFront {
     {
         let tasks = cx.tasks.clone();
         tasks.spawn(async move {
-            let Some(dst) = Address::parse(&self.dest) else {
-                tracing::debug!("reality: dest {:?}", self.dest);
+            let Some(dst) = self.dest.clone() else {
+                tracing::debug!("reality: {}", io::ErrorKind::InvalidInput);
                 return;
             };
             let dest = inner::dial(&cx, dst, self.proxy.clone(), Some(src));
-            match self.server.serve(Box::new(stream), dest).await {
-                Ok(stream) => {
-                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, then(stream, cx.clone())).await;
-                }
-                Err(err) => tracing::debug!("reality: {err}"),
+            let outcome = self.server.serve(Box::new(stream), dest).await;
+            if let Some(stream) = authenticated(outcome, "reality") {
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, then(stream, cx)).await;
             }
         });
     }
@@ -92,9 +92,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use concord_config::listener::{ListenerKind, Security, VlessServer, VlessUser};
+    use concord_config::listener::{ListenerKind, Security, TcpSecurity, VlessServer, VlessUser};
 
-    use super::super::quic_testing::Flows;
+    use super::super::quic_testing::{Flows, inbound_cx};
     use super::super::{Carried, Keep, ServerEnv, build};
     use super::*;
 
@@ -117,12 +117,7 @@ mod tests {
         let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let flows = Arc::new(Flows::default());
         flows.forward();
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(flows.clone());
         let def = def(dest.local_addr().unwrap().to_string());
         let front = RealityFront::new(&def, Arc::default(), Arc::default()).unwrap();
         let (mut client, served) = tcp_pair().await;
@@ -144,6 +139,24 @@ mod tests {
         assert_eq!(&sent, b"HELO");
         assert_eq!(flows.opened().len(), 1);
         assert_eq!(flows.kinds(), [InboundKind::Inner]);
+    }
+
+    #[tokio::test]
+    async fn a_bad_dest_keeps_the_listener_but_closes_each_connection() {
+        let flows = Arc::new(Flows::default());
+        let cx = inbound_cx(flows.clone());
+        let front =
+            RealityFront::new(&def("a.test".into()), Arc::default(), Arc::default()).unwrap();
+        for _ in 0..2 {
+            let (mut client, served) = tcp_pair().await;
+            let src = served.peer_addr().unwrap();
+            front.clone().serve(served, src, cx.clone(), |_, _| async {
+                panic!("bad dest reached the authenticated handler")
+            });
+            let mut byte = [0];
+            assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+        }
+        assert!(flows.opened().is_empty());
     }
 
     /// `reference-choices` `REALITY replay filter`: a reload keeps what the last server let in.
@@ -168,8 +181,7 @@ mod tests {
                 flow: String::new(),
             }],
             decryption: None,
-            tls: None,
-            security: Some(Security::Reality(def("a.test:443".into()))),
+            security: TcpSecurity::Wrapped(Security::Reality(def("a.test:443".into()))),
             carriers: Default::default(),
             mux: Default::default(),
         });

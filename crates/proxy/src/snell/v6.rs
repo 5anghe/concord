@@ -9,7 +9,6 @@ use super::codec::Encode;
 use super::stream::SnellStream;
 use super::udp::SnellPackets;
 use super::v6_frame::{Mode, Opener, Sealer};
-use super::v6_profile::Profile;
 use crate::node::Link;
 use crate::util::invalid_data;
 
@@ -19,7 +18,6 @@ pub(super) struct SnellV6 {
     pub(super) psk: Vec<u8>,
     pub(super) userkey: Vec<u8>,
     pub(super) mode: Mode,
-    pub(super) profile: Option<Arc<Profile>>,
     pub(super) reuse: bool,
 }
 
@@ -44,8 +42,8 @@ impl Outbound for SnellV6 {
         let raw = self.link.open(cx).await?;
         let mut stream = SnellStream::with_codecs(
             raw,
-            Sealer::new(self.mode, &self.psk, self.profile.clone())?,
-            Opener::new(self.mode, &self.psk, self.profile.clone()),
+            Sealer::new(self.mode.clone(), &self.psk)?,
+            Opener::new(self.mode.clone(), &self.psk),
         );
         let command = if self.reuse {
             super::CONNECT_V2
@@ -64,7 +62,7 @@ impl Outbound for SnellV6 {
         _hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
         let mut raw = self.link.open(cx).await?;
-        let mut sealer = Sealer::new(self.mode, &self.psk, self.profile.clone())?;
+        let mut sealer = Sealer::new(self.mode.clone(), &self.psk)?;
         let mut wire = Vec::new();
         sealer.seal_stream(&mut wire, &header(super::UDP, &self.userkey, None)?)?;
         raw.write_all(&wire).await?;
@@ -72,7 +70,7 @@ impl Outbound for SnellV6 {
         let packets = SnellPackets::with_codecs(
             raw,
             sealer,
-            Opener::new(self.mode, &self.psk, self.profile.clone()),
+            Opener::new(self.mode.clone(), &self.psk),
             self.link.tasks(),
         );
         packets.read_reply().await?;

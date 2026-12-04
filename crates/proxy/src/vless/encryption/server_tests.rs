@@ -57,44 +57,61 @@ fn decryption_grammar_validates_modes_seconds_padding_and_keys() {
 fn session_store_enforces_expiry_replay_and_memory_caps() {
     let base = Instant::now();
     let ttl = Duration::from_secs(60);
-    let mut store = SessionStore::new(2, 3);
-    let t1 = [1u8; 16];
-    let t2 = [2u8; 16];
-    let t3 = [3u8; 16];
-    store.insert(t1, [10; 64], base, ttl);
-    store.insert(t2, [20; 64], base, ttl);
+    let mut store = SessionStore::default();
+    let ticket = |n: usize| {
+        let mut ticket = [0u8; 16];
+        ticket[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+        ticket
+    };
+    let nfs_key = |n: usize| {
+        let mut key = [0u8; 32];
+        key[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+        key
+    };
+    for n in 0..MAX_SESSIONS {
+        store.insert(ticket(n), [10; 64], base, ttl);
+    }
 
     assert_eq!(
-        store.resume(&t1, [1; 32], base),
+        store.resume(&ticket(0), nfs_key(1), base),
         ResumeOutcome::Accepted([10; 64])
     );
-    assert_eq!(store.resume(&t1, [1; 32], base), ResumeOutcome::Replay);
+    assert_eq!(
+        store.resume(&ticket(0), nfs_key(1), base),
+        ResumeOutcome::Replay
+    );
 
-    // Inserting t3 at max_sessions=2 evicts oldest ticket t1 (and frees its replay key).
-    store.insert(t3, [30; 64], base, ttl);
-    assert_eq!(store.resume(&t1, [2; 32], base), ResumeOutcome::Expired);
+    // One insert past MAX_SESSIONS evicts the oldest ticket (and frees its replay key).
+    let last = ticket(MAX_SESSIONS);
+    store.insert(last, [30; 64], base, ttl);
+    assert_eq!(
+        store.resume(&ticket(0), nfs_key(2), base),
+        ResumeOutcome::Expired
+    );
     assert_eq!(store.total_replays, 0);
 
-    // Fill max_replays=3 on t2; a 4th distinct key on t2 retires t2 rather than evicting old keys.
+    // With MAX_REPLAY_KEYS held by one ticket, one more key retires that ticket rather than
+    // forgetting old keys.
+    let busy = ticket(1);
+    for n in 0..MAX_REPLAY_KEYS {
+        assert_eq!(
+            store.resume(&busy, nfs_key(n), base),
+            ResumeOutcome::Accepted([10; 64])
+        );
+    }
     assert_eq!(
-        store.resume(&t2, [1; 32], base),
-        ResumeOutcome::Accepted([20; 64])
+        store.resume(&busy, nfs_key(MAX_REPLAY_KEYS), base),
+        ResumeOutcome::Expired
     );
     assert_eq!(
-        store.resume(&t2, [2; 32], base),
-        ResumeOutcome::Accepted([20; 64])
+        store.resume(&busy, nfs_key(0), base),
+        ResumeOutcome::Expired
     );
-    assert_eq!(
-        store.resume(&t2, [3; 32], base),
-        ResumeOutcome::Accepted([20; 64])
-    );
-    assert_eq!(store.resume(&t2, [4; 32], base), ResumeOutcome::Expired);
-    assert_eq!(store.resume(&t2, [1; 32], base), ResumeOutcome::Expired);
     assert_eq!(store.total_replays, 0);
 
     // Exact expiry check without a background sweeper.
     assert_eq!(
-        store.resume(&t3, [5; 32], base + ttl),
+        store.resume(&last, nfs_key(5), base + ttl),
         ResumeOutcome::Expired
     );
 }

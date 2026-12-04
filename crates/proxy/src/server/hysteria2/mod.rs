@@ -19,10 +19,7 @@ use bytes::Bytes;
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_common::{Address, InboundKind, PacketBuf};
 use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
-use concord_quic::{
-    BbrProfile, Brutal, ObfsSpec, QuicStream, SessionLimits, Sessions, SwitchFactory, bbr_factory,
-    bbr_window,
-};
+use concord_quic::{BbrProfile, Brutal, ObfsSpec, QuicStream, Sessions, SwitchFactory, bbr_window};
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{AsyncUdpSocket, Incoming, VarInt};
@@ -32,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use self::dispatch::{Dispatched, ForH3, Route, route};
 use self::masquerade::{H3Stream, Masquerade};
 use self::realm::RealmConfig;
-use super::certs::ServerCerts;
+use super::certs::CertificateWatches;
 use super::mux::Mux;
 use super::packets::{IdleSession, IdleTimer, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
@@ -66,7 +63,7 @@ pub(super) struct Hysteria2 {
     realm: Option<Arc<RealmConfig>>,
     socket_key: u64,
     masquerade: Masquerade,
-    _certs: ServerCerts,
+    _cert_watches: CertificateWatches,
 }
 
 impl Hysteria2 {
@@ -114,10 +111,7 @@ impl Hysteria2 {
                 0 => DEFAULT_UDP_MTU,
                 mtu => usize::try_from(mtu).unwrap_or(usize::MAX),
             },
-            bbr: bbr_factory(
-                BbrProfile::parse(&server.bbr_profile),
-                bbr_window(server.cwnd),
-            ),
+            bbr: BbrProfile::parse(&server.bbr_profile).hysteria2_factory(bbr_window(server.cwnd)),
             crypto: Arc::new(crypto),
             stream_window: window(
                 server.initial_stream_window,
@@ -133,7 +127,7 @@ impl Hysteria2 {
             realm,
             socket_key: key.finish(),
             masquerade: Masquerade::new(server.masquerade.as_ref(), env.home)?,
-            _certs: tls.certs,
+            _cert_watches: tls.watches,
         })
     }
 
@@ -235,10 +229,7 @@ impl QuicServer for Hysteria2 {
                 cx,
                 controllers,
                 auth: watch::channel(Auth::Pending).0,
-                sessions: Sessions::new(SessionLimits {
-                    max_packet_bytes: MAX_UDP,
-                    ..SessionLimits::default()
-                }),
+                sessions: Sessions::new(MAX_UDP),
             });
             tokio::join!(conn.http(for_h3), conn.streams(routed), conn.datagrams());
             conn.sessions.close();

@@ -16,6 +16,8 @@ mod quic;
 mod quic_testing;
 mod reality;
 mod realm;
+#[cfg(test)]
+mod replay_tests;
 mod salt;
 mod shadowquic;
 mod shadowtls;
@@ -51,9 +53,9 @@ pub enum ServerError {
     Invalid(String),
     #[error(transparent)]
     Build(#[from] BuildError),
-    #[error("{path}: {source}")]
+    #[error("{diagnostic_name}: {source}")]
     File {
-        path: String,
+        diagnostic_name: String,
         source: std::io::Error,
     },
     #[error(transparent)]
@@ -91,8 +93,8 @@ pub struct Carried(Mutex<HashMap<Keep, Arc<Kept>>>);
 struct Kept {
     vmess: Arc<vmess::AuthIds>,
     ss: Arc<ss::Kept>,
-    snell: snell::Kept,
-    trojan_ss: trojan::Kept,
+    snell_salts: Arc<salt::SaltFilter>,
+    trojan_salts: Arc<salt::SaltFilter>,
     realm: realm::Kept,
     mieru: Arc<mieru::Replays>,
     self_signed: certs::SelfSigned,
@@ -114,49 +116,29 @@ impl Carried {
 pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol>, ServerError> {
     let (kind, stream) = match kind {
         ListenerKind::Trojan(server) => {
-            let front = Front::build(
-                server.tls.as_ref(),
-                server.security.as_ref(),
-                &server.carriers,
-                env,
-            )?;
+            let front = Front::build(&server.security, &server.carriers, env)?;
             let kept = env.carried.of(env.keep);
             let conn = trojan::Trojan::new(&server.users)
-                .with_ss(server.ss.as_ref(), &kept.trojan_ss)?
+                .with_ss(server.ss.as_ref(), &kept.trojan_salts)?
                 .with_mux(MuxServe::new(&server.mux));
             (InboundKind::Trojan, Fronted::service(front, conn))
         }
         ListenerKind::Vless(server) => {
-            let front = Front::build(
-                server.tls.as_ref(),
-                server.security.as_ref(),
-                &server.carriers,
-                env,
-            )?;
+            let front = Front::build(&server.security, &server.carriers, env)?;
             let conn = vless::Vless::new(&server.users)
                 .with_decryption(server.decryption.as_deref())?
                 .with_mux(MuxServe::new(&server.mux));
             (InboundKind::Vless, Fronted::service(front, conn))
         }
         ListenerKind::AnyTls(server) => {
-            let front = Front::build(
-                server.tls.as_ref(),
-                server.security.as_ref(),
-                &Default::default(),
-                env,
-            )?;
+            let front = Front::build(&server.security, &Default::default(), env)?;
             (
                 InboundKind::AnyTls,
                 Fronted::service(front, anytls::AnyTls::new(server)?),
             )
         }
         ListenerKind::Vmess(server) => {
-            let front = Front::build(
-                server.tls.as_ref(),
-                server.security.as_ref(),
-                &server.carriers,
-                env,
-            )?;
+            let front = Front::build(&server.security, &server.carriers, env)?;
             let conn = vmess::Vmess::new(
                 &server.users,
                 env.carried.of(env.keep).vmess.clone(),
@@ -171,11 +153,15 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             let udp = server
                 .udp
                 .then(|| OnUdp::Datagram(Arc::new(ss::SsDatagrams(service.clone()))));
-            let stream: Arc<dyn StreamService> =
-                match AuthFront::from_security(server.security.as_ref(), &kept.jls)? {
-                    Some(front) => Arc::new(ss::Shadowed(front, service)),
-                    None => service,
-                };
+            let stream: Arc<dyn StreamService> = match server
+                .security
+                .as_ref()
+                .map(|def| AuthFront::new(def, env))
+                .transpose()?
+            {
+                Some(front) => Arc::new(ss::Shadowed(front, service)),
+                None => service,
+            };
             return Ok(Some(Protocol {
                 kind: InboundKind::Shadowsocks,
                 stream: Some(stream),
@@ -184,13 +170,17 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         }
         ListenerKind::Snell(server) => {
             let kept = env.carried.of(env.keep);
-            let front = AuthFront::from_security(server.security.as_ref(), &kept.jls)?;
-            let service: Arc<dyn StreamService> = snell::build(server, &kept.snell, front)?;
+            let front = server
+                .security
+                .as_ref()
+                .map(|def| AuthFront::new(def, env))
+                .transpose()?;
+            let service: Arc<dyn StreamService> = snell::build(server, &kept.snell_salts, front)?;
             (InboundKind::Snell, service)
         }
         ListenerKind::Tuic(server) => {
             let kept = env.carried.of(env.keep);
-            let tls = TlsSetup::new(&server.tls, Some(&kept.self_signed), env)?;
+            let tls = TlsSetup::new(&server.tls, &kept.self_signed, env)?;
             return Ok(Some(quic_protocol(
                 InboundKind::Tuic,
                 tuic::Tuic::new(server, tls)?,
@@ -198,7 +188,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         }
         ListenerKind::Hysteria2(server) => {
             let kept = env.carried.of(env.keep);
-            let tls = TlsSetup::new(&server.tls, Some(&kept.self_signed), env)?;
+            let tls = TlsSetup::new(&server.tls, &kept.self_signed, env)?;
             return Ok(Some(quic_protocol(
                 InboundKind::Hysteria2,
                 hysteria2::Hysteria2::new(server, tls, env)?,
@@ -211,7 +201,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         }
         ListenerKind::Mieru(server) => {
             let kept = env.carried.of(env.keep);
-            return Ok(Some(mieru::build(server, &kept.mieru, env.clock)?));
+            return Ok(Some(mieru::build(server, &kept.mieru)?));
         }
         ListenerKind::ShadowQuic(server) => {
             let kept = env.carried.of(env.keep);

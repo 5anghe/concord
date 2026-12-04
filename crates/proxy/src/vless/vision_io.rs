@@ -12,8 +12,7 @@ pub(crate) trait VisionRead: AsyncRead + Send + Unpin + 'static {
 }
 
 pub(crate) trait VisionWrite: AsyncWrite + Send + Unpin + 'static {
-    type Raw: AsyncWrite + Send + Unpin + ?Sized;
-    fn raw_write(&mut self) -> &mut Self::Raw;
+    fn raw_write(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin);
 }
 
 impl VisionRead for TlsRead {
@@ -33,8 +32,7 @@ impl VisionRead for TlsRead {
 }
 
 impl VisionWrite for TlsWrite {
-    type Raw = concord_common::BoxWrite;
-    fn raw_write(&mut self) -> &mut Self::Raw {
+    fn raw_write(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin) {
         self.raw_mut()
     }
 }
@@ -56,8 +54,7 @@ impl VisionRead for EncryptedRead {
 }
 
 impl VisionWrite for EncryptedWrite {
-    type Raw = dyn AsyncWrite + Send + Unpin;
-    fn raw_write(&mut self) -> &mut Self::Raw {
+    fn raw_write(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin) {
         self.raw_mut()
     }
 }

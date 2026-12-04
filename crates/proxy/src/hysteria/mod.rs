@@ -68,7 +68,6 @@ struct Hysteria {
     down: u64,
     fast_open: bool,
     current: SessionSlot<Hy1Conn>,
-    connecting: tokio::sync::Mutex<()>,
 }
 
 impl Hysteria {
@@ -118,7 +117,6 @@ impl Hysteria {
         self.current
             .offer(
                 cx,
-                &self.connecting,
                 Hy1Conn::alive,
                 async |cx| self.establish(cx).await,
                 |conn| conn.close(),
@@ -333,6 +331,5 @@ pub(crate) fn build(
         down,
         fast_open: opts.fast_open,
         current: SessionSlot::default(),
-        connecting: tokio::sync::Mutex::new(()),
     }))
 }

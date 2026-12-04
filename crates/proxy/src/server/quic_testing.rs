@@ -31,7 +31,6 @@ pub(super) fn unnamed_tls() -> ServerTls {
         private_key: String::new(),
         client_auth: ClientAuth::None,
         client_auth_cert: String::new(),
-        ech_key: String::new(),
     }
 }
 
@@ -47,7 +46,7 @@ pub(super) fn tls_setup() -> TlsSetup {
         resolver: None,
         trust: None,
     };
-    TlsSetup::new(&unnamed_tls(), Some(&SelfSigned::default()), &env).unwrap()
+    TlsSetup::new(&unnamed_tls(), &SelfSigned::default(), &env).unwrap()
 }
 
 /// Both sides' ChangeCipherSpec and Finished, which a v1 ShadowTLS server relays before
@@ -62,6 +61,7 @@ pub(super) const SHADOW_TLS_V1_RECORDS: [u8; 18] =
 pub(super) struct Flows {
     opened: Mutex<Vec<(Address, Option<Arc<str>>)>>,
     kinds: Mutex<Vec<InboundKind>>,
+    sources: Mutex<Vec<SocketAddr>>,
     forward: AtomicBool,
     datagrams: Mutex<Vec<u64>>,
     udp_users: Mutex<Vec<Option<Arc<str>>>>,
@@ -76,6 +76,10 @@ impl Flows {
 
     pub(super) fn kinds(&self) -> Vec<InboundKind> {
         lock(&self.kinds).clone()
+    }
+
+    pub(super) fn sources(&self) -> Vec<SocketAddr> {
+        lock(&self.sources).clone()
     }
 
     pub(super) fn forward(&self) {
@@ -122,6 +126,7 @@ impl FlowHandler for Flows {
             });
         }
         lock(&self.kinds).push(meta.inbound.kind);
+        lock(&self.sources).push(meta.src);
         lock(&self.opened).push((meta.dst, meta.inbound.user));
         self.changed.notify_waiters();
     }
@@ -134,13 +139,36 @@ impl FlowHandler for Flows {
     }
 }
 
+/// A listener named `in` that hands its flows to `handler`.
+pub(super) fn inbound_cx(handler: Arc<dyn FlowHandler>) -> Arc<InboundCx> {
+    inbound_cx_on(handler, crate::testing::test_tasks())
+}
+
+pub(super) fn inbound_cx_on(handler: Arc<dyn FlowHandler>, tasks: Tasks) -> Arc<InboundCx> {
+    Arc::new(InboundCx {
+        name: "in".into(),
+        special: None,
+        handler,
+        tasks,
+    })
+}
+
+/// A smux frame of version 1.
+pub(super) fn smux_frame(cmd: u8, stream: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![1, cmd];
+    out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    out.extend_from_slice(&stream.to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
 /// An endpoint serving on loopback; dropping `endpoint` stops it.
 pub(super) struct Running {
     pub(super) addr: SocketAddr,
     pub(super) endpoint: RunningUdpEndpoint,
     pub(super) flows: Arc<Flows>,
     pub(super) cx: Arc<InboundCx>,
-    serving: tokio::task::JoinHandle<()>,
+    serving: concord_common::serve::ServeFuture,
 }
 
 impl Running {
@@ -156,14 +184,9 @@ impl Running {
         let flows = Arc::new(Flows::default());
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = tokio_util::sync::CancellationToken::new();
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: Tasks::current(tracker.clone(), stop),
-        });
-        let (endpoint, run) = service.start(socket, cx.clone()).unwrap();
-        let serving = cx.tasks.spawn(run);
+        let cx = inbound_cx_on(flows.clone(), Tasks::current(tracker.clone(), stop));
+        let (endpoint, serve) = service.start(socket, cx.clone()).unwrap();
+        let serving = serve.spawn(&cx.tasks);
         (
             Running {
                 addr,
@@ -185,7 +208,6 @@ impl Running {
         drop(self.endpoint);
         tokio::time::timeout(Duration::from_secs(5), self.serving)
             .await
-            .unwrap()
             .unwrap();
         std::net::UdpSocket::bind(self.addr).unwrap();
     }

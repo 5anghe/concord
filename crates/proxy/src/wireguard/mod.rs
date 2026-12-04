@@ -33,7 +33,6 @@ pub(crate) struct Shared {
     egress: Egress,
     config: WgConfig,
     slot: SessionSlot<Tunnel>,
-    init: tokio::sync::Mutex<()>,
     tasks: Tasks,
 }
 
@@ -67,7 +66,6 @@ impl Shared {
             .slot
             .offer(
                 cx,
-                &self.init,
                 Tunnel::usable,
                 async |cx| {
                     built = true;
@@ -211,7 +209,6 @@ fn construct(def: &ProxyDef, opts: &WireGuardOpts, tasks: Tasks) -> Result<WireG
             egress: Egress::new(&def.name, &def.common),
             config,
             slot: SessionSlot::default(),
-            init: tokio::sync::Mutex::new(()),
             tasks,
         }),
     })

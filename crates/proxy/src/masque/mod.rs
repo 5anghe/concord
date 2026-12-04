@@ -36,7 +36,6 @@ struct Shared {
     ip: SessionSlot<Tunnel>,
     l4: SessionSlot<h3::Client>,
     dns: crate::wireguard::dns::RemoteDns,
-    init: tokio::sync::Mutex<()>,
 }
 
 struct Masque {
@@ -68,7 +67,6 @@ impl Shared {
         self.ip
             .offer(
                 cx,
-                &self.init,
                 Tunnel::usable,
                 async |cx| bounded(limit, Tunnel::connect(&self.config, cx)).await,
                 |tunnel| tunnel.close(),
@@ -81,7 +79,6 @@ impl Shared {
         self.l4
             .offer(
                 cx,
-                &self.init,
                 h3::Client::usable,
                 async |cx| bounded(limit, h3::Client::connect(&self.config, cx)).await,
                 |_| {},
@@ -207,7 +204,6 @@ pub(crate) fn build(
             config,
             ip: SessionSlot::default(),
             l4: SessionSlot::default(),
-            init: tokio::sync::Mutex::new(()),
         }),
     }))
 }

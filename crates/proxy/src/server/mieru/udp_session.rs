@@ -3,11 +3,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 
 use concord_common::Tasks;
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::packet::{SessionTable, data_datagram, send_datagram, session_datagram};
+use super::packet::{PortSocket, SessionTable, data_datagram, send_datagram, session_datagram};
 use super::session_io::ServerOut;
 use crate::mieru::MTU;
 use crate::mieru::cipher::PacketCipher;
@@ -20,7 +19,7 @@ use crate::mieru::underlay::Event;
 use crate::util::lock;
 
 pub(super) struct UdpSessionInit {
-    pub(super) socket: Weak<UdpSocket>,
+    pub(super) socket: Weak<PortSocket>,
     pub(super) bound_v6: bool,
     pub(super) peer: SocketAddr,
     pub(super) id: u32,
@@ -30,13 +29,12 @@ pub(super) struct UdpSessionInit {
     pub(super) table: Arc<Mutex<SessionTable>>,
     pub(super) die: CancellationToken,
     pub(super) events: mpsc::Sender<Event>,
-    pub(super) out: mpsc::Receiver<ServerOut>,
     pub(super) inbound: mpsc::Receiver<Inbound>,
     pub(super) tasks: Tasks,
 }
 
 pub(super) struct ServerUdpRole {
-    socket: Weak<UdpSocket>,
+    socket: Weak<PortSocket>,
     bound_v6: bool,
     peer: SocketAddr,
     cipher: Arc<PacketCipher>,
@@ -61,7 +59,7 @@ pub(super) fn spawn(init: UdpSessionInit) -> Session<ServerUdpRole> {
         client_low_entropy: false,
         tasks: init.tasks,
     };
-    Session::new(role, init.id, init.events, init.out, init.inbound)
+    Session::new(role, init.id, init.events, init.inbound)
 }
 
 impl SessionRole for ServerUdpRole {
@@ -141,13 +139,13 @@ impl SessionRole for ServerUdpRole {
     }
 
     fn reply_detached(&self, datagram: Vec<u8>) {
-        let Some(socket) = self.socket.upgrade() else {
-            return;
-        };
+        let socket = self.socket.clone();
         let bound_v6 = self.bound_v6;
         let peer = self.peer;
         self.tasks.spawn_detached(async move {
-            let _ = send_datagram(&socket, bound_v6, &datagram, peer).await;
+            if let Some(socket) = socket.upgrade() {
+                let _ = send_datagram(&socket, bound_v6, &datagram, peer).await;
+            }
         });
     }
 

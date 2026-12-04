@@ -1,6 +1,7 @@
 //! The ShadowQUIC server: `mihomo Alpha 3c0d10a5` `listener/shadowquic/server.go` and
 //! `transport/shadowquic/server.go` over QUIC JLS (`metacubex/jls-quic-go`, `metacubex/jls-tls`).
 
+mod classify;
 mod crypto;
 mod forwarder;
 mod socket;
@@ -132,14 +133,12 @@ impl ShadowQuic {
         )
     }
 
-    fn connection_config(
+    fn build_server_config(
         &self,
-        fwd: &Arc<JlsForwarder>,
-        congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
-        peer: Option<std::net::SocketAddr>,
+        crypto: crypto::JlsQuicServerConfig,
+        congestion: Arc<dyn ControllerFactory + Send + Sync>,
     ) -> quinn::ServerConfig {
-        let crypto = Arc::new(self.shared_crypto.bind(fwd.clone(), peer));
-        let mut config = quinn::ServerConfig::with_crypto(crypto);
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         config.transport_config(
             Transport {
                 stream_window: self.stream_window,
@@ -150,40 +149,50 @@ impl ShadowQuic {
                 datagram_frame: self.datagram_frame,
                 streams: Some(SERVER_STREAMS),
                 mtu_discovery: self.mtu_discovery,
-                congestion: congestion.or_else(|| Some(self.initial_controller())),
+                congestion: Some(congestion),
             }
             .build(),
         );
         config
     }
 
-    /// `transport/shadowquic/server.go:130-143`: configures Brutal or falls back to BBR.
+    /// `transport/shadowquic/server.go:119-146`: configures Brutal or falls back to BBR.
     fn apply_brutal(
         &self,
         conn: &quinn::Connection,
         controllers: &SwitchFactory,
         client_rx: u64,
-    ) -> Option<bool> {
-        if self.receive_bps > 0 && self.ignore_client_bandwidth && client_rx == 0 {
-            return None;
-        }
-        let ignore_only_client = self.receive_bps == 0 && self.ignore_client_bandwidth;
-        if !ignore_only_client && client_rx > 0 {
-            let rate = if self.send_bps > 0 && client_rx > self.send_bps {
-                self.send_bps
-            } else {
-                client_rx
-            };
-            controllers.replace_brutal(Brutal::shadowquic(rate, conn.rtt(), Instant::now()));
-            Some(false)
-        } else {
-            controllers.rebuild(bbr_factory(
-                BbrProfile::parse(&self.bbr_profile),
-                bbr_window(self.cwnd),
-            ));
-            Some(true)
+    ) -> BrutalNegotiation {
+        match (
+            self.receive_bps > 0,
+            self.ignore_client_bandwidth,
+            client_rx,
+        ) {
+            (true, true, 0) => BrutalNegotiation::Skipped,
+            (false, true, _) | (_, _, 0) => {
+                controllers.rebuild(bbr_factory(
+                    BbrProfile::parse(&self.bbr_profile),
+                    bbr_window(self.cwnd),
+                ));
+                BrutalNegotiation::Bbr
+            }
+            (_, _, rx) => {
+                let rate = if self.send_bps > 0 {
+                    rx.min(self.send_bps)
+                } else {
+                    rx
+                };
+                controllers.replace_brutal(Brutal::shadowquic(rate, conn.rtt(), Instant::now()));
+                BrutalNegotiation::Brutal
+            }
         }
     }
+}
+
+enum BrutalNegotiation {
+    Skipped,
+    Brutal,
+    Bbr,
 }
 
 impl QuicServer for ShadowQuic {
@@ -216,7 +225,10 @@ impl QuicServer for ShadowQuic {
     }
 
     fn server_config(&self, fwd: &Arc<JlsForwarder>) -> quinn::ServerConfig {
-        self.connection_config(fwd, None, None)
+        self.build_server_config(
+            self.shared_crypto.endpoint_config(fwd.clone()),
+            self.initial_controller(),
+        )
     }
 
     fn connection(
@@ -228,11 +240,12 @@ impl QuicServer for ShadowQuic {
     ) -> ServeFuture {
         Box::pin(async move {
             let controllers = SwitchFactory::new(self.initial_controller());
-            let config = Arc::new(self.connection_config(
-                &fwd,
-                Some(controllers.clone()),
-                Some(incoming.remote_address()),
-            ));
+            let crypto = self.shared_crypto.incoming_config(
+                fwd.clone(),
+                incoming.remote_address(),
+                incoming.initial_src_cid(),
+            );
+            let config = Arc::new(self.build_server_config(crypto, controllers.clone()));
             let Ok(connecting) = incoming.accept_with(config) else {
                 return;
             };
@@ -359,12 +372,15 @@ impl Conn {
                 else {
                     return;
                 };
-                let Some(rx_auto) =
-                    self.server
+                let rx_auto =
+                    match self
+                        .server
                         .apply_brutal(&self.conn, &self.controllers, client_rx)
-                else {
-                    return;
-                };
+                    {
+                        BrutalNegotiation::Skipped => return,
+                        BrutalNegotiation::Brutal => false,
+                        BrutalNegotiation::Bbr => true,
+                    };
                 let _ = send
                     .write_all(&brutal_response(self.server.receive_bps, rx_auto))
                     .await;

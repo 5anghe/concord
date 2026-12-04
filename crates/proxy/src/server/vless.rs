@@ -176,60 +176,6 @@ fn addon_flow(mut addons: &[u8]) -> Option<&[u8]> {
     Some(flow)
 }
 
-impl Vless {
-    fn serve_stream(
-        self: Arc<Self>,
-        stream: BoxStream,
-        auth: Option<AuthHandle>,
-        peer: Peer,
-        cx: Arc<InboundCx>,
-        mux: Mux,
-    ) -> ServeFuture {
-        Box::pin(async move {
-            if let Some(decryption) = &self.decryption {
-                let Some((encrypted, request)) = bounded(async {
-                    let mut encrypted = decryption.handshake(stream).await.ok()?;
-                    let request = self.request(&mut encrypted).await?;
-                    Some((encrypted, request))
-                })
-                .await
-                else {
-                    return;
-                };
-                if let Some(auth) = &auth {
-                    auth.mark_authenticated();
-                }
-                let stream: BoxStream = match request.flow {
-                    Flow::Plain => Box::new(HeadFirst::new(encrypted, RESPONSE.to_vec())),
-                    Flow::Vision => Box::new(Vision::serve_encrypted(
-                        encrypted,
-                        RESPONSE.to_vec(),
-                        request.id,
-                    )),
-                };
-                relay(stream, request, peer, &cx, &mux);
-                return;
-            }
-            let mut buffered = BufReader::with_capacity(512, stream);
-            let Some(request) = bounded(self.request(&mut buffered)).await else {
-                return;
-            };
-            if request.flow == Flow::Vision {
-                tracing::debug!(
-                    "{}: failed to use vision, maybe \"tls\" is not enable and \"encryption\" is empty",
-                    cx.name
-                );
-                return;
-            }
-            if let Some(auth) = &auth {
-                auth.mark_authenticated();
-            }
-            let stream: BoxStream = Box::new(HeadFirst::new(unread(buffered), RESPONSE.to_vec()));
-            relay(stream, request, peer, &cx, &mux);
-        })
-    }
-}
-
 impl Conn for Vless {
     fn mux(&self) -> Mux {
         Mux::sing_mux_uot(self.mux.clone())
@@ -238,22 +184,50 @@ impl Conn for Vless {
     fn handle(
         self: Arc<Self>,
         stream: BoxStream,
-        peer: Peer,
-        cx: Arc<InboundCx>,
-        mux: Mux,
-    ) -> ServeFuture {
-        self.serve_stream(stream, None, peer, cx, mux)
-    }
-
-    fn handle_carried(
-        self: Arc<Self>,
-        stream: BoxStream,
         auth: AuthHandle,
         peer: Peer,
         cx: Arc<InboundCx>,
         mux: Mux,
     ) -> ServeFuture {
-        self.serve_stream(stream, Some(auth), peer, cx, mux)
+        Box::pin(async move {
+            let opened: Option<(BoxStream, Request)> = if let Some(decryption) = &self.decryption {
+                bounded(async {
+                    let mut encrypted = decryption.handshake(stream).await.ok()?;
+                    let request = self.request(&mut encrypted).await?;
+                    let stream: BoxStream = match request.flow {
+                        Flow::Plain => Box::new(HeadFirst::new(encrypted, RESPONSE.to_vec())),
+                        Flow::Vision => Box::new(Vision::serve_encrypted(
+                            encrypted,
+                            RESPONSE.to_vec(),
+                            request.id,
+                        )),
+                    };
+                    Some((stream, request))
+                })
+                .await
+            } else {
+                let mut buffered = BufReader::with_capacity(512, stream);
+                bounded(self.request(&mut buffered))
+                    .await
+                    .and_then(|request| {
+                        if request.flow == Flow::Vision {
+                            tracing::debug!(
+                                "{}: failed to use vision, maybe \"tls\" is not enable and \"encryption\" is empty",
+                                cx.name
+                            );
+                            return None;
+                        }
+                        let stream: BoxStream =
+                            Box::new(HeadFirst::new(unread(buffered), RESPONSE.to_vec()));
+                        Some((stream, request))
+                    })
+            };
+            let Some((stream, request)) = opened else {
+                return;
+            };
+            auth.mark_authenticated();
+            relay(stream, request, peer, &cx, &mux);
+        })
     }
 
     fn takes_records(&self) -> bool {
@@ -291,6 +265,7 @@ impl Conn for Vless {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::quic_testing::{Flows, inbound_cx};
 
     #[test]
     fn the_flow_is_read_from_the_addons() {
@@ -420,17 +395,50 @@ mod tests {
         assert!(server().with_decryption(Some("invalid")).is_err());
     }
 
-    struct NoopHandler;
-
-    impl concord_common::FlowHandler for NoopHandler {
-        fn handle_tcp(&self, _: concord_common::FlowMeta, _: BoxStream) {}
-        fn handle_udp(
-            &self,
-            _: concord_common::UdpFlow<'_>,
-            _: concord_common::UdpPayload<'_>,
-            _: &Arc<dyn concord_common::UdpReply>,
-        ) {
+    #[tokio::test]
+    async fn a_carried_session_is_settled_only_for_a_known_user() {
+        let unknown = "00000000-0000-0000-0000-000000000000";
+        for (user, settled) in [(PLAIN, (true, 1)), (unknown, (false, 0))] {
+            let got =
+                super::super::front::carried_testing::session(server(), header(user, "")).await;
+            assert_eq!(got, settled, "{user}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_carried_encrypted_session_is_settled_only_for_a_known_user() {
+        use tokio::io::AsyncWriteExt;
+
+        let dec_priv = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+        let dec = format!("mlkem768x25519plus.native.600s.{dec_priv}");
+        let enc = format!("mlkem768x25519plus.native.1rtt.{}", public_key_of(dec_priv));
+        let unknown = "00000000-0000-0000-0000-000000000000";
+        for (user, settled) in [(PLAIN, (true, 1)), (unknown, (false, 0))] {
+            let server = server().with_decryption(Some(&dec)).unwrap();
+            let request = header(user, "");
+            let enc = &enc;
+            let got = super::super::front::carried_testing::session_as(server, |io| async move {
+                let mut stream = crate::vless::test_encrypt_handshake(enc, io).await.unwrap();
+                stream.write_all(&request).await.unwrap();
+                stream.flush().await.unwrap();
+                stream
+            })
+            .await;
+            assert_eq!(got, settled, "{user}");
+        }
+    }
+
+    fn public_key_of(private: &str) -> String {
+        use aws_lc_rs::agreement::{PrivateKey, X25519};
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let raw: [u8; 32] = URL_SAFE_NO_PAD.decode(private).unwrap().try_into().unwrap();
+        let public = PrivateKey::from_private_key(&X25519, &raw)
+            .unwrap()
+            .compute_public_key()
+            .unwrap();
+        URL_SAFE_NO_PAD.encode(public.as_ref())
     }
 
     #[tokio::test(start_paused = true)]
@@ -440,19 +448,15 @@ mod tests {
 
         let dec = "mlkem768x25519plus.native.600s.dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
         let vless = Arc::new(server().with_decryption(Some(dec)).unwrap());
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: Arc::new(NoopHandler),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(Arc::new(Flows::default()));
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
         };
         let mux = Mux::sing_mux_uot(Arc::default());
         let (mut client, server_io) = tokio::io::duplex(4096);
-        let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
+        let task =
+            tokio::spawn(vless.handle(Box::new(server_io), AuthHandle::noop(), peer, cx, mux));
         tokio::task::yield_now().await;
 
         tokio::time::advance(Duration::from_secs(14)).await;
@@ -475,43 +479,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn decryption_handshake_times_out_during_server_hello_pacing() {
-        use aws_lc_rs::agreement::{PrivateKey, X25519};
-        use base64::Engine;
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Server key (RFC 7748 Alice private key) with a 20 s gap between two 35-byte segments.
         let dec_priv = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
-        let raw_priv: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(dec_priv)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let pub_bytes = PrivateKey::from_private_key(&X25519, &raw_priv)
-            .unwrap()
-            .compute_public_key()
-            .unwrap();
-        let dec_pub = URL_SAFE_NO_PAD.encode(pub_bytes.as_ref());
+        let dec_pub = public_key_of(dec_priv);
         let dec = format!(
             "mlkem768x25519plus.native.600s.100-35-35.100-20000-20000.100-35-35.{dec_priv}"
         );
         let enc = format!("mlkem768x25519plus.native.1rtt.100-35-35.{dec_pub}");
 
         let vless = Arc::new(server().with_decryption(Some(&dec)).unwrap());
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: Arc::new(NoopHandler),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(Arc::new(Flows::default()));
         let peer = Peer {
             src: "10.0.0.2:4001".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
         };
         let mux = Mux::sing_mux_uot(Arc::default());
         let (mut client_io, server_io) = tokio::io::duplex(8192);
-        let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
+        let task =
+            tokio::spawn(vless.handle(Box::new(server_io), AuthHandle::noop(), peer, cx, mux));
 
         // Drive a real client 1-RTT handshake prefix so the server enters write_server_hello.
         let (c_left, mut c_tap) = tokio::io::duplex(8192);

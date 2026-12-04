@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use concord_common::addr::unmap;
 use concord_common::serve::{
-    InboundCx, Peer, ReloadOutcome, ServeFuture, UdpEndpoint, UdpEndpointService, UdpReload,
+    InboundCx, Peer, ReloadOutcome, ServeFuture, StartedUdp, UdpEndpoint, UdpEndpointService,
+    UdpReload, UdpServe,
 };
 use concord_quic::{ObfsSpec, Released};
 use quinn::crypto::rustls::QuicServerConfig;
@@ -107,7 +108,7 @@ impl<S: QuicServer> UdpEndpoint for QuicEndpoint<S> {
         self: Arc<Self>,
         socket: std::net::UdpSocket,
         cx: Arc<InboundCx>,
-    ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+    ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         let first = self.0.clone();
         let tasks = cx.tasks.clone();
         let stop = CancellationToken::new();
@@ -138,7 +139,7 @@ impl<S: QuicServer> UdpEndpoint for QuicEndpoint<S> {
             drop(endpoint);
             closing.release(released).await;
         });
-        Ok((reload, fut))
+        Ok((reload, UdpServe::in_task(fut)))
     }
 }
 
@@ -214,7 +215,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::server::quic_testing::{Flows, client_endpoint, tls_setup};
+    use crate::server::quic_testing::{Flows, client_endpoint, inbound_cx, tls_setup};
     use crate::util::lock;
 
     type Seen = Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>;
@@ -291,12 +292,7 @@ mod tests {
     }
 
     fn test_cx() -> Arc<InboundCx> {
-        Arc::new(InboundCx {
-            name: "quic-test".into(),
-            special: None,
-            handler: Arc::new(Flows::default()),
-            tasks: crate::testing::test_tasks(),
-        })
+        inbound_cx(Arc::new(Flows::default()))
     }
 
     #[tokio::test]
@@ -313,7 +309,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let cx = test_cx();
-        let (running, run) = v1_svc.start(socket, cx.clone()).unwrap();
+        let (running, serve) = v1_svc.start(socket, cx.clone()).unwrap();
 
         // Reload before the serving task polls `changed`: the reload callback must not
         // install v2's ServerConfig into Quinn ahead of `serve` switching `serving`.
@@ -325,7 +321,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let configured = v2_configured.notified();
-        let task = cx.tasks.spawn(run);
+        let stopped = serve.spawn(&cx.tasks);
         tokio::time::timeout(Duration::from_secs(3), configured)
             .await
             .expect("serving task should install v2 ServerConfig on reload");
@@ -356,7 +352,7 @@ mod tests {
 
         conn.close(VarInt::from_u32(0), b"");
         drop(running);
-        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), stopped).await;
     }
 
     #[tokio::test]
@@ -369,12 +365,13 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let cx = test_cx();
-        let (running, run) = v1_svc.start(socket, cx.clone()).unwrap();
-        let task = cx.tasks.spawn(run);
+        let (running, serve) = v1_svc.start(socket, cx.clone()).unwrap();
+        let stop_serving = CancellationToken::new();
+        let stopped = serve.spawn(&cx.tasks.with_stop(stop_serving.clone()));
         tokio::task::yield_now().await;
 
-        task.abort();
-        let _ = task.await;
+        stop_serving.cancel();
+        stopped.await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let rebound = loop {

@@ -15,7 +15,7 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::time::Instant;
 
 use super::forwarder::JlsForwarder;
-use super::state::canonical_peer;
+use super::state::IncomingAction;
 use crate::util::lock;
 
 /// `metacubex/jls-quic-go 732f2fc9a34d` `jls_forwarder.go:22` (`jlsRateLimitBurstPeriod`).
@@ -73,7 +73,7 @@ struct PendingDatagram {
 pub(super) struct JlsUdpSocket {
     raw: Arc<dyn AsyncUdpSocket>,
     fwd: Arc<JlsForwarder>,
-    pending_rx: Mutex<VecDeque<PendingDatagram>>,
+    pending: Mutex<VecDeque<PendingDatagram>>,
 }
 
 impl JlsUdpSocket {
@@ -81,19 +81,19 @@ impl JlsUdpSocket {
         Self {
             raw,
             fwd,
-            pending_rx: Mutex::new(VecDeque::new()),
+            pending: Mutex::default(),
         }
     }
 
     fn drain_pending(&self, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> usize {
-        let mut queue = lock(&self.pending_rx);
-        let mut written = 0usize;
-        while written < bufs.len() && written < meta.len() {
-            let Some(pkt) = queue.pop_front() else {
+        let cap = bufs.len().min(meta.len());
+        let mut count = 0;
+        let mut pending = lock(&self.pending);
+        while count < cap {
+            let Some(pkt) = pending.pop_front() else {
                 break;
             };
-            if let (Some(dst_buf), Some(dst_meta)) = (bufs.get_mut(written), meta.get_mut(written))
-                && pkt.bytes.len() <= dst_buf.len()
+            if let (Some(dst_buf), Some(dst_meta)) = (bufs.get_mut(count), meta.get_mut(count))
                 && let Some(out) = dst_buf.get_mut(..pkt.bytes.len())
             {
                 out.copy_from_slice(&pkt.bytes);
@@ -104,10 +104,10 @@ impl JlsUdpSocket {
                     ecn: pkt.ecn,
                     dst_ip: pkt.dst_ip,
                 };
-                written += 1;
+                count += 1;
             }
         }
-        written
+        count
     }
 }
 
@@ -146,65 +146,50 @@ impl AsyncUdpSocket for JlsUdpSocket {
         loop {
             let count = ready!(self.raw.poll_recv(cx, bufs, meta))?;
             let mut keep = 0usize;
+            let mut held = VecDeque::new();
             for idx in 0..count {
                 let Some(m) = meta.get(idx).copied() else {
                     continue;
                 };
-                let Some(len) = bufs.get(idx).map(|s| m.len.min(s.len())) else {
+                let Some(slice) = bufs.get(idx).and_then(|s| s.get(..m.len.min(s.len()))) else {
                     continue;
                 };
-                let stride = m.stride.max(1).min(len.max(1));
-                let peer = canonical_peer(m.addr);
-
-                if len <= stride {
-                    let deliver = bufs
-                        .get(idx)
-                        .and_then(|s| s.get(..len))
-                        .is_some_and(|data| self.fwd.on_incoming(peer, data));
-                    if !deliver {
-                        continue;
+                let len = slice.len();
+                let stride = m.stride.max(1);
+                let hold = |seg: &[u8]| PendingDatagram {
+                    addr: m.addr,
+                    dst_ip: m.dst_ip,
+                    ecn: m.ecn,
+                    bytes: seg.to_vec(),
+                };
+                // A slot is returned in place only if it drops nothing and no earlier data is
+                // held, so quinn sees datagrams in receive order.
+                let mut in_place = held.is_empty();
+                let mut offset = 0usize;
+                // `chunks` yields nothing for an empty datagram, which must still be classified.
+                for seg in slice
+                    .is_empty()
+                    .then_some(slice)
+                    .into_iter()
+                    .chain(slice.chunks(stride))
+                {
+                    let direct = self.fwd.on_incoming(m.addr, seg) == IncomingAction::Direct;
+                    if in_place && !direct {
+                        in_place = false;
+                        if let Some(prefix) = slice.get(..offset) {
+                            held.extend(prefix.chunks(stride).map(hold));
+                        }
+                    } else if !in_place && direct {
+                        held.push_back(hold(seg));
                     }
+                    offset += seg.len();
+                }
+                if in_place {
                     compact_slot(bufs, meta, idx, keep, m, len);
                     keep += 1;
-                } else {
-                    // Linux UDP_GRO coalesced batch: classify each `stride`-sized segment with
-                    // zero allocation on the all-accepted and all-rejected paths.
-                    let mut first_rejected = None;
-                    let mut mixed_accepted: Vec<Vec<u8>> = Vec::new();
-                    if let Some(slice) = bufs.get(idx).and_then(|s| s.get(..len)) {
-                        let mut offset = 0usize;
-                        for seg in slice.chunks(stride) {
-                            if self.fwd.on_incoming(peer, seg) {
-                                if first_rejected.is_some() {
-                                    mixed_accepted.push(seg.to_vec());
-                                }
-                            } else if first_rejected.is_none() {
-                                first_rejected = Some(offset);
-                                if let Some(prefix) = slice.get(..offset) {
-                                    for prev in prefix.chunks(stride) {
-                                        mixed_accepted.push(prev.to_vec());
-                                    }
-                                }
-                            }
-                            offset += seg.len();
-                        }
-                    }
-                    if first_rejected.is_none() {
-                        compact_slot(bufs, meta, idx, keep, m, len);
-                        keep += 1;
-                    } else if !mixed_accepted.is_empty() {
-                        let mut queue = lock(&self.pending_rx);
-                        for seg in mixed_accepted {
-                            queue.push_back(PendingDatagram {
-                                addr: m.addr,
-                                dst_ip: m.dst_ip,
-                                ecn: m.ecn,
-                                bytes: seg,
-                            });
-                        }
-                    }
                 }
             }
+            lock(&self.pending).append(&mut held);
             if keep > 0 {
                 return Poll::Ready(Ok(keep));
             }

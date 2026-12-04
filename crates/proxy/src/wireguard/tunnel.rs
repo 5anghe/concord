@@ -86,12 +86,8 @@ struct Endpoints {
 impl Drop for Tunnel {
     fn drop(&mut self) {
         self.dropped.cancel();
-        let spawned = self
-            .device
-            .take()
-            .is_some_and(|device| self.tasks.spawn_to_end(device.stop()));
-        if !spawned {
-            self.driver.stop();
+        if let Some(device) = self.device.take() {
+            self.tasks.spawn_to_end(device.stop());
         }
     }
 }

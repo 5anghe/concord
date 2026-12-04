@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, Initiator, Outbound, OutboundInfo, PacketSession, Tasks,
+    Address, BoxStream, DialCx, Initiator, Network, Outbound, OutboundInfo, PacketSession, Tasks,
 };
 use concord_config::proxy::SmuxOpts;
 use concord_transport::{
@@ -63,14 +63,13 @@ impl Outbound for Muxed {
         !self.only_tcp || self.inner.multi_destination_udp()
     }
 
+    fn dials_here(&self, network: Network) -> bool {
+        network == Network::Udp && self.only_tcp && self.inner.dials_here(network)
+    }
+
     fn reset_sessions(&self) {
         self.inner.reset_sessions();
         self.client.reset();
-    }
-
-    #[cfg(feature = "testing")]
-    fn pooled_sessions(&self) -> Option<usize> {
-        Some(self.client.pooled_sessions())
     }
 
     fn link_changed(&self) {

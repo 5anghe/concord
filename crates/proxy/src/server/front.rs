@@ -5,15 +5,15 @@ use std::sync::Arc;
 use concord_common::BoxStream;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
 use concord_config::listener::{
-    HttpCarriers as HttpCarriersDef, Security, ServerTls, XhttpServer as XhttpServerDef,
+    HttpCarriers as HttpCarriersDef, Security, TcpSecurity, UserSecurity,
 };
-use concord_tls::server::{JlsReplays, TlsServer};
+use concord_tls::server::TlsServer;
 use concord_tls::{Tls13Stream, TlsConn};
+use concord_transport::XhttpServer;
 use concord_transport::server::{self, AuthHandle, HttpCarriers, OnStream};
-use concord_transport::{XhttpServer, XhttpServerOptions};
 use tokio::net::TcpStream;
 
-use super::certs::{ServerCerts, TlsSetup};
+use super::certs::{CertificateWatches, TlsSetup};
 use super::jls::JlsFront;
 use super::mux::Mux;
 use super::reality::RealityFront;
@@ -23,86 +23,63 @@ use super::{ServerEnv, ServerError};
 /// What lies between an accepted connection and the protocol: TLS, ShadowTLS, REALITY or JLS,
 /// then a websocket or gun streams, as the listener's options ask.
 pub(super) struct Front {
-    pub(super) tls: Option<(TlsServer, ServerCerts)>,
-    pub(super) wrap: Option<Wrap>,
-    pub(super) carriers: HttpCarriers,
+    security: FrontSecurity,
+    carriers: HttpCarriers,
+}
+
+enum FrontSecurity {
+    Plain,
+    Tls {
+        server: TlsServer,
+        _cert_watches: CertificateWatches,
+    },
+    Wrap(Wrap),
 }
 
 impl Front {
     pub(super) fn build(
-        tls: Option<&ServerTls>,
-        security: Option<&Security>,
+        security: &TcpSecurity,
         carriers: &HttpCarriersDef,
         env: &ServerEnv<'_>,
     ) -> Result<Self, ServerError> {
-        let xhttp = carriers.xhttp.as_ref().map(build_xhttp).transpose()?;
+        let xhttp = carriers.xhttp.clone().map(XhttpServer::new);
         let carriers = HttpCarriers {
             ws_path: carriers.ws_path.clone(),
-            grpc_service_name: carriers.grpc_service_name.clone(),
+            grpc_path: carriers
+                .grpc_service_name
+                .as_deref()
+                .map(concord_transport::service_path),
             xhttp,
         };
-        let wrap = match security {
-            Some(Security::ShadowTls(shadow)) => Some(Wrap::ShadowTls(ShadowFront::new(shadow))),
-            Some(Security::Reality(reality)) => Some(Wrap::Reality(RealityFront::new(
-                reality,
-                env.carried.of(env.keep).reality.clone(),
-                env.clock.clone(),
-            )?)),
-            Some(Security::Jls(jls)) => Some(Wrap::Jls(JlsFront::new(
-                jls,
-                env.carried.of(env.keep).jls.clone(),
-            )?)),
-            None => None,
+        let security = match security {
+            TcpSecurity::Plain => FrontSecurity::Plain,
+            TcpSecurity::Tls(tls) => {
+                let setup = TlsSetup::new_tcp(tls, env)?;
+                let server = TlsServer::new(&setup.options(carriers.alpn()))?;
+                FrontSecurity::Tls {
+                    server,
+                    _cert_watches: setup.watches,
+                }
+            }
+            TcpSecurity::Wrapped(Security::Reality(reality)) => {
+                FrontSecurity::Wrap(Wrap::Reality(RealityFront::new(
+                    reality,
+                    env.carried.of(env.keep).reality.clone(),
+                    env.clock.clone(),
+                )?))
+            }
+            TcpSecurity::Wrapped(Security::WithUser(security)) => {
+                FrontSecurity::Wrap(Wrap::WithUser(AuthFront::new(security, env)?))
+            }
         };
-        let Some(tls) = tls else {
-            return Ok(Front {
-                tls: None,
-                wrap,
-                carriers,
-            });
-        };
-        let setup = TlsSetup::new(tls, None, env)?;
-        let server = TlsServer::new(&setup.options(carriers.alpn()))?;
-        Ok(Front {
-            tls: Some((server, setup.certs)),
-            wrap,
-            carriers,
-        })
+        Ok(Front { security, carriers })
     }
 }
 
-fn build_xhttp(cfg: &XhttpServerDef) -> Result<Arc<XhttpServer>, ServerError> {
-    XhttpServer::new(XhttpServerOptions {
-        path: cfg.path.clone(),
-        host: cfg.host.clone(),
-        mode: cfg.mode.clone(),
-        x_padding_bytes: cfg.x_padding_bytes.clone(),
-        x_padding_obfs_mode: cfg.x_padding_obfs_mode,
-        x_padding_key: cfg.x_padding_key.clone(),
-        x_padding_header: cfg.x_padding_header.clone(),
-        x_padding_placement: cfg.x_padding_placement.clone(),
-        x_padding_method: cfg.x_padding_method.clone(),
-        uplink_http_method: cfg.uplink_http_method.clone(),
-        session_placement: cfg.session_placement.clone(),
-        session_key: cfg.session_key.clone(),
-        seq_placement: cfg.seq_placement.clone(),
-        seq_key: cfg.seq_key.clone(),
-        uplink_data_placement: cfg.uplink_data_placement.clone(),
-        uplink_data_key: cfg.uplink_data_key.clone(),
-        uplink_chunk_size: cfg.uplink_chunk_size.clone(),
-        no_sse_header: cfg.no_sse_header,
-        sc_stream_up_server_secs: cfg.sc_stream_up_server_secs.clone(),
-        sc_max_buffered_posts: cfg.sc_max_buffered_posts.clone(),
-        sc_max_each_post_bytes: cfg.sc_max_each_post_bytes.clone(),
-    })
-    .map_err(|err| ServerError::Invalid(err.to_string()))
-}
-
 /// A layer in place of the listener's TLS that runs its own handshake against a `dest`.
-pub(super) enum Wrap {
-    ShadowTls(Arc<ShadowFront>),
+enum Wrap {
+    WithUser(AuthFront),
     Reality(Arc<RealityFront>),
-    Jls(Arc<JlsFront>),
 }
 
 /// Authentication-carrying front layer (`shadow-tls` or TCP `jls-config`) for protocols
@@ -113,20 +90,13 @@ pub(super) enum AuthFront {
 }
 
 impl AuthFront {
-    pub(super) fn from_security(
-        security: Option<&Security>,
-        jls_replays: &Arc<JlsReplays>,
-    ) -> Result<Option<Self>, ServerError> {
-        match security {
-            Some(Security::ShadowTls(shadow)) => {
-                Ok(Some(AuthFront::ShadowTls(ShadowFront::new(shadow))))
+    pub(super) fn new(security: &UserSecurity, env: &ServerEnv<'_>) -> Result<Self, ServerError> {
+        Ok(match security {
+            UserSecurity::ShadowTls(shadow) => Self::ShadowTls(ShadowFront::new(shadow)),
+            UserSecurity::Jls(jls) => {
+                Self::Jls(JlsFront::new(jls, env.carried.of(env.keep).jls.clone())?)
             }
-            Some(Security::Jls(jls)) => Ok(Some(AuthFront::Jls(JlsFront::new(
-                jls,
-                jls_replays.clone(),
-            )?))),
-            Some(Security::Reality(_)) | None => Ok(None),
-        }
+        })
     }
 
     pub(super) fn serve<F, Fut>(
@@ -157,24 +127,15 @@ impl AuthFront {
 pub(super) trait Conn: Send + Sync + 'static {
     fn mux(&self) -> Mux;
 
+    /// `auth` is settled once the protocol's own header authenticates the stream.
     fn handle(
         self: Arc<Self>,
         stream: BoxStream,
+        auth: AuthHandle,
         peer: Peer,
         cx: Arc<InboundCx>,
         mux: Mux,
     ) -> ServeFuture;
-
-    fn handle_carried(
-        self: Arc<Self>,
-        stream: BoxStream,
-        _auth: AuthHandle,
-        peer: Peer,
-        cx: Arc<InboundCx>,
-        mux: Mux,
-    ) -> ServeFuture {
-        self.handle(stream, peer, cx, mux)
-    }
 
     /// Whether the listener's TLS, when nothing is carried over it, comes to
     /// [`Conn::handle_tls`] with its own record layer, for a protocol that may take the
@@ -192,7 +153,7 @@ pub(super) trait Conn: Send + Sync + 'static {
         cx: Arc<InboundCx>,
         mux: Mux,
     ) -> ServeFuture {
-        self.handle(Box::new(tls), peer, cx, mux)
+        self.handle(Box::new(tls), AuthHandle::noop(), peer, cx, mux)
     }
 }
 
@@ -213,59 +174,78 @@ impl<C: Conn> Fronted<C> {
 impl<C: Conn> StreamService for Fronted<C> {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         Box::pin(async move {
-            let attach_socket = self.front.carriers.is_empty()
-                && (self.front.wrap.is_some() || self.front.tls.is_none());
+            let plain_socket = !matches!(self.front.security, FrontSecurity::Tls { .. });
+            let attach_socket = self.front.carriers.is_empty() && plain_socket;
             let mux = if attach_socket {
                 self.conn.mux().with_socket(&stream)
             } else {
                 self.conn.mux()
             };
-            if let Some(wrap) = &self.front.wrap {
-                match wrap {
-                    Wrap::ShadowTls(shadow) => {
-                        shadow
-                            .clone()
-                            .serve(stream, peer.src, cx, move |stream, _, cx| {
-                                self.carry(stream, peer, cx, mux)
-                            });
+            let stream: BoxStream = match &self.front.security {
+                FrontSecurity::Wrap(wrap) => {
+                    match wrap {
+                        Wrap::WithUser(AuthFront::ShadowTls(shadow)) => {
+                            shadow
+                                .clone()
+                                .serve(stream, peer.src, cx, move |stream, _, cx| {
+                                    self.carry(stream, peer, cx, mux)
+                                });
+                        }
+                        Wrap::Reality(reality) => {
+                            reality
+                                .clone()
+                                .serve(stream, peer.src, cx, move |stream, cx| {
+                                    self.tls13(stream, peer, cx, mux)
+                                });
+                        }
+                        Wrap::WithUser(AuthFront::Jls(jls)) => {
+                            jls.clone()
+                                .serve(stream, peer.src, cx, move |stream, _, cx| {
+                                    self.tls13(stream, peer, cx, mux)
+                                });
+                        }
                     }
-                    Wrap::Reality(reality) => {
-                        reality
-                            .clone()
-                            .serve(stream, peer.src, cx, move |stream, cx| {
-                                self.tls13(stream, peer, cx, mux)
-                            });
-                    }
-                    Wrap::Jls(jls) => {
-                        jls.clone()
-                            .serve(stream, peer.src, cx, move |stream, _, cx| {
-                                self.tls13(stream, peer, cx, mux)
-                            });
-                    }
+                    return;
                 }
-                return;
-            }
-            let stream: BoxStream = match &self.front.tls {
-                Some((tls, _)) if self.front.carriers.is_empty() && self.conn.takes_records() => {
+                FrontSecurity::Tls { server: tls, .. } if self.takes_records() => {
                     if let Ok(tls) = tls.accept_records(Box::new(stream)).await {
                         self.conn.clone().handle_tls(tls, peer, cx, mux).await;
                     }
                     return;
                 }
-                Some((tls, _)) => match tls.accept(stream).await {
+                FrontSecurity::Tls { server: tls, .. } => match tls.accept(stream).await {
                     Ok(tls) => Box::new(tls),
                     Err(_) => return,
                 },
-                None => Box::new(stream),
+                FrontSecurity::Plain => Box::new(stream),
             };
             self.carry(stream, peer, cx, mux).await;
         })
     }
 }
 
+pub(super) fn authenticated<T>(
+    outcome: std::io::Result<concord_tls::server::ServeOutcome<T>>,
+    protocol: &'static str,
+) -> Option<T> {
+    use concord_tls::server::ServeOutcome;
+    match outcome {
+        Ok(ServeOutcome::Established(stream)) => Some(stream),
+        Ok(ServeOutcome::Relayed) => None,
+        Err(err) => {
+            tracing::debug!("{protocol}: {err}");
+            None
+        }
+    }
+}
+
 impl<C: Conn> Fronted<C> {
+    fn takes_records(&self) -> bool {
+        self.front.carriers.is_empty() && self.conn.takes_records()
+    }
+
     async fn tls13(self: Arc<Self>, stream: Tls13Stream, peer: Peer, cx: Arc<InboundCx>, mux: Mux) {
-        if self.front.carriers.is_empty() && self.conn.takes_records() {
+        if self.takes_records() {
             let tls = TlsConn::Tls13(Box::new(stream));
             self.conn.clone().handle_tls(tls, peer, cx, mux).await;
         } else {
@@ -275,13 +255,14 @@ impl<C: Conn> Fronted<C> {
 
     async fn carry(self: Arc<Self>, stream: BoxStream, peer: Peer, cx: Arc<InboundCx>, mux: Mux) {
         if self.front.carriers.is_empty() {
-            self.conn.clone().handle(stream, peer, cx, mux).await;
+            let conn = self.conn.clone();
+            conn.handle(stream, AuthHandle::noop(), peer, cx, mux).await;
             return;
         }
         let conn = self.conn.clone();
         let carried = cx.clone();
         let on_stream: OnStream = Arc::new(move |stream, auth| {
-            carried.tasks.spawn(conn.clone().handle_carried(
+            carried.tasks.spawn(conn.clone().handle(
                 stream,
                 auth,
                 peer,
@@ -290,6 +271,116 @@ impl<C: Conn> Fronted<C> {
             ));
         });
         let _ = server::accept(stream, &self.front.carriers, &cx.tasks, on_stream).await;
+    }
+}
+
+/// A stream-up upload is answered to its end only once its protocol settled the session,
+/// and is reset otherwise (`transport/src/xhttp/server/h2.rs`).
+#[cfg(test)]
+pub(super) mod carried_testing {
+    use bytes::Bytes;
+    use concord_config::listener::XhttpServer as XhttpOptions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::server::quic_testing::{Flows, inbound_cx};
+
+    /// Sends `request` as one stream-up session through the front. Returns whether the
+    /// upload's response ended cleanly and how many flows were delivered.
+    pub(in crate::server) async fn session(conn: impl Conn, request: Vec<u8>) -> (bool, usize) {
+        session_as(conn, |mut stream| async move {
+            stream.write_all(&request).await.unwrap();
+            stream
+        })
+        .await
+    }
+
+    /// [`session`] with `client` speaking over the carried stream, which it hands back to
+    /// keep open.
+    pub(in crate::server) async fn session_as<F>(
+        conn: impl Conn,
+        client: impl FnOnce(BoxStream) -> F,
+    ) -> (bool, usize)
+    where
+        F: Future<Output = BoxStream>,
+    {
+        let front = Front {
+            security: FrontSecurity::Plain,
+            carriers: HttpCarriers {
+                ws_path: None,
+                grpc_path: None,
+                xhttp: Some(XhttpServer::new(XhttpOptions::default())),
+            },
+        };
+        let flows = Arc::new(Flows::default());
+        let cx = inbound_cx(flows.clone());
+        let (socket, server) = concord_test_support::tcp_pair().await;
+        let peer = Peer {
+            src: socket.local_addr().unwrap(),
+            local: server.local_addr().unwrap(),
+        };
+        tokio::spawn(Fronted::service(front, conn).serve(server, peer, cx));
+        let (mut h2, connection) = h2::client::handshake(socket).await.unwrap();
+        tokio::spawn(connection);
+        let referer = format!("http://x/?x_padding={}", "X".repeat(200));
+        let builder = |method: &str, uri: &str| {
+            http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("referer", referer.as_str())
+                .body(())
+                .unwrap()
+        };
+        let (download, _) = h2
+            .send_request(builder("GET", "http://x/sid"), true)
+            .unwrap();
+        let mut download = download.await.unwrap().into_body();
+        let (upload, mut send) = h2
+            .send_request(builder("POST", "http://x/sid"), false)
+            .unwrap();
+        let (mine, theirs) = tokio::io::duplex(1 << 16);
+        let (mut sent, mut received) = tokio::io::split(theirs);
+        tokio::spawn(async move {
+            while let Some(Ok(chunk)) = download.data().await {
+                download
+                    .flow_control()
+                    .release_capacity(chunk.len())
+                    .unwrap();
+                if received.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 4096];
+            while let Ok(n @ 1..) = sent.read(&mut buffer).await {
+                if send
+                    .send_data(Bytes::copy_from_slice(&buffer[..n]), false)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let _open = tokio::time::timeout(std::time::Duration::from_secs(5), client(Box::new(mine)))
+            .await
+            .expect("the client speaks");
+        let upload = upload.await.unwrap();
+        assert_eq!(upload.status(), 200);
+        let mut body = upload.into_body();
+        let clean = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(chunk) = body.data().await {
+                let Ok(chunk) = chunk else {
+                    return false;
+                };
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+            }
+            true
+        })
+        .await
+        .expect("the session ends");
+        (clean, flows.opened().len())
     }
 }
 
@@ -308,7 +399,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::super::mux::MuxServe;
-    use super::super::quic_testing::{Flows, SHADOW_TLS_V1_RECORDS};
+    use super::super::quic_testing::{Flows, SHADOW_TLS_V1_RECORDS, inbound_cx};
     use super::super::shadowtls::ShadowFront;
     use super::*;
     use crate::util::lock;
@@ -341,6 +432,7 @@ mod tests {
         fn handle(
             self: Arc<Self>,
             _: BoxStream,
+            _: AuthHandle,
             _: Peer,
             _: Arc<InboundCx>,
             mux: Mux,
@@ -363,7 +455,7 @@ mod tests {
         }
     }
 
-    fn tls_front() -> ((TlsServer, ServerCerts), tokio_rustls::TlsConnector) {
+    fn tls_front() -> ((TlsServer, CertificateWatches), tokio_rustls::TlsConnector) {
         let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let certs = Certs::new(
             made.cert.pem().as_bytes(),
@@ -376,7 +468,6 @@ mod tests {
             client_auth: ClientAuth::None,
             client_ca_pem: None,
             alpn: Vec::new(),
-            ech_keys: None,
         })
         .unwrap();
         let mut roots = rustls::RootCertStore::empty();
@@ -388,7 +479,7 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-        ((server, ServerCerts::fixed(certs)), connector)
+        ((server, CertificateWatches::default()), connector)
     }
 
     /// What a listener with Brutal on hands its protocol for one connection, and whether the
@@ -410,15 +501,6 @@ mod tests {
         }
     }
 
-    fn inbound(handler: Arc<Flows>) -> Arc<InboundCx> {
-        Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler,
-            tasks: crate::testing::test_tasks(),
-        })
-    }
-
     async fn handed(tls: bool, records: bool) -> Vec<(Handed, bool)> {
         let got = Arc::new(Mutex::new(Vec::new()));
         let conn = Seen {
@@ -433,14 +515,16 @@ mod tests {
             (None, None)
         };
         let front = Front {
-            tls: front_tls,
-            wrap: None,
+            security: front_tls.map_or(FrontSecurity::Plain, |(tls, certs)| FrontSecurity::Tls {
+                server: tls,
+                _cert_watches: certs,
+            }),
             carriers: HttpCarriers::default(),
         };
         let service = Fronted::service(front, conn);
         let (client, served) = tcp_pair().await;
         let peer = peer_of(&served);
-        let cx = inbound(Arc::new(Flows::default()));
+        let cx = inbound_cx(Arc::new(Flows::default()));
         let secure = async move {
             let connector = connector?;
             let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
@@ -485,8 +569,7 @@ mod tests {
             got: got.clone(),
         };
         let front = Front {
-            tls: None,
-            wrap: Some(Wrap::ShadowTls(shadow_tls)),
+            security: FrontSecurity::Wrap(Wrap::WithUser(AuthFront::ShadowTls(shadow_tls))),
             carriers: HttpCarriers::default(),
         };
         let flows = Arc::new(Flows::default());
@@ -494,7 +577,7 @@ mod tests {
         let (mut client, served) = tcp_pair().await;
         let peer = peer_of(&served);
         Fronted::service(front, conn)
-            .serve(served, peer, inbound(flows))
+            .serve(served, peer, inbound_cx(flows))
             .await;
         client.write_all(&SHADOW_TLS_V1_RECORDS).await.unwrap();
         let (mut upstream, _) = decoy.accept().await.unwrap();

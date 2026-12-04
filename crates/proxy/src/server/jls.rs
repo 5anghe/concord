@@ -1,7 +1,6 @@
 //! A listener's `jls-config` in front of its TCP protocol (`transport/jls/jls.go`).
 
 use std::future::Future;
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -12,11 +11,12 @@ use concord_tls::server::{JlsReplays, JlsServer, JlsServerOptions};
 use concord_tls::{JlsAuth, Tls13Stream};
 use tokio::net::TcpStream;
 
+use super::front::authenticated;
 use super::{ServerError, certs, inner};
 
 pub(super) struct JlsFront {
     server: JlsServer,
-    dest: String,
+    dest: Address,
     proxy: Option<Arc<str>>,
 }
 
@@ -62,27 +62,22 @@ impl JlsFront {
     {
         let tasks = cx.tasks.clone();
         tasks.spawn(async move {
-            let dest_addr = self.dest.clone();
-            let proxy = self.proxy.clone();
             let dial_cx = cx.clone();
-            let dial_dest = move || async move {
-                let dst = Address::parse(&dest_addr).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("jls: dest {:?}", dest_addr),
-                    )
-                })?;
-                Ok(inner::dial(&dial_cx, dst, proxy, Some(src)))
+            let dial_dest = || async {
+                Ok(inner::dial(
+                    &dial_cx,
+                    self.dest.clone(),
+                    self.proxy.clone(),
+                    Some(src),
+                ))
             };
-            match self.server.serve(Box::new(stream), dial_dest).await {
-                Ok(accepted) => {
-                    let _ = tokio::time::timeout(
-                        HANDSHAKE_TIMEOUT,
-                        then(accepted.stream, accepted.user, cx.clone()),
-                    )
-                    .await;
-                }
-                Err(err) => tracing::debug!("jls: {err}"),
+            let outcome = self.server.serve(Box::new(stream), dial_dest).await;
+            if let Some(accepted) = authenticated(outcome, "jls") {
+                let _ = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    then(accepted.stream, accepted.user, cx),
+                )
+                .await;
             }
         });
     }
@@ -99,12 +94,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::super::quic_testing::Flows;
+    use super::super::quic_testing::{Flows, inbound_cx};
     use super::*;
 
     fn def(dest: String) -> JlsDef {
         JlsDef {
-            dest,
+            dest: Address::parse(&dest).unwrap(),
             sni: "jls.test".into(),
             alpn: vec!["h2".into(), "http/1.1".into()],
             users: vec![JlsUser {
@@ -121,12 +116,7 @@ mod tests {
         let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let flows = Arc::new(Flows::default());
         flows.forward();
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(flows.clone());
         let front =
             JlsFront::new(&def(dest.local_addr().unwrap().to_string()), Arc::default()).unwrap();
 
@@ -190,6 +180,7 @@ mod tests {
         assert_eq!(&resp, b"HTTP/1.1 200 OK\r\n\r\n");
         assert_eq!(flows.opened().len(), 1);
         assert_eq!(flows.kinds(), [InboundKind::Inner]);
+        assert_eq!(flows.sources(), [src]);
     }
 
     #[test]

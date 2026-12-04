@@ -94,7 +94,7 @@ pub(super) async fn serve(
         peer,
         cx: with_tasks(&cx, child_tasks),
         mux,
-        stop,
+        _stop: stop.drop_guard(),
     };
     let ended = conn.receive().await;
     let name = conn.inbound.name.clone();
@@ -116,15 +116,7 @@ struct Conn {
     peer: Peer,
     cx: Arc<InboundCx>,
     mux: Mux,
-    stop: CancellationToken,
-}
-
-impl Drop for Conn {
-    fn drop(&mut self) {
-        let dropped = std::mem::take(&mut *lock(&self.sessions));
-        drop(dropped);
-        self.stop.cancel();
-    }
+    _stop: DropGuard,
 }
 
 impl Conn {
@@ -490,13 +482,21 @@ fn close_frame(id: u16, kind: CloseKind) -> [u8; 2 + MUX_META_MIN_LEN] {
 
 #[cfg(test)]
 mod tests {
-    use std::future::poll_fn;
+    use std::future::{Future, poll_fn};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     use concord_common::packet::UdpPayload;
-    use concord_common::{FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpReply};
+    use concord_common::{FlowHandler, FlowMeta, InboundKind, UdpFlow, UdpReply};
+    use concord_test_support::notified_until;
     use tokio::io::DuplexStream;
+    use tokio::sync::{Notify, oneshot};
+
+    use concord_transport::server::AuthHandle;
 
     use super::*;
+    use crate::server::quic_testing::{inbound_cx, inbound_cx_on, smux_frame};
+    use crate::testing::Tracked;
 
     const ECHO: u16 = 7;
     const WATCH: u16 = 8;
@@ -550,21 +550,21 @@ mod tests {
     }
 
     fn start_with(echo: &Echo) -> DuplexStream {
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: Arc::new(echo.clone()),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(Arc::new(echo.clone()));
+        let (near, far) = tokio::io::duplex(1 << 16);
+        tokio::spawn(serving(cx, Box::new(far)));
+        near
+    }
+
+    /// The server's side of a Mux.Cool connection over `stream`.
+    fn serving(cx: Arc<InboundCx>, stream: BoxStream) -> impl Future<Output = ()> + Send {
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
         };
         let inbound = cx.inbound(InboundKind::Vmess, peer.local, None);
-        let (near, far) = tokio::io::duplex(1 << 16);
         let mux = Mux::sing_mux_uot(Arc::default()).mux_cool_child();
-        tokio::spawn(serve(Box::new(far), inbound, peer, cx.clone(), mux));
-        near
+        serve(stream, inbound, peer, cx, mux)
     }
 
     fn frame(id: u16, status: u8, network: Option<(u8, &Address)>, data: Option<&[u8]>) -> Vec<u8> {
@@ -867,7 +867,7 @@ mod tests {
 
     #[tokio::test]
     async fn mux_cool_vmess_vless_nested_matrix_and_brutal_refusals() {
-        use std::time::{Duration, SystemTime};
+        use std::time::SystemTime;
 
         use concord_config::listener::{MuxBrutal, MuxServer, VlessUser, VmessUser};
         use concord_test_support::tcp_pair;
@@ -949,12 +949,7 @@ mod tests {
         for use_vless in [false, true] {
             for brutal_enabled in [true, false] {
                 let handler = Arc::new(SeenTcp::default());
-                let cx = Arc::new(InboundCx {
-                    name: "mc".into(),
-                    special: None,
-                    handler: handler.clone(),
-                    tasks: crate::testing::test_tasks(),
-                });
+                let cx = inbound_cx(handler.clone());
                 let mux_serve = MuxServe::new(if brutal_enabled {
                     &brutal_cfg
                 } else {
@@ -977,7 +972,13 @@ mod tests {
                             "parent must hold duplicable socket"
                         );
                     }
-                    tokio::spawn(srv.handle(Box::new(server_tcp), peer, cx.clone(), mux));
+                    tokio::spawn(srv.handle(
+                        Box::new(server_tcp),
+                        AuthHandle::noop(),
+                        peer,
+                        cx.clone(),
+                        mux,
+                    ));
                     let mut c = client_tcp;
                     let mut hdr = vec![0u8];
                     hdr.extend_from_slice(&user_id(uuid));
@@ -1005,7 +1006,13 @@ mod tests {
                             "parent must hold duplicable socket"
                         );
                     }
-                    tokio::spawn(srv.handle(Box::new(server_tcp), peer, cx.clone(), mux));
+                    tokio::spawn(srv.handle(
+                        Box::new(server_tcp),
+                        AuthHandle::noop(),
+                        peer,
+                        cx.clone(),
+                        mux,
+                    ));
                     let cfg = Arc::new(VmessCfg::new(
                         uuid,
                         0,
@@ -1259,139 +1266,166 @@ mod tests {
         }
     }
 
+    /// A server side that counts what it read, and writes at most `write_budget` more bytes.
+    struct MeteredServer {
+        inner: DuplexStream,
+        read_bytes: Arc<AtomicUsize>,
+        read_notify: Arc<Notify>,
+        write_budget: Arc<AtomicUsize>,
+        write_blocked: Arc<AtomicBool>,
+        write_blocked_notify: Arc<Notify>,
+        write_waker: Arc<Mutex<Option<std::task::Waker>>>,
+    }
+
+    impl MeteredServer {
+        fn new(inner: DuplexStream, write_budget: usize) -> MeteredServer {
+            MeteredServer {
+                inner,
+                read_bytes: Arc::default(),
+                read_notify: Arc::default(),
+                write_budget: Arc::new(AtomicUsize::new(write_budget)),
+                write_blocked: Arc::default(),
+                write_blocked_notify: Arc::default(),
+                write_waker: Arc::default(),
+            }
+        }
+    }
+
+    impl AsyncRead for MeteredServer {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let res = ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
+            let added = buf.filled().len() - before;
+            if added > 0 {
+                self.read_bytes.fetch_add(added, Ordering::AcqRel);
+                self.read_notify.notify_waiters();
+            }
+            Poll::Ready(res)
+        }
+    }
+    impl AsyncWrite for MeteredServer {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let allow = self.write_budget.load(Ordering::Acquire);
+            if allow == 0 {
+                *lock(&self.write_waker) = Some(cx.waker().clone());
+                self.write_blocked.store(true, Ordering::Release);
+                self.write_blocked_notify.notify_waiters();
+                return Poll::Pending;
+            }
+            let take = buf.len().min(allow);
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &buf[..take]))?;
+            if allow != usize::MAX {
+                self.write_budget.fetch_sub(n, Ordering::AcqRel);
+            }
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+    impl Stream for MeteredServer {
+        concord_common::stream_policy!(default: all);
+    }
+
+    async fn within(limit: Duration, done: impl Fn() -> bool, what: &str) {
+        tokio::time::timeout(limit, async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(what);
+    }
+
+    /// Opens session 1 as sing-mux over smux, whose stream 3 goes to a flow `echo` holds
+    /// unread, and waits for the four tasks serving it: the Pump, `mux::serve`, and the inner
+    /// smux reader and driver. Returns the bytes written to the connection.
+    async fn open_held_smux(client: &mut DuplexStream, echo: &Echo, tracked: &Tracked) -> usize {
+        let mut req = vec![0u8, 0];
+        crate::addr_codec::SOCKS
+            .write(&Address::new("hold.example", HOLD), &mut req)
+            .unwrap();
+        let mut init = vec![0u8, 0]; // v0 smux
+        init.extend_from_slice(&smux_frame(0, 3, &[]));
+        init.extend_from_slice(&smux_frame(2, 3, &req));
+        let to = Address::new("sp.mux.sing-box.arpa", 444);
+        let opening = frame(1, STATUS_NEW, Some((NETWORK_TCP, &to)), Some(&init));
+        client.write_all(&opening).await.unwrap();
+        within(
+            Duration::from_secs(2),
+            || !lock(&echo.held).is_empty(),
+            "grandchild hold flow did not arrive",
+        )
+        .await;
+        within(
+            Duration::from_secs(1),
+            || tracked.running() == 4,
+            "expected 4 nested session tasks (Pump + mux::serve + smux reader/driver)",
+        )
+        .await;
+        opening.len()
+    }
+
+    /// A frame of session 1 carrying 32 KiB for the inner smux stream.
+    fn held_chunk() -> Vec<u8> {
+        let chunk = smux_frame(2, 3, &vec![0x5a; 32 * 1024]);
+        frame(1, STATUS_KEEP, None, Some(&chunk))
+    }
+
+    async fn assert_broken(stream: &mut BoxStream, probe: &[u8]) {
+        let err = match stream.write_all(probe).await {
+            Err(err) => err,
+            Ok(()) => stream.flush().await.unwrap_err(),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// Serves `stream` until the returned sender fires, which drops the serving future.
+    fn spawn_cancellable(
+        cx: Arc<InboundCx>,
+        stream: MeteredServer,
+    ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = serving(cx, Box::new(stream)) => {}
+                _ = cancelled => {}
+            }
+        });
+        (cancel, task)
+    }
+
     #[tokio::test]
     async fn mux_cool_cancel_in_deliver_stops_bucket_parked_smux_driver_and_normal_eof_waits_scope()
     {
-        use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
-
-        use tokio::sync::{Notify, oneshot};
-        use tokio_util::sync::CancellationToken;
-        use tokio_util::task::TaskTracker;
-
-        struct MeteredServer {
-            inner: DuplexStream,
-            read_bytes: Arc<AtomicUsize>,
-            read_notify: Arc<Notify>,
-            write_budget: Arc<AtomicUsize>,
-            write_blocked: Arc<AtomicBool>,
-            write_blocked_notify: Arc<Notify>,
-            write_waker: Arc<Mutex<Option<std::task::Waker>>>,
-        }
-        impl AsyncRead for MeteredServer {
-            fn poll_read(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-                buf: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                let before = buf.filled().len();
-                let res = ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
-                let added = buf.filled().len() - before;
-                if added > 0 {
-                    self.read_bytes.fetch_add(added, Ordering::AcqRel);
-                    self.read_notify.notify_waiters();
-                }
-                Poll::Ready(res)
-            }
-        }
-        impl AsyncWrite for MeteredServer {
-            fn poll_write(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                let allow = self.write_budget.load(Ordering::Acquire);
-                if allow == 0 {
-                    *lock(&self.write_waker) = Some(cx.waker().clone());
-                    self.write_blocked.store(true, Ordering::Release);
-                    self.write_blocked_notify.notify_waiters();
-                    return Poll::Pending;
-                }
-                let take = buf.len().min(allow);
-                let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &buf[..take]))?;
-                if allow != usize::MAX {
-                    self.write_budget.fetch_sub(n, Ordering::AcqRel);
-                }
-                Poll::Ready(Ok(n))
-            }
-            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Pin::new(&mut self.inner).poll_flush(cx)
-            }
-            fn poll_shutdown(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                Pin::new(&mut self.inner).poll_shutdown(cx)
-            }
-        }
-        impl Stream for MeteredServer {
-            concord_common::stream_policy!(default: all);
-        }
-
-        let smux_frame = |cmd: u8, sid: u32, body: &[u8]| -> Vec<u8> {
-            let mut out = Vec::with_capacity(8 + body.len());
-            out.push(1);
-            out.push(cmd);
-            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
-            out.extend_from_slice(&sid.to_le_bytes());
-            out.extend_from_slice(body);
-            out
-        };
-        let smux_dst = Address::new("sp.mux.sing-box.arpa", 444);
-        let hold_dst = Address::new("hold.example", HOLD);
         let echo_dst = Address::new("echo.example", ECHO);
 
         // --- Part A: Parent normal EOF waits for child scope AND preserves an already-scoped parent Tasks ---
         {
             let echo = Echo::default();
-            let root_tracker = TaskTracker::new();
-            let root_token = CancellationToken::new();
-            let root_tasks = Tasks::current(root_tracker.clone(), root_token.clone());
-            let (outer_tasks, outer_scope) = root_tasks.child_scope(root_tasks.child_token());
-            let cx = Arc::new(InboundCx {
-                name: "mc-eof".into(),
-                special: None,
-                handler: Arc::new(echo.clone()),
-                tasks: outer_tasks,
-            });
-            let peer = Peer {
-                src: "10.0.0.2:4000".parse().unwrap(),
-                local: "10.0.0.1:443".parse().unwrap(),
-            };
-            let inbound = cx.inbound(InboundKind::Vmess, peer.local, None);
+            let root = Tracked::new();
+            let (outer_tasks, outer_scope) = root.tasks.child_scope(root.tasks.child_token());
+            let cx = inbound_cx_on(Arc::new(echo.clone()), outer_tasks);
             let (mut client, server) = tokio::io::duplex(1 << 16);
-            let mux = Mux::sing_mux_uot(Arc::default()).mux_cool_child();
-            let serve_task = tokio::spawn(serve(Box::new(server), inbound, peer, cx, mux));
+            let scope = outer_scope.clone();
+            let serve_task = tokio::spawn(async move {
+                serving(cx, Box::new(server)).await;
+                // Read before yielding, so no task still running at the return can exit first.
+                scope.len()
+            });
 
-            let mut req = vec![0u8, 0];
-            crate::addr_codec::SOCKS.write(&hold_dst, &mut req).unwrap();
-            let mut init = vec![0u8, 0]; // v0 smux
-            init.extend_from_slice(&smux_frame(0, 3, &[]));
-            init.extend_from_slice(&smux_frame(2, 3, &req));
-            client
-                .write_all(&frame(
-                    1,
-                    STATUS_NEW,
-                    Some((NETWORK_TCP, &smux_dst)),
-                    Some(&init),
-                ))
-                .await
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while lock(&echo.held).is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("grandchild hold flow did not arrive");
-            // Pump(1) + mux::serve + inner SmuxSession reader + inner SmuxSession driver = 4 tasks.
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while root_tracker.len() != 4 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("expected 4 nested session tasks (Pump + mux::serve + smux reader/driver)");
+            open_held_smux(&mut client, &echo, &root).await;
             // Outer scope must NOT be clobbered by muxcool::serve's child_scope.
             assert_eq!(
                 outer_scope.len(),
@@ -1400,87 +1434,33 @@ mod tests {
             );
 
             client.shutdown().await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), serve_task)
+            let left = tokio::time::timeout(Duration::from_secs(2), serve_task)
                 .await
                 .expect("muxcool::serve did not return after EOF")
                 .unwrap();
             assert!(
-                outer_scope.is_empty() && root_tracker.is_empty(),
+                left == 0 && root.running() == 0,
                 "muxcool::serve returned before child/outer scope (including smux driver) exited"
             );
             let mut gc = lock(&echo.held).pop().unwrap();
-            let err = match gc.write_all(b"after-eof").await {
-                Err(err) => err,
-                Ok(()) => gc.flush().await.unwrap_err(),
-            };
-            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_broken(&mut gc, b"after-eof").await;
         }
 
         // --- Part B: Cancel muxcool::serve while blocked in `deliver` (observed via byte-read barrier),
         //     with inner SmuxSession read_loop parked at `core.bucket <= 0`. ---
         {
             let echo = Echo::default();
-            let tracker = TaskTracker::new();
-            let token = CancellationToken::new();
-            let cx = Arc::new(InboundCx {
-                name: "mc-cancel".into(),
-                special: None,
-                handler: Arc::new(echo.clone()),
-                tasks: Tasks::current(tracker.clone(), token.clone()),
-            });
-            let peer = Peer {
-                src: "10.0.0.2:4001".parse().unwrap(),
-                local: "10.0.0.1:443".parse().unwrap(),
-            };
-            let inbound = cx.inbound(InboundKind::Vmess, peer.local, None);
+            let tracked = Tracked::new();
+            let cx = inbound_cx_on(Arc::new(echo.clone()), tracked.tasks.clone());
             let (mut client, server) = tokio::io::duplex(1 << 20);
-            let read_bytes = Arc::new(AtomicUsize::new(0));
-            let read_notify = Arc::new(Notify::new());
-            let metered = MeteredServer {
-                inner: server,
-                read_bytes: read_bytes.clone(),
-                read_notify: read_notify.clone(),
-                write_budget: Arc::new(AtomicUsize::new(usize::MAX)),
-                write_blocked: Arc::new(AtomicBool::new(false)),
-                write_blocked_notify: Arc::new(Notify::new()),
-                write_waker: Arc::default(),
-            };
-            let mux = Mux::sing_mux_uot(Arc::default()).mux_cool_child();
-            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-            let serve_task = tokio::spawn(async move {
-                tokio::select! {
-                    () = serve(Box::new(metered), inbound, peer, cx, mux) => {}
-                    _ = cancel_rx => {}
-                }
-            });
+            let metered = MeteredServer::new(server, usize::MAX);
+            let read_bytes = metered.read_bytes.clone();
+            let read_notify = metered.read_notify.clone();
+            let (cancel_tx, serve_task) = spawn_cancellable(cx, metered);
 
             // Open Child 1 -> sing-mux smux -> Grandchild 1 (HOLD).
-            let mut req = vec![0u8, 0];
-            crate::addr_codec::SOCKS.write(&hold_dst, &mut req).unwrap();
-            let mut init = vec![0u8, 0];
-            init.extend_from_slice(&smux_frame(0, 3, &[]));
-            init.extend_from_slice(&smux_frame(2, 3, &req));
-            let f1 = frame(1, STATUS_NEW, Some((NETWORK_TCP, &smux_dst)), Some(&init));
-            let mut sent_total = f1.len();
-            client.write_all(&f1).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while lock(&echo.held).is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("grandchild hold flow did not arrive");
-            // Pump(1) + mux::serve + inner SmuxSession reader + inner SmuxSession driver = 4 tasks.
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while tracker.len() != 4 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("expected 4 nested session tasks (Pump + mux::serve + smux reader/driver)");
-
-            let chunk = smux_frame(2, 3, &vec![0x5a; 32 * 1024]);
-            let keep_chunk = frame(1, STATUS_KEEP, None, Some(&chunk));
+            let mut sent_total = open_held_smux(&mut client, &echo, &tracked).await;
+            let keep_chunk = held_chunk();
             for _ in 0..129 {
                 sent_total += keep_chunk.len();
                 client.write_all(&keep_chunk).await.unwrap();
@@ -1501,43 +1481,32 @@ mod tests {
             let f2 = frame(
                 2,
                 STATUS_NEW,
-                Some((NETWORK_TCP, &hold_dst)),
+                Some((NETWORK_TCP, &Address::new("hold.example", HOLD))),
                 Some(&blocker),
             );
             sent_total += f2.len();
             client.write_all(&f2).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let notified = read_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if read_bytes.load(Ordering::Acquire) >= sent_total {
-                        break;
-                    }
-                    notified.await;
-                }
-            })
-            .await
-            .expect("conn.receive did not consume Child 2 frame before deliver");
+            assert!(
+                notified_until(&read_notify, Duration::from_secs(2), || {
+                    read_bytes.load(Ordering::Acquire) >= sent_total
+                })
+                .await,
+                "conn.receive did not consume Child 2 frame before deliver"
+            );
             assert!(!serve_task.is_finished());
 
             cancel_tx.send(()).unwrap();
             serve_task.await.unwrap();
 
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !tracker.is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("Conn::drop did not stop bucket-parked smux reader/driver");
+            within(
+                Duration::from_secs(2),
+                || tracked.running() == 0,
+                "Conn::drop did not stop bucket-parked smux reader/driver",
+            )
+            .await;
 
             let mut gc = lock(&echo.held).remove(0);
-            let err = match gc.write_all(b"after-cancel").await {
-                Err(err) => err,
-                Ok(()) => gc.flush().await.unwrap_err(),
-            };
-            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_broken(&mut gc, b"after-cancel").await;
             drop(client);
         }
 
@@ -1545,55 +1514,13 @@ mod tests {
         //     inner SmuxSession while the outer Mux.Cool connection stays open. ---
         for replace_with_new in [false, true] {
             let echo = Echo::default();
-            let tracker = TaskTracker::new();
-            let token = CancellationToken::new();
-            let cx = Arc::new(InboundCx {
-                name: "mc-end".into(),
-                special: None,
-                handler: Arc::new(echo.clone()),
-                tasks: Tasks::current(tracker.clone(), token.clone()),
-            });
-            let peer = Peer {
-                src: "10.0.0.2:4002".parse().unwrap(),
-                local: "10.0.0.1:443".parse().unwrap(),
-            };
-            let inbound = cx.inbound(InboundKind::Vmess, peer.local, None);
+            let tracked = Tracked::new();
+            let cx = inbound_cx_on(Arc::new(echo.clone()), tracked.tasks.clone());
             let (mut client, server) = tokio::io::duplex(1 << 20);
-            let mux = Mux::sing_mux_uot(Arc::default()).mux_cool_child();
-            let serve_task = tokio::spawn(serve(Box::new(server), inbound, peer, cx, mux));
+            let serve_task = tokio::spawn(serving(cx, Box::new(server)));
 
-            let mut req = vec![0u8, 0];
-            crate::addr_codec::SOCKS.write(&hold_dst, &mut req).unwrap();
-            let mut init = vec![0u8, 0];
-            init.extend_from_slice(&smux_frame(0, 3, &[]));
-            init.extend_from_slice(&smux_frame(2, 3, &req));
-            client
-                .write_all(&frame(
-                    1,
-                    STATUS_NEW,
-                    Some((NETWORK_TCP, &smux_dst)),
-                    Some(&init),
-                ))
-                .await
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while lock(&echo.held).is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("grandchild hold flow did not arrive");
-            // Pump(1) + mux::serve + inner SmuxSession reader + inner SmuxSession driver = 4 tasks.
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while tracker.len() != 4 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("expected 4 nested session tasks (Pump + mux::serve + smux reader/driver)");
-
-            let chunk = smux_frame(2, 3, &vec![0x5a; 32 * 1024]);
-            let keep_chunk = frame(1, STATUS_KEEP, None, Some(&chunk));
+            open_held_smux(&mut client, &echo, &tracked).await;
+            let keep_chunk = held_chunk();
             for _ in 0..129 {
                 client.write_all(&keep_chunk).await.unwrap();
             }
@@ -1636,25 +1563,18 @@ mod tests {
             }
             // Old bucket-parked SmuxSession's grandchild MUST have been closed by per-session _stop.
             let mut gc = lock(&echo.held).remove(0);
-            let err = match gc.write_all(b"after-stop").await {
-                Err(err) => err,
-                Ok(()) => gc.flush().await.unwrap_err(),
-            };
-            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_broken(&mut gc, b"after-stop").await;
             drop(gc);
 
             // Prove EVERY task of the old Session 1 (Pump + mux::serve + inner SmuxSession reader
             // & driver) has exited WHILE the outer Mux.Cool connection and sibling stay open!
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while tracker.len() > 1 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect(
+            within(
+                Duration::from_secs(2),
+                || tracked.running() <= 1,
                 "old nested SmuxSession driver tasks did not exit while outer Mux.Cool stayed open",
-            );
-            assert_eq!(tracker.len(), 1);
+            )
+            .await;
+            assert_eq!(tracked.running(), 1);
             let live_id = if replace_with_new { 1 } else { 4 };
             client
                 .write_all(&frame(live_id, STATUS_KEEP, None, Some(b"still-up")))
@@ -1669,7 +1589,7 @@ mod tests {
 
             client.shutdown().await.unwrap();
             serve_task.await.unwrap();
-            assert!(tracker.is_empty());
+            assert_eq!(tracked.running(), 0);
         }
 
         // --- Part D (Blocker 6 & 8): Under production Tasks wrapper with a write-stalled parent writer:
@@ -1682,37 +1602,17 @@ mod tests {
             let bye_dst = Address::new("bye.example", 99);
             // Subtest D1: intact STATUS_END(1) + intact sibling STATUS_KEEP(2) under stalled writer.
             let echo = Echo::default();
-            let tracker = TaskTracker::new();
-            let token = CancellationToken::new();
-            let cx = Arc::new(InboundCx {
-                name: "mc-pend-end".into(),
-                special: None,
-                handler: Arc::new(echo.clone()),
-                tasks: Tasks::current(tracker.clone(), token.clone()),
-            });
-            let peer = Peer {
-                src: "10.0.0.2:4003".parse().unwrap(),
-                local: "10.0.0.1:443".parse().unwrap(),
-            };
-            let inbound = cx.inbound(InboundKind::Vmess, peer.local, None);
+            let tracked = Tracked::new();
+            let cx = inbound_cx_on(Arc::new(echo.clone()), tracked.tasks.clone());
             let (mut client, server) = tokio::io::duplex(1 << 16);
             // Allow Flow 1's "bye" frame (11 bytes = 2 len + 4 meta + 2 data len + 3 "bye") plus 2 bytes
             // of STATUS_END(1) (6 bytes total), stalling mid-close-frame!
-            let write_budget = Arc::new(AtomicUsize::new(11 + 2));
-            let write_blocked = Arc::new(AtomicBool::new(false));
-            let write_blocked_notify = Arc::new(Notify::new());
-            let write_waker: Arc<Mutex<Option<std::task::Waker>>> = Arc::default();
-            let metered = MeteredServer {
-                inner: server,
-                read_bytes: Arc::new(AtomicUsize::new(0)),
-                read_notify: Arc::new(Notify::new()),
-                write_budget: write_budget.clone(),
-                write_blocked: write_blocked.clone(),
-                write_blocked_notify: write_blocked_notify.clone(),
-                write_waker: write_waker.clone(),
-            };
-            let mux = Mux::sing_mux_uot(Arc::default()).mux_cool_child();
-            let serve_task = tokio::spawn(serve(Box::new(metered), inbound, peer, cx, mux));
+            let metered = MeteredServer::new(server, 11 + 2);
+            let write_budget = metered.write_budget.clone();
+            let write_blocked = metered.write_blocked.clone();
+            let write_blocked_notify = metered.write_blocked_notify.clone();
+            let write_waker = metered.write_waker.clone();
+            let serve_task = tokio::spawn(serving(cx, Box::new(metered)));
 
             // Flow 1 sends "bye" and exits normally -> Pump removes Session 1 and stalls mid-STATUS_END(1).
             client
@@ -1720,19 +1620,13 @@ mod tests {
                 .await
                 .unwrap();
             // Wait until writer stalls mid-close-frame (proving Session 1 was already removed & dropped!).
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let n = write_blocked_notify.notified();
-                    tokio::pin!(n);
-                    n.as_mut().enable();
-                    if write_blocked.load(Ordering::Acquire) {
-                        break;
-                    }
-                    n.await;
-                }
-            })
-            .await
-            .expect("Pump did not stall inside close-frame write");
+            assert!(
+                notified_until(&write_blocked_notify, Duration::from_secs(2), || {
+                    write_blocked.load(Ordering::Acquire)
+                })
+                .await,
+                "Pump did not stall inside close-frame write"
+            );
             // Open sibling Flow 2 while Pump 1 is stalled mid-STATUS_END(1), then release write gate.
             client
                 .write_all(&frame(
@@ -1760,71 +1654,38 @@ mod tests {
             );
             client.shutdown().await.unwrap();
             serve_task.await.unwrap();
-            assert!(tracker.is_empty());
+            assert_eq!(tracked.running(), 0);
 
             // Subtest D2: Conn::drop's `self.stop.cancel()` stops a Pump parked in write(close_frame)
             // AFTER its Session was already removed from `conn.sessions`.
-            let echo = Echo::default();
-            let tracker = TaskTracker::new();
-            let token = CancellationToken::new();
-            let cx = Arc::new(InboundCx {
-                name: "mc-stop-pump".into(),
-                special: None,
-                handler: Arc::new(echo),
-                tasks: Tasks::current(tracker.clone(), token.clone()),
-            });
-            let inbound = cx.inbound(InboundKind::Vmess, peer.local, None);
+            let tracked = Tracked::new();
+            let cx = inbound_cx_on(Arc::new(Echo::default()), tracked.tasks.clone());
             let (mut client, server) = tokio::io::duplex(1 << 16);
-            let write_budget = Arc::new(AtomicUsize::new(11 + 2));
-            let write_blocked = Arc::new(AtomicBool::new(false));
-            let write_blocked_notify = Arc::new(Notify::new());
-            let metered = MeteredServer {
-                inner: server,
-                read_bytes: Arc::new(AtomicUsize::new(0)),
-                read_notify: Arc::new(Notify::new()),
-                write_budget,
-                write_blocked: write_blocked.clone(),
-                write_blocked_notify: write_blocked_notify.clone(),
-                write_waker: Arc::default(),
-            };
-            let mux = Mux::sing_mux_uot(Arc::default()).mux_cool_child();
-            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-            let serve_task = tokio::spawn(async move {
-                tokio::select! {
-                    () = serve(Box::new(metered), inbound, peer, cx, mux) => {}
-                    _ = cancel_rx => {}
-                }
-            });
+            let metered = MeteredServer::new(server, 11 + 2);
+            let write_blocked = metered.write_blocked.clone();
+            let write_blocked_notify = metered.write_blocked_notify.clone();
+            let (cancel_tx, serve_task) = spawn_cancellable(cx, metered);
             client
                 .write_all(&frame(1, STATUS_NEW, Some((NETWORK_TCP, &bye_dst)), None))
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let n = write_blocked_notify.notified();
-                    tokio::pin!(n);
-                    n.as_mut().enable();
-                    if write_blocked.load(Ordering::Acquire) {
-                        break;
-                    }
-                    n.await;
-                }
-            })
-            .await
-            .expect("Pump did not stall mid-close-frame after Session removal");
+            assert!(
+                notified_until(&write_blocked_notify, Duration::from_secs(2), || {
+                    write_blocked.load(Ordering::Acquire)
+                })
+                .await,
+                "Pump did not stall mid-close-frame after Session removal"
+            );
             // Session 1 is ALREADY gone from `conn.sessions`; only Conn::drop -> `self.stop.cancel()`
             // can cancel the parked Pump!
             cancel_tx.send(()).unwrap();
             serve_task.await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !tracker.is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect(
+            within(
+                Duration::from_secs(2),
+                || tracked.running() == 0,
                 "Conn::drop self.stop.cancel() did not stop orphaned Pump in write(close_frame)",
-            );
+            )
+            .await;
             drop(client);
         }
     }

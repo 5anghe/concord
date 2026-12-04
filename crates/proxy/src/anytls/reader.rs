@@ -10,11 +10,15 @@ use super::frame::{
     CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
     CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING, HEADER,
 };
-use super::session::Role;
 
 pub(super) enum Frame {
     Data { sid: u32, payload: StreamBuffer },
     Control { cmd: u8, sid: u32, payload: Vec<u8> },
+}
+
+pub(super) enum DataTarget {
+    Read(Option<ReadBufferOptions>),
+    Discard,
 }
 
 enum AfterDiscard {
@@ -66,13 +70,14 @@ impl FrameReader {
         self.held = Some(frame);
     }
 
-    /// The next frame. A data frame is read into a buffer with the room `options` gives for its
-    /// stream, so that stream can hand it on whole.
+    /// The next frame. A data frame is read into the buffer selected by `target` so the stream can
+    /// hand it on whole. `on_header` is called once per new header,
+    /// before reading its body. A rejected frame is drained without being delivered.
     pub(super) fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
-        role: &Role,
-        options: impl Fn(u32) -> Option<ReadBufferOptions>,
+        on_header: impl Fn(u8) -> bool,
+        target: impl Fn(u32) -> DataTarget,
     ) -> Poll<io::Result<Frame>> {
         if let Some(frame) = self.held.take() {
             return Poll::Ready(Ok(frame));
@@ -85,10 +90,7 @@ impl FrameReader {
                         self.filled += ready!(poll_fill(&mut self.source, cx, rest))?;
                     }
                     self.filled = 0;
-                    if let Some(watch) = role.open_watch() {
-                        watch.disarm();
-                    }
-                    self.body = start(self.header, role, &options)?;
+                    self.body = start(self.header, &on_header, &target)?;
                 }
                 Some(Body::Data { payload, len, .. }) => {
                     while payload.len() < *len {
@@ -144,45 +146,43 @@ impl FrameReader {
 
 fn start(
     header: [u8; HEADER],
-    role: &Role,
-    options: &impl Fn(u32) -> Option<ReadBufferOptions>,
+    on_header: &impl Fn(u8) -> bool,
+    target: &impl Fn(u32) -> DataTarget,
 ) -> io::Result<Option<Body>> {
     let [cmd, a, b, c, d, hi, lo] = header;
+    let retained_cmd = on_header(cmd).then_some(cmd);
     let sid = u32::from_be_bytes([a, b, c, d]);
     let len = usize::from(u16::from_be_bytes([hi, lo]));
-    if cmd == CMD_PSH {
-        if len == 0 {
-            return Ok(None);
-        }
-        let options = match options(sid) {
-            Some(options) => options,
-            None => ReadBufferOptions::for_copy(Default::default(), Default::default())?,
-        };
-        let payload = options.take_for_read(len, 0)?;
-        return Ok(Some(Body::Data { sid, payload, len }));
-    }
-    let body = match cmd {
-        CMD_SETTINGS | CMD_ALERT | CMD_UPDATE_PADDING | CMD_SERVER_SETTINGS | CMD_SYNACK
-            if cmd != CMD_SYNACK || matches!(role, Role::Client(_)) =>
-        {
-            Body::Control {
+    let after = match retained_cmd {
+        Some(CMD_PSH) if len != 0 => match target(sid) {
+            DataTarget::Read(options) => {
+                let options = match options {
+                    Some(options) => options,
+                    None => ReadBufferOptions::for_copy(Default::default(), Default::default())?,
+                };
+                let payload = options.take_for_read(len, 0)?;
+                return Ok(Some(Body::Data { sid, payload, len }));
+            }
+            DataTarget::Discard => AfterDiscard::Skip,
+        },
+        Some(CMD_SETTINGS | CMD_ALERT | CMD_UPDATE_PADDING | CMD_SERVER_SETTINGS | CMD_SYNACK) => {
+            return Ok(Some(Body::Control {
                 cmd,
                 sid,
                 payload: vec![0; len],
                 filled: 0,
-            }
+            }));
         }
-        CMD_SYN | CMD_FIN | CMD_HEART_REQUEST | CMD_HEART_RESPONSE => Body::Discard {
-            remaining: len,
-            after: AfterDiscard::Control { cmd, sid },
-        },
+        Some(CMD_SYN | CMD_FIN | CMD_HEART_REQUEST | CMD_HEART_RESPONSE) => {
+            AfterDiscard::Control { cmd, sid }
+        }
         _ if len == 0 => return Ok(None),
-        _ => Body::Discard {
-            remaining: len,
-            after: AfterDiscard::Skip,
-        },
+        _ => AfterDiscard::Skip,
     };
-    Ok(Some(body))
+    Ok(Some(Body::Discard {
+        remaining: len,
+        after,
+    }))
 }
 
 fn poll_fill(
@@ -195,69 +195,5 @@ fn poll_fill(
     match read.filled().len() {
         0 => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
         filled => Poll::Ready(Ok(filled)),
-    }
-}
-
-#[cfg(all(test, feature = "server"))]
-mod tests {
-    use std::future::poll_fn;
-    use std::task::Poll;
-
-    use tokio::io::AsyncWriteExt;
-
-    use super::*;
-    use crate::anytls::frame::{CMD_PSH, CMD_SYNACK, frame, header};
-    use crate::anytls::session::Role;
-
-    #[tokio::test]
-    async fn server_role_discards_synack_via_body_discard_chunks_before_next_frame() {
-        let (mut tx, rx) = tokio::io::duplex(16 * 1024);
-        let role = Role::test_server();
-        let mut reader = FrameReader::new(Box::new(rx));
-
-        // Header-only 5 KiB CMD_SYNACK must transition to Body::Discard(Skip) without allocation.
-        tx.write_all(&header(CMD_SYNACK, 1, 5120)).await.unwrap();
-        poll_fn(|cx| {
-            assert!(reader.poll_frame(cx, &role, |_| None).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert!(matches!(
-            reader.body,
-            Some(Body::Discard {
-                remaining: 5120,
-                after: AfterDiscard::Skip,
-            })
-        ));
-
-        // Partial payload advances remaining monotonically while staying in Body::Discard.
-        tx.write_all(&[0xbb; 2000]).await.unwrap();
-        poll_fn(|cx| {
-            assert!(reader.poll_frame(cx, &role, |_| None).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert!(matches!(
-            reader.body,
-            Some(Body::Discard {
-                remaining: 3120,
-                after: AfterDiscard::Skip,
-            })
-        ));
-
-        // Finish remaining bytes, plus an empty CMD_SYNACK, then verify following CMD_PSH.
-        let mut tail = vec![0xbb; 3120];
-        tail.extend_from_slice(&frame(CMD_SYNACK, 1, &[]));
-        tail.extend_from_slice(&frame(CMD_PSH, 1, b"after-discard"));
-        tx.write_all(&tail).await.unwrap();
-        drop(tx);
-
-        let next = poll_fn(|cx| reader.poll_frame(cx, &role, |_| None))
-            .await
-            .unwrap();
-        assert!(matches!(
-            next,
-            Frame::Data { sid: 1, ref payload } if payload.as_slice() == b"after-discard"
-        ));
     }
 }

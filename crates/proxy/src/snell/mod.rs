@@ -33,7 +33,7 @@ pub(crate) use self::stream::{READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL};
 pub(crate) use self::udp::SnellPackets;
 #[cfg(feature = "server")]
 pub(crate) use self::v6_frame::{Mode as V6Mode, Opener as V6Opener, Sealer as V6Sealer};
-#[cfg(feature = "server")]
+#[cfg(all(test, feature = "server"))]
 pub(crate) use self::v6_profile::Profile as V6Profile;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::shadow_tls_layer;
@@ -121,7 +121,12 @@ impl Outbound for Snell {
     }
 }
 
-fn validate(opts: &SnellOpts, udp: bool) -> Result<u32, BuildError> {
+enum Version {
+    Legacy(u32),
+    V6(v6_frame::Mode),
+}
+
+fn validate(opts: &SnellOpts, udp: bool) -> Result<Version, BuildError> {
     if opts.userkey.len() > 255 {
         return Err(BuildError::invalid(
             "snell userkey must be at most 255 bytes",
@@ -147,23 +152,21 @@ fn validate(opts: &SnellOpts, udp: bool) -> Result<u32, BuildError> {
         }
         3 | 4 => {}
         6 => {
-            if !(12..=255).contains(&opts.psk.len()) {
-                return Err(BuildError::invalid(
-                    "snell v6 psk length must be between 12 and 255 bytes",
-                ));
-            }
+            let mode = v6_frame::Mode::new(&opts.psk, &opts.mode)
+                .map_err(|err| BuildError::invalid(err.to_string()))?;
             if matches!(opts.obfs_mode.as_str(), "tls" | "http") {
                 return Err(BuildError::invalid(format!(
                     "snell version 6 does not support obfs mode {}",
                     opts.obfs_mode
                 )));
             }
+            return Ok(Version::V6(mode));
         }
         other => {
             return Err(BuildError::invalid(format!("snell version error: {other}")));
         }
     }
-    Ok(version)
+    Ok(Version::Legacy(version))
 }
 
 pub(crate) fn build(
@@ -226,37 +229,29 @@ pub(crate) fn build(
         transport_host,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)
     };
-    if version == 6 {
-        let mode = v6_frame::Mode::parse(&opts.mode)
-            .map_err(|err| BuildError::invalid(err.to_string()))?;
-        return Ok(Arc::new(v6::SnellV6 {
-            info: info_for(
-                def,
-                OutboundKind::Snell,
-                &opts.server,
-                opts.port,
-                def.common.udp,
-            ),
+    let info = info_for(
+        def,
+        OutboundKind::Snell,
+        &opts.server,
+        opts.port,
+        def.common.udp,
+    );
+    let psk = opts.psk.as_bytes().to_vec();
+    Ok(match version {
+        Version::V6(mode) => Arc::new(v6::SnellV6 {
+            info,
             link,
-            psk: opts.psk.as_bytes().to_vec(),
+            psk,
             userkey: opts.userkey.as_bytes().to_vec(),
             mode,
-            profile: (mode == v6_frame::Mode::Default)
-                .then(|| Arc::new(v6_profile::Profile::new(opts.psk.as_bytes()))),
             reuse: opts.reuse,
-        }));
-    }
-    Ok(Arc::new(Snell {
-        info: info_for(
-            def,
-            OutboundKind::Snell,
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
-        link,
-        psk: opts.psk.as_bytes().to_vec(),
-        version,
-        reuse: version == 2 || (version == 4 && opts.reuse),
-    }))
+        }),
+        Version::Legacy(version) => Arc::new(Snell {
+            info,
+            link,
+            psk,
+            version,
+            reuse: version == 2 || (version == 4 && opts.reuse),
+        }),
+    })
 }

@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::PollSender;
 
+use crate::mieru::sessions::{CloseBy, Farewell, SendGate, finish_write, poll_close, poll_send};
 use crate::mieru::underlay::Event;
 
 pub(super) enum ServerOut {
@@ -19,10 +20,14 @@ pub(super) enum ServerOut {
     CloseAck { id: u32 },
 }
 
-pub(super) trait ServerSink: Send + Sync {
+pub(super) trait ServerSink: Send + Sync + SendGate<ServerOut> {
     fn sender(&self) -> mpsc::Sender<ServerOut>;
-    fn queue_close(&self, id: u32);
-    fn forget(&self, id: u32);
+    /// As `Wire::close_session`.
+    fn close_session(&self, _id: u32, farewell: Farewell) -> CloseBy {
+        CloseBy::for_packet(farewell)
+    }
+    /// The stream is gone.
+    fn release(&self, id: u32, farewell: Farewell);
 }
 
 struct Shared {
@@ -32,25 +37,15 @@ struct Shared {
     ended: AtomicBool,
 }
 
-impl Shared {
-    fn send_close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            self.sink.queue_close(self.id);
-        }
-    }
-}
-
 impl Drop for Shared {
     fn drop(&mut self) {
-        if !*self.ended.get_mut() {
-            self.send_close();
-        }
-        self.sink.forget(self.id);
+        let farewell = if *self.closed.get_mut() {
+            Farewell::Silent
+        } else {
+            Farewell::after_read(*self.ended.get_mut())
+        };
+        self.sink.release(self.id, farewell);
     }
-}
-
-fn broken<T>(_: T) -> io::Error {
-    io::ErrorKind::BrokenPipe.into()
 }
 
 struct ReadPart {
@@ -136,19 +131,14 @@ impl AsyncWrite for WritePart {
         if this.shared.closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        ready!(this.sink.poll_reserve(cx)).map_err(broken)?;
         let take = data.len().min(this.fragment);
-        let body = data.get(..take).unwrap_or_default().to_vec();
-        this.sink
-            .send_item(ServerOut::Data {
-                id: this.shared.id,
-                data: body,
-            })
-            .map_err(broken)?;
-        Poll::Ready(Ok(take))
+        let id = this.shared.id;
+        let frame = (take != 0).then_some(|| ServerOut::Data {
+            id,
+            data: data.get(..take).unwrap_or_default().to_vec(),
+        });
+        let sent = ready!(poll_send(&*this.shared.sink, id, &mut this.sink, cx, frame));
+        finish_write(&mut this.sink, sent, take)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -160,10 +150,16 @@ impl AsyncWrite for WritePart {
         if this.shared.closed.load(Ordering::Acquire) {
             return Poll::Ready(Ok(()));
         }
-        if !this.shared.ended.load(Ordering::Acquire) {
-            ready!(this.sink.poll_reserve(cx)).map_err(broken)?;
-            let _ = this.sink.send_item(ServerOut::Close { id: this.shared.id });
-        }
+        let id = this.shared.id;
+        ready!(poll_close(
+            this.shared.sink.close_session(
+                id,
+                Farewell::after_read(this.shared.ended.load(Ordering::Acquire))
+            ),
+            &mut this.sink,
+            || ServerOut::Close { id },
+            cx
+        ))?;
         this.shared.closed.store(true, Ordering::Release);
         Poll::Ready(Ok(()))
     }

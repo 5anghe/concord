@@ -127,28 +127,6 @@ impl PendingOut {
         }
     }
 
-    fn queue_behind_barrier(
-        &mut self,
-        layer: &mut dyn Layer,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if let Err(err) = self.upload.check_state() {
-            return Poll::Ready(Err(err));
-        }
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if !self.upload.is_empty() {
-            return Poll::Pending;
-        }
-        let mut encoded = Vec::new();
-        if let Err(err) = layer.encode(&mut encoded, data) {
-            return Poll::Ready(Err(self.upload.fail(err)));
-        }
-        self.upload.queue_vec(encoded);
-        Poll::Ready(Ok(data.len()))
-    }
-
     fn poll_write<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
@@ -157,7 +135,7 @@ impl PendingOut {
         data: &[u8],
     ) -> (Poll<io::Result<usize>>, bool) {
         match self.poll_clear_barrier(io, cx) {
-            (Poll::Pending, _) => (self.queue_behind_barrier(layer, data), false),
+            (Poll::Pending, _) => (Poll::Pending, false),
             (Poll::Ready(Err(err)), wake) => (Poll::Ready(Err(err)), wake),
             (Poll::Ready(Ok(())), wake) => (
                 self.upload
@@ -209,6 +187,7 @@ pub(super) struct CodecStream<S, L> {
     inner: S,
     layer: L,
     out: PendingOut,
+    wakers: Arc<Wakers>,
     input: BytesMut,
     decoded: BytesMut,
 }
@@ -219,6 +198,7 @@ impl<S, L> CodecStream<S, L> {
             inner,
             layer,
             out: PendingOut::default(),
+            wakers: Arc::default(),
             input: BytesMut::new(),
             decoded: BytesMut::new(),
         }
@@ -226,6 +206,40 @@ impl<S, L> CodecStream<S, L> {
 
     pub(super) fn layer(&self) -> &L {
         &self.layer
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin, L: Layer> CodecStream<S, L> {
+    fn poll_reply_as_reader(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.out.has_reply_barrier() {
+            return Poll::Ready(Ok(()));
+        }
+        let waker = self.wakers.reader(cx);
+        let result = self
+            .out
+            .poll_reply_barrier(&mut self.inner, &mut Context::from_waker(&waker));
+        if result.is_ready() {
+            self.wakers.write.wake();
+        }
+        result.map_ok(drop)
+    }
+
+    fn poll_as_writer<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&mut PendingOut, &mut S, &mut L, &mut Context<'_>) -> (Poll<io::Result<T>>, bool),
+    ) -> Poll<io::Result<T>> {
+        // A settled layer queues no more replies, so the reader never drives `inner` again.
+        if !self.layer.handshaking() && !self.out.has_reply_barrier() {
+            return f(&mut self.out, &mut self.inner, &mut self.layer, cx).0;
+        }
+        let waker = self.wakers.writer(cx);
+        let mut both = Context::from_waker(&waker);
+        let (out, wake_reader) = f(&mut self.out, &mut self.inner, &mut self.layer, &mut both);
+        if wake_reader {
+            self.wakers.read.wake();
+        }
+        out
     }
 }
 
@@ -243,7 +257,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, L: Layer> AsyncRead for CodecStream<S, L
                 this.decoded.advance(take);
                 return Poll::Ready(Ok(()));
             }
-            ready!(this.out.poll_reply_barrier(&mut this.inner, cx))?;
+            ready!(this.poll_reply_as_reader(cx))?;
             let mut chunk = [0u8; READ_CHUNK];
             let mut read = ReadBuf::new(&mut chunk);
             ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
@@ -256,7 +270,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, L: Layer> AsyncRead for CodecStream<S, L
                 .decode(&mut this.input, &mut this.decoded, &mut reply)?;
             if !reply.is_empty() {
                 this.out.queue_reply(reply);
-                if let Poll::Ready(Err(err)) = this.out.poll_reply_barrier(&mut this.inner, cx) {
+                if let Poll::Ready(Err(err)) = this.poll_reply_as_reader(cx) {
                     return Poll::Ready(Err(err));
                 }
             }
@@ -270,20 +284,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin, L: Layer> AsyncWrite for CodecStream<S, 
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        this.out
-            .poll_write(&mut this.inner, cx, &mut this.layer, data)
-            .0
+        self.get_mut().poll_as_writer(cx, |out, inner, layer, cx| {
+            out.poll_write(inner, cx, layer, data)
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.out.poll_flush(&mut this.inner, cx).0
+        self.get_mut()
+            .poll_as_writer(cx, |out, inner, _, cx| out.poll_flush(inner, cx))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.out.poll_shutdown(&mut this.inner, cx).0
+        self.get_mut()
+            .poll_as_writer(cx, |out, inner, _, cx| out.poll_shutdown(inner, cx))
     }
 }
 
@@ -299,19 +312,20 @@ impl<S: Stream, L: Layer> Stream for CodecStream<S, L> {
             inner,
             mut layer,
             out,
+            wakers,
             input,
             decoded,
         } = *self;
         let (io_read, io_write) = Box::new(inner).into_split();
         let side = WriteSide { io: io_write, out };
         let (read_mode, shared) = if layer.handshaking() || side.out.has_reply_barrier() {
-            let shared = Arc::new(Shared::new(layer, side, false));
+            let shared = Arc::new(Shared::new(layer, side, wakers));
             (ReadMode::Shared(shared.clone()), shared)
         } else {
             let decode = layer.split_decoder();
             (
                 ReadMode::Free(decode),
-                Arc::new(Shared::new(layer, side, true)),
+                Arc::new(Shared::new(layer, side, wakers)),
             )
         };
         (
@@ -333,9 +347,24 @@ struct WriteSide {
 
 /// Fan-out waker held separately from `Shared` so an inner writer that retains a waker
 /// cannot keep the shared write side or its buffers alive after both halves are dropped.
+#[derive(Default)]
 struct Wakers {
     read: AtomicWaker,
     write: AtomicWaker,
+}
+
+impl Wakers {
+    /// Registers the read half and returns the waker to poll the write side's `io` with.
+    fn reader(self: &Arc<Self>, cx: &Context<'_>) -> Waker {
+        self.read.register(cx.waker());
+        Waker::from(self.clone())
+    }
+
+    /// As [`Wakers::reader`], for the write half.
+    fn writer(self: &Arc<Self>, cx: &Context<'_>) -> Waker {
+        self.write.register(cx.waker());
+        Waker::from(self.clone())
+    }
 }
 
 impl Wake for Wakers {
@@ -361,21 +390,13 @@ struct Shared<L> {
 struct Slot<L> {
     layer: L,
     write: WriteSide,
-    settled: bool,
 }
 
 impl<L> Shared<L> {
-    fn new(layer: L, write: WriteSide, settled: bool) -> Self {
+    fn new(layer: L, write: WriteSide, wakers: Arc<Wakers>) -> Self {
         Self {
-            slot: Mutex::new(Slot {
-                layer,
-                write,
-                settled,
-            }),
-            wakers: Arc::new(Wakers {
-                read: AtomicWaker::new(),
-                write: AtomicWaker::new(),
-            }),
+            slot: Mutex::new(Slot { layer, write }),
+            wakers,
         }
     }
 
@@ -386,11 +407,9 @@ impl<L> Shared<L> {
 
 impl<L: Layer> Shared<L> {
     fn try_settle_locked(slot: &mut Slot<L>) -> Option<BoxLayer> {
-        debug_assert!(!slot.settled);
         if slot.layer.handshaking() {
             return None;
         }
-        slot.settled = true;
         Some(slot.layer.split_decoder())
     }
 
@@ -412,8 +431,7 @@ impl<L: Layer> Shared<L> {
     }
 
     fn poll_settle(&self, cx: &mut Context<'_>) -> Poll<io::Result<Option<BoxLayer>>> {
-        self.wakers.read.register(cx.waker());
-        let waker = Waker::from(self.wakers.clone());
+        let waker = self.wakers.reader(cx);
         let mut both = Context::from_waker(&waker);
         let mut guard = self.slot();
         let (result, wake_writer) = Self::advance_reply_and_settle_locked(&mut guard, &mut both);
@@ -450,8 +468,7 @@ impl<L: Layer> ReadPart<L> {
             }
             ReadMode::Shared(shared) => shared.clone(),
         };
-        shared.wakers.read.register(cx.waker());
-        let waker = Waker::from(shared.wakers.clone());
+        let waker = shared.wakers.reader(cx);
         let mut both = Context::from_waker(&waker);
         let (result, wake_writer) = {
             let mut guard = shared.slot();
@@ -523,14 +540,9 @@ impl<L: Layer> WritePart<L> {
             let slot = shared.slot.get_mut().unwrap_or_else(|e| e.into_inner());
             return f(&mut slot.write, &mut slot.layer, cx).0;
         }
-        self.shared.wakers.write.register(cx.waker());
-        let waker = Waker::from(self.shared.wakers.clone());
+        let waker = self.shared.wakers.writer(cx);
         let mut both = Context::from_waker(&waker);
         let mut guard = self.shared.slot();
-        if guard.settled {
-            let slot = &mut *guard;
-            return f(&mut slot.write, &mut slot.layer, cx).0;
-        }
         let slot = &mut *guard;
         let (out, wake_reader) = f(&mut slot.write, &mut slot.layer, &mut both);
         drop(guard);
@@ -1059,6 +1071,7 @@ mod tests {
             staged: Vec<u8>,
             flushed: Vec<u8>,
             flush_limit: usize,
+            waker: Option<Waker>,
         }
 
         struct Handle(Arc<Mutex<CappedFlushIo>>);
@@ -1090,9 +1103,10 @@ mod tests {
                 Poll::Ready(Ok(buf.len()))
             }
 
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 let mut inner = lock(&self.0);
                 if inner.staged.len() > inner.flush_limit {
+                    inner.waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
                 let staged = std::mem::take(&mut inner.staged);
@@ -1115,8 +1129,21 @@ mod tests {
             }
         }
 
+        use std::sync::atomic::AtomicUsize;
+
+        struct Wakes(AtomicUsize);
+
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         let mut cx = Context::from_waker(Waker::noop());
         for split in [false, true] {
+            let upload = Arc::new(Wakes(AtomicUsize::new(0)));
+            let upload_waker = Waker::from(upload.clone());
+            let mut upload_cx = Context::from_waker(&upload_waker);
             // Initially flush_limit = 0 so reply "FINISHED" (8 bytes) is accepted by inner
             // poll_write but its poll_flush returns Pending.
             let state = Arc::new(Mutex::new(CappedFlushIo {
@@ -1124,6 +1151,7 @@ mod tests {
                 staged: Vec::new(),
                 flushed: Vec::new(),
                 flush_limit: 0,
+                waker: None,
             }));
             let stream =
                 CodecStream::new(Handle(state.clone()), HandshakeOnly { handshaking: true });
@@ -1135,18 +1163,20 @@ mod tests {
                 assert!(Pin::new(&mut read).poll_read(&mut cx, &mut rb).is_pending());
                 assert_eq!(lock(&state).staged, b"FINISHED");
 
-                // Upload U is accepted into PendingOut while R is still Flushing, NOT handed to inner.
-                assert!(matches!(
-                    Pin::new(&mut write).poll_write(&mut cx, b"UPLOAD-BIG"),
-                    Poll::Ready(Ok(10))
-                ));
-                assert_eq!(lock(&state).staged, b"FINISHED");
-                // A second upload while R is still Flushing hits Pending (bounded buffer).
-                assert!(
-                    Pin::new(&mut write)
-                        .poll_write(&mut cx, b"SECOND")
-                        .is_pending()
-                );
+                // Upload U stays with the caller while R is still Flushing, NOT handed to inner.
+                // The inner keeps only the last waker, which is the reader's from here on.
+                for woken in [1, 2] {
+                    assert!(
+                        Pin::new(&mut write)
+                            .poll_write(&mut upload_cx, b"UPLOAD-BIG")
+                            .is_pending()
+                    );
+                    assert!(Pin::new(&mut read).poll_read(&mut cx, &mut rb).is_pending());
+                    if woken == 1 {
+                        lock(&state).waker.take().unwrap().wake();
+                        assert_eq!(upload.0.load(Ordering::Relaxed), woken);
+                    }
+                }
                 assert_eq!(lock(&state).staged, b"FINISHED");
 
                 // Now R (8 bytes) is flushable, U (10 bytes) would exceed flush_limit = 8,
@@ -1162,9 +1192,14 @@ mod tests {
                 ));
                 assert_eq!(lock(&state).flushed, b"FINISHED");
                 assert_eq!(rb.filled(), b"DATA");
+                assert_eq!(upload.0.load(Ordering::Relaxed), 2);
 
-                // Open U's gate and flush without resubmitting U: U must be written exactly once.
+                // Open U's gate and resubmit it: U must be written exactly once.
                 lock(&state).flush_limit = usize::MAX;
+                assert!(matches!(
+                    Pin::new(&mut write).poll_write(&mut cx, b"UPLOAD-BIG"),
+                    Poll::Ready(Ok(10))
+                ));
                 assert!(matches!(
                     Pin::new(&mut write).poll_flush(&mut cx),
                     Poll::Ready(Ok(()))
@@ -1179,16 +1214,22 @@ mod tests {
                 );
                 assert_eq!(lock(&state).staged, b"FINISHED");
 
-                assert!(matches!(
-                    Pin::new(&mut stream).poll_write(&mut cx, b"UPLOAD-BIG"),
-                    Poll::Ready(Ok(10))
-                ));
-                assert_eq!(lock(&state).staged, b"FINISHED");
-                assert!(
-                    Pin::new(&mut stream)
-                        .poll_write(&mut cx, b"SECOND")
-                        .is_pending()
-                );
+                for woken in [1, 2] {
+                    assert!(
+                        Pin::new(&mut stream)
+                            .poll_write(&mut upload_cx, b"UPLOAD-BIG")
+                            .is_pending()
+                    );
+                    assert!(
+                        Pin::new(&mut stream)
+                            .poll_read(&mut cx, &mut rb)
+                            .is_pending()
+                    );
+                    if woken == 1 {
+                        lock(&state).waker.take().unwrap().wake();
+                        assert_eq!(upload.0.load(Ordering::Relaxed), woken);
+                    }
+                }
                 assert_eq!(lock(&state).staged, b"FINISHED");
 
                 {
@@ -1202,8 +1243,13 @@ mod tests {
                 ));
                 assert_eq!(lock(&state).flushed, b"FINISHED");
                 assert_eq!(rb.filled(), b"DATA");
+                assert_eq!(upload.0.load(Ordering::Relaxed), 2);
 
                 lock(&state).flush_limit = usize::MAX;
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_write(&mut cx, b"UPLOAD-BIG"),
+                    Poll::Ready(Ok(10))
+                ));
                 assert!(matches!(
                     Pin::new(&mut stream).poll_flush(&mut cx),
                     Poll::Ready(Ok(()))

@@ -270,7 +270,7 @@ async fn a_goaway_sends_new_tunnels_to_a_new_connection_and_keeps_the_old_one() 
     assert_eq!(&byte, b"a");
     let slot = lock(&node.slots).first().cloned().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while slot.session.get(Conn::usable).0.is_some() {
+        while slot.get(Conn::usable).0.is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })

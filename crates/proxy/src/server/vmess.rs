@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_common::{Address, BoxStream, ClockOffset, InboundKind};
@@ -13,7 +13,7 @@ use super::flows;
 use super::front::Conn;
 use super::mux::{Mux, MuxServe};
 use super::{bounded, packets, unread, user};
-use crate::util::lock;
+use crate::util::{lock, unix_secs};
 use crate::v2ray::{PACKET_ADDR_MAGIC, user_id};
 use crate::vmess::crypto::{OVERHEAD, command_key};
 use crate::vmess::header::{
@@ -21,6 +21,7 @@ use crate::vmess::header::{
 };
 use crate::vmess::stream::VmessStream;
 use crate::vmess::{VmessPacketMode, VmessPackets};
+use concord_transport::server::AuthHandle;
 
 /// How far a request's timestamp may stray from the clock.
 const WINDOW: Duration = Duration::from_secs(120);
@@ -100,11 +101,7 @@ impl Vmess {
     }
 
     fn account(&self, auth_id: &[u8; 16]) -> Option<&Account> {
-        let now = self
-            .clock
-            .now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
+        let now = unix_secs(self.clock.now());
         self.account_at(auth_id, now)
     }
 
@@ -149,6 +146,7 @@ impl Conn for Vmess {
     fn handle(
         self: Arc<Self>,
         stream: BoxStream,
+        auth: AuthHandle,
         peer: Peer,
         cx: Arc<InboundCx>,
         mux: Mux,
@@ -158,6 +156,7 @@ impl Conn for Vmess {
             let Some((user, request, target)) = bounded(self.request(&mut buffered)).await else {
                 return;
             };
+            auth.mark_authenticated();
             let (key, iv) = request.response_aead_keys();
             let Some(head) = seal_response_header(&request, &key, &iv) else {
                 return;
@@ -195,11 +194,12 @@ impl Conn for Vmess {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+    use crate::server::quic_testing::{Flows, inbound_cx};
     use crate::vmess::crypto::{Security, VERSION, kdf};
     use crate::vmess::header::{
         OutboundRequest, RequestOptions, ResponseOpener, VmessCfg, test_rng::SeqRng,
@@ -508,6 +508,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_carried_session_is_settled_only_for_a_known_user() {
+        let known = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let unknown = "00000000-0000-0000-0000-000000000000";
+        for (uuid, settled) in [(known, (true, 1)), (unknown, (false, 0))] {
+            let users = [VmessUser {
+                username: "alice".into(),
+                uuid: known.into(),
+                alter_id: 0,
+            }];
+            let server = Vmess::new(&users, Arc::default(), Arc::default());
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let wire = OutboundRequest::new_with_rng(
+                Security::Aes128Gcm,
+                RequestTarget::Tcp(Address::new("example.com", 443)),
+                RequestOptions::default(),
+                &mut SeqRng(3),
+            )
+            .seal_aead_with_rng(
+                &command_key(&user_id(uuid)),
+                i64::try_from(now).unwrap(),
+                &mut SeqRng(0x41),
+            )
+            .unwrap();
+            let got = super::super::front::carried_testing::session(server, wire).await;
+            assert_eq!(got, settled, "{uuid}");
+        }
+    }
+
+    #[tokio::test]
     async fn server_request_opens_fixed_rng_client_aead_wire() {
         let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
         let cmd_key = command_key(&user_id(uuid));
@@ -551,22 +583,7 @@ mod tests {
 
     #[tokio::test]
     async fn inbound_rejects_bad_crc_window_edges_and_staged_aead_failures() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         use aes::cipher::{BlockCipherEncrypt, KeyInit};
-        use concord_common::{FlowHandler, FlowMeta, UdpFlow, UdpPayload, UdpReply};
-
-        struct CountingHandler(Arc<AtomicUsize>);
-
-        impl FlowHandler for CountingHandler {
-            fn handle_tcp(&self, _: FlowMeta, _: BoxStream) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-
-            fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
 
         let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
         let cmd_key = command_key(&user_id(uuid));
@@ -596,13 +613,8 @@ mod tests {
             );
         }
 
-        let dispatches = Arc::new(AtomicUsize::new(0));
-        let cx = Arc::new(InboundCx {
-            name: "vmess-in".into(),
-            special: None,
-            handler: Arc::new(CountingHandler(dispatches.clone())),
-            tasks: crate::testing::test_tasks(),
-        });
+        let flows = Arc::new(Flows::default());
+        let cx = inbound_cx(flows.clone());
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
@@ -617,11 +629,12 @@ mod tests {
         // proving early stop, zero response bytes, and zero flow dispatches.
         let run_handle_reject = |server: Arc<Vmess>, prefix: Vec<u8>| {
             let cx = cx.clone();
-            let dispatches = dispatches.clone();
+            let flows = flows.clone();
             async move {
                 let (mut c, s) = tokio::io::duplex(4096);
                 let mux = Mux::sing_mux_uot(Arc::default());
-                let task = tokio::spawn(server.handle(Box::new(s), peer, cx, mux));
+                let task =
+                    tokio::spawn(server.handle(Box::new(s), AuthHandle::noop(), peer, cx, mux));
                 c.write_all(&prefix).await.unwrap();
                 tokio::time::timeout(Duration::from_secs(1), task)
                     .await
@@ -630,7 +643,8 @@ mod tests {
                 let mut reply_bytes = Vec::new();
                 c.read_to_end(&mut reply_bytes).await.unwrap();
                 assert!(reply_bytes.is_empty(), "rejected handle must send 0 bytes");
-                assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+                assert_eq!(flows.opened(), []);
+                assert!(flows.udp_users().is_empty());
             }
         };
 

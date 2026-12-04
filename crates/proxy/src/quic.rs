@@ -9,7 +9,7 @@ use concord_common::{
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
-use rand::RngExt;
+use rand::seq::IndexedRandom;
 
 use concord_config::proxy::TlsOpts;
 use concord_quic::{
@@ -61,13 +61,10 @@ impl InboxSlot {
         }
     }
 
-    /// Releases the underlying [`Inbox`] once; returns `true` only on the first call.
+    /// Drops the [`Inbox`] outside the lock, which releases its session; `true` on the first call.
     pub(crate) fn close(&self) -> bool {
-        let Some(mut inbox) = lock(&self.0).take() else {
-            return false;
-        };
-        inbox.release();
-        true
+        let inbox = lock(&self.0).take();
+        inbox.is_some()
     }
 }
 
@@ -235,12 +232,9 @@ impl QuicLink {
     /// `remote` with the first port the hopping schedule picked, if any.
     fn first_port(&self, mut remote: SocketAddr) -> SocketAddr {
         if let Some(hop) = &self.hop
-            && !hop.ports.is_empty()
+            && let Some(&port) = hop.ports.choose(&mut rand::rng())
         {
-            let pick = rand::rng().random_range(0..hop.ports.len());
-            if let Some(port) = hop.ports.get(pick) {
-                remote.set_port(*port);
-            }
+            remote.set_port(port);
         }
         remote
     }

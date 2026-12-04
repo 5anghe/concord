@@ -73,7 +73,6 @@ struct ShadowQuic {
     link: QuicLink,
     settings: Settings,
     current: SessionSlot<SqConn>,
-    connecting: tokio::sync::Mutex<()>,
 }
 
 pub(crate) async fn read_uni(stream: &mut quinn::RecvStream, shared: &Shared) -> io::Result<()> {
@@ -155,7 +154,6 @@ impl ShadowQuic {
         self.current
             .offer(
                 cx,
-                &self.connecting,
                 SqConn::alive,
                 async |cx| self.establish(cx).await,
                 |conn| conn.shared.close(),
@@ -338,6 +336,5 @@ pub(crate) fn build(
             profile: BbrProfile::parse(&opts.bbr_profile),
         },
         current: SessionSlot::default(),
-        connecting: tokio::sync::Mutex::new(()),
     }))
 }

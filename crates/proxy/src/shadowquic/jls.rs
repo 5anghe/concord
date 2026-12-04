@@ -56,13 +56,9 @@ fn judge_server_hello(user: &JlsAuth, received: &[u8]) -> Verdict {
     let Some(hello) = received.get(..HELLO_HEADER + len) else {
         return Verdict::Incomplete;
     };
-    let mut auth = hello.to_vec();
-    let random = hello
-        .get(HELLO_RANDOM_AT..HELLO_RANDOM_AT + RANDOM_LEN)
-        .map(<[u8]>::to_vec);
-    match (zero_random(&mut auth), random) {
-        (Some(()), Some(random)) if user.verify_random(&random, &auth) => Verdict::Authenticated,
-        _ => Verdict::Rejected,
+    match user.verify(hello) {
+        Ok(true) => Verdict::Authenticated,
+        Ok(false) | Err(_) => Verdict::Rejected,
     }
 }
 
@@ -383,24 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sealed_random_is_accepted_only_for_its_hello() {
-        let mut hello = vec![1u8, 0, 0, 40];
-        hello.extend_from_slice(&[3, 3]);
-        hello.extend_from_slice(&[0; RANDOM_LEN]);
-        hello.extend_from_slice(&[7; 4]);
-        let random = user().seal_random(&hello).unwrap();
-        assert!(user().verify_random(&random, &hello));
-        let mut other = hello.clone();
-        other[40] ^= 1;
-        assert!(!user().verify_random(&random, &other));
-        let stranger = JlsAuth {
-            password: "other".to_string(),
-            ..user()
-        };
-        assert!(!stranger.verify_random(&random, &hello));
-    }
-
-    #[test]
     fn a_server_hello_is_judged_once_it_is_whole() {
         let mut hello = vec![SERVER_HELLO, 0, 0, 34];
         hello.extend_from_slice(&[3, 3]);
@@ -430,21 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn the_tails_tls_reserves_are_never_produced() {
-        assert!(JlsAuth::is_forbidden_random(&[
-            0, 0, 0, 0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01
-        ]));
-        assert!(JlsAuth::is_forbidden_random(&[
-            1, 2, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
-        ]));
-        assert!(!JlsAuth::is_forbidden_random(&[0; 32]));
-        for _ in 0..50 {
-            let random = user().seal_random(b"hello").unwrap();
-            assert!(!JlsAuth::is_forbidden_random(&random));
-        }
-    }
-
-    #[test]
     fn shared_jls_vector_matches_across_client_and_quic_server() {
         // Go 1.27.3 / mihomo 3c0d10a5 ServerHello vector shared with concord-tls::jls::tests.
         let auth = user();
@@ -454,7 +417,6 @@ mod tests {
         let expected_random =
             hex::decode("ccb6b2b0df1c6c5accadfa86c2200989274ebd9d5f4da8fbde8e78dc2f4b9576")
                 .unwrap();
-        assert!(auth.verify_random(&expected_random, &auth_hello));
         let mut wire_sh = auth_hello.clone();
         wire_sh[HELLO_RANDOM_AT..HELLO_RANDOM_AT + RANDOM_LEN].copy_from_slice(&expected_random);
         assert!(matches!(

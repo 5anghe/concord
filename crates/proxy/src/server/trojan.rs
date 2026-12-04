@@ -14,18 +14,18 @@ use super::salt::SaltFilter;
 use super::{ServerError, bounded, flows, packets, unread, user};
 use crate::addr_codec::SOCKS;
 use crate::trojan::{CMD_TCP, CMD_UDP, SsLayer, TrojanFrames, build_ss_layer, password_key};
+use concord_transport::server::AuthHandle;
 
-/// What a Trojan listener hands across reloads when `ss-option` is enabled: the bounded
-/// AEAD salt replay filter.
-#[derive(Default)]
-pub(super) struct Kept(Arc<SaltFilter>);
+struct SsOption {
+    layer: SsLayer,
+    salts: Arc<SaltFilter>,
+}
 
 /// mihomo's trojan listener (`listener/trojan/server.go`): a key it does not know closes
 /// the connection.
 pub(super) struct Trojan {
     users: HashMap<[u8; 56], Option<Arc<str>>>,
-    ss: Option<SsLayer>,
-    salts: Option<Arc<SaltFilter>>,
+    ss: Option<SsOption>,
     mux: Arc<MuxServe>,
 }
 
@@ -37,7 +37,6 @@ impl Trojan {
                 .map(|entry| (password_key(&entry.password), user(&entry.username)))
                 .collect(),
             ss: None,
-            salts: None,
             mux: Arc::default(),
         }
     }
@@ -45,7 +44,7 @@ impl Trojan {
     pub(super) fn with_ss(
         mut self,
         ss: Option<&TrojanSsServer>,
-        kept: &Kept,
+        salts: &Arc<SaltFilter>,
     ) -> Result<Self, ServerError> {
         self.ss = ss
             .map(|ss| {
@@ -54,9 +53,12 @@ impl Trojan {
                     &ss.password,
                     SsContext::new_shared(ServerType::Server),
                 )
+                .map(|layer| SsOption {
+                    layer,
+                    salts: salts.clone(),
+                })
             })
             .transpose()?;
-        self.salts = self.ss.as_ref().map(|_| kept.0.clone());
         Ok(self)
     }
 
@@ -72,31 +74,31 @@ impl Trojan {
         &self,
         mut stream: BoxStream,
     ) -> Option<(Option<Arc<str>>, u8, Address, BoxStream)> {
-        let mut salt: Option<([u8; 32], usize)> = None;
+        let mut salt: Option<([u8; 32], usize, &SaltFilter)> = None;
         let stream = match &self.ss {
-            Some(ss) => {
-                let salt_len = ss.salt_len();
+            Some(SsOption { layer, salts }) => {
+                let salt_len = layer.salt_len();
                 let stream = if salt_len > 0 && salt_len <= 32 {
                     let mut buf = vec![0u8; salt_len];
                     stream.read_exact(&mut buf).await.ok()?;
-                    if self.salts.as_ref().is_some_and(|filter| filter.seen(&buf)) {
+                    if salts.seen(&buf) {
                         return None;
                     }
                     let mut copy = [0u8; 32];
                     copy.get_mut(..salt_len)?.copy_from_slice(&buf);
-                    salt = Some((copy, salt_len));
+                    salt = Some((copy, salt_len, salts));
                     Box::new(PeekedStream::new(buf, stream)) as BoxStream
                 } else {
                     stream
                 };
-                ss.wrap_server(stream).ok()?
+                layer.wrap_server(stream).ok()?
             }
             None => stream,
         };
         let mut buffered = BufReader::with_capacity(512, stream);
         let (user, command, dst) = self.request(&mut buffered).await?;
-        if let (Some((bytes, len)), Some(filter)) = (salt, &self.salts)
-            && !filter.record(bytes.get(..len)?)
+        if let Some((bytes, len, salts)) = salt
+            && !salts.record(bytes.get(..len)?)
         {
             return None;
         }
@@ -127,6 +129,7 @@ impl Conn for Trojan {
     fn handle(
         self: Arc<Self>,
         stream: BoxStream,
+        auth: AuthHandle,
         peer: Peer,
         cx: Arc<InboundCx>,
         mux: Mux,
@@ -136,6 +139,7 @@ impl Conn for Trojan {
             else {
                 return;
             };
+            auth.mark_authenticated();
             let inbound = cx.inbound(InboundKind::Trojan, peer.local, user);
             match command {
                 CMD_TCP => flows::tcp(stream, dst, inbound, peer, &cx, &mux),
@@ -161,6 +165,25 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_carried_session_is_settled_only_for_a_known_key() {
+        for (password, settled) in [("p1", (true, 1)), ("nobody", (false, 0))] {
+            let server = Trojan::new(&[TrojanUser {
+                username: "alice".into(),
+                password: "p1".into(),
+            }]);
+            let mut wire = password_key(password).to_vec();
+            wire.extend_from_slice(b"\r\n");
+            wire.push(CMD_TCP);
+            SOCKS
+                .write(&Address::new("example.com", 443), &mut wire)
+                .unwrap();
+            wire.extend_from_slice(b"\r\n");
+            let got = super::super::front::carried_testing::session(server, wire).await;
+            assert_eq!(got, settled, "{password}");
+        }
+    }
 
     #[tokio::test]
     async fn a_known_key_names_its_user_and_the_rest_stays_unread() {
@@ -227,7 +250,7 @@ mod tests {
             "XCHACHA20",
             "DUMMY",
         ] {
-            let kept = Kept::default();
+            let kept = Arc::default();
             let ss_cfg = TrojanSsServer {
                 method: method.into(),
                 password: "ss-pw".into(),
@@ -251,7 +274,7 @@ mod tests {
             assert_eq!(&rest, b"hello");
         }
 
-        let kept = Kept::default();
+        let kept = Arc::default();
         let ss_cfg = TrojanSsServer {
             method: "AES-128-GCM".into(),
             password: "right".into(),
@@ -290,7 +313,7 @@ mod tests {
         let mut captured = Vec::new();
         capture.read_to_end(&mut captured).await.unwrap();
 
-        let kept = Kept::default();
+        let kept = Arc::default();
         let first = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
 
         // An unauthenticated probe reusing the same salt must not poison the filter.
@@ -306,17 +329,31 @@ mod tests {
         drop(near);
         assert!(first.open_request(Box::new(far)).await.is_some());
 
-        // A reloaded server shares `Kept` and must reject the exact same AEAD salt.
+        // A reloaded server shares the salt filter and must reject the exact same AEAD salt.
         let reloaded = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
         let (mut near, far) = tokio::io::duplex(4096);
         near.write_all(&captured).await.unwrap();
         drop(near);
         assert!(reloaded.open_request(Box::new(far)).await.is_none());
+
+        // A recorded salt is refused as soon as it is read, before anything follows it.
+        let (mut near, far) = tokio::io::duplex(4096);
+        near.write_all(captured.get(..16).unwrap_or_default())
+            .await
+            .unwrap();
+        let early = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reloaded.open_request(Box::new(far)),
+        )
+        .await
+        .expect("the salt alone is enough to refuse");
+        assert!(early.is_none());
+        drop(near);
     }
 
     #[test]
     fn ss_option_rejects_empty_password_and_unsupported_method() {
-        let kept = Kept::default();
+        let kept = Arc::default();
         assert!(
             Trojan::new(&[])
                 .with_ss(

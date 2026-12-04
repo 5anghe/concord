@@ -11,9 +11,9 @@ use tokio_util::sync::PollSender;
 
 use super::frame::{CMD_PSH, HEADER, MAX_FRAME, frame, header};
 use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
-use super::writer::OwnedWriteTry;
 #[cfg(feature = "server")]
-use super::writer::{ControlEnd, WriteOutcome};
+use super::writer::ControlEnd;
+use super::writer::OwnedWriteTry;
 use crate::util::lock;
 
 struct Closer {
@@ -133,15 +133,8 @@ impl Outbox {
         }
         ready!(self.sink.poll_reserve(cx))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        #[cfg(test)]
-        {
-            let pause = lock(&closer.flow.before_queued_write_send).take();
-            if let Some((entered, release)) = pause {
-                let _ = entered.send(());
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-            }
-        }
-        let Some(ticket) = lock(&closer.session.streams).register_data(closer.sid, &closer.flow)
+        let Some(queued) =
+            lock(&closer.session.streams).reserve_write(closer.sid, &closer.flow, &closer.session)
         else {
             self.sink.abort_send();
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -153,7 +146,7 @@ impl Outbox {
         self.sink
             .send_item(Out::Payload(Payload::Data(
                 frame(CMD_PSH, closer.sid, body),
-                ticket,
+                queued,
             )))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         Poll::Ready(Ok(take))
@@ -170,14 +163,6 @@ impl Outbox {
         }
         ready!(self.sink.poll_reserve(cx))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        #[cfg(test)]
-        {
-            let pause = lock(&closer.flow.before_owned_write_commit).take();
-            if let Some((entered, release)) = pause {
-                let _ = entered.send(());
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-            }
-        }
         let length = buffer.len();
         buffer
             .prepend(HEADER)?
@@ -189,8 +174,8 @@ impl Outbox {
         };
         let inline = match kind {
             OwnedWrite::First => Ok(lock(&closer.session.streams)
-                .register_data(closer.sid, &closer.flow)
-                .map_or(OwnedWriteTry::Stale, OwnedWriteTry::NotStarted)),
+                .reserve_write(closer.sid, &closer.flow, &closer.session)
+                .map_or(OwnedWriteTry::Stale, OwnedWriteTry::Queue)),
             OwnedWrite::Continued => {
                 closer
                     .session
@@ -206,27 +191,14 @@ impl Outbox {
                 self.sink.abort_send();
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
-            Ok(OwnedWriteTry::NotStarted(ticket)) => self
+            Ok(OwnedWriteTry::Queue(queued)) => self
                 .sink
                 .send_item(Out::Payload(Payload::OwnedFrame {
                     frame: buffer.take_owned(),
                     kind,
-                    ticket,
+                    queued,
                 }))
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?,
-            Ok(OwnedWriteTry::Partial) => {
-                #[cfg(test)]
-                {
-                    let pause = lock(&closer.flow.after_partial_owned_write).take();
-                    if let Some((entered, release)) = pause {
-                        let _ = entered.send(());
-                        let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-                    }
-                }
-                self.sink
-                    .send_item(Out::Payload(Payload::OwnedTail(buffer.take_owned())))
-                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
-            }
             Err(err) => {
                 closer.session.close();
                 self.sink.abort_send();
@@ -247,30 +219,29 @@ pub(crate) struct AnyTlsStream {
 
 #[cfg(feature = "server")]
 impl AnyTlsStream {
-    /// `HandshakeSuccess` (`session/stream.go:153-165`): a client from version 2 on waits
-    /// for a SYNACK, sent here ahead of the stream's own data.
+    /// Confirms a v2 stream before server data (mihomo `transport/anytls/session/stream.go:154-164`).
+    /// The client can start reading without waiting for a successful SYNACK
+    /// (sing-anytls `session.go:332-346`, `stream.go:224-229`).
     pub(crate) async fn handshake_success(&self) -> io::Result<()> {
         let session = &self.closer.session;
         if session.peer_version() < 2 {
             return Ok(());
         }
-        let Some(ticket) =
-            lock(&session.streams).register_synack(self.closer.sid, &self.closer.flow)
+        let Some(queued) =
+            lock(&session.streams).reserve_write(self.closer.sid, &self.closer.flow, session)
         else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
         let deadline = tokio::time::Instant::now() + super::session::CONTROL_WRITE_TIMEOUT;
-        if matches!(
-            session
-                .send_control(
-                    frame(super::frame::CMD_SYNACK, self.closer.sid, &[]),
-                    ControlEnd::KeepOpen,
-                    Some(ticket),
-                    deadline,
-                )
-                .await,
-            Some(WriteOutcome::Sent)
-        ) {
+        if session
+            .send_control(
+                frame(super::frame::CMD_SYNACK, self.closer.sid, &[]),
+                ControlEnd::KeepOpen,
+                queued,
+                deadline,
+            )
+            .await
+        {
             Ok(())
         } else {
             Err(io::ErrorKind::BrokenPipe.into())
@@ -279,6 +250,11 @@ impl AnyTlsStream {
 }
 
 impl AnyTlsStream {
+    #[cfg(all(test, feature = "server"))]
+    pub(super) fn test_session(&self) -> Arc<Session> {
+        self.closer.session.clone()
+    }
+
     pub(super) fn new(
         sid: u32,
         session: Arc<Session>,
@@ -357,14 +333,6 @@ impl Drop for ReadHalf {
     fn drop(&mut self) {
         self.inbox.chunks.close();
         self.closer.session.give_back(&self.closer.flow);
-        #[cfg(test)]
-        {
-            let pause = crate::util::lock(&self.closer.flow.after_read_half_give_back).take();
-            if let Some((entered, release)) = pause {
-                let _ = entered.send(());
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-            }
-        }
     }
 }
 

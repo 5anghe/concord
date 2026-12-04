@@ -1,35 +1,30 @@
-use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 
 use bytes::Bytes;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
 use concord_common::{BoxRead, BoxWrite};
 use rand::RngExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 
 use super::auth::{new_session_id, valid_server_direction};
 use super::session_io::{ServerOut, ServerSink, ServerStream};
-use super::{Shared, accept_session};
-use crate::mieru::cipher::{Opener, Sealer};
-use crate::mieru::frame::{self, DataFrame};
+use super::{Shared, serve_over_tcp};
+use crate::mieru::cipher::Opener;
 use crate::mieru::meta::{self, META_LEN, Meta, NONCE_LEN, TAG_LEN, invalid, is_low_entropy};
 use crate::mieru::packet::NON_HEADER;
 use crate::mieru::padding;
-use crate::mieru::pattern::Pattern;
-use crate::mieru::underlay::{
-    BATCH, EVENT_QUEUE, Event, OUT_QUEUE, STREAM_OVERHEAD, WINDOW, write_fragmented,
-};
+use crate::mieru::sessions::{CloseBy, CloseFrame, Farewell, Outbox, SendGate, Sessions};
+use crate::mieru::underlay::{EVENT_QUEUE, Encoded, Event, FrameWriter, OUT_QUEUE};
 use crate::server::bounded;
-use crate::util::lock;
 
 /// `enfein/mieru/v3` `pkg/protocol/underlay_stream.go:846-870` (`drainAfterError`).
 const DRAIN_TIMEOUT_MIN: Duration = Duration::from_secs(1);
@@ -189,7 +184,7 @@ async fn authenticate(
         &header,
         Some(peer_ip),
         shared.user_hint_is_mandatory,
-        shared.unix_secs(),
+        meta::unix_now(),
     ) else {
         return Some(AuthOutcome::Drain(source));
     };
@@ -232,9 +227,14 @@ async fn start_underlay(
     cx: Arc<InboundCx>,
 ) {
     let (out, queue) = mpsc::channel(OUT_QUEUE);
+    let sessions = Sessions::new();
+    let queue = Outbox::new(queue, Arc::clone(&sessions), |id, frame| match frame {
+        CloseFrame::Request => ServerOut::Close { id },
+        CloseFrame::Response => ServerOut::CloseAck { id },
+    });
     let underlay = Arc::new(TcpUnderlay {
         out,
-        sessions: Mutex::new(HashMap::new()),
+        sessions,
         die: cx.tasks.child_token(),
         born: Instant::now(),
         last_activity_ms: AtomicU64::new(0),
@@ -252,12 +252,7 @@ async fn start_underlay(
     {
         return;
     }
-    let writer = Writer {
-        sealer: Sealer::new(&authed.key, &authed.user, shared.pattern.nonce.clone()),
-        user: authed.user.clone(),
-        pattern: shared.pattern.clone(),
-        seqs: HashMap::new(),
-    };
+    let writer = FrameWriter::new(&authed.key, &authed.user, shared.pattern.clone());
     cx.tasks
         .spawn(write_loop(underlay.clone(), sink, queue, writer));
     cx.tasks.spawn(read_loop(
@@ -276,7 +271,7 @@ struct TcpSession {
 
 struct TcpUnderlay {
     out: mpsc::Sender<ServerOut>,
-    sessions: Mutex<HashMap<u32, Arc<TcpSession>>>,
+    sessions: Arc<Sessions<Arc<TcpSession>>>,
     die: CancellationToken,
     born: Instant,
     last_activity_ms: AtomicU64,
@@ -301,17 +296,28 @@ impl TcpUnderlay {
 
     fn close(&self) {
         self.die.cancel();
-        lock(&self.sessions).clear();
+        self.sessions.end();
     }
 
     fn session(&self, id: u32) -> Option<Arc<TcpSession>> {
-        lock(&self.sessions).get(&id).cloned()
+        self.sessions.get(id)
     }
 
     fn is_low_entropy(&self, id: u32) -> bool {
-        lock(&self.sessions)
-            .get(&id)
+        self.sessions
+            .get(id)
             .is_some_and(|session| session.low_entropy.load(Ordering::Acquire))
+    }
+}
+
+impl SendGate<ServerOut> for TcpUnderlay {
+    fn submit(
+        &self,
+        id: u32,
+        sink: &mut PollSender<ServerOut>,
+        frame: Option<ServerOut>,
+    ) -> io::Result<()> {
+        self.sessions.submit(id, sink, frame)
     }
 }
 
@@ -320,12 +326,12 @@ impl ServerSink for TcpUnderlay {
         self.out.clone()
     }
 
-    fn queue_close(&self, id: u32) {
-        let _ = self.out.try_send(ServerOut::Close { id });
+    fn close_session(&self, id: u32, farewell: Farewell) -> CloseBy {
+        CloseBy::Handled(self.sessions.close(id, farewell))
     }
 
-    fn forget(&self, id: u32) {
-        lock(&self.sessions).remove(&id);
+    fn release(&self, id: u32, farewell: Farewell) {
+        self.sessions.release(id, farewell);
     }
 }
 
@@ -338,107 +344,39 @@ async fn open_server_session(
     cx: &Arc<InboundCx>,
 ) -> bool {
     let (tx, rx) = mpsc::channel(EVENT_QUEUE);
-    {
-        let mut sessions = lock(&underlay.sessions);
-        if sessions.contains_key(&id) {
-            return true;
-        }
-        sessions.insert(
-            id,
-            Arc::new(TcpSession {
-                events: tx.clone(),
-                low_entropy: AtomicBool::new(false),
-            }),
-        );
+    let session = Arc::new(TcpSession {
+        events: tx.clone(),
+        low_entropy: AtomicBool::new(false),
+    });
+    match underlay.sessions.insert(id, session) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return true,
+        Err(_) => return false,
     }
     if !initial_payload.is_empty() {
         let _ = tx.try_send(Event::Data(Bytes::from(initial_payload)));
     }
     if underlay.out.send(ServerOut::OpenResp { id }).await.is_err() {
-        underlay.forget(id);
+        underlay.release(id, Farewell::Silent);
         return false;
     }
     let stream = ServerStream::new(id, underlay.clone(), rx, meta::MAX_PDU);
     cx.tasks
-        .spawn(accept_session(stream, user.clone(), peer, cx.clone(), true));
+        .spawn(serve_over_tcp(stream, user.clone(), peer, cx.clone()));
     true
-}
-
-struct Writer {
-    sealer: Sealer,
-    user: Arc<str>,
-    pattern: Arc<Pattern>,
-    seqs: HashMap<u32, u32>,
-}
-
-impl Writer {
-    fn seq(&mut self, id: u32) -> u32 {
-        let slot = self.seqs.entry(id).or_insert(0);
-        let seq = *slot;
-        *slot = slot.wrapping_add(1);
-        seq
-    }
-
-    fn session(&mut self, kind: u8, id: u32, out: &mut Vec<u8>) -> io::Result<()> {
-        let seq = self.seq(id);
-        let padding =
-            padding::session_padding(self.pattern.max_end.min(255), STREAM_OVERHEAD, &self.user);
-        frame::write_session(&mut self.sealer, kind, id, seq, &[], &padding, out)
-    }
-
-    fn send_data(
-        &mut self,
-        id: u32,
-        data: &[u8],
-        client_low: bool,
-        out: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        let low = self.pattern.low_entropy.filter(|_| client_low);
-        let size = match low {
-            Some(low) => padding::max_fragment(low.mode),
-            None => meta::MAX_PDU,
-        };
-        for part in data.chunks(size.max(1)) {
-            let seq = self.seq(id);
-            let prefix = padding::middle_padding(self.pattern.max_middle.min(255));
-            let suffix = padding::middle_padding(self.pattern.max_end.min(255));
-            let frame = DataFrame {
-                kind: meta::DATA_S2C,
-                id,
-                seq,
-                unack: 0,
-                window: WINDOW,
-                fragment: 0,
-                prefix: &prefix,
-                suffix: &suffix,
-                payload: part,
-                low,
-            };
-            frame::write_data(&mut self.sealer, &frame, out)?;
-        }
-        Ok(())
-    }
-}
-
-fn is_session_out(out: &ServerOut) -> bool {
-    matches!(
-        out,
-        ServerOut::OpenResp { .. } | ServerOut::Close { .. } | ServerOut::CloseAck { .. }
-    )
 }
 
 async fn run_writer(
     underlay: &TcpUnderlay,
     sink: &mut BoxWrite,
-    queue: &mut mpsc::Receiver<ServerOut>,
-    writer: &mut Writer,
+    queue: &mut Outbox<ServerOut, Arc<TcpSession>>,
+    writer: &mut FrameWriter,
 ) -> io::Result<()> {
-    let mut batch = Vec::new();
     loop {
         let first = loop {
             match underlay.idle_deadline() {
                 Some(deadline) => tokio::select! {
-                    frame = queue.recv() => match frame {
+                    frame = queue.next() => match frame {
                         Some(frame) => break frame,
                         None => return Ok(()),
                     },
@@ -448,62 +386,43 @@ async fn run_writer(
                         }
                     }
                 },
-                None => match queue.recv().await {
+                None => match queue.next().await {
                     Some(frame) => break frame,
                     None => return Ok(()),
                 },
             }
         };
-        let mut frames = vec![first];
-        while frames.len() < BATCH {
-            match queue.try_recv() {
-                Ok(frame) => frames.push(frame),
-                Err(_) => break,
-            }
-        }
-        batch.clear();
-        for frame in frames {
-            let fragmented = is_session_out(&frame) && writer.pattern.fragment.enable;
-            let mut alone = Vec::new();
-            let target = if fragmented { &mut alone } else { &mut batch };
-            match frame {
-                ServerOut::OpenResp { id } => writer.session(meta::OPEN_RESPONSE, id, target)?,
-                ServerOut::Data { id, data } => {
-                    let client_low = underlay.is_low_entropy(id);
-                    writer.send_data(id, &data, client_low, target)?;
-                }
-                ServerOut::Close { id } => {
-                    writer.session(meta::CLOSE_REQUEST, id, target)?;
-                    writer.seqs.remove(&id);
-                }
-                ServerOut::CloseAck { id } => {
-                    writer.session(meta::CLOSE_RESPONSE, id, target)?;
-                    writer.seqs.remove(&id);
-                }
-            }
-            if fragmented {
-                if !batch.is_empty() {
-                    sink.write_all(&batch).await?;
-                    underlay.touch();
-                    batch.clear();
-                }
-                write_fragmented(sink, &alone, writer.pattern.fragment.max_sleep_ms).await?;
-                underlay.touch();
-            }
-        }
-        if !batch.is_empty() {
-            sink.write_all(&batch).await?;
-            underlay.touch();
-        }
-        sink.flush().await?;
+        writer
+            .write_batch(
+                sink,
+                queue,
+                first,
+                |writer, frame| {
+                    let alone = match frame {
+                        ServerOut::OpenResp { id } => {
+                            writer.session(meta::OPEN_RESPONSE, id, &[])?
+                        }
+                        ServerOut::Data { id, data } => {
+                            let low = writer.low_entropy().filter(|_| underlay.is_low_entropy(id));
+                            writer.send_data(meta::DATA_S2C, id, &data, low)?;
+                            None
+                        }
+                        ServerOut::Close { id } => writer.close(meta::CLOSE_REQUEST, id)?,
+                        ServerOut::CloseAck { id } => writer.close(meta::CLOSE_RESPONSE, id)?,
+                    };
+                    Ok(Encoded::alone(alone))
+                },
+                |_| underlay.touch(),
+            )
+            .await?;
     }
 }
 
 async fn write_loop(
     underlay: Arc<TcpUnderlay>,
     mut sink: BoxWrite,
-    mut queue: mpsc::Receiver<ServerOut>,
-    mut writer: Writer,
+    mut queue: Outbox<ServerOut, Arc<TcpSession>>,
+    mut writer: FrameWriter,
 ) {
     let result = tokio::select! {
         () = underlay.die.cancelled() => Ok(()),
@@ -637,18 +556,7 @@ impl ServerReader {
         let Some(low) = low else {
             return self.opener.open(&wire).map_err(|_| ReadError::Crypto);
         };
-        if padding::encoded_len(usize::from(low.extracted_len), low.mode)? != len {
-            return Err(ReadError::Io(invalid("low entropy payload length")));
-        }
-        let (body, tag) = wire.split_at(len);
-        let mut sealed = padding::decode_low(
-            body,
-            usize::from(low.extracted_len),
-            low.mode,
-            low.mask,
-            low.rotation,
-        )?;
-        sealed.extend_from_slice(tag);
+        let sealed = padding::restore_sealed(&wire, low)?;
         self.opener.open(&sealed).map_err(|_| ReadError::Crypto)
     }
 }
@@ -664,8 +572,8 @@ async fn dispatch(
         return Err(invalid("unexpected segment direction"));
     }
     match segment.meta {
-        Meta::Session { kind, id, .. } => match kind {
-            meta::OPEN_REQUEST => {
+        Meta::Session { kind, id, .. } => match CloseFrame::decode(kind) {
+            None if kind == meta::OPEN_REQUEST => {
                 if id == 0 {
                     return Err(invalid("reserved session id 0"));
                 }
@@ -673,20 +581,12 @@ async fn dispatch(
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
             }
-            meta::CLOSE_REQUEST => {
-                if let Some(session) = underlay.session(id) {
-                    let _ = underlay.out.send(ServerOut::CloseAck { id }).await;
+            Some(frame) => {
+                if let Some(session) = underlay.sessions.peer_close(id, frame) {
                     let _ = session.events.send(Event::Closed).await;
-                    underlay.forget(id);
                 }
             }
-            meta::CLOSE_RESPONSE => {
-                if let Some(session) = underlay.session(id) {
-                    let _ = session.events.send(Event::Closed).await;
-                    underlay.forget(id);
-                }
-            }
-            _ => return Err(invalid("unexpected session segment")),
+            None => return Err(invalid("unexpected session segment")),
         },
         Meta::Data { kind, id, .. } => match kind {
             meta::DATA_C2S | meta::DATA_C2S_LOW => {
@@ -694,14 +594,11 @@ async fn dispatch(
                     if kind == meta::DATA_C2S_LOW {
                         session.low_entropy.store(true, Ordering::Release);
                     }
-                    if !segment.payload.is_empty()
-                        && session
+                    if !segment.payload.is_empty() {
+                        let _ = session
                             .events
                             .send(Event::Data(Bytes::from(segment.payload)))
-                            .await
-                            .is_err()
-                    {
-                        underlay.forget(id);
+                            .await;
                     }
                 } else if underlay.out.send(ServerOut::Close { id }).await.is_err() {
                     return Err(io::ErrorKind::BrokenPipe.into());

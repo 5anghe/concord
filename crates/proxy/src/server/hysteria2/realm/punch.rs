@@ -14,7 +14,7 @@ pub(super) async fn handle_punch(
 ) {
     let discovered = tokio::select! {
         () = stop.cancelled() => return,
-        res = runtime.discover_addresses(true, &stop) => res,
+        res = runtime.discover_addresses(true) => res,
     };
     if let Ok(fresh) = discovered {
         let sid = runtime.session_tx.borrow().clone();

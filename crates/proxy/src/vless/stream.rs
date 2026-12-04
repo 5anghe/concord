@@ -191,8 +191,9 @@ fn be16(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*pair.first()?, *pair.get(1)?]))
 }
 
-/// Xray's TLS sniffing on the first few packets, which decides whether the
-/// inner connection is TLS 1.3 and may go direct.
+/// sing-vmess's TLS sniffing on the first few packets (`vless/vision.go:254-276`), which decides
+/// whether the inner connection is TLS 1.3 and may go direct.
+#[derive(Clone, Copy)]
 struct Filter {
     packets_to_filter: i32,
     is_tls: bool,
@@ -343,15 +344,21 @@ struct VisionReader<R> {
     direct_read: bool,
 }
 
+enum WritePhase {
+    Filtering,
+    Passthrough,
+    /// `raw_out` must wait until the TLS connection has flushed `tls_out`.
+    AwaitingTlsFlush,
+    Direct,
+}
+
 struct VisionWriter<W> {
     io: HeadFirst<W>,
     filter: Arc<Mutex<Filter>>,
-    write_filter: bool,
-    write_direct: bool,
+    phase: WritePhase,
     user_once: Option<[u8; 16]>,
     tls_out: Outgoing,
     raw_out: Outgoing,
-    switch_pending: bool,
 }
 
 impl Vision {
@@ -361,8 +368,8 @@ impl Vision {
     }
 
     /// The server's side, past the request header it read: its writes start with
-    /// `response`, and the user's UUID opens the padding both ways, as mihomo's
-    /// `vision.NewConn` on either side.
+    /// `response`, and the user's UUID opens the padding both ways, as sing-vmess wraps the
+    /// server's side (`vless/service.go:76-79`).
     #[cfg(feature = "server")]
     pub(crate) fn serve(tls: TlsConn, response: Vec<u8>, user: [u8; 16]) -> io::Result<Self> {
         let (read, write) = halves(tls)?;
@@ -424,12 +431,10 @@ impl<R, W> Vision<R, W> {
             writer: VisionWriter {
                 io: write,
                 filter,
-                write_filter: true,
-                write_direct: false,
+                phase: WritePhase::Filtering,
                 user_once: Some(user),
                 tls_out: Outgoing::new(),
                 raw_out: Outgoing::new(),
-                switch_pending: false,
             },
         }
     }
@@ -468,34 +473,34 @@ impl<W: VisionWrite> VisionWriter<W> {
             });
             return;
         }
-        let mut filter = lock(&self.filter);
-        filter.run(data);
-        let mut padding = true;
+        let filter = {
+            let mut shared = lock(&self.filter);
+            shared.run(data);
+            *shared
+        };
         for piece in reshape(data) {
             let content = data.get(piece).unwrap_or_default();
-            if !padding {
-                let target = if self.write_direct || self.switch_pending {
-                    &mut self.raw_out
-                } else {
+            if !matches!(self.phase, WritePhase::Filtering) {
+                let target = if matches!(self.phase, WritePhase::Passthrough) {
                     &mut self.tls_out
+                } else {
+                    &mut self.raw_out
                 };
                 target.queue_raw(content);
                 continue;
             }
-            let mut command = COMMAND_CONTINUE;
-            if filter.is_tls && content.len() > 6 && content.starts_with(&APPLICATION_DATA) {
-                command = COMMAND_END;
-                if filter.enable_xtls {
-                    command = COMMAND_DIRECT;
-                    self.switch_pending = true;
-                }
-                self.write_filter = false;
-                padding = false;
-            } else if !filter.is_tls12_or_above && filter.packets_to_filter <= 1 {
-                command = COMMAND_END;
-                self.write_filter = false;
-                padding = false;
-            }
+            let application_data =
+                filter.is_tls && content.len() > 6 && content.starts_with(&APPLICATION_DATA);
+            let (command, next) = if application_data && filter.enable_xtls {
+                (COMMAND_DIRECT, WritePhase::AwaitingTlsFlush)
+            } else if application_data
+                || (!filter.is_tls12_or_above && filter.packets_to_filter <= 1)
+            {
+                (COMMAND_END, WritePhase::Passthrough)
+            } else {
+                (COMMAND_CONTINUE, WritePhase::Filtering)
+            };
+            self.phase = next;
             let user_once = &mut self.user_once;
             let is_tls = filter.is_tls;
             self.tls_out.queue_with(|out| {
@@ -504,14 +509,20 @@ impl<W: VisionWrite> VisionWriter<W> {
         }
     }
 
+    /// Where bytes outside the padding frames go.
+    fn output(&mut self) -> Pin<&mut (dyn AsyncWrite + Unpin + '_)> {
+        if let WritePhase::Direct = self.phase {
+            Pin::new(self.io.get_mut().raw_write())
+        } else {
+            Pin::new(&mut self.io)
+        }
+    }
+
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.tls_out.poll_drain(&mut self.io, cx))?;
-        if self.switch_pending {
+        if let WritePhase::AwaitingTlsFlush = self.phase {
             match ready!(Pin::new(&mut self.io).poll_flush(cx)) {
-                Ok(()) => {
-                    self.switch_pending = false;
-                    self.write_direct = true;
-                }
+                Ok(()) => self.phase = WritePhase::Direct,
                 Err(err) => return Poll::Ready(Err(self.tls_out.fail(err))),
             }
         }
@@ -634,42 +645,30 @@ impl<W: VisionWrite> AsyncWrite for VisionWriter<W> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
-        if this.write_filter {
+        if let WritePhase::Filtering = this.phase {
             this.stage_filtered(data);
             if let Poll::Ready(Err(err)) = this.drain(cx) {
                 this.tls_out.defer_error(err);
             }
             return Poll::Ready(Ok(data.len()));
         }
-        if this.write_direct {
-            let raw = this.io.get_mut().raw_write();
-            return Pin::new(&mut *raw).poll_write(cx, data);
-        }
-        Pin::new(&mut this.io).poll_write(cx, data)
+        this.output().poll_write(cx, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
-        if this.write_filter && this.user_once.is_some() {
+        if matches!(this.phase, WritePhase::Filtering) && this.user_once.is_some() {
             this.stage_filtered(&[]);
             ready!(this.drain(cx))?;
         }
-        if this.write_direct {
-            let raw = this.io.get_mut().raw_write();
-            return Pin::new(&mut *raw).poll_flush(cx);
-        }
-        Pin::new(&mut this.io).poll_flush(cx)
+        this.output().poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
-        if this.write_direct {
-            let raw = this.io.get_mut().raw_write();
-            return Pin::new(&mut *raw).poll_shutdown(cx);
-        }
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        this.output().poll_shutdown(cx)
     }
 }
 
@@ -800,6 +799,124 @@ mod tests {
         assert!(filter.enable_xtls);
     }
 
+    struct Wire {
+        tls: Vec<u8>,
+        raw: Vec<u8>,
+        flush_blocked: bool,
+    }
+
+    impl AsyncWrite for Wire {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.tls.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.flush_blocked {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl VisionWrite for Wire {
+        fn raw_write(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin) {
+            &mut self.raw
+        }
+    }
+
+    /// A writer over a fresh `Wire` whose filter has finished with these verdicts.
+    fn filtered_writer(flush_blocked: bool, is_tls: bool, enable_xtls: bool) -> VisionWriter<Wire> {
+        let wire = Wire {
+            tls: Vec::new(),
+            raw: Vec::new(),
+            flush_blocked,
+        };
+        let vision = Vision::over(
+            ResponseSkip::new(tokio::io::empty()),
+            HeadFirst::new(wire, Vec::new()),
+            [1; 16],
+        );
+        {
+            let mut filter = lock(&vision.writer.filter);
+            filter.is_tls = is_tls;
+            filter.is_tls12_or_above = is_tls;
+            filter.enable_xtls = enable_xtls;
+            filter.packets_to_filter = 0;
+        }
+        vision.writer
+    }
+
+    #[test]
+    fn the_raw_suffix_waits_for_the_tls_flush() {
+        let mut writer = filtered_writer(true, true, true);
+        let writer = &mut writer;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        // Two records in one write, cut at the second's header.
+        let mut data = vec![0u8; 9000];
+        data[..3].copy_from_slice(&APPLICATION_DATA);
+        data[5000..5003].copy_from_slice(&APPLICATION_DATA);
+
+        assert!(matches!(
+            Pin::new(&mut *writer).poll_write(&mut cx, &data),
+            Poll::Ready(Ok(9000))
+        ));
+        assert!(Pin::new(&mut *writer).poll_flush(&mut cx).is_pending());
+        let tls = &writer.io.get_mut().tls;
+        assert_eq!(tls[16], COMMAND_DIRECT);
+        assert_eq!(&tls[21..5021], &data[..5000]);
+        let framed = tls.len();
+        assert!(writer.io.get_mut().raw.is_empty());
+
+        writer.io.get_mut().flush_blocked = false;
+        assert!(matches!(
+            Pin::new(&mut *writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(writer.io.get_mut().tls.len(), framed);
+        assert_eq!(writer.io.get_mut().raw, &data[5000..]);
+    }
+
+    #[test]
+    fn a_padding_end_without_xtls_leaves_the_rest_on_tls_unframed() {
+        // An application record without XTLS, then a spent filter budget on a non-TLS stream.
+        for application in [true, false] {
+            let mut writer = filtered_writer(false, application, false);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut data = vec![0u8; 9000];
+            let first = if application {
+                data[..3].copy_from_slice(&APPLICATION_DATA);
+                data[5000..5003].copy_from_slice(&APPLICATION_DATA);
+                5000
+            } else {
+                4096
+            };
+
+            assert!(matches!(
+                Pin::new(&mut writer).poll_write(&mut cx, &data),
+                Poll::Ready(Ok(9000))
+            ));
+            assert!(matches!(
+                Pin::new(&mut writer).poll_write(&mut cx, b"next"),
+                Poll::Ready(Ok(4))
+            ));
+            let wire = writer.io.get_mut();
+            assert_eq!(wire.tls[16], COMMAND_END);
+            assert_eq!(usize::from(be16(&wire.tls, 17).unwrap()), first);
+            let framed = 21 + first + usize::from(be16(&wire.tls, 19).unwrap());
+            assert_eq!(wire.tls[framed..], [&data[first..], b"next"].concat());
+            assert!(wire.raw.is_empty());
+        }
+    }
+
     #[test]
     fn vision_writer_cancelled_write_with_same_length_replacement_delivers_both_frames() {
         struct GateWrite {
@@ -832,8 +949,7 @@ mod tests {
         }
 
         impl VisionWrite for GateWrite {
-            type Raw = Self;
-            fn raw_write(&mut self) -> &mut Self::Raw {
+            fn raw_write(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin) {
                 self
             }
         }
@@ -848,12 +964,10 @@ mod tests {
                 Vec::new(),
             ),
             filter: Arc::new(Mutex::new(Filter::new())),
-            write_filter: true,
-            write_direct: false,
+            phase: WritePhase::Filtering,
             user_once: Some(user),
             tls_out: Outgoing::new(),
             raw_out: Outgoing::new(),
-            switch_pending: false,
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
 

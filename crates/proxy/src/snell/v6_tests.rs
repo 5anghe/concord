@@ -8,20 +8,19 @@ use super::frame::Chunk;
 use super::v6_frame::{Mode, Opener, Sealer};
 use super::v6_profile::Profile;
 use bytes::BytesMut;
-use std::sync::Arc;
 
 const PSK: &[u8] = b"snell-v6-test-psk-0123456789";
-fn codecs(mode: Mode) -> (Sealer, Opener) {
-    let profile = (mode == Mode::Default).then(|| Arc::new(Profile::new(PSK)));
+fn codecs(mode: &str) -> (Sealer, Opener) {
+    let mode = Mode::new(std::str::from_utf8(PSK).unwrap(), mode).unwrap();
     (
-        Sealer::new(mode, PSK, profile.clone()).unwrap(),
-        Opener::new(mode, PSK, profile),
+        Sealer::new(mode.clone(), PSK).unwrap(),
+        Opener::new(mode, PSK),
     )
 }
 
 #[test]
 fn v6_stream_and_packet_boundaries_survive_fragmentation() {
-    for mode in [Mode::Default, Mode::Unshaped, Mode::Raw] {
+    for mode in ["default", "unshaped", "unsafe-raw"] {
         let (mut sealer, mut opener) = codecs(mode);
         let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
         let packet = vec![42; 0xffff];
@@ -74,7 +73,7 @@ fn v6_client_id_request_bytes_match_upstream() {
 
 #[test]
 fn v6_raw_header_bytes_and_validation() {
-    let (mut sealer, mut opener) = codecs(Mode::Raw);
+    let (mut sealer, mut opener) = codecs("unsafe-raw");
     let mut wire = Vec::new();
     sealer.seal_chunk(&mut wire, b"hello").unwrap();
     assert_eq!(wire, b"\x04\0\0\0\0\0\x05hello");
@@ -94,13 +93,13 @@ fn v6_raw_header_bytes_and_validation() {
 
 #[test]
 fn v6_authentication_rejects_modified_records() {
-    for mode in [Mode::Default, Mode::Unshaped] {
+    for mode in ["default", "unshaped"] {
         let (mut sealer, _) = codecs(mode);
         let mut wire = Vec::new();
         sealer.seal_chunk(&mut wire, b"hello").unwrap();
         for at in [
             wire.len() - 1,
-            if mode == Mode::Default {
+            if mode == "default" {
                 Profile::new(PSK).salt_len
             } else {
                 16
@@ -149,7 +148,7 @@ fn v6_adapter_options_follow_upstream() {
 #[tokio::test]
 async fn v6_partial_records_fail_at_eof_and_split_halves_keep_reading() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for mode in [Mode::Default, Mode::Unshaped, Mode::Raw] {
+    for mode in ["default", "unshaped", "unsafe-raw"] {
         let (mut sealer, _) = codecs(mode);
         let mut wire = Vec::new();
         sealer.seal_stream(&mut wire, b"\0hello").unwrap();
@@ -208,9 +207,9 @@ fn v6_fixed_salt_wire_matches_upstream_alpha() {
     let vectors: serde_json::Value = serde_json::from_str(include_str!("v6_vectors.json")).unwrap();
     for vector in vectors.as_array().unwrap() {
         let psk = vector["psk"].as_str().unwrap().as_bytes();
-        let mode = Mode::parse(vector["mode"].as_str().unwrap()).unwrap();
-        let profile = (mode == Mode::Default).then(|| Arc::new(Profile::new(psk)));
-        let mut sealer = Sealer::new(mode, psk, profile.clone()).unwrap();
+        let name = vector["mode"].as_str().unwrap();
+        let mode = Mode::new(std::str::from_utf8(psk).unwrap(), name).unwrap();
+        let mut sealer = Sealer::new(mode.clone(), psk).unwrap();
         sealer
             .set_test_salt(psk, std::array::from_fn(|i| i as u8))
             .unwrap();
@@ -227,13 +226,13 @@ fn v6_fixed_salt_wire_matches_upstream_alpha() {
         assert_eq!(
             hex::encode(Sha256::digest(&wire)),
             vector["hash"].as_str().unwrap(),
-            "PSK {} mode {mode:?}",
+            "PSK {} mode {name}",
             String::from_utf8_lossy(psk)
         );
         if let Some(upstream) = vector["wire"].as_str() {
             let upstream = hex::decode(upstream).unwrap();
             assert_eq!(wire, upstream);
-            let mut opener = Opener::new(mode, psk, profile);
+            let mut opener = Opener::new(mode, psk);
             let mut input = BytesMut::from(&upstream[..]);
             let mut plain = BytesMut::new();
             let mut zero = false;

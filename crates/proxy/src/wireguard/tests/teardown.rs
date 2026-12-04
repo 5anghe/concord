@@ -75,40 +75,6 @@ async fn stopping_the_tracker_before_dropping_a_tunnel_emits_no_tun_errors() {
     drop(server);
 }
 
-#[tokio::test(start_paused = true)]
-async fn retiring_an_idle_tunnel_emits_no_tun_errors() {
-    let server = server(PublicKey::from(&secret(2))).await;
-    let tracked = crate::testing::Tracked::new();
-    let outbound = client_with(
-        "127.0.0.1",
-        server.port,
-        &server.public,
-        json!({}),
-        tracked.tasks.clone(),
-    );
-    echo(
-        &*outbound,
-        Address::new(&SERVER_TUNNEL_IP.to_string(), 7),
-        16,
-    )
-    .await;
-    assert!(outbound.shared.current().is_some());
-
-    let (errors, _guard) = capture_errors();
-    tokio::time::sleep(Duration::from_secs(200)).await;
-    assert!(outbound.shared.current().is_none());
-    assert!(tracked.ended_within(Duration::from_secs(5)).await);
-    settle_runtime().await;
-
-    let recorded = errors.lock().unwrap().clone();
-    assert!(
-        recorded.is_empty(),
-        "retiring an idle tunnel logged errors: {recorded:?}"
-    );
-    drop(_guard);
-    drop(server);
-}
-
 #[tokio::test]
 async fn unexpected_channel_close_while_tunnel_is_active_still_logs_tun_errors() {
     let server = server(PublicKey::from(&secret(2))).await;

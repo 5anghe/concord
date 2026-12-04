@@ -11,10 +11,10 @@ mod udp_session;
 mod tests;
 
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use concord_common::serve::{InboundCx, OnUdp, Peer, Protocol, UdpEndpointService};
-use concord_common::{ClockOffset, FlowMeta, InboundKind, Network};
+use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network};
 use concord_config::listener::{MieruServer, MieruTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -27,7 +27,7 @@ use super::{ServerError, packets};
 use crate::addr_codec::SOCKS;
 use crate::dgram::StreamSession;
 use crate::mieru::pattern::Pattern;
-use crate::mieru::{CONNECT, MAX_CREDENTIAL, UDP_ASSOCIATE, udp};
+use crate::mieru::{CONNECT, UDP_ASSOCIATE, udp};
 
 /// `enfein/mieru/v3` `apis/server/server.go:141`.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,44 +38,13 @@ struct Shared {
     user_hint_is_mandatory: bool,
     pattern: Arc<Pattern>,
     tcp_idle_timeout: Option<Duration>,
-    clock: Arc<ClockOffset>,
     replays: Arc<Replays>,
 }
 
-impl Shared {
-    fn unix_secs(&self) -> i64 {
-        self.clock
-            .now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0))
-    }
-}
-
-pub(super) fn build(
-    server: &MieruServer,
-    kept: &Arc<Replays>,
-    clock: &Arc<ClockOffset>,
-) -> Result<Protocol, ServerError> {
-    if server.users.is_empty() {
-        return Err(ServerError::Invalid("mieru: users is empty".into()));
-    }
-    for (username, password) in &server.users {
-        if username.is_empty() || password.is_empty() {
-            return Err(ServerError::Invalid(
-                "mieru: username and password must be non-empty".into(),
-            ));
-        }
-        if username.len() > MAX_CREDENTIAL || password.len() > MAX_CREDENTIAL {
-            return Err(ServerError::Invalid(
-                "mieru: credential exceeds 64 bytes".into(),
-            ));
-        }
-    }
-    if server.tcp_idle_timeout_secs != 0 && server.tcp_idle_timeout_secs < 60 {
-        return Err(ServerError::Invalid(
-            "mieru: tcp-idle-timeout must be 0 or at least 60 seconds".into(),
-        ));
-    }
+pub(super) fn build(server: &MieruServer, kept: &Arc<Replays>) -> Result<Protocol, ServerError> {
+    server
+        .check()
+        .map_err(|reason| ServerError::Invalid(format!("mieru: {reason}")))?;
     let pattern = Pattern::parse(&server.traffic_pattern).map_err(|err| {
         ServerError::Invalid(format!(
             "mieru: failed to decode traffic pattern {:?}: {err}",
@@ -88,7 +57,6 @@ pub(super) fn build(
         pattern: Arc::new(pattern),
         tcp_idle_timeout: (server.tcp_idle_timeout_secs > 0)
             .then(|| Duration::from_secs(server.tcp_idle_timeout_secs)),
-        clock: clock.clone(),
         replays: kept.clone(),
     });
     match server.transport {
@@ -107,15 +75,21 @@ pub(super) fn build(
     }
 }
 
-/// Reads the session's SOCKS5 request, replies with a synthetic success response, and
-/// hands the flow to the tunnel (`listener/mieru/server.go:19-86`).
+struct Association {
+    stream: ServerStream,
+    dst: Address,
+    inbound: InboundInfo,
+}
+
+/// Reads the session's SOCKS5 request, replies with a fixed success as mihomo's listener
+/// does (`listener/mieru/server.go:19-86`; mieru leaves the reply to its application), and
+/// hands a `CONNECT` flow to the tunnel. A UDP association is the underlay's to serve.
 async fn accept_session(
     mut stream: ServerStream,
     user: Arc<str>,
     peer: Peer,
-    cx: Arc<InboundCx>,
-    over_tcp: bool,
-) {
+    cx: &InboundCx,
+) -> Option<Association> {
     let request = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut head = [0u8; 3];
         stream.read_exact(&mut head).await?;
@@ -130,10 +104,10 @@ async fn accept_session(
     })
     .await;
     let Ok(Ok((command, dst))) = request else {
-        return;
+        return None;
     };
     if stream.write_all(&SOCKS5_SUCCESS).await.is_err() || stream.flush().await.is_err() {
-        return;
+        return None;
     }
     let inbound = cx.inbound(InboundKind::Mieru, peer.local, Some(user));
     match command {
@@ -147,28 +121,45 @@ async fn accept_session(
             },
             Box::new(stream),
         ),
-        UDP_ASSOCIATE if over_tcp => {
-            packets::serve(
-                Box::new(stream),
-                udp::Frames,
-                udp::Frames,
+        UDP_ASSOCIATE => {
+            return Some(Association {
+                stream,
                 dst,
                 inbound,
-                peer.src,
-                cx,
-            )
-            .await;
-        }
-        UDP_ASSOCIATE => {
-            let session = Arc::new(StreamSession::new(
-                Box::new(stream),
-                udp::Frames,
-                udp::Frames,
-                dst,
-                &cx.tasks,
-            ));
-            packets::serve_session(session, inbound, peer.src, cx).await;
+            });
         }
         _ => {}
     }
+    None
+}
+
+/// Over the TCP underlay the association's datagrams are read straight off the stream.
+async fn serve_over_tcp(stream: ServerStream, user: Arc<str>, peer: Peer, cx: Arc<InboundCx>) {
+    let Some(association) = accept_session(stream, user, peer, &cx).await else {
+        return;
+    };
+    packets::serve(
+        Box::new(association.stream),
+        udp::Frames,
+        udp::Frames,
+        association.dst,
+        association.inbound,
+        peer.src,
+        cx,
+    )
+    .await;
+}
+
+async fn serve_over_udp(stream: ServerStream, user: Arc<str>, peer: Peer, cx: Arc<InboundCx>) {
+    let Some(association) = accept_session(stream, user, peer, &cx).await else {
+        return;
+    };
+    let session = Arc::new(StreamSession::new(
+        Box::new(association.stream),
+        udp::Frames,
+        udp::Frames,
+        association.dst,
+        &cx.tasks,
+    ));
+    packets::serve_session(session, association.inbound, peer.src, cx).await;
 }

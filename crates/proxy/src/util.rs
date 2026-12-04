@@ -1,7 +1,13 @@
 pub(crate) use concord_common::sync::lock;
 use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ctx::BuildError;
+
+pub(crate) fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
 
 pub(crate) fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())

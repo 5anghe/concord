@@ -12,6 +12,7 @@ use super::mux::Mux;
 use super::{ServerError, bounded, flows, unread, user};
 use crate::addr_codec::SOCKS;
 use crate::anytls::{AnyTlsStream, ServerPadding};
+use concord_transport::server::AuthHandle;
 
 /// mihomo's anytls listener (`listener/anytls/server.go`): a password hash it does not know
 /// closes the connection.
@@ -53,6 +54,7 @@ impl Conn for AnyTls {
     fn handle(
         self: Arc<Self>,
         stream: BoxStream,
+        auth: AuthHandle,
         peer: Peer,
         cx: Arc<InboundCx>,
         mux: Mux,
@@ -62,6 +64,7 @@ impl Conn for AnyTls {
             let Some(user) = bounded(self.authenticate(&mut buffered)).await else {
                 return;
             };
+            auth.mark_authenticated();
             let inbound = cx.inbound(InboundKind::AnyTls, peer.local, user);
             let tasks = cx.tasks.clone();
             self.padding.serve(unread(buffered), &tasks, move |stream| {
@@ -98,15 +101,28 @@ mod tests {
     use indexmap::IndexMap;
 
     use super::*;
+    use crate::server::quic_testing::{Flows, inbound_cx_on};
+    use crate::testing::Tracked;
 
     fn server() -> AnyTls {
         AnyTls::new(&AnyTlsServer {
             users: IndexMap::from([("alice".to_string(), "pw".to_string())]),
             padding_scheme: String::new(),
-            tls: None,
-            security: None,
+            security: concord_config::listener::TcpSecurity::Plain,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_carried_session_is_settled_only_for_a_known_hash() {
+        for (password, clean) in [("pw", true), ("nobody", false)] {
+            let mut wire = Sha256::digest(password).to_vec();
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            // A SYN before the settings ends the session.
+            wire.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0]);
+            let got = super::super::front::carried_testing::session(server(), wire).await;
+            assert_eq!(got, (clean, 0), "{password}");
+        }
     }
 
     #[tokio::test]
@@ -136,8 +152,7 @@ mod tests {
         let built = AnyTls::new(&AnyTlsServer {
             users: IndexMap::new(),
             padding_scheme: "0=1-2".into(),
-            tls: None,
-            security: None,
+            security: concord_config::listener::TcpSecurity::Plain,
         });
         assert!(matches!(built, Err(ServerError::Invalid(_))));
     }
@@ -147,39 +162,18 @@ mod tests {
         use std::time::Duration;
 
         use concord_common::serve::HANDSHAKE_TIMEOUT;
-        use concord_common::{FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply};
         use tokio::io::AsyncWriteExt;
-        use tokio_util::sync::CancellationToken;
-        use tokio_util::task::TaskTracker;
 
-        struct NoopHandler;
-        impl FlowHandler for NoopHandler {
-            fn handle_tcp(&self, _meta: FlowMeta, _stream: BoxStream) {
-                panic!("silent stream must not open a tcp flow");
-            }
-            fn handle_udp(
-                &self,
-                _flow: UdpFlow<'_>,
-                _payload: UdpPayload<'_>,
-                _reply: &Arc<dyn UdpReply>,
-            ) {
-            }
-        }
-
-        let tracker = TaskTracker::new();
-        let token = CancellationToken::new();
-        let cx = Arc::new(InboundCx {
-            name: "anytls".into(),
-            special: None,
-            handler: Arc::new(NoopHandler),
-            tasks: Tasks::current(tracker.clone(), token.clone()),
-        });
+        let flows = Arc::new(Flows::default());
+        let tracked = Tracked::new();
+        let cx = inbound_cx_on(flows.clone(), tracked.tasks.clone());
         let peer = Peer {
             src: "127.0.0.1:41000".parse().unwrap(),
             local: "127.0.0.1:8443".parse().unwrap(),
         };
         let (mut client, srv) = tokio::io::duplex(4096);
-        let handle = Arc::new(server()).handle(Box::new(srv), peer, cx, Mux::UotOnly);
+        let handle =
+            Arc::new(server()).handle(Box::new(srv), AuthHandle::noop(), peer, cx, Mux::UotOnly);
         tokio::spawn(handle);
 
         let mut wire = Sha256::digest("pw").to_vec();
@@ -218,7 +212,11 @@ mod tests {
             .unwrap();
         assert_eq!(hdr[0], 3);
         assert_eq!(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), 1);
-        token.cancel();
+        assert!(
+            flows.opened().is_empty(),
+            "silent stream must not open a tcp flow"
+        );
+        tracked.stop();
         drop(client);
     }
 }

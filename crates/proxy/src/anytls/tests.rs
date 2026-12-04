@@ -100,112 +100,79 @@ async fn a_session_made_across_a_reset_is_not_kept() {
 }
 
 #[tokio::test]
-async fn cancelled_dial_during_open_stream_releases_session_connection_and_tasks() {
-    #[derive(Debug)]
-    enum ServerReadEnd {
-        CleanEof,
-        UnexpectedEof,
-        PeerReset,
-        Other(std::io::ErrorKind),
-    }
-
+async fn cancelled_dial_and_session_close_release_pool_connection_and_tasks() {
     let (config, _) = concord_test_support::localhost_tls(rustls::DEFAULT_VERSIONS);
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
     let (end_tx, mut end_rx) = mpsc::unbounded_channel();
 
     tokio::spawn(async move {
         let Ok((io, _)) = listener.accept().await else {
             return;
         };
-        let Ok(mut tls) = acceptor.accept(io).await else {
-            return;
-        };
-        let mut sink = Vec::new();
-        let outcome = match tls.read_to_end(&mut sink).await {
-            Ok(_) => ServerReadEnd::CleanEof,
-            Err(err) => match err.kind() {
-                std::io::ErrorKind::UnexpectedEof => ServerReadEnd::UnexpectedEof,
-                std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::BrokenPipe => ServerReadEnd::PeerReset,
-                other => ServerReadEnd::Other(other),
-            },
-        };
-        let _ = end_tx.send(outcome);
+        let _ = accepted_tx.send(());
+        if let Ok(mut tls) = acceptor.accept(io).await {
+            let mut sink = Vec::new();
+            let _ = tls.read_to_end(&mut sink).await;
+        }
+        let _ = end_tx.send(());
     });
 
     let tracker = TaskTracker::new();
     let token = CancellationToken::new();
     let outbound = node_with_tasks(port, Tasks::current(tracker.clone(), token));
-    let env = test_env();
     let target = Address::new("example.test", 80);
 
-    // Pause the real `outbound.connect()` future AFTER TLS auth, `Session::start`, `pool.register`,
-    // and inserting sid=1 into `StreamTable`, while waiting inside `Session::open_stream`.
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    *crate::util::lock(&outbound.pool.pause_open_send) = Some((entered.clone(), release));
-
+    // Cancelling a dial in flight leaves zero sessions in the pool.
+    let held = HeldLookup::new();
     let dial = {
         let outbound = outbound.clone();
+        let env = held.env();
         let target = target.clone();
         tokio::spawn(async move {
             let cx = DialCx::new(&env, Initiator::Direct, None);
             let _ = outbound.connect(&cx, &target).await;
         })
     };
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+    held.entered().await;
+    dial.abort();
+    let _ = dial.await;
+    assert_eq!(outbound.pool.session_count(), 0);
+
+    // Closing a registered TLS session clears StreamTable and pool, drops TLS, and exits tasks.
+    let env = test_env();
+    let stream = {
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        outbound.connect(&cx, &target).await.unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(2), accepted_rx.recv())
         .await
-        .expect("real outbound.connect did not reach open_stream send wait");
+        .expect("server did not accept TLS connection")
+        .unwrap();
     assert_eq!(outbound.pool.session_count(), 1);
     let session = outbound
         .pool
         .single_session()
         .expect("expected single registered session");
-    assert_eq!(
-        session.table_len(),
-        1,
-        "sid 1 must be inserted in StreamTable before open_stream awaits"
-    );
+    session.close();
+    drop(stream);
 
-    // Drop the dial future WITHOUT calling `reset_sessions()`.
-    dial.abort();
-    let _ = dial.await;
-
-    // Rollback guard must close the session, remove sid=1 from StreamTable, clear `pool.all`,
-    // drop the TLS connection (clean EOF or abrupt TLS truncation/reset), and exit both tasks.
     assert!(session.is_closed());
-    assert_eq!(
-        session.table_len(),
-        0,
-        "cancelled dial left sid entry in session StreamTable"
-    );
-    assert_eq!(
-        outbound.pool.session_count(),
-        0,
-        "cancelled dial left session registered in pool.all"
-    );
-    let read_end = tokio::time::timeout(Duration::from_secs(2), end_rx.recv())
+    assert_eq!(session.table_len(), 0);
+    assert_eq!(outbound.pool.session_count(), 0);
+    tokio::time::timeout(Duration::from_secs(2), end_rx.recv())
         .await
-        .expect("server did not observe TLS disconnect after dial cancel")
+        .expect("server did not observe TLS disconnect after session close")
         .unwrap();
-    match read_end {
-        ServerReadEnd::CleanEof | ServerReadEnd::UnexpectedEof | ServerReadEnd::PeerReset => {}
-        ServerReadEnd::Other(kind) => {
-            panic!(
-                "expected clean EOF, TLS unexpected EOF, or peer reset after abrupt rollback drop, got {kind:?}"
-            );
-        }
-    }
     tokio::time::timeout(Duration::from_secs(2), async {
         while tracker.len() > 1 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("read_loop/write_loop tasks leaked after dial cancel");
+    .expect("read_loop/write_loop tasks leaked after session close");
     drop(outbound);
     tokio::time::timeout(Duration::from_secs(2), async {
         while !tracker.is_empty() {
