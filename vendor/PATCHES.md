@@ -59,6 +59,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn | Hold one UDP_GRO socket for the process so per-connection sockets do not flip the kernel's encapsulation static keys | None | Propose to quinn-rs/quinn, or to quinn-udp where `UdpSocketState::new` sets UDP_GRO |
 | quinn | `SendStream::poll_acked` | None | Propose to quinn-rs/quinn with the quinn-proto change and the `quinn_pto.rs` contracts |
 | quinn | Public `RecvStream::poll_read_chunk` | None | Propose with the h3-quinn change; quinn's `read_chunk` future already wraps it |
+| quinn | Read-only `Incoming::initial_src_cid` | None as of 0.11.12 (`quinn/src/incoming.rs:98-100` exposes only `orig_dst_cid`) | Propose with the `quinn-proto` `Incoming::initial_src_cid` accessor |
 | quinn-proto | `send_quantum`, `on_packet_lost`, `min_pacing_delay` and explicit-rate pacing | quinn-rs/quinn#2481; merged as noq#611 | Follow #2481. `min_pacing_delay` is Concord's own addition and needs its own proposal; the pacer changes cannot move into `quic/src/congestion.rs` while the controller API lacks these hooks |
 | quinn-proto | Requeue unacknowledged STREAM data on a PTO; withdraw acknowledged copies | None; quinn `main` `765abecf` requeues only control frames | PR with the recovery contracts of `crates/proxy/tests/quinn_pto.rs` |
 | quinn-proto | `SendStream::wait_acked` and `StreamEvent::Acked` | None | With the quinn change |
@@ -71,8 +72,9 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | Reject `RETIRE_CONNECTION_ID` for unissued sequence `>= issued` or carrying packet `dst_cid` (RFC 9000 §19.16) | None as of `7f612970` | Propose to quinn-rs/quinn with the retirement contracts in `crates/quic/tests/quinn_rfc.rs` |
 | quinn-proto | Reset `pto_count` and `loss_probes` when discarding a packet number space (RFC 9002 §6.2.2, Appendix A.11) | None as of `7f612970` | Propose to quinn-rs/quinn with the key-discard PTO contract in `crates/quic/tests/quinn_rfc.rs` |
 | quinn-proto | Check 62-bit packet payload length, Initial token length, and ACK range count in `u64` before narrowing to `usize` | None as of `7f612970` | Propose to quinn-rs/quinn for 32-bit target safety |
-| quinn-proto | Initialize stock BBR `min_rtt` on the first positive ACK sample, expire it independently of `app_limited`, and detect quiescence exit from authoritative `in_flight == 0` | None as of `7f612970` | Propose to quinn-rs/quinn citing Google quiche `bbr_sender.cc`, mihomo `bbr_sender.go:425-426,841`, sing-quic `bandwidth_sampler.go:634-635`, and RFC 9002 §6.3 |
+| quinn-proto | Initialize stock BBR `min_rtt` on the first positive ACK sample, expire it independently of `app_limited`, and detect quiescence exit from per-packet path flight and the protocol-specific application-limited rule | None as of `7f612970` | Propose to quinn-rs/quinn citing Google quiche `bbr_sender.cc`, mihomo `bbr_sender.go:425-426,841`, sing-quic `bandwidth_sampler.go:634-635`, and RFC 9002 §6.3 |
 | quinn-proto | Decouple `TransportConfig::max_datagram_frame_size` from `datagram_receive_buffer_size` (clamped to window), enforce exact wire frame length with `PROTOCOL_VIOLATION`, and reject sending when peer `max_datagram_frame_size < 2` (RFC 9221 §3) | None as of `7f612970` | Propose to quinn-rs/quinn with the DATAGRAM frame-limit and send-bound contracts in `crates/quic/tests/quinn_rfc.rs` |
+| quinn-proto | Read-only `Incoming::initial_src_cid` | None as of 0.11.19 (`quinn-proto/src/endpoint.rs:1224-1228` exposes only `orig_dst_cid`) | Propose to quinn-rs/quinn alongside `quinn::Incoming::initial_src_cid` |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
 | shadowsocks | Send the first write over as many chunks as it needs | None | Bug-fix PR |
@@ -139,7 +141,9 @@ The package archive checksum is `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c
   ahead of a new stream and passes while the peer keeps sending. Go's HTTP/2 client (`metacubex/http v0.1.8`
   `h2_bundle.go:9315-9350` `awaitFlowControl`) and Chromium's `SpdyStream` likewise leave a write waiting for peer
   window unbounded while the connection stays alive.
-- `src/client.rs`, `src/share.rs`, `src/codec/mod.rs`, `src/codec/framed_write.rs`, `src/proto/mod.rs`, `src/proto/direct_writer.rs`, `src/proto/connection.rs`, `src/proto/go_away.rs`, `src/proto/ping_pong.rs`, `src/proto/settings.rs`, `src/proto/streams/mod.rs`, `src/proto/streams/streams.rs`, `src/proto/streams/send.rs`, `src/proto/streams/prioritize.rs`, `src/proto/streams/recv.rs`: opt-in client split-I/O handshake (`client::Builder::handshake_split(read, write)`), `SplitConnection` window and stream-limit accessors (`set_target_window_size`, `max_concurrent_send_streams`, `max_concurrent_recv_streams`), and synchronous direct DATA write (`SendStream::poll_write_direct` / `poll_flush_direct`; 15 files, +2,181/-228 lines against `h2 0.4.20`, including the one-write handshake below). Existing `client::handshake`, `server`, and `SendStream::send_data` paths behave as before. `proto::Connection` and `SplitConnection` share `ConnectionInner` for what does not depend on I/O (its construction, the window and settings accessors, the closing error and the dispatch of a received frame; both deref to it), and `client::Builder` builds the `proto::Config` and applies the receive limits for both handshakes, so the two connections differ only in `poll` and their write paths. `SplitConnection` keeps `FramedRead<R>` exclusively on the connection task (so incoming WINDOW_UPDATE/DATA/control frames are never blocked by outbound backpressure), while `FramedWrite<W>` is shared through `DirectWriter` under a short mutex guarding only non-blocking polls. Each direct write checks RFC 9113 stream-open/HEADERS order (HPACK encoding runs inside the writer lock), peer stream+connection flow control, and explicit encoder capacity (`sink.is_write_empty() && sink.has_send_capacity()`), sends at most one DATA frame bounded by `min(len, peer_max_frame_size, peer_window)` tagged with `Prioritized::is_direct` (so `Prioritize::reclaim_frame_inner` drops direct DATA frames directly without a sideband flag), prioritizes connection control frames, and flushes inline when non-blocking. Any in-flight frame buffered in `sink` is owned by `sink` itself (tracked by `flush_pending` and monotonic `flush_seq`), and all outbound `sink` polls use a connection-scoped `IoFanout` waker so multiple tasks never steal each other's single `AsyncWrite` readiness waker; `SplitConnection` (for control frames, stream queues, and `Closing`, which flushes already-buffered frames such as EOS in `poll_shutdown` before marking `broken` and calling `sink.shutdown`) and any sibling stream can therefore finish flushing it without waiting on a caller that abandoned a `Pending` write while keeping `SendStream` alive. Completing a flush wakes satisfied `poll_flush_direct` waiters and, once `sink` becomes idle, wakes any parked `SplitConnection` along with queued `poll_write_direct` waiters so neither an abandoned write future ahead in the queue nor an idle early-return on the connection task can strand following sibling streams. `poll_write_direct` returns `Ready(0)` on empty non-EOS writes even while a frame is mid-flush, flushes any residual frame before invoking `make_buf` (so `Pending` consumes zero caller bytes and callers can safely cancel or replace their buffer), and returns `Ready(n)` once the new frame is accepted into `sink` (waking `SplitConnection` to finish any partial flush on `WouldBlock`); `poll_flush_direct` waits until `flush_seq` reaches the stream's target. Fatal write I/O errors record `conn_error` under `writer -> streams` lock order before `fail` marks the writer broken, takes and drops the `Option`-wrapped `FrameSink` outside the mutex (closing the write half immediately even while `SendRequest` or `SendStream` handles remain alive, matching non-split `Connection::drop` and Go `ClientConn.closeConn`), and wakes the connection, flush/queued waiters, and flow-control waiters (`recv_eof`); `wake_all_on_close` and `on_stream_drop` recover poisoned mutexes via `PoisonError::into_inner` so panics under the lock cannot defeat write-half close; non-I/O protocol errors in `poll_control_frames` (such as `FLOW_CONTROL_ERROR` from `apply_remote_settings` or `ENHANCE_YOUR_CALM` from `count_pending_refusal`) likewise record `conn_error` before `fail_keep_sink` marks `broken` and wakes waiters while keeping `FrameSink` intact so already-buffered control frames, `GOAWAY`, and `shutdown` still flush before closing. Upstream `hyperium/h2` 0.4.20 couples `FramedRead` and `FramedWrite` over a single `T: AsyncRead + AsyncWrite` driven only by `Connection::poll` through an in-memory `pending_send` buffer (`DEFAULT_MAX_SEND_BUFFER_SIZE = 400 KiB`), with no split-I/O or caller-driven direct write API (unlike Go's `x/net/http2` / `metacubex/http` `ClientConn.wmu`). Workspace `h2io` tests verify partial-write/WouldBlock framing, interleaved control frames, HPACK/HEADERS ordering, mid-frame drop/cancel, abandoned `Pending` writes without stalling control/siblings/`Closing`, contract-correct `AsyncWrite` buffer replacement and empty writes mid-flush, poisoned-mutex close recovery, read-half `ConnectionReset` teardown, periodic PING timeout, I/O error and protocol-error `SETTINGS ACK` + `GOAWAY` ordering under single- and multi-thread runtimes, remote error `GOAWAY` with lower `last_stream_id`, 200 concurrent stream closes, immediate write-half close and active-flush/window-waiter wakeups on connection drop, multi-stream fairness, and WINDOW_UPDATE parity with the plain client on download.
+- `src/client.rs`, `src/share.rs`, `src/codec/mod.rs`, `src/codec/framed_write.rs`, `src/proto/mod.rs`, `src/proto/direct_writer.rs`, `src/proto/connection.rs`, `src/proto/go_away.rs`, `src/proto/ping_pong.rs`, `src/proto/settings.rs`, `src/proto/streams/mod.rs`, `src/proto/streams/streams.rs`, `src/proto/streams/send.rs`, `src/proto/streams/prioritize.rs`, `src/proto/streams/recv.rs`:
+
+  opt-in client split-I/O handshake (`client::Builder::handshake_split(read, write)`), `SplitConnection` accessors behind the `unstable` feature, for the upstream suites (`set_target_window_size`, `set_initial_window_size`, `max_concurrent_send_streams`), and synchronous direct DATA write (`SendStream::poll_write_direct` / `poll_flush_direct`; the 15 files listed here differ from `h2 0.4.20` by +2,274/-311 lines in total, other patches to them included). Existing `client::handshake`, `server`, and `SendStream::send_data` paths behave as before. `proto::Connection` and `SplitConnection` share `ConnectionInner` for what does not depend on I/O (its construction, the window and settings accessors, the closing error, the dispatch of a received frame, the pending PING, PONG, SETTINGS and refusal frames, and the two GOAWAY decisions, whose order is upstream's, unlike the shared writer, its queues and its wakeups, which are Concord's; both deref to it), and `client::Builder` builds the `proto::Config` and applies the receive limits for both handshakes, so the two connections differ only in `poll` and their write paths. `SplitConnection` keeps `FramedRead<R>` exclusively on the connection task (so queued DATA does not stall incoming frames; a pending control frame is still written before more is read, as upstream does), while `FramedWrite<W>` is shared through `DirectWriter` under a short mutex guarding only non-blocking polls. Each direct write checks RFC 9113 stream-open/HEADERS order (HPACK encoding runs inside the writer lock), peer stream+connection flow control, and an empty encoder, sends at most one DATA frame bounded by `min(len, peer_max_frame_size, peer_window)` tagged with `Prioritized::is_direct` (so `Prioritize::reclaim_frame_inner` drops direct DATA frames directly without a sideband flag), prioritizes connection control frames, and flushes inline when non-blocking. Any in-flight frame buffered in `sink` is owned by `sink` itself (tracked by `flush_pending` and monotonic `flush_seq`), and the shared flush and control-frame polls of `sink` use a connection-scoped `IoFanout` waker (the handshake and the `Closing` shutdown use the caller's own) so multiple tasks never steal each other's single `AsyncWrite` readiness waker; `SplitConnection` (for control frames, stream queues, and `Closing`, which flushes already-buffered frames such as EOS in `poll_shutdown` before shutting the streams out and calling `sink.shutdown`) and any sibling stream can therefore finish flushing it without waiting on a caller that abandoned a `Pending` write while keeping `SendStream` alive. Completing a flush wakes satisfied `poll_flush_direct` waiters and, once `sink` becomes idle, wakes any parked `SplitConnection` along with queued `poll_write_direct` waiters so neither an abandoned write future ahead in the queue nor an idle early-return on the connection task can strand following sibling streams. `poll_write_direct` returns `Ready(0)` on empty non-EOS writes even while a frame is mid-flush, flushes any residual frame before invoking `make_buf` (so `Pending` consumes zero caller bytes and callers can safely cancel or replace their buffer), and returns `Ready(n)` once the new frame is accepted into `sink` (waking `SplitConnection` to finish any partial flush on `WouldBlock`; a write error in that same call still returns `Ready(n)` and reaches the next flush or write); `poll_flush_direct` waits until `flush_seq` reaches the stream's target. In `src/proto/direct_writer.rs` the sink is held with its phase (`Open`, `Closing`, `ConnOnly`) and the state of its in-flight flush (all gone once dead), only `Open` taking direct writes, `poll_write_direct` and `poll_flush_direct` callers wait in separate queues, and `release` alone decides who an idle sink wakes. There the connection task flushes through `poll_flush_sink_for_conn`, which records the `IoFanout` epoch it is watching, and streams through `poll_flush_sink`; both share one flush that reclaims the frame and advances `flush_seq` only on success, and `src/proto/connection.rs` maps its result in `flush_split` and hands the writer on in `finish_split`. Fatal write I/O errors record `conn_error` under `writer -> streams` lock order before `drop_sink` takes the `FrameSink` and drops it outside the mutex (closing the write half immediately even while `SendRequest` or `SendStream` handles remain alive, matching non-split `Connection::drop` and Go `ClientConn.closeConn`), and wakes the connection, flush/queued waiters, and flow-control waiters (`recv_eof`); the first `DirectWriter::lock` to find the mutex poisoned drops the writer and wakes whoever waits on it, so a panic under the lock can neither spread to other callers nor defeat write-half close, and the connection task fails the streams when it next needs the writer; a terminal read error likewise closes the write half as `SplitConnection::poll` returns; non-I/O protocol errors in `poll_control_frames` (such as `FLOW_CONTROL_ERROR` from `apply_remote_settings` or `ENHANCE_YOUR_CALM` from `count_pending_refusal`) likewise record `conn_error` before `shut_out_streams` moves to `ConnOnly` and wakes waiters while keeping `FrameSink` intact so already-buffered control frames, `GOAWAY`, and `shutdown` still flush before closing. Upstream `hyperium/h2` 0.4.20 couples `FramedRead` and `FramedWrite` over a single `T: AsyncRead + AsyncWrite` driven only by `Connection::poll` through an in-memory `pending_send` buffer (`DEFAULT_MAX_SEND_BUFFER_SIZE = 400 KiB`), with no split-I/O or caller-driven direct write API (unlike Go's `x/net/http2` / `metacubex/http` `ClientConn.wmu`). Workspace `h2io` tests verify partial-write/WouldBlock framing, interleaved control frames, HPACK/HEADERS ordering, mid-frame drop/cancel, abandoned `Pending` writes without stalling control/siblings/`Closing`, contract-correct `AsyncWrite` buffer replacement and empty writes mid-flush, poisoned-mutex close recovery, read-half `ConnectionReset` teardown, periodic PING timeout, I/O error and protocol-error `SETTINGS ACK` + `GOAWAY` ordering under single- and multi-thread runtimes, remote error `GOAWAY` with lower `last_stream_id`, 200 concurrent stream closes, immediate write-half close and active-flush/window-waiter wakeups on connection drop, multi-stream fairness, and WINDOW_UPDATE parity with the plain client on download.
 - `src/client.rs`, `src/codec/mod.rs`, `src/codec/framed_write.rs`, `src/proto/streams/streams.rs`, `src/proto/streams/recv.rs`:
   the split-I/O handshake buffers the client preface, SETTINGS and the connection WINDOW_UPDATE and sends them in
   one write, as Go's HTTP/2 client does (`net/http/internal/http2/transport.go` in Go 1.27.3,
@@ -244,22 +248,20 @@ wire order byte-for-byte). `test-h2` skips only known intentional divergences an
   (`clw_hrt_c2b` direct and ss-aes128, `clw_hrt_c1` hysteria2-brutal). Without the high-resolution flag (before Windows
   10 1803) the selector waits as the release does. `windows-link` declares the three ntdll calls, which
   `windows-sys` does not; `Overlapped::new` is built without `os-ext`.
-- `src/sys/windows/connect_ex.rs`, `selector.rs`, `named_pipe.rs`, `hires_timer.rs`, `mod.rs`, `src/poll.rs`, `src/lib.rs`:
+- `src/sys/windows/connect_ex.rs`, `selector.rs`, `named_pipe.rs`, `afd.rs`, `hires_timer.rs`, `mod.rs`, `src/poll.rs`, `src/lib.rs`:
   on Windows (`#[cfg(windows)]` only; non-Windows targets are unchanged), `Registry::concord_connect_ex`
   takes ownership of an `OwnedSocket`, queries `LPFN_CONNECTEX` per socket via `WSAIoctl(WSAID_CONNECTEX)`, verifies
   provider IFS capability via `getsockopt(SO_PROTOCOL_INFOA)`, associates the socket with the selector's existing IOCP
-  under reserved odd key `CONNECT_EX_KEY = 5` (disjoint from even AFD keys, `TIMER_KEY = 1`, `NAMED_PIPE_EVENT_KEY = 3`,
-  and `named_pipe.rs`'s `next_named_pipe_token`, which skips `{1, 3, 5}` across wrap-around). `NamedPipe` records its
-  IOCP port and `Weak<SelectorInner>` together in `Io.assoc: Option<Association>` only after `add_handle` succeeds, and
-  routes all readiness notifications through a single `deliver` boundary that takes the `me.io` guard, upgrades
-  `Weak<SelectorInner>`, releases `me.io` before `cp.post` (skipping posts once `SelectorInner::drop` starts), drops
-  `Arc<SelectorInner>` outside `me.io`, and allocates a per-packet `#[repr(C)] PostedEvent` under fixed
-  `NAMED_PIPE_EVENT_KEY = 3` carrying the full-width `Token` and `flags` captured at post time (`event_done` reclaims
-  `Box<PostedEvent>` on both live dispatch and `SelectorInner::drop` terminal drain; `post` failure frees it immediately).
-  On IFS handles, after `CreateIoCompletionPort` succeeds, `SetFileCompletionNotificationModes(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)`
-  is attempted and `resolve_completion_mode` / `classify_connect_ex_submit` map `(is_ifs, set_mode_ok)` and
-  `(mode, ConnectEx return, WSAGetLastError)` to `CompletionMode` and `SubmitResult` (`AlwaysQueuesPacket` if IFS
-  mode-set fails after irreversible IOCP association, rather than falling back with a mutated handle). If `ConnectEx`
+  under key `CONNECT_EX_KEY = 0`. Null-overlapped user events are classified before the key, every AFD helper uses
+  key 2 (upstream counts up by 2 per helper, which wraps to 0 on 32-bit), and timer and named-pipe packets use odd
+  keys. `NamedPipe` retains upstream's embedded
+  `Overlapped` and odd-key encoding for self-posted readiness, so the IOCP key loses the user's top token bit on
+  that path. Each self-posted packet holds one `Arc<Inner>` reclaimed by `event_done` during live dispatch or
+  terminal drain, or by the sender if posting fails. `NamedPipe` records the port and `Weak<SelectorInner>` together
+  after successful handle association, keeping the selector alive across the post and dropping that strong reference
+  outside the pipe lock. On IFS handles, the synchronous return skips the packet only if setting
+  `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` succeeds. After irreversible IOCP association it otherwise waits for
+  the completion packet. Wakers are cloned and dropped without `ConnectOp::state` locked. If `ConnectEx`
   is unavailable, `SO_PROTOCOL_INFOA` fails, or `CreateIoCompletionPort` fails with `ERROR_INVALID_PARAMETER` (external
   IOCP or non-overlapped handle), a single `fallback` exit runs the same `Open`/`Closed` admission check before
   returning `ConnectExStart::Fallback(OwnedSocket)`.
@@ -359,6 +361,11 @@ wire order byte-for-byte). `test-h2` skips only known intentional divergences an
   RESET_STREAM, without abandoning bytes in flight. Withdraw with the h3, h3-quinn and quinn-proto changes.
 - `src/recv_stream.rs`: `RecvStream::poll_read_chunk` is public, unchanged otherwise; the vendored h3-quinn reads
   through it so its `RecvStream` never gives up the stream while a read waits.
+- `src/incoming.rs`: read-only `Incoming::initial_src_cid` accessor.
+
+The `src/incoming.rs` accessor forwards `proto::Incoming::initial_src_cid` next to upstream `Incoming::orig_dst_cid`
+(`quinn/src/incoming.rs:98-100`). ShadowQUIC uses it to claim only the authenticating capture the client's own Initial
+started, without altering QUIC endpoint behavior.
 - `Cargo.toml`, `benches/`, `examples/`, `tests/`: the `[[example]]`, `[[test]]` and `[[bench]]` targets are removed
   with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
@@ -439,9 +446,10 @@ The package archive checksum is the original Cargo.lock checksum
 - `src/congestion.rs`, `src/connection/paths.rs`, `src/connection/mod.rs`: `ControllerFactory` gains a default method
   `build_migrated` (defaulting to `build`) and `Connection::migrate` constructs non-NAT-rebind paths through
   `PathData::migrated` instead of `PathData::new`, while `PathData::reset` (`Connection::path_changed`) continues to
-  call `build`. Stock controllers keep RFC 9000 §9.4 reset; switchable factories (`concord_quic::SwitchFactory`) can
-  carry active Brutal/BBR state across migration (with Brutal's cached RTT reset to the initial 100 ms) without
-  breaking `PathData::reset`'s fresh-start contract. Contracts in `crates/quic/src/congestion.rs` and
+  call `build`. Stock controllers keep RFC 9000 §9.4 reset. `concord_quic::SwitchFactory` uses its configured
+  initial controller for `build` and carries live Brutal/BBR state across `build_migrated`, resetting Brutal's
+  cached RTT to 100 ms. Concord does not call `Connection::path_changed`. Migration contracts in
+  `crates/quic/src/congestion.rs` and
   `crates/proxy/src/server/hysteria2/tests.rs`.
 - `src/connection/streams/recv.rs`: backports quinn-rs/quinn `abd6dc645d` and unifies STREAM FIN and RESET_STREAM
   final-size validation in `Recv::validate_final_offset` (RFC 9000 §4.5, §20.1), rejecting an initial FIN shorter than
@@ -468,23 +476,38 @@ The package archive checksum is the original Cargo.lock checksum
 - `src/connection/mod.rs`: `discard_space` clears `space.loss_probes` and resets `self.pto_count = 0` before re-arming
   the loss detection timer (RFC 9002 §6.2.2, Appendix A.11), so discarding Initial keys does not carry Initial PTO
   backoff into Handshake. Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/endpoint.rs`: read-only `Incoming::initial_src_cid` accessor.
+
+The `src/endpoint.rs` accessor returns `&self.packet.header.src_cid` next to upstream `Incoming::orig_dst_cid`
+(`quinn-proto/src/endpoint.rs:1224-1228`), exposing the client Initial SCID Quinn already records with zero endpoint
+behavior change. ShadowQUIC uses it when claiming an authenticating capture.
 - `src/packet.rs`, `src/frame.rs`: `PartialDecode::new` and `ProtectedHeader::decode` check 62-bit long-header payload
   length and Initial token length in `u64` before narrowing to `usize` (RFC 9000 §16, §17.2.2–17.2.4), and
   `scan_ack_blocks` takes `n: u64` instead of narrowing `extra_blocks` to `usize` (RFC 9000 §16, §19.3), avoiding
   32-bit truncation of 62-bit wire values. Contracts in `crates/quic/tests/quinn_rfc.rs`.
-- `src/congestion/bbr/mod.rs`: stock BBR pairs `min_rtt` with its sampling timestamp (`Option<(Duration, Instant)>`),
-  collects only strictly positive per-ACK-batch RTT samples (`sing-quic` `bandwidth_sampler.go:634-635`), clears
-  uncommitted `batch_min_rtt` in `on_sent` (since Quinn processes an ACK frame synchronously without intervening
-  sends, this drops any Retry inferred ACK per RFC 9002 §6.3 when the retried Initial is sent), initializes `min_rtt`
-  on the first positive sample instead of treating `None` as expired on Startup's first ACK, expires `min_rtt` after
-  10 s independently of `app_limited` (`google/quiche` `bbr_sender.cc:532-549`), records authoritative `idle = in_flight == 0`
-  at `on_end_acks` so the next `on_sent` sets `exiting_quiescence` and clears `idle`, and clears `exiting_quiescence`
-  at the end of `maybe_enter_or_exit_probe_rtt` (`mihomo` `transport/tuic/congestion_v2/bbr_sender.go:425-426,841`;
-  checking `in_flight == 0` alone because Quinn's `Controller::on_sent` has no send-side `app_limited` signal, whereas
-  Google `bbr_sender.cc:178-180` also checks sampler `app_limited`), refreshing the timestamp on ProbeRTT exit.
-  Direct mode unit tests live in `src/congestion/bbr/mod.rs` (executed in the workspace test gate via
-  `crates/quic/tests/quinn_bbr.rs`), lockstep parity tests with Concord's profiled BBR live in `crates/quic/src/bbr.rs`,
-  and end-to-end window contracts live in `crates/quic/tests/bbr_startup.rs`.
+- `src/congestion.rs`, `src/connection/mod.rs`, `src/connection/packet_builder.rs`, `src/connection/paths.rs`, `src/congestion/bbr/mod.rs`, `src/congestion/bbr/rtt.rs`, `src/congestion/cubic.rs`, `src/congestion/new_reno.rs`, `src/packet.rs`:
+  sample ACK-eliciting flight for ordinary tracked packets and deliver the two quiescence conditions for
+  each nonempty ordinary batch, including a short GSO segment that ends the batch early. The shared BBR
+  batch handler dispatches existing byte accounting only when supplied. Ordinary batches and standalone
+  packets use separate entry points over the same packet bookkeeping. MTU/off-path probes retain their
+  existing accounting. Hysteria2 checks empty flight before accounting and the
+  application-limited stage (sing-quic `congestion_meta2/bbr_sender.go:443-449,811-812`). The idle
+  threshold is the pacing quantum plus timer granularity (sing-box quic-go
+  `internal/ackhandler/sent_packet_handler.go:142,362-376,1343-1356`). TUIC and ShadowQUIC check empty flight
+  after packet accounting (mihomo `transport/tuic/congestion_v2/bbr_sender.go:425-426` and both metacubex
+  quic-go and JLS-QUIC `internal/ackhandler/sent_packet_handler.go:299-309`).
+  Both BBR controllers share a positive per-batch min RTT sampler, the quiescence latch and the
+  Hysteria2 phase, which is cloned or reset with the model. Phase queries are read-only, and updates mark
+  an explicit boundary or acknowledge a packet in a typed packet number space. The path retains the idle timestamp, and
+  existing in-flight removal identifies the sending path whose phase consumes a real ACK. The minimum
+  expires after 10 s independently of application limitation (mihomo
+  `transport/tuic/congestion_v2/bbr_sender.go:51`). ProbeRTT shares one phase-marking and timer decision,
+  using each model's flight threshold and mode transitions. Its 200 ms minimum matches mihomo
+  `transport/tuic/congestion_v2/bbr_sender.go:53` (basis B). Its exit refreshes the minimum's timestamp.
+  The ACK entry distinguishes peer ACKs from Retry, whose implied confirmation supplies no BBR delivery
+  or RTT sample. Cubic and Reno still receive
+  the inferred packet's send time. Contracts are in `crates/quic/tests/{quinn_bbr,bbr_startup}.rs` and
+  the profiled BBR state-machine tests.
 - `src/config/mod.rs`, `src/config/transport.rs`, `src/transport_parameters.rs`, `src/frame.rs`, `src/connection/mod.rs`, `src/connection/datagrams.rs`, `src/connection/stats.rs`: `TransportConfig` gains
   `max_datagram_frame_size(VarInt)` (defaulting to upstream's `datagram_receive_buffer_size.min(u16::MAX)` derivation
   when unset) and exposes a single `datagram_receive_config() -> Option<DatagramReceiveConfig>` pairing the receive
@@ -747,6 +770,12 @@ Go module `github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`, w
 `$(go env GOMODCACHE)/github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`).
 
 - `*_test.go`: Go test sources, omitted.
+- `tsnet/tsnet.go`: `Server.Logout` logs out on the node's private `LocalBackend` as `ipnauth.Self`, so
+  `crates/tsnet/go` does not go through the LocalAPI, which turns a dial timeout into an untyped HTTP 500 text.
+- `control/controlhttp/client.go`: the error for both ports failing wraps both causes (`%w`, upstream `%v`), so a
+  timeout stays recognisable.
+- `control/controlclient/direct.go`: the control key fetch and the register response decode wrap their cause
+  (`%w`, upstream `%v`), for the same reason.
 - `net/dns/manager.go`: `Manager.SetConfigHook` observes the latest `*dns.Config` successfully installed into
   `m.resolver` (coalescing concurrent updates; tracked via `installedCfg`, never pending retry configs stored in
   `m.config` when `compileConfig` fails; cloned and serialized outside `m.mu` under `hookMu`, with a non-reentrant

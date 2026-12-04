@@ -125,6 +125,9 @@
     source or documentation and the number following from it.
   - (O) for a feature only Concord has, a derivation from a written requirement (a host constant, a host API
     limit, a user-visible time limit the docs state), with the requirement cited to `file:line`.
+  - MITM and modules follow Surge's public documentation, which grounds (A) where it gives the value; where it
+    says nothing, the product decides and the decision, with its reason, goes into `reference-choices.md` as (O).
+    "No requirement: knob removed" below does not apply to them.
 - When no requirement and no analogue fixes a value of Concord's own, the simple choice is to remove the knob: no
   cap, no timer, or a depth of one with backpressure. A row for what remains says "no requirement: knob removed".
   Picking an integer is not a basis; such an item stays in the ratchet.

@@ -152,7 +152,9 @@ the stop is replaced at shutdown, and what they leave running (accepted connecti
 it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test keeps `tokio::spawn`, runtime handles,
 `JoinSet` and `TokioExecutor` out of `proxy`, `quic`, `mesh`, `transport`, `net`, `tls`, `dns`, `group`, `tunnel`, `inbound`,
 `tun`, `mitm`, `engine` and `api`, and out of `controller`, whose sessions run on a `Tasks` over its listener's own
-tracker and have ended before `serve` moves the listener or returns.
+tracker and have ended before `serve` moves the listener or returns. One exception: MITM runs a jq body rewrite on a
+`std::thread` of its own, for its stack size. No tracker holds it and shutdown does not wait for it; the thread owns
+its body budget and jq slot until it exits, and a rewrite that times out only stops being waited for.
 
 What the engine runs has one of three lifetimes, and a new service picks one:
 
