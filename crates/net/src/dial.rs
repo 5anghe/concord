@@ -4,7 +4,8 @@ use std::pin::pin;
 use std::time::Duration;
 
 use concord_common::{
-    Address, BoxStream, ConnStep, CoreError, DialCx, IpVersion, LookupIps, SockOpts, no_retry,
+    Address, BoxStream, CoreError, DialCx, IpVersion, LookupIps, SockOpts, arrange, candidates,
+    no_retry,
 };
 use concord_platform::is_local_exhaustion;
 use futures_util::StreamExt;
@@ -149,72 +150,6 @@ where
     }
 }
 
-pub(crate) struct Resolved {
-    pub(crate) v4: Vec<IpAddr>,
-    pub(crate) v6: Vec<IpAddr>,
-}
-
-pub(crate) async fn resolve(
-    cx: &DialCx<'_>,
-    target: &Address,
-    version: IpVersion,
-) -> io::Result<Resolved> {
-    let ipv6_enabled = cx.env.ipv6;
-    if version == IpVersion::Ipv6 && !ipv6_enabled {
-        return Err(CoreError::Ipv6Disabled.into());
-    }
-    let found = match target {
-        Address::Socket(addr) if addr.is_ipv4() => LookupIps {
-            v4: vec![addr.ip()],
-            v6: Vec::new(),
-        },
-        Address::Socket(addr) => LookupIps {
-            v4: Vec::new(),
-            v6: vec![addr.ip()],
-        },
-        Address::Domain(host, _) => {
-            cx.mark(ConnStep::DnsStart);
-            let found = cx.env.resolver.lookup(host, version, cx.initiator).await;
-            cx.mark(ConnStep::DnsEnd);
-            found?
-        }
-    };
-    arrange(found, target, version, ipv6_enabled)
-}
-
-fn arrange(
-    found: LookupIps,
-    target: &Address,
-    version: IpVersion,
-    ipv6_enabled: bool,
-) -> io::Result<Resolved> {
-    let LookupIps { mut v4, mut v6 } = found;
-    v6.retain(|ip| match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none_or(|mapped| {
-            v4.push(IpAddr::V4(mapped));
-            false
-        }),
-        IpAddr::V4(_) => true,
-    });
-    match version {
-        IpVersion::Ipv4 => v6.clear(),
-        IpVersion::Ipv6 => v4.clear(),
-        _ => {}
-    }
-    let had_v6 = !v6.is_empty();
-    if !ipv6_enabled {
-        v6.clear();
-    }
-    if v4.is_empty() && v6.is_empty() {
-        return Err(if had_v6 {
-            CoreError::Ipv6Disabled.into()
-        } else {
-            CoreError::IpNotFound(target.host_string()).into()
-        });
-    }
-    Ok(Resolved { v4, v6 })
-}
-
 /// Resolves `target` and runs `connect` over its addresses as mihomo's dialer does:
 /// one family in order (all at once with `tcp-concurrent`), and with both families the
 /// preferred one first and the other `FALLBACK_AFTER` later.
@@ -228,8 +163,8 @@ where
     C: Fn(SocketAddr) -> F,
     F: Future<Output = io::Result<T>>,
 {
-    let resolved = resolve(cx, target, version).await?;
-    dial_resolved(cx, resolved, target.port(), version, connect).await
+    let found = candidates(cx, target, version).await?;
+    dial_resolved(cx, found.into_ips(), target.port(), version, connect).await
 }
 
 /// `dial_each` over addresses the caller looked up itself, as mihomo's dialer does
@@ -245,16 +180,13 @@ where
     C: Fn(SocketAddr) -> F,
     F: Future<Output = io::Result<T>>,
 {
-    if version == IpVersion::Ipv6 && !cx.env.ipv6 {
-        return Err(CoreError::Ipv6Disabled.into());
-    }
-    let resolved = arrange(found, target, version, cx.env.ipv6)?;
-    dial_resolved(cx, resolved, target.port(), version, connect).await
+    let found = arrange(found, target, version, cx.env.ipv6)?;
+    dial_resolved(cx, found, target.port(), version, connect).await
 }
 
 async fn dial_resolved<T, C, F>(
     cx: &DialCx<'_>,
-    Resolved { v4, v6 }: Resolved,
+    LookupIps { v4, v6 }: LookupIps,
     port: u16,
     version: IpVersion,
     connect: C,
@@ -556,6 +488,38 @@ mod tests {
             resolver.lookups.load(std::sync::atomic::Ordering::Relaxed),
             before
         );
+    }
+
+    #[tokio::test]
+    async fn handed_addresses_are_refused_for_a_version_that_is_off() {
+        let sockets = Arc::new(ScriptedSockets::new()) as Arc<dyn SocketFactory>;
+        let resolver = MapResolver::with("example.test", &[], &[]);
+        let env = env(sockets, resolver, false, false);
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        let target = Address::new("example.test", 443);
+        let dialed = dial_found(
+            &cx,
+            LookupIps::default(),
+            &target,
+            IpVersion::Ipv6,
+            |_| async { Ok(()) },
+        )
+        .await;
+        let err = dialed.expect_err("the version is off");
+        assert_eq!(CoreError::of(&err), Some(&CoreError::Ipv6Disabled));
+    }
+
+    #[test]
+    fn arranged_addresses_sit_in_their_own_family() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let mixed = LookupIps {
+            v4: vec![ip("2001:db8::1")],
+            v6: vec![ip("203.0.113.1"), ip("::ffff:203.0.113.2")],
+        };
+        let target = Address::new("example.test", 443);
+        let ips = arrange(mixed, &target, IpVersion::Dual, true).unwrap();
+        assert_eq!(ips.v4, [ip("203.0.113.1"), ip("203.0.113.2")]);
+        assert_eq!(ips.v6, [ip("2001:db8::1")]);
     }
 
     #[tokio::test]

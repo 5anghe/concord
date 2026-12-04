@@ -61,9 +61,8 @@ impl AddrFormat {
     pub fn write(self, addr: &Address, out: &mut Vec<u8>) -> io::Result<()> {
         let start = out.len();
         out.resize(start + self.len(addr), 0);
-        let target = out.get_mut(start..).ok_or_else(|| invalid_data("buffer"))?;
-        self.write_into(addr, target)?;
-        Ok(())
+        self.write_into(addr, out.get_mut(start..).unwrap_or_default())
+            .map(drop)
     }
 
     pub fn write_into(self, addr: &Address, out: &mut [u8]) -> io::Result<usize> {
@@ -71,6 +70,13 @@ impl AddrFormat {
         let out = out
             .get_mut(..total)
             .ok_or_else(|| invalid_data("address buffer too small"))?;
+        self.fill(addr, out)?;
+        Ok(total)
+    }
+
+    /// `out` is exactly as long as the encoded address.
+    fn fill(self, addr: &Address, out: &mut [u8]) -> io::Result<()> {
+        let total = out.len();
         let (port_slot, rest) = if self.port_first {
             let (port, rest) = out.split_at_mut(2);
             (port, rest)
@@ -78,7 +84,6 @@ impl AddrFormat {
             let (rest, port) = out.split_at_mut(total - 2);
             (port, rest)
         };
-        port_slot.copy_from_slice(&addr.port().to_be_bytes());
         let (atyp, body) = rest
             .split_first_mut()
             .ok_or_else(|| invalid_data("address buffer too small"))?;
@@ -92,20 +97,21 @@ impl AddrFormat {
                 body.copy_from_slice(&v6.ip().octets());
             }
             Address::Domain(host, _) => {
+                let name_len =
+                    u8::try_from(host.len()).map_err(|_| invalid_data("domain longer than 255"))?;
                 let code = self
                     .domain
                     .ok_or_else(|| invalid_data("domain destinations are not supported here"))?;
-                let len =
-                    u8::try_from(host.len()).map_err(|_| invalid_data("domain longer than 255"))?;
                 *atyp = code;
                 let (len_slot, name) = body
                     .split_first_mut()
                     .ok_or_else(|| invalid_data("address buffer too small"))?;
-                *len_slot = len;
+                *len_slot = name_len;
                 name.copy_from_slice(host.as_bytes());
             }
         }
-        Ok(total)
+        port_slot.copy_from_slice(&addr.port().to_be_bytes());
+        Ok(())
     }
 
     /// `Ok(None)` means the buffer ends inside the address.
@@ -197,6 +203,13 @@ mod tests {
         }
         roundtrip(PACKET_ADDR, Address::new("1.2.3.4", 80));
         roundtrip(PACKET_ADDR, Address::new("::1", 53));
+    }
+
+    #[test]
+    fn write_rejects_a_long_domain() {
+        let long = Address::Domain("a".repeat(256).into(), 80);
+        let err = SOCKS.write(&long, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "domain longer than 255");
     }
 
     #[test]

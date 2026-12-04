@@ -20,15 +20,10 @@ use crate::tcp::{RECV_BUFFER_MAX, Tcb, Wakes};
 
 const SLICES: usize = 8;
 
-/// Whether `try_inline_write` can run directly on a foreign callback thread without blocking locks
+/// Whether `try_write` can run directly on a foreign callback thread without blocking locks
 /// or heap allocation. Windows `Socket::Tokio` re-registers via mio's mutex-guarded `SockState`
 /// and `update_queue` on `WouldBlock`, so this batch enables inline RX only on Linux and Android.
 pub const INLINE_WRITE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "android"));
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn try_inline_write(socket: &Socket, parts: &[IoSlice<'_>]) -> io::Result<usize> {
-    try_write(socket, parts)
-}
 
 pub(crate) fn try_write(socket: &Socket, parts: &[IoSlice<'_>]) -> io::Result<usize> {
     match socket {

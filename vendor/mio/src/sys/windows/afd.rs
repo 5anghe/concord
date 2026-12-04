@@ -117,7 +117,6 @@ cfg_io_source! {
     use std::mem::zeroed;
     use std::os::windows::io::{FromRawHandle, RawHandle};
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{NtCreateFile, FILE_OPEN};
@@ -162,7 +161,9 @@ cfg_io_source! {
         'o' as _
     ];
 
-    static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0);
+    // Concord: one fixed key, even and non-zero: the selector reserves 0 for `ConnectEx` and
+    // odd keys for callbacks, and finds the `SockState` through the packet's pointer.
+    const AFD_KEY: usize = 2;
 
     impl AfdPollInfo {
         pub fn zeroed() -> AfdPollInfo {
@@ -201,13 +202,8 @@ cfg_io_source! {
                     return Err(io::Error::new(raw_err.kind(), msg));
                 }
                 let fd = File::from_raw_handle(afd_helper_handle as RawHandle);
-                // Increment by 2 to reserve space for other types of handles.
-                // Non-AFD types (currently only NamedPipe), use odd numbered
-                // tokens. This allows the selector to differentiate between them
-                // and dispatch events accordingly.
-                let token = NEXT_TOKEN.fetch_add(2, Ordering::Relaxed) + 2;
                 let afd = Afd { fd };
-                cp.add_handle(token, &afd.fd)?;
+                cp.add_handle(AFD_KEY, &afd.fd)?;
                 match SetFileCompletionNotificationModes(
                     afd_helper_handle,
                     FILE_SKIP_SET_EVENT_ON_HANDLE as u8 // This is just 2, so fits in u8

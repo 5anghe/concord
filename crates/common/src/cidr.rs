@@ -121,32 +121,27 @@ impl Extend<(IpAddr, u8)> for IpCidrSet {
 }
 
 impl IpCidrSet {
-    /// The minimal prefix cover of every range, ascending, IPv4 first.
-    pub fn prefixes(&self) -> Vec<(IpAddr, u8)> {
-        let mut out = Vec::new();
+    /// Visits each range's minimal prefix cover in stored range order, IPv4 first.
+    /// Call `merge` first when global ascending order and coalescing are needed.
+    pub fn try_prefixes<E>(
+        &self,
+        mut f: impl FnMut((IpAddr, u8)) -> Result<(), E>,
+    ) -> Result<(), E> {
         for &(from, to) in &self.v4 {
             let mut start = u64::from(from);
             let end = u64::from(to);
             while start <= end {
-                let align = if start == 0 {
-                    32
-                } else {
-                    start.trailing_zeros().min(32)
-                };
+                let align = start.trailing_zeros().min(32);
                 let span = 64 - (end - start + 1).leading_zeros() - 1;
                 let size = align.min(span);
-                out.push((IpAddr::V4(Ipv4Addr::from(start as u32)), (32 - size) as u8));
+                f((IpAddr::V4(Ipv4Addr::from(start as u32)), (32 - size) as u8))?;
                 start += 1u64 << size;
             }
         }
         for &(from, to) in &self.v6 {
             let mut start = from;
             loop {
-                let align = if start == 0 {
-                    128
-                } else {
-                    start.trailing_zeros().min(128)
-                };
+                let align = start.trailing_zeros();
                 let remaining = to - start;
                 let span = if remaining == u128::MAX {
                     128
@@ -154,7 +149,7 @@ impl IpCidrSet {
                     127 - (remaining + 1).leading_zeros()
                 };
                 let size = align.min(span);
-                out.push((IpAddr::V6(Ipv6Addr::from(start)), (128 - size) as u8));
+                f((IpAddr::V6(Ipv6Addr::from(start)), (128 - size) as u8))?;
                 let step = if size == 128 {
                     u128::MAX
                 } else {
@@ -166,7 +161,7 @@ impl IpCidrSet {
                 }
             }
         }
-        out
+        Ok(())
     }
 }
 
@@ -253,10 +248,19 @@ mod tests {
         assert_eq!(set.range_count(), 3);
     }
 
+    fn prefixes(set: &IpCidrSet) -> Vec<(IpAddr, u8)> {
+        let mut out = Vec::new();
+        let Ok(()) = set.try_prefixes(|prefix| {
+            out.push(prefix);
+            Ok::<_, std::convert::Infallible>(())
+        });
+        out
+    }
+
     #[test]
     fn adjacent_ranges_coalesce() {
         let set = set(&["10.0.0.0/25", "10.0.0.128/25"]);
-        assert_eq!(set.prefixes(), vec![(ip("10.0.0.0"), 24)]);
+        assert_eq!(prefixes(&set), vec![(ip("10.0.0.0"), 24)]);
     }
 
     #[test]
@@ -268,7 +272,7 @@ mod tests {
             )],
             Vec::new(),
         );
-        let prefixes = set.prefixes();
+        let prefixes = prefixes(&set);
         assert_eq!(
             prefixes,
             vec![
@@ -283,7 +287,7 @@ mod tests {
     #[test]
     fn everything_is_one_prefix() {
         let set = set(&["0.0.0.0/0", "::/0"]);
-        assert_eq!(set.prefixes(), vec![(ip("0.0.0.0"), 0), (ip("::"), 0)]);
+        assert_eq!(prefixes(&set), vec![(ip("0.0.0.0"), 0), (ip("::"), 0)]);
         assert!(set.contains(ip("8.8.8.8")));
     }
 }

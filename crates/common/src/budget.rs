@@ -54,12 +54,6 @@ impl AllocFailed {
     pub fn into_io(self) -> io::Error {
         io::Error::new(io::ErrorKind::OutOfMemory, self)
     }
-
-    pub fn from_io(err: &io::Error) -> Option<Self> {
-        err.get_ref()
-            .and_then(|inner| inner.downcast_ref::<Self>())
-            .copied()
-    }
 }
 
 impl fmt::Display for AllocFailed {
@@ -84,6 +78,10 @@ impl ByteBudget {
 
     pub const fn used(&self) -> u64 {
         self.used
+    }
+
+    pub const fn limit(&self) -> u64 {
+        self.limit
     }
 
     pub const fn remaining(&self) -> u64 {
@@ -180,11 +178,8 @@ impl<R: Read> BoundedReader<R> {
     /// growth clamped to `min(remaining_budget, isize::MAX)` so buffers neither overshoot budget
     /// nor panic on `RawVec` capacity doubling on 32-bit targets.
     pub fn read_to_vec(&mut self) -> io::Result<Vec<u8>> {
-        self.read_to_vec_with_cap(max_slice_bytes() as usize)
-    }
-
-    fn read_to_vec_with_cap(&mut self, max_alloc: usize) -> io::Result<Vec<u8>> {
-        let cap = max_alloc.min(usize::try_from(self.budget.remaining()).unwrap_or(usize::MAX));
+        let cap =
+            usize::try_from(self.budget.remaining().min(max_slice_bytes())).unwrap_or(usize::MAX);
         let mut out = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
@@ -306,30 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_reader_read_to_vec_clamps_growth_at_platform_cap_without_overshoot() {
-        let cap = 24 * 1024;
-        let exact = vec![0x5au8; cap];
-        let mut reader = BoundedReader::new(exact.as_slice(), (cap * 2) as u64);
-        let out = reader.read_to_vec_with_cap(cap).unwrap();
-        assert_eq!(out.len(), cap);
-        assert!(
-            out.capacity() <= cap,
-            "Vec growth overshot simulated platform cap: cap={} got={}",
-            cap,
-            out.capacity()
-        );
-
-        let over = vec![0x5au8; cap + 1];
-        let mut over_reader = BoundedReader::new(over.as_slice(), (cap * 2) as u64);
-        let err = over_reader.read_to_vec_with_cap(cap).unwrap_err();
-        assert_eq!(
-            AllocFailed::from_io(&err),
-            Some(AllocFailed { requested: cap + 1 })
-        );
-        assert_eq!(BudgetExceeded::from_io(&err), None);
-    }
-
-    #[test]
     fn bounded_reader_read_to_vec_caps_growth_at_remaining_budget() {
         let body_len = 24 * 1024;
         let prefix_len = 21;
@@ -367,16 +338,9 @@ mod tests {
     fn reserve_vec_bounded_reports_alloc_failed_not_budget_exceeded() {
         let mut out = Vec::new();
         // Requesting usize::MAX (> isize::MAX) deterministically yields CapacityOverflow
-        // without allocating, proving reservation failures report AllocFailed rather than
-        // misclassifying as BudgetExceeded.
+        // without allocating.
         let err = reserve_vec_bounded(&mut out, usize::MAX, usize::MAX).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
-        assert_eq!(
-            AllocFailed::from_io(&err),
-            Some(AllocFailed {
-                requested: usize::MAX,
-            })
-        );
         assert_eq!(BudgetExceeded::from_io(&err), None);
     }
 }

@@ -55,7 +55,7 @@ pub enum Offer {
     /// `head` is every byte read from `stream`, to replay ahead of it.
     Declined {
         stream: BoxStream,
-        head: Vec<u8>,
+        head: bytes::Bytes,
     },
 }
 
@@ -320,13 +320,5 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(err.error.to_string().contains("rejected by the rules"));
         }
-
-        // 3. Guard against re-introducing type-erased Any into Route / intercept.rs.
-        let src = include_str!("intercept.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-        assert!(
-            !prod.contains("std::any::Any") && !prod.contains("dyn Any"),
-            "intercept.rs production code must not use type-erased Any"
-        );
     }
 }

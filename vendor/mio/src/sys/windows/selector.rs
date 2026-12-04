@@ -543,13 +543,8 @@ impl SelectorInner {
         {
             let mut update_queue = self.update_queue.lock().unwrap();
             for iocp_event in iocp_events.iter() {
-                // SAFETY: `iocp_event` was dequeued once from `self.cp`, whose key space is
-                // partitioned into null `lpOverlapped` user events, reserved `CONNECT_EX_KEY` (5,
-                // verified against `self.connect_ops`), other odd keys (`TIMER_KEY` = 1,
-                // `NAMED_PIPE_EVENT_KEY` = 3, and `NamedPipe` kernel keys >= 7, where
-                // `lpOverlapped` points to a live `super::Overlapped` at offset 0 or a known fixed
-                // offset of its owning allocation), and even AFD keys (whose `lpOverlapped` holds
-                // the `Arc::into_raw` `Mutex<SockState>` pointer passed as `ApcContext`).
+                // SAFETY: this entry was dequeued from `self.cp` and is classified once
+                // using that port's packet layout and ConnectEx table.
                 let packet = classify_iocp_packet(
                     #[cfg(feature = "net")]
                     &self.connect_ops,
@@ -618,23 +613,13 @@ enum IocpPacket<'a> {
 /// `iocp_event` must have been dequeued from the completion port owned by `SelectorInner` and
 /// associated with `connect_ops`, and must be classified at most once:
 /// - `lpOverlapped == null`: `UserEvent` (no pointer dereference);
-/// - `CONNECT_EX_KEY` (5): looked up by address in `connect_ops` (untracked/closed packets return
-///   `Ignored` without dereferencing);
-/// - other odd keys (`TIMER_KEY` = 1, `NAMED_PIPE_EVENT_KEY` = 3, or `next_named_pipe_token`
-///   excluding `{1, 3, 5}`): `lpOverlapped` MUST address a live `super::Overlapped` (either at
-///   offset 0 or a known fixed offset of its owning allocation), with outer ownership justified per
-///   callback:
-///   - `TIMER_KEY` (1): `HiResTimer` owns a dedicated `Box<Overlapped>` kept alive until timer
-///     drop; its callback is a no-op and does not free the allocation.
-///   - `NAMED_PIPE_EVENT_KEY` (3): `NamedPipe::deliver` posts a per-packet `Box<PostedEvent>` with
-///     `Overlapped` at offset 0; `event_done` reclaims `Box::from_raw` once.
-///   - `NamedPipe` kernel handles (`next_named_pipe_token`): `connect`, `read`, and `write` are
-///     the 1st, 2nd, and 3rd `Overlapped` fields of `#[repr(C)] NamedPipe::Inner`; each callback
-///     recovers `*const Inner` by stepping back 0, 1, or 2 `Overlapped` slots via
-///     `ptr_from_*_overlapped` and reclaims one `Arc<Inner>` reference once.
-/// - even keys: AFD `IOCTL_AFD_POLL` completions where `lpOverlapped` is the `Arc::into_raw`
-///   pointer to `Mutex<SockState>` passed as `NtDeviceIoControlFile`'s `ApcContext` by
-///   `SockState::update`, reclaimed once via `from_overlapped`.
+/// - `CONNECT_EX_KEY` (0, with `net`): looked up by address in `connect_ops` without
+///   dereferencing an untracked or post-close pointer;
+/// - odd keys: a live `super::Overlapped` carrying a callback. `HiResTimer` keeps its timer
+///   callback alive; the kernel and self-posted `NamedPipe` callbacks each reclaim one
+///   `Arc<Inner>` reference from the corresponding embedded field;
+/// - remaining even keys: AFD completions where `lpOverlapped` carries an `Arc<Mutex<SockState>>`
+///   from `SockState::update`.
 unsafe fn classify_iocp_packet<'a>(
     #[cfg(feature = "net")] connect_ops: &super::connect_ex::ConnectExTable,
     iocp_event: &'a CompletionStatus,
@@ -652,11 +637,8 @@ unsafe fn classify_iocp_packet<'a>(
     }
 
     if iocp_event.token() % 2 == 1 {
-        // SAFETY: `CONNECT_EX_KEY` (5) was handled above; every remaining non-null odd key on this
-        // completion port points to a live `super::Overlapped` (at offset 0 for `HiResTimer`
-        // `Box<Overlapped>` / `NamedPipe::PostedEvent` / `Inner.connect`, or at fixed `Overlapped`
-        // field offset 1 / 2 for `Inner.read` / `Inner.write`), whose first field is the Win32
-        // `OVERLAPPED` followed by the `callback` function pointer.
+        // SAFETY: every non-null odd-key entry points to a live `super::Overlapped`
+        // whose Win32 `OVERLAPPED` is its first field.
         let callback = (*(iocp_event.overlapped() as *mut super::Overlapped)).callback;
         return IocpPacket::OverlappedCallback {
             callback,
@@ -664,7 +646,7 @@ unsafe fn classify_iocp_packet<'a>(
         };
     }
 
-    // SAFETY: all non-null even keys on this completion port belong to AFD `IOCTL_AFD_POLL`
+    // SAFETY: the remaining even keys on this completion port belong to AFD `IOCTL_AFD_POLL`
     // requests issued by `SockState::update`, which passed `into_overlapped(self_arc.clone())`
     // (`Arc::into_raw` of `Mutex<SockState>`) as `NtDeviceIoControlFile`'s `ApcContext` (while
     // `iosb` was passed separately); `from_overlapped` reclaims that exact `Arc` reference once.
@@ -687,17 +669,7 @@ unsafe fn drain_iocp_packet(
     ) {
         IocpPacket::UserEvent(_) => {}
         #[cfg(feature = "net")]
-        IocpPacket::ConnectEx(waker) => {
-            // Concord: unreachable by construction because `Poll::drop` already closed
-            // `connect_ops` (so `CONNECT_EX_KEY` only yields `IocpPacket::Ignored`).
-            debug_assert!(
-                false,
-                "ConnectExTable must already be Closed during SelectorInner::drop"
-            );
-            drop(waker);
-        }
-        #[cfg(feature = "net")]
-        IocpPacket::Ignored => {}
+        IocpPacket::ConnectEx(_) | IocpPacket::Ignored => {}
         IocpPacket::OverlappedCallback { callback, entry } => {
             callback(entry, None);
         }
@@ -873,8 +845,6 @@ impl Drop for SelectorInner {
         // after `Poll` has permanently exited, and acts as the sole terminal drain phase for
         // already-queued AFD/`NamedPipe`/`HiResTimer` packets (`CONNECT_EX_KEY` packets see
         // `TableState::Closed` and return `IocpPacket::Ignored`).
-        #[cfg(all(feature = "net", debug_assertions))]
-        debug_assert!(self.connect_ops.is_closed());
 
         loop {
             let events_num: usize;

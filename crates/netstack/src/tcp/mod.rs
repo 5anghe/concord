@@ -443,8 +443,8 @@ impl Tcb {
             self.ws_ok = false;
             self.snd_shift = 0;
             self.rcv_shift = 0;
-            self.rcv_cap = self.rcv_cap.min(65_535);
         }
+        self.rcv_cap = self.rcv_cap.min(self.window_limit());
         self.sack_ok = options.sack_permitted;
         if let Some((value, _)) = options.timestamp {
             self.ts_ok = true;
@@ -460,12 +460,11 @@ impl Tcb {
     }
 
     pub(super) fn rcv_cap_max(&self) -> u32 {
-        let max = self.config.recv_buffer_max as u32;
-        if self.rcv_shift == 0 {
-            max.min(65_535)
-        } else {
-            max
-        }
+        (self.config.recv_buffer_max as u32).min(self.window_limit())
+    }
+
+    fn window_limit(&self) -> u32 {
+        65_535 << self.rcv_shift
     }
 
     pub fn is_closed(&self) -> bool {
@@ -480,12 +479,10 @@ impl Tcb {
         self.state == State::SynReceived
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub fn can_inline_receive(&self) -> bool {
         self.state == State::Established && self.ooo.is_empty() && self.peer_fin.is_none()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub fn rcv_nxt(&self) -> Seq {
         self.rcv_nxt
     }

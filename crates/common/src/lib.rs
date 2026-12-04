@@ -15,6 +15,7 @@ pub mod redirect;
 pub mod sync;
 mod timing;
 pub mod tls_wire;
+pub mod xhttp;
 
 #[cfg(feature = "io")]
 pub mod addr_codec;
@@ -71,7 +72,7 @@ pub use meta::{
     DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
     Special, UdpFlow, next_conn,
 };
-pub use options::{CoreOptions, FindProcessMode, LogLevel, TunnelMode};
+pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, TestUrl, TunnelMode};
 #[cfg(any(test, feature = "testing"))]
 pub use pressure::memory_pressure;
 pub use pressure::{MemoryPressure, under_memory_pressure};
@@ -94,11 +95,11 @@ pub use flow::{
 };
 #[cfg(feature = "io")]
 pub use outbound::{
-    DialCx, DialEnv, HostResolver, LookupIps, NodeDialer, Outbound, OutboundInfo, OutboundKind,
-    SockOpts, SocketFactory,
+    DialCx, DialEnv, Found, HostResolver, LookupIps, NodeDialer, Outbound, OutboundInfo,
+    OutboundKind, SockOpts, SocketFactory, arrange, candidates,
 };
 #[cfg(feature = "io")]
-pub use owned_tcp::{OwnedTcp, TcpRead};
+pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
     Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpPayload, recv_packet, send_packet,

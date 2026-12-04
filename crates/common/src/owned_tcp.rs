@@ -143,10 +143,19 @@ impl AsyncRead for TcpRead {
     }
 }
 
-/// One half of a split socket; the lifetime ticket goes when both halves have.
-struct Guarded<T> {
+/// A stream, or one half of a split one, holding something that goes when all of it has.
+pub struct Guarded<T> {
     inner: T,
     _guard: Option<Arc<dyn Send + Sync>>,
+}
+
+impl<T> Guarded<T> {
+    pub fn new(inner: T, guard: Arc<dyn Send + Sync>) -> Self {
+        Self {
+            inner,
+            _guard: Some(guard),
+        }
+    }
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Guarded<T> {

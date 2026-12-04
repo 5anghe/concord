@@ -12,11 +12,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::attach::{Handle, PendingAttachment, Socket};
-use crate::buffer::{ByteQueue, CHUNK, ChunkPool};
+use crate::buffer::{ByteQueue, ChunkPool};
 
-/// Below a whole freed chunk the application's reads do not wake the engine; the next
-/// segment's ACK carries the window anyway.
-const WINDOW_NOTIFY: usize = CHUNK;
 const DIRECT_SLICES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,7 +68,6 @@ pub(crate) struct SharedState {
     pub passed: u64,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
-    unannounced_read: usize,
 }
 
 /// Bytes taken ahead of what the connection sends: more would only wait in memory and
@@ -81,17 +77,6 @@ const UNSENT_LIMIT: usize = 512 * 1024;
 impl SharedState {
     pub fn window_update_due(&self) -> bool {
         self.recv_consumed >= self.window_update_at
-    }
-
-    fn notify_after_read(&mut self, bytes: usize) -> bool {
-        self.unannounced_read += bytes;
-        let notify = self.window_update_due()
-            || self.unannounced_read >= WINDOW_NOTIFY
-            || self.recv.is_empty();
-        if notify {
-            self.unannounced_read = 0;
-        }
-        notify
     }
 
     pub fn send_room(&self) -> usize {
@@ -160,7 +145,6 @@ impl Shared {
         lock(&self.state)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, SharedState>> {
         match self.state.try_lock() {
             Ok(guard) => Some(guard),
@@ -273,7 +257,7 @@ fn poll_read_from(
     }
     let n = state.read_recv(&shared.pool, buf.initialize_unfilled());
     buf.advance(n);
-    let notify = state.notify_after_read(n);
+    let notify = state.window_update_due();
     drop(state);
     if notify {
         shared.notify();
@@ -422,7 +406,7 @@ impl DirectIo for NetStream {
             }
         };
         state.consume_recv(&shared.pool, written);
-        let notify = state.notify_after_read(written);
+        let notify = state.window_update_due();
         drop(state);
         if notify {
             shared.notify();

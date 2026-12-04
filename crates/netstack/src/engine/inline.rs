@@ -1,28 +1,15 @@
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-use std::io;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::io::IoSlice;
+use std::io::{self, IoSlice};
 
-use crate::attach::Gather;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use crate::attach::try_inline_write;
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-use crate::attach::{INLINE_WRITE_SUPPORTED, Socket};
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+use crate::attach::{Gather, INLINE_WRITE_SUPPORTED, Socket, try_write};
 use crate::seq::Seq;
-#[cfg(any(target_os = "linux", target_os = "android", test))]
 use crate::stream::ConnId;
-use crate::tcp::Egress;
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-use crate::tcp::RecvPayload;
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+use crate::tcp::{Egress, RecvPayload};
 use crate::wire::{
     FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, L4Kind, Parsed, TcpOptions, TcpSegment, parse_packet,
 };
 
 use super::TcpStack;
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(super) struct InlineDone {
     id: ConnId,
     now: u64,
@@ -38,7 +25,6 @@ pub(super) struct InlineDone {
     buf: Box<[u8]>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
 #[derive(Default)]
 pub(super) enum InlineSlot {
     #[default]
@@ -47,7 +33,6 @@ pub(super) enum InlineSlot {
     Pending(InlineDone),
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
 impl InlineSlot {
     pub(super) fn enable(&mut self, mtu: usize) {
         if matches!(self, InlineSlot::Disabled) {
@@ -70,19 +55,6 @@ impl InlineSlot {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", test)))]
-#[derive(Default)]
-pub(super) enum InlineSlot {
-    #[default]
-    Disabled,
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", test)))]
-impl InlineSlot {
-    pub(super) fn disable(&mut self) {}
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn seg_inline_eligible(
     seg: &TcpSegment<'_>,
     expected_seq: Seq,
@@ -99,44 +71,16 @@ fn seg_inline_eligible(
         && Seq(seg.seq) == expected_seq
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", test)))]
-impl TcpStack {
-    pub fn enable_inline_rx(&mut self) {}
-
-    pub(super) fn flush_inline(&mut self, _egress: &mut dyn Egress) -> bool {
-        false
-    }
-
-    pub(super) fn flush_inline_with_gather(
-        &mut self,
-        _gather: &mut Gather<'_>,
-        _egress: &mut dyn Egress,
-    ) -> bool {
-        false
-    }
-
-    pub(super) fn claim_pending_inline_for_shutdown(&mut self) {}
-}
-
 impl TcpStack {
     /// Writes one in-order TCP payload packet straight to its attached socket using `try_lock`
-    /// and non-blocking `try_inline_write`, staging segment facts in the pre-allocated slot for
-    /// the driver to commit via the normal receive state machine.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// and a non-blocking write, staging segment facts in the pre-allocated slot for the driver
+    /// to commit via the normal receive state machine.
     pub fn try_inline_packet(&mut self, packet: &[u8]) -> bool {
         self.try_inline_packet_with(packet, |socket, payload| {
-            try_inline_write(socket, &[IoSlice::new(payload)])
+            try_write(socket, &[IoSlice::new(payload)])
         })
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub fn try_inline_packet(&mut self, _packet: &[u8]) -> bool {
-        false
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-impl TcpStack {
     /// Pre-allocates the single inline RX staging slot on the driver thread when the current
     /// target supports lock-free foreign-thread nonblocking writes.
     pub fn enable_inline_rx(&mut self) {

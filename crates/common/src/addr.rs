@@ -114,16 +114,33 @@ pub fn ip4p_target(addr: SocketAddr) -> Option<SocketAddr> {
 /// Splits `host:port` the way Go's `net.SplitHostPort` does: a bare IPv6 address
 /// without brackets is not a host and port.
 pub fn split_host_port(text: &str) -> Option<(&str, u16)> {
-    if let Some(rest) = text.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']')?;
-        let port = tail.strip_prefix(':')?.parse().ok()?;
-        return Some((host, port));
-    }
-    let (host, port) = text.rsplit_once(':')?;
-    if host.contains(':') {
+    let (host, port) = split_host_service(text)?;
+    Some((host, port.parse().ok()?))
+}
+
+/// mihomo's INNER metadata leaves the port at zero if unsigned 16-bit parsing fails
+/// (`constant/metadata.go:336-354`). A malformed host/port split is still an error.
+pub fn split_inner_host_port(text: &str) -> Option<(&str, u16)> {
+    let (host, port) = split_host_service(text)?;
+    if host.contains(['[', ']']) || port.contains(['[', ']', ':']) {
         return None;
     }
-    Some((host, port.parse().ok()?))
+    let number = port
+        .bytes()
+        .all(|ch| ch.is_ascii_digit())
+        .then(|| port.parse::<u16>().ok())
+        .flatten()
+        .unwrap_or_default();
+    Some((host, number))
+}
+
+fn split_host_service(text: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        return Some((host, tail.strip_prefix(':')?));
+    }
+    let (host, port) = text.rsplit_once(':')?;
+    (!host.contains(':')).then_some((host, port))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

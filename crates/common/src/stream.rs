@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -399,7 +400,7 @@ pub struct PeekedStream<S> {
 
 #[derive(Default)]
 struct Replay {
-    head: Vec<u8>,
+    head: Bytes,
     offset: usize,
 }
 
@@ -427,9 +428,13 @@ impl Replay {
 }
 
 impl<S> PeekedStream<S> {
-    pub fn new(head: Vec<u8>, inner: S) -> Self {
+    /// `head` is dropped as soon as the last of it has been read.
+    pub fn new(head: impl Into<Bytes>, inner: S) -> Self {
         PeekedStream {
-            replay: Replay { head, offset: 0 },
+            replay: Replay {
+                head: head.into(),
+                offset: 0,
+            },
             inner,
         }
     }

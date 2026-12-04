@@ -10,7 +10,30 @@ use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
+pub mod ech;
 pub mod tap;
+
+/// Runs one libtest case in its own process so it can install a global tracing subscriber.
+pub async fn in_test_process(name: &str, body: impl std::future::Future<Output = ()>) {
+    const CHILD: &str = "CONCORD_ISOLATED_TEST";
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(name)) {
+        body.await;
+        return;
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--format", "pretty"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains(&format!("test {name} ... ok")),
+        "isolated test exited with {}:\n{stdout}\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
 
 /// Drives blocking joins without polling the tested future past the last completed join.
 /// Run on an otherwise idle test runtime with one blocking worker.

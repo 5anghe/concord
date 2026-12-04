@@ -10,7 +10,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::oneshot;
 
 use crate::addr::Address;
 use crate::flow::FlowHandler;
@@ -109,6 +110,50 @@ pub enum ReloadOutcome {
 /// Typed reload callback returned by [`UdpEndpoint::start`]; dropping it stops the endpoint.
 pub type UdpReload<S> = Box<dyn Fn(Arc<S>, Arc<InboundCx>) -> ReloadOutcome + Send + Sync>;
 
+/// Socket whose receiver becomes ready after the descriptor is dropped.
+pub struct HeldUdp {
+    socket: UdpSocket,
+    _release: oneshot::Sender<()>,
+}
+
+impl HeldUdp {
+    pub fn new(socket: UdpSocket) -> (Self, oneshot::Receiver<()>) {
+        let (_release, released) = oneshot::channel();
+        (Self { socket, _release }, released)
+    }
+
+    pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+}
+
+pub type StartedUdp<R> = (R, UdpServe);
+
+pub struct UdpServe(ServeFuture, Option<oneshot::Receiver<()>>);
+
+impl UdpServe {
+    /// Port cleanup runs within the service task.
+    pub fn in_task(run: ServeFuture) -> Self {
+        Self(run, None)
+    }
+
+    /// Other tasks can hold the socket after the service task exits.
+    pub fn with_release(run: ServeFuture, released: oneshot::Receiver<()>) -> Self {
+        Self(run, Some(released))
+    }
+
+    /// Runs the service and returns what the port owner waits on before rebinding.
+    pub fn spawn(self, tasks: &Tasks) -> ServeFuture {
+        let task = tasks.spawn(self.0);
+        Box::pin(async move {
+            let _ = task.await;
+            if let Some(released) = self.1 {
+                let _ = released.await;
+            }
+        })
+    }
+}
+
 /// A protocol that takes the listener's UDP socket whole (QUIC servers, Mieru UDP): it reads
 /// and writes the socket itself and owns in-place reloads through the [`UdpReload`] handle.
 pub trait UdpEndpoint: Send + Sync + Sized + 'static {
@@ -116,7 +161,7 @@ pub trait UdpEndpoint: Send + Sync + Sized + 'static {
         self: Arc<Self>,
         socket: std::net::UdpSocket,
         cx: Arc<InboundCx>,
-    ) -> io::Result<(UdpReload<Self>, ServeFuture)>;
+    ) -> io::Result<StartedUdp<UdpReload<Self>>>;
 }
 
 /// Type-erased UDP endpoint service handed from a protocol builder to the listener layer.
@@ -132,7 +177,7 @@ impl UdpEndpointService {
         &self,
         socket: std::net::UdpSocket,
         cx: Arc<InboundCx>,
-    ) -> io::Result<(RunningUdpEndpoint, ServeFuture)> {
+    ) -> io::Result<StartedUdp<RunningUdpEndpoint>> {
         self.0.start(socket, cx)
     }
 }
@@ -155,7 +200,7 @@ trait ErasedEndpoint: Send + Sync {
         &self,
         socket: std::net::UdpSocket,
         cx: Arc<InboundCx>,
-    ) -> io::Result<(RunningUdpEndpoint, ServeFuture)>;
+    ) -> io::Result<StartedUdp<RunningUdpEndpoint>>;
 }
 
 impl<S: UdpEndpoint> ErasedEndpoint for Arc<S> {
@@ -167,15 +212,15 @@ impl<S: UdpEndpoint> ErasedEndpoint for Arc<S> {
         &self,
         socket: std::net::UdpSocket,
         cx: Arc<InboundCx>,
-    ) -> io::Result<(RunningUdpEndpoint, ServeFuture)> {
-        let (reload, fut) = self.clone().start(socket, cx)?;
+    ) -> io::Result<StartedUdp<RunningUdpEndpoint>> {
+        let (reload, serve) = self.clone().start(socket, cx)?;
         let handle = RunningUdpEndpoint(Box::new(move |next, cx| {
             match next.downcast_ref::<Arc<S>>() {
                 Some(next) => reload(next.clone(), cx),
                 None => ReloadOutcome::Rebind,
             }
         }));
-        Ok((handle, fut))
+        Ok((handle, serve))
     }
 }
 
@@ -235,7 +280,7 @@ mod tests {
             self: Arc<Self>,
             _socket: std::net::UdpSocket,
             _cx: Arc<InboundCx>,
-        ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+        ) -> io::Result<StartedUdp<UdpReload<Self>>> {
             let key = self.key;
             let reloads = self.reloads.clone();
             let reload = Box::new(move |next: Arc<Self>, _| {
@@ -246,7 +291,7 @@ mod tests {
                     ReloadOutcome::Rebind
                 }
             });
-            Ok((reload, Box::pin(std::future::ready(()))))
+            Ok((reload, UdpServe::in_task(Box::pin(std::future::ready(())))))
         }
     }
 
@@ -257,10 +302,10 @@ mod tests {
             self: Arc<Self>,
             _socket: std::net::UdpSocket,
             _cx: Arc<InboundCx>,
-        ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+        ) -> io::Result<StartedUdp<UdpReload<Self>>> {
             Ok((
                 Box::new(|_, _| ReloadOutcome::Applied),
-                Box::pin(std::future::ready(())),
+                UdpServe::in_task(Box::pin(std::future::ready(()))),
             ))
         }
     }
@@ -284,7 +329,7 @@ mod tests {
 
         #[allow(clippy::disallowed_methods, reason = "loopback test socket")]
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
-        let (running, _fut) = first.start(socket, test_cx("a")).expect("start endpoint");
+        let (running, _serve) = first.start(socket, test_cx("a")).expect("start endpoint");
 
         assert_eq!(
             running.reload(&same_key, test_cx("a")),

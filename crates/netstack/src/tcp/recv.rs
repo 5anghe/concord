@@ -286,6 +286,7 @@ impl Tcb {
 mod tests {
     use super::*;
     use crate::tcp::TcpConfig;
+    use crate::wire::TcpOptions;
 
     fn receiver() -> Tcb {
         Tcb::blank(
@@ -296,6 +297,27 @@ mod tests {
             Seq(1),
             0,
         )
+    }
+
+    #[test]
+    fn the_receive_buffer_grows_no_further_than_the_scaled_window_can_name() {
+        let config = TcpConfig {
+            recv_buffer: 200_000,
+            recv_buffer_max: 131_071,
+            ..TcpConfig::default()
+        };
+        let mut tcb = Tcb::active(
+            ([10, 0, 0, 1], 80).into(),
+            ([10, 0, 0, 2], 5000).into(),
+            config,
+            Seq(1),
+            0,
+        );
+        tcb.negotiate(&TcpOptions {
+            window_scale: Some(0),
+            ..TcpOptions::default()
+        });
+        assert_eq!((tcb.rcv_cap, tcb.rcv_cap_max()), (131_070, 131_070));
     }
 
     #[test]

@@ -131,23 +131,21 @@ impl Tasks {
 
     /// A teardown nothing waits for, started on the owner's runtime even from a `Drop` off it.
     /// Ends when the owner stops, like `spawn`.
-    pub fn spawn_detached<F>(&self, task: F) -> bool
+    pub fn spawn_detached<F>(&self, task: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         drop(self.spawn(task));
-        true
     }
 
     /// Runs `task` to its end even after the owner stops, on the owner's runtime. Only for a
     /// task something else bounds: a QUIC connection draining after its close, a device that
     /// aborts and joins its own tasks, a flow the connection table closes.
-    pub fn spawn_to_end<F>(&self, task: F) -> bool
+    pub fn spawn_to_end<F>(&self, task: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         drop(self.spawn_to_end_join(task));
-        true
     }
 
     /// Like `spawn_to_end`, with a handle for a caller that needs the result.
@@ -318,9 +316,9 @@ mod tests {
         let ran_bg = ran.clone();
         std::thread::scope(|scope| {
             scope.spawn(move || {
-                assert!(tasks.spawn_to_end(async move {
+                tasks.spawn_to_end(async move {
                     ran_bg.store(true, Ordering::SeqCst);
-                }));
+                });
             });
         });
         tracker.close();

@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 use concord_common::sync::{lock, read, write};
 use concord_common::{
     Address, CoreError, Datagram, DialCx, HostResolver, Initiator, IpVersion, LookupIps, PacketBuf,
-    PacketSession, RecvBatch, SockOpts, SocketWatch, SocketWatcher, Tasks,
+    PacketSession, RecvBatch, SockOpts, SocketWatch, SocketWatcher, Tasks, candidates,
 };
 use concord_platform::UdpBatch;
 use futures_util::task::AtomicWaker;
@@ -17,7 +17,6 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::timeout_at;
 
-use crate::dial::resolve;
 use crate::loopback::{LoopbackGuard, UdpTicket};
 
 struct Resolving {
@@ -114,20 +113,14 @@ impl DirectPacketSession {
         loopback: Option<&Arc<LoopbackGuard>>,
         tasks: &Tasks,
     ) -> io::Result<Self> {
-        let resolving = resolve(cx, hint, version);
-        let resolved = match cx.deadline {
+        let resolving = candidates(cx, hint, version);
+        let ips = match cx.deadline {
             Some(deadline) => timeout_at(deadline, resolving)
                 .await
                 .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))?,
             None => resolving.await?,
         };
-        let ips = LookupIps {
-            v4: resolved.v4,
-            v6: resolved.v6,
-        };
-        let peer = ips
-            .first(version)
-            .ok_or_else(|| CoreError::IpNotFound(hint.host_string()))?;
+        let (peer, ips) = (ips.first(), ips.ips());
         let socket = cx.env.sockets.bind_udp(peer, opts)?;
         let ticket = loopback.map(|guard| guard.track_udp(&socket));
         let mut session = Self::new(
@@ -140,7 +133,7 @@ impl DirectPacketSession {
         );
         session._ticket = ticket;
         if let Some(host) = hint.domain()
-            && let Some(ip) = pick(&ips, session.v6, session.ipv6)
+            && let Some(ip) = pick(ips, session.v6, session.ipv6)
         {
             lock(&session.names).known.insert(host.into(), ip);
         }

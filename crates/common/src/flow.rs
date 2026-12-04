@@ -38,6 +38,16 @@ pub trait FlowHandler: Send + Sync + 'static {
 /// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
 /// ASSOCIATE). Closing it synchronously revokes admission for new work and signals active
 /// flows and outbound sessions to stop.
+///
+/// Callbacks the tunnel makes while it sends, receives, closes or reports events (`UdpReply`,
+/// `PacketSession`, `EventSink`) must not block on another thread's `close` of any association:
+/// a close waits for the first announcements and failed dials queued for its association and for
+/// the `closed` events it queues itself, and those are handed over in order, after the callback
+/// that is running returns. A `closed` queued by a session that ended on its own has no owner and
+/// is not waited for. A callback holding admission for its own association revokes it without
+/// waiting. Callbacks and drops of the last association handle must not form a cycle of
+/// synchronous closes across associations. `UdpReply::adopt` must not close its own association
+/// synchronously.
 pub trait UdpAssoc: Send + Sync + 'static {
     fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
     fn close(&self);

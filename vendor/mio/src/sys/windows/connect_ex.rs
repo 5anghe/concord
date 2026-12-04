@@ -56,26 +56,13 @@ pub enum ConnectExStart {
     Fallback(OwnedSocket),
 }
 
-/// Concord: confirmed IOCP notification contract for synchronous `ConnectEx` (`TRUE`) returns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompletionMode {
-    /// Confirmed `XP1_IFS_HANDLES` provider with `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` set:
-    /// synchronous `ConnectEx` `TRUE` does NOT queue an IOCP packet.
-    SkipOnSuccess,
-    /// Non-IFS provider (`XP1_IFS_HANDLES == 0`), or IFS provider where
-    /// `SetFileCompletionNotificationModes` failed after `CreateIoCompletionPort` already
-    /// succeeded: synchronous `ConnectEx` `TRUE` is handled as queuing an IOCP packet.
-    AlwaysQueuesPacket,
-}
-
 /// Concord: stack-local outcome of a single `ConnectEx` submission call, consumed immediately by
 /// `submit_with`.
 enum SubmitResult {
-    /// `ConnectEx` returned `TRUE` under `CompletionMode::SkipOnSuccess` (kernel will NOT queue an
-    /// IOCP packet).
+    /// `ConnectEx` returned `TRUE` with skip-on-success enabled (no IOCP packet).
     SyncComplete,
-    /// `ConnectEx` returned `WSA_IO_PENDING`, or `TRUE` under `CompletionMode::AlwaysQueuesPacket`
-    /// (kernel WILL post exactly one IOCP packet).
+    /// `ConnectEx` returned `WSA_IO_PENDING`, or `TRUE` with skip-on-success disabled
+    /// (one IOCP packet).
     Pending,
     /// `ConnectEx` failed synchronously with a non-`WSA_IO_PENDING` Winsock error (kernel will NOT
     /// queue an IOCP packet).
@@ -119,14 +106,6 @@ impl ConnectExTable {
         Self {
             inner: Mutex::new(TableState::Open(HashMap::new())),
         }
-    }
-
-    #[cfg(any(debug_assertions, test))]
-    pub(super) fn is_closed(&self) -> bool {
-        matches!(
-            *self.inner.lock().unwrap_or_else(|e| e.into_inner()),
-            TableState::Closed
-        )
     }
 
     /// Unified admission check for compatibility fallback before Tokio calls `socket.connect`.
@@ -494,32 +473,6 @@ enum ConnectState {
     Finished,
 }
 
-/// Concord: pure decision mapping IFS capability and `SetFileCompletionNotificationModes` result
-/// to `CompletionMode` (P4: after irreversible `CreateIoCompletionPort`, IFS mode-set failure
-/// continues under `AlwaysQueuesPacket` rather than falling back).
-fn resolve_completion_mode(is_ifs: bool, set_mode_ok: bool) -> CompletionMode {
-    if is_ifs && set_mode_ok {
-        CompletionMode::SkipOnSuccess
-    } else {
-        CompletionMode::AlwaysQueuesPacket
-    }
-}
-
-/// Concord: pure decision mapping `(CompletionMode, ConnectEx return, WSAGetLastError)` to
-/// `SubmitResult`, shared by production `start()` and exhaustive unit tests.
-fn classify_connect_ex_submit(mode: CompletionMode, ok: i32, last_err: i32) -> SubmitResult {
-    if ok != 0 {
-        match mode {
-            CompletionMode::SkipOnSuccess => SubmitResult::SyncComplete,
-            CompletionMode::AlwaysQueuesPacket => SubmitResult::Pending,
-        }
-    } else if last_err == WSA_IO_PENDING {
-        SubmitResult::Pending
-    } else {
-        SubmitResult::ImmediateErr(io::Error::from_raw_os_error(last_err))
-    }
-}
-
 /// Concord: shared overlapped state kept alive by `ConnectExOp` and, while reserved or awaiting a
 /// kernel IOCP packet, by a strong `Arc<ConnectOp>` stored in `ConnectExTable::Open` (or sealed in
 /// `ManuallyDrop` by `Poll::drop`).
@@ -559,7 +512,7 @@ impl ConnectOp {
 /// Concord: internal representation of `ConnectExOp`, separating lock-free synchronous completions
 /// from asynchronous overlapped operations without any mirror boolean.
 enum ConnectExOpInner {
-    /// `ConnectEx` returned `TRUE` under `SkipOnSuccess` and `cancel_reservation` won (`true`);
+    /// `ConnectEx` returned `TRUE` with no packet owed and `cancel_reservation` won;
     /// `None` once consumed by `poll_complete` or dropped.
     Sync(Option<OwnedSocket>),
     /// Asynchronous overlapped operation shared with `ConnectExTable` until `complete_packet`.
@@ -598,9 +551,8 @@ impl ConnectExOp {
 
     /// Poll the `ConnectEx` operation to completion.
     ///
-    /// Clones new wakers and drops displaced or unused wakers strictly outside `op.state` so a
-    /// reentrant `Wake` implementation cannot deadlock against `ConnectExTable` or `ConnectOp`.
-    /// The `InFlight.waker` slot is the sole source of truth for waker registration.
+    /// The pending state owns the registered waker. Wakers are cloned and dropped outside
+    /// `op.state` so those callbacks may reenter the driver.
     pub fn poll_complete(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<OwnedSocket>> {
         let op = match &mut self.inner {
             ConnectExOpInner::Sync(slot) => {
@@ -615,46 +567,17 @@ impl ConnectExOp {
             ConnectExOpInner::Async(op) => op,
         };
 
-        // Phase 1: check terminal state or already-matching waker slot under a single lock.
-        let terminal = {
-            let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
-            match &mut *state {
-                ConnectState::InFlight { waker, .. } => {
-                    if waker
-                        .as_ref()
-                        .is_some_and(|existing| existing.will_wake(cx.waker()))
-                    {
-                        return Poll::Pending;
-                    }
-                    None
-                }
-                _ => Some(mem::replace(&mut *state, ConnectState::Finished)),
-            }
-        };
-
-        let ready = match terminal {
-            Some(ready) => ready,
-            None => {
-                // Phase 2: clone caller's waker strictly outside `op.state`, then re-check state.
-                let new_waker = cx.waker().clone();
-                let (terminal, dropped_waker) = {
-                    let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
-                    match &mut *state {
-                        ConnectState::InFlight { waker, .. } => (None, waker.replace(new_waker)),
-                        _ => (
-                            Some(mem::replace(&mut *state, ConnectState::Finished)),
-                            Some(new_waker),
-                        ),
-                    }
-                };
-                // Drop any displaced or unused waker strictly outside `op.state`.
-                drop(dropped_waker);
-                match terminal {
-                    Some(ready) => ready,
-                    None => return Poll::Pending,
-                }
-            }
-        };
+        let candidate = cx.waker().clone();
+        let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let ConnectState::InFlight { waker, .. } = &mut *state {
+            let displaced = waker.replace(candidate);
+            drop(state);
+            drop(displaced);
+            return Poll::Pending;
+        }
+        let ready = mem::replace(&mut *state, ConnectState::Finished);
+        drop(state);
+        drop(candidate);
 
         match ready {
             ConnectState::ReadyAsync(socket) => {
@@ -788,23 +711,17 @@ pub(super) fn start(
         return Err(err);
     }
 
-    // P4: `CreateIoCompletionPort` has already succeeded (irreversible handle mutation). On IFS
-    // handles try `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`; if setting the mode fails, do NOT return
-    // `Fallback` with a mutated handle — `resolve_completion_mode` selects `AlwaysQueuesPacket`.
-    let set_mode_ok = if is_ifs {
-        // SAFETY: `sock` is an open IFS socket handle now associated with our IOCP.
-        // `SetFileCompletionNotificationModes` is idempotent for
-        // `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` and permanent for the handle's lifetime.
-        unsafe {
+    // P4: the port association is already permanent. If the mode cannot be set,
+    // continue with ConnectEx and expect a packet even on synchronous success.
+    let skip_on_success = is_ifs
+        // SAFETY: `sock` is an open IFS socket associated with our IOCP. Setting the
+        // notification mode is idempotent and permanent for the lifetime of the handle.
+        && unsafe {
             SetFileCompletionNotificationModes(
                 sock as HANDLE,
                 FILE_SKIP_COMPLETION_PORT_ON_SUCCESS as u8,
             ) != 0
-        }
-    } else {
-        false
-    };
-    let mode = resolve_completion_mode(is_ifs, set_mode_ok);
+        };
 
     ensure_bound(sock, addr)?;
     configure_loopback_rto(sock, addr);
@@ -827,13 +744,21 @@ pub(super) fn start(
                 overlapped_ptr,
             )
         };
-        let last_err = if ok == 0 {
-            // SAFETY: reads thread-local Winsock error immediately following a FALSE `ConnectEx`.
-            unsafe { WSAGetLastError() }
+        if ok != 0 {
+            return if skip_on_success {
+                SubmitResult::SyncComplete
+            } else {
+                SubmitResult::Pending
+            };
+        }
+
+        // SAFETY: reads thread-local Winsock error immediately following a failed ConnectEx.
+        let err = unsafe { WSAGetLastError() };
+        if err == WSA_IO_PENDING {
+            SubmitResult::Pending
         } else {
-            0
-        };
-        classify_connect_ex_submit(mode, ok, last_err)
+            SubmitResult::ImmediateErr(io::Error::from_raw_os_error(err))
+        }
     })
     .map(ConnectExStart::Started)
 }
@@ -913,7 +838,7 @@ mod concord_tests {
     use super::*;
     use std::net::TcpListener;
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{RawWaker, RawWakerVTable, Wake};
     use std::time::Duration;
 
@@ -937,6 +862,52 @@ mod concord_tests {
     fn dummy_socket() -> OwnedSocket {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         OwnedSocket::from(listener)
+    }
+
+    type PollSlot = Mutex<Option<crate::Poll>>;
+
+    // The data pointer of every waker on this table is one strong `Arc<PollSlot>`.
+    static DROPS_POLL_ON_CLONE: RawWakerVTable =
+        RawWakerVTable::new(clone_dropping_poll, release_slot, |_| {}, release_slot);
+
+    unsafe fn clone_dropping_poll(data: *const ()) -> RawWaker {
+        let slot = data.cast::<PollSlot>();
+        let poll = (*slot).lock().unwrap().take();
+        drop(poll);
+        Arc::increment_strong_count(slot);
+        RawWaker::new(data, &DROPS_POLL_ON_CLONE)
+    }
+
+    unsafe fn release_slot(data: *const ()) {
+        drop(Arc::from_raw(data.cast::<PollSlot>()));
+    }
+
+    #[test]
+    fn waker_clone_may_drop_the_poll() {
+        let (done, result) = std::sync::mpsc::channel();
+        // A separate thread turns a self-deadlock into a timeout.
+        std::thread::spawn(move || {
+            let poll = crate::Poll::new().unwrap();
+            let selector = Arc::clone(&poll.registry().selector().inner);
+            let mut op = submit_with(&selector.connect_ops, dummy_socket(), |_, _| {
+                SubmitResult::Pending
+            })
+            .unwrap();
+            let slot: Arc<PollSlot> = Arc::new(Mutex::new(Some(poll)));
+            let raw = RawWaker::new(Arc::into_raw(slot).cast(), &DROPS_POLL_ON_CLONE);
+            // SAFETY: `raw` owns one strong `Arc<PollSlot>`, as the vtable requires, and
+            // `PollSlot` is `Send + Sync`.
+            let waker = unsafe { Waker::from_raw(raw) };
+            let kind = match op.poll_complete(&mut Context::from_waker(&waker)) {
+                Poll::Ready(Err(err)) => Some(err.kind()),
+                _ => None,
+            };
+            done.send(kind).unwrap();
+        });
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)),
+            Ok(Some(io::ErrorKind::BrokenPipe))
+        );
     }
 
     #[test]
@@ -963,7 +934,7 @@ mod concord_tests {
         }));
         assert!(panicked.is_err(), "waker panic must unwind normally");
         assert_eq!(panic_waker.woken.load(Ordering::SeqCst), 1);
-        assert!(table.is_closed());
+        assert!(matches!(*table.inner.lock().unwrap(), TableState::Closed));
 
         // Drop the caller's handle; the `ManuallyDrop`-sealed map MUST still keep `ConnectOp`
         // (and its `OVERLAPPED`) alive so any late kernel write cannot UAF.
@@ -979,7 +950,7 @@ mod concord_tests {
     fn empty_table_close_does_not_leak_and_rejects_both_native_and_fallback() {
         let table = ConnectExTable::new();
         table.close_and_forget();
-        assert!(table.is_closed());
+        assert!(matches!(*table.inner.lock().unwrap(), TableState::Closed));
 
         // Unified admission: both `admit_fallback` and `reserve` reject after `Closed`.
         let err = table.admit_fallback().unwrap_err();
@@ -1096,114 +1067,6 @@ mod concord_tests {
     }
 
     #[test]
-    fn poll_complete_clones_waker_outside_op_state_lock() {
-        // Witness whose `RawWakerVTable::clone` re-acquires `op.state.try_lock()` to prove
-        // `poll_complete` never holds `op.state` during `Waker::clone`.
-        struct CloneWitness {
-            op: Arc<ConnectOp>,
-            clone_observed_unlocked: AtomicBool,
-        }
-
-        // SAFETY: `CloneWitness` is `Send + Sync` (`Arc<ConnectOp>` + `AtomicBool`). Every
-        // `RawWaker` created with `VTABLE` owns exactly one strong `Arc<CloneWitness>` reference
-        // produced by `Arc::into_raw`:
-        // - `clone_fn` borrows the caller's reference (`Arc::from_raw` + `mem::forget`) and hands
-        //   out one newly cloned strong reference via `Arc::into_raw`;
-        // - `wake_fn` and `drop_fn` each consume their single owned reference via `Arc::from_raw`;
-        // - `wake_by_ref_fn` does not consume or dereference `data`.
-        unsafe fn clone_fn(data: *const ()) -> RawWaker {
-            let arc = Arc::from_raw(data.cast::<CloneWitness>());
-            // If `poll_complete` held `op.state` across `clone()`, `try_lock()` would fail.
-            if arc.op.state.try_lock().is_ok() {
-                arc.clone_observed_unlocked.store(true, Ordering::SeqCst);
-            }
-            let cloned = Arc::clone(&arc);
-            mem::forget(arc);
-            RawWaker::new(Arc::into_raw(cloned).cast(), &VTABLE)
-        }
-        unsafe fn wake_fn(data: *const ()) {
-            drop(Arc::from_raw(data.cast::<CloneWitness>()));
-        }
-        unsafe fn wake_by_ref_fn(_data: *const ()) {}
-        unsafe fn drop_fn(data: *const ()) {
-            drop(Arc::from_raw(data.cast::<CloneWitness>()));
-        }
-        static VTABLE: RawWakerVTable =
-            RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
-
-        let table = ConnectExTable::new();
-        let mut op = submit_with(&table, dummy_socket(), |_, _| SubmitResult::Pending).unwrap();
-        let arc_op = match &op.inner {
-            ConnectExOpInner::Async(arc) => Arc::clone(arc),
-            ConnectExOpInner::Sync(_) => panic!("expected Async op"),
-        };
-        let witness = Arc::new(CloneWitness {
-            op: arc_op,
-            clone_observed_unlocked: AtomicBool::new(false),
-        });
-        let raw = RawWaker::new(Arc::into_raw(Arc::clone(&witness)).cast(), &VTABLE);
-        // SAFETY: `raw` carries one owned `Arc<CloneWitness>` matching `VTABLE`'s contract above
-        // (and `CloneWitness: Send + Sync`).
-        let waker = unsafe { Waker::from_raw(raw) };
-        let mut cx = Context::from_waker(&waker);
-
-        assert!(matches!(op.poll_complete(&mut cx), Poll::Pending));
-        assert!(
-            witness.clone_observed_unlocked.load(Ordering::SeqCst),
-            "Waker::clone must execute outside op.state lock"
-        );
-        drop(op);
-        table.close_and_forget();
-    }
-
-    #[test]
-    fn completion_mode_and_submit_classification_cover_all_mappings() {
-        // Exhaustive P4 notification-mode matrix:
-        assert_eq!(
-            resolve_completion_mode(true, true),
-            CompletionMode::SkipOnSuccess
-        );
-        assert_eq!(
-            resolve_completion_mode(true, false),
-            CompletionMode::AlwaysQueuesPacket
-        );
-        assert_eq!(
-            resolve_completion_mode(false, true),
-            CompletionMode::AlwaysQueuesPacket
-        );
-        assert_eq!(
-            resolve_completion_mode(false, false),
-            CompletionMode::AlwaysQueuesPacket
-        );
-
-        // Exhaustive `(CompletionMode, ConnectEx return, WSAGetLastError) -> SubmitResult` matrix:
-        assert!(matches!(
-            classify_connect_ex_submit(CompletionMode::SkipOnSuccess, 1, 0),
-            SubmitResult::SyncComplete
-        ));
-        assert!(matches!(
-            classify_connect_ex_submit(CompletionMode::AlwaysQueuesPacket, 1, 0),
-            SubmitResult::Pending
-        ));
-        assert!(matches!(
-            classify_connect_ex_submit(CompletionMode::SkipOnSuccess, 0, WSA_IO_PENDING),
-            SubmitResult::Pending
-        ));
-        assert!(matches!(
-            classify_connect_ex_submit(CompletionMode::AlwaysQueuesPacket, 0, WSA_IO_PENDING),
-            SubmitResult::Pending
-        ));
-        assert!(matches!(
-            classify_connect_ex_submit(CompletionMode::SkipOnSuccess, 0, 10061),
-            SubmitResult::ImmediateErr(e) if e.raw_os_error() == Some(10061)
-        ));
-        assert!(matches!(
-            classify_connect_ex_submit(CompletionMode::AlwaysQueuesPacket, 0, 10060),
-            SubmitResult::ImmediateErr(e) if e.raw_os_error() == Some(10060)
-        ));
-    }
-
-    #[test]
     fn foreign_overlapped_on_connect_ex_key_is_ignored_without_deref() {
         let table = ConnectExTable::new();
         let mut poll = crate::Poll::new().unwrap();
@@ -1228,6 +1091,20 @@ mod concord_tests {
         poll.poll(&mut events, Some(Duration::from_millis(20)))
             .unwrap();
         assert!(events.is_empty());
+
+        // A user event with the same key has no OVERLAPPED and must still be delivered.
+        let user_token = crate::Token(0);
+        let waker = crate::Waker::new(poll.registry(), user_token).unwrap();
+        waker.wake().unwrap();
+        poll.poll(&mut events, Some(Duration::from_millis(20)))
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(crate::event::Event::token)
+                .collect::<Vec<_>>(),
+            [user_token]
+        );
     }
 
     #[test]
@@ -1239,30 +1116,9 @@ mod concord_tests {
         assert!(supports_no_syn_retransmissions_for_version(10, 22621));
     }
 
-    #[cfg(feature = "os-ext")]
-    #[test]
-    fn named_pipe_tokens_skip_all_reserved_keys_across_wrap_around() {
-        use std::sync::atomic::AtomicUsize;
-
-        // Start near `usize::MAX - 2` (odd) so the next ticks step across `usize::MAX`, wrap to
-        // `1` (`TIMER_KEY`), `3` (`NAMED_PIPE_EVENT_KEY`), `5` (`CONNECT_EX_KEY`), and land on `7`.
-        let near_max = AtomicUsize::new(usize::MAX - 2);
-        let t1 = super::super::named_pipe::next_named_pipe_token_from(&near_max);
-        let t2 = super::super::named_pipe::next_named_pipe_token_from(&near_max);
-        assert_eq!(t1, usize::MAX);
-        assert_eq!(t2, 7);
-
-        // Starting from 1 skips 3 and 5 as well.
-        let from_one = AtomicUsize::new(1);
-        assert_eq!(
-            super::super::named_pipe::next_named_pipe_token_from(&from_one),
-            7
-        );
-    }
-
     #[cfg(all(feature = "os-poll", feature = "os-ext"))]
     #[test]
-    fn named_pipe_full_width_tokens_and_reregister_do_not_collide_with_connect_ex_key() {
+    fn named_pipe_reregister_preserves_queued_tokens() {
         use crate::event::Source;
         use crate::windows::NamedPipe;
         use crate::{Events, Interest, Poll, Token};
@@ -1277,15 +1133,15 @@ mod concord_tests {
         let mut poll = Poll::new().unwrap();
         let mut events = Events::with_capacity(16);
 
-        // `Token(usize::MAX >> 1)` previously collided with `CONNECT_EX_KEY` via `(t << 1) + 1`,
-        // and `Token(usize::MAX)` previously lost its MSB. Verify both deliver verbatim!
-        let colliding_token = Token(usize::MAX >> 1);
-        let max_token = Token(usize::MAX);
+        // Token(2) posts under key 5, the old ConnectEx key. The second token uses every bit
+        // available in the pointer-width odd-key encoding.
+        let token_before = Token(2);
+        let token_after = Token(usize::MAX >> 1);
 
         server
             .register(
                 poll.registry(),
-                colliding_token,
+                token_before,
                 Interest::READABLE | Interest::WRITABLE,
             )
             .unwrap();
@@ -1296,48 +1152,39 @@ mod concord_tests {
             .open(&pipe_name)
             .unwrap();
 
-        // Trigger self-posted writable event via `reregister` with `colliding_token`, then
-        // immediately `reregister` to `max_token` BEFORE polling to prove queued `PostedEvent`
-        // preserves the token captured at post time (baseline semantics).
+        // Queue both writable events before polling. Each must carry its token at post time.
         server
             .reregister(
                 poll.registry(),
-                colliding_token,
+                token_before,
                 Interest::READABLE | Interest::WRITABLE,
             )
             .unwrap();
         server
             .reregister(
                 poll.registry(),
-                max_token,
+                token_after,
                 Interest::READABLE | Interest::WRITABLE,
             )
             .unwrap();
 
-        let mut seen_colliding = false;
-        let mut seen_max = false;
+        let mut seen_before = false;
+        let mut seen_after = false;
         for _ in 0..8 {
             poll.poll(&mut events, Some(Duration::from_millis(50)))
                 .unwrap();
-            for ev in events.iter() {
-                if ev.token() == colliding_token {
-                    seen_colliding = true;
-                }
-                if ev.token() == max_token {
-                    seen_max = true;
-                }
+            for ev in events.iter().filter(|event| event.is_writable()) {
+                seen_before |= ev.token() == token_before;
+                seen_after |= ev.token() == token_after;
             }
-            if seen_colliding && seen_max {
+            if seen_before && seen_after {
                 break;
             }
         }
+        assert!(seen_before, "pipe token 2 must survive reregistration");
         assert!(
-            seen_colliding,
-            "NamedPipe self-posted Token(usize::MAX >> 1) must be delivered without colliding with CONNECT_EX_KEY"
-        );
-        assert!(
-            seen_max,
-            "NamedPipe self-posted Token(usize::MAX) must preserve MSB verbatim"
+            seen_after,
+            "pipe must deliver the new token after reregistration"
         );
 
         // Verify live data transfer and post-drop Weak<SelectorInner> guard (read on broken pipe
@@ -1363,7 +1210,7 @@ mod concord_tests {
         assert_eq!(&buf[..got], b"ok");
         drop(client);
         drop(poll);
-        // SelectorInner has dropped; reading the broken pipe must safely skip `schedule_event`.
+        // SelectorInner has dropped; reading the broken pipe must safely skip self-posting.
         let _ = server.read(&mut buf);
     }
 }

@@ -38,8 +38,7 @@
 //! - `reentrant_waker_wake_and_drop_do_not_deadlock`: verifies `Wake::wake` re-entering the same
 //!   `Registry` AND `Wake::drop` dropping the owning `mio::Poll` (`Poll::drop -> close_and_forget`)
 //!   on both waker replacement and `ConnectExOp::drop` (both deadlock if drop/wake occur under
-//!   `op.state`/`update_queue`; lock-free `Waker::clone` is directly witnessed in
-//!   `mio::sys::windows::connect_ex::concord_tests::poll_complete_clones_waker_outside_op_state_lock`).
+//!   `op.state`/`update_queue`).
 //! - `connect_ipv6_loopback_and_dual_stack_mapped_ipv4`: strict `[::1]` + dual-stack mapped IPv4
 //!   with normalized IP comparison and `ConnectEx` IOCP-association check.
 //! - `connect_prebound_local_address_and_socket_options_preserved`: asserts pre-bound addr,

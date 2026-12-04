@@ -1,11 +1,52 @@
-use serde::{Deserialize, Serialize};
+use std::{ops::Deref, sync::Arc};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// A delay test's URL as a node's history is keyed by it: trimmed and never blank.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TestUrl(Arc<str>);
+
+impl TestUrl {
+    pub fn new(text: &str) -> Option<TestUrl> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| TestUrl(text.into()))
+    }
+}
+
+impl Default for TestUrl {
+    fn default() -> Self {
+        Self(DEFAULT_TEST_URL.into())
+    }
+}
+
+impl Deref for TestUrl {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+fn read_test_url<'de, D: Deserializer<'de>>(de: D) -> Result<Option<TestUrl>, D::Error> {
+    Ok(TestUrl::new(&String::deserialize(de)?))
+}
+
+fn write_test_url<S: Serializer>(url: &Option<TestUrl>, ser: S) -> Result<S::Ok, S::Error> {
+    ser.serialize_str(url.as_deref().unwrap_or_default())
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CoreOptions {
     /// An empty one keeps the URL in force.
-    #[serde(rename = "test-url")]
-    pub test_url: String,
+    #[serde(
+        rename = "test-url",
+        deserialize_with = "read_test_url",
+        serialize_with = "write_test_url"
+    )]
+    pub test_url: Option<TestUrl>,
     #[serde(rename = "skip-cert-verify")]
     pub skip_cert_verify: bool,
     /// Milliseconds; zero keeps the timeout in force.
@@ -23,6 +64,12 @@ pub struct CoreOptions {
     pub memory_safety_margin: Option<u64>,
     #[serde(rename = "memory-report-only")]
     pub memory_report_only: Option<bool>,
+}
+
+impl CoreOptions {
+    pub fn default_test_url(&self) -> TestUrl {
+        self.test_url.clone().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

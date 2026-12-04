@@ -1,12 +1,12 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::Instant;
 
-use crate::addr::{Address, IpVersion};
+use crate::addr::{Address, IpVersion, Network};
 use crate::dns_relay::DnsHijack;
 use crate::error::CoreError;
 use crate::event::{EventSink, Initiator};
@@ -129,12 +129,13 @@ pub trait Outbound: Send + Sync + 'static {
         true
     }
 
-    fn reset_sessions(&self) {}
-
-    #[cfg(feature = "testing")]
-    fn pooled_sessions(&self) -> Option<usize> {
-        None
+    /// Whether this outbound looks a named target up on the device and sends from the
+    /// device's own socket, so the tunnel may judge and hand over the addresses it reaches.
+    fn dials_here(&self, _network: Network) -> bool {
+        false
     }
+
+    fn reset_sessions(&self) {}
 
     /// The device's network changed under the core, or the TUN came up and sockets opened before
     /// it would follow its routes. A node that keeps sockets of its own (Tailscale) opens its UDP
@@ -216,6 +217,112 @@ impl LookupIps {
     }
 }
 
+/// The addresses a dial to a target tries. Only [candidates] makes one, so a dial handed it
+/// tries them as they are.
+#[derive(Clone)]
+pub struct Found {
+    target: Address,
+    ips: LookupIps,
+    first: IpAddr,
+}
+
+impl Found {
+    pub fn target(&self) -> &Address {
+        &self.target
+    }
+
+    pub fn ips(&self) -> &LookupIps {
+        &self.ips
+    }
+
+    pub fn first(&self) -> IpAddr {
+        self.first
+    }
+
+    pub fn into_ips(self) -> LookupIps {
+        self.ips
+    }
+}
+
+/// The addresses a dial to `target` tries: a literal target's own, else the ones the dial was
+/// handed for that name ([DialCx::with_found]), else a lookup.
+pub async fn candidates(
+    cx: &DialCx<'_>,
+    target: &Address,
+    version: IpVersion,
+) -> io::Result<Found> {
+    let ipv6 = cx.env.ipv6;
+    ip_version_allowed(version, ipv6)?;
+    let found = match target {
+        Address::Socket(addr) => LookupIps {
+            v4: vec![addr.ip()],
+            v6: Vec::new(),
+        },
+        Address::Domain(host, _) => {
+            if let Some(found) = cx.found().filter(|f| f.target == *target) {
+                return Ok(found.clone());
+            }
+            cx.mark(ConnStep::DnsStart);
+            let found = cx.env.resolver.lookup(host, version, cx.initiator).await;
+            cx.mark(ConnStep::DnsEnd);
+            found?
+        }
+    };
+    let (ips, first) = sorted(found, target, version, ipv6)?;
+    let target = target.clone();
+    Ok(Found { target, ips, first })
+}
+
+/// `found` sorted by each address's own family, mapped IPv4 as IPv4, with the family `version`
+/// leaves out, or IPv6 when it is off, taken away.
+pub fn arrange(
+    found: LookupIps,
+    target: &Address,
+    version: IpVersion,
+    ipv6_enabled: bool,
+) -> io::Result<LookupIps> {
+    ip_version_allowed(version, ipv6_enabled)?;
+    Ok(sorted(found, target, version, ipv6_enabled)?.0)
+}
+
+/// [arrange], with the address a datagram goes to.
+fn sorted(
+    found: LookupIps,
+    target: &Address,
+    version: IpVersion,
+    ipv6_enabled: bool,
+) -> io::Result<(LookupIps, IpAddr)> {
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+    for ip in found.v4.into_iter().chain(found.v6) {
+        match ip.to_canonical() {
+            ip @ IpAddr::V4(_) => v4.push(ip),
+            ip => v6.push(ip),
+        }
+    }
+    match version {
+        IpVersion::Ipv4 => v6.clear(),
+        IpVersion::Ipv6 => v4.clear(),
+        _ => {}
+    }
+    let had_v6 = !v6.is_empty();
+    if !ipv6_enabled {
+        v6.clear();
+    }
+    let ips = LookupIps { v4, v6 };
+    match ips.first(version) {
+        Some(first) => Ok((ips, first)),
+        None if had_v6 => Err(CoreError::Ipv6Disabled.into()),
+        None => Err(CoreError::IpNotFound(target.host_string()).into()),
+    }
+}
+
+fn ip_version_allowed(version: IpVersion, ipv6_enabled: bool) -> io::Result<()> {
+    if version == IpVersion::Ipv6 && !ipv6_enabled {
+        return Err(CoreError::Ipv6Disabled.into());
+    }
+    Ok(())
+}
+
 /// Names for proxy servers go to `proxy-server-nameserver`; the initiator decides that.
 #[async_trait]
 pub trait HostResolver: Send + Sync {
@@ -284,6 +391,12 @@ pub struct DialCx<'a> {
     node: &'a str,
     barred: Option<&'a str>,
     trace: Option<&'a ConnTiming>,
+    found: Option<&'a Found>,
+    /// The inbound's source and arrival address, for DIRECT's own socket to refuse a loop.
+    pub inbound: Option<(SocketAddr, Option<SocketAddr>)>,
+    /// Where the attempt's target was reached, told by the dialer that reached it; a remote
+    /// resolution leaves it unset. A dial on its way through another node does not see it.
+    pub reached: Option<&'a OnceLock<IpAddr>>,
 }
 
 impl<'a> DialCx<'a> {
@@ -297,6 +410,9 @@ impl<'a> DialCx<'a> {
             node: "",
             barred: None,
             trace: None,
+            found: None,
+            inbound: None,
+            reached: None,
         }
     }
 
@@ -317,6 +433,25 @@ impl<'a> DialCx<'a> {
 
     pub fn trace(&self) -> Option<&'a ConnTiming> {
         self.trace
+    }
+
+    /// The addresses a name was already looked up to and arranged for this dial, to try instead
+    /// of asking again. They must come from a lookup under this dial's environment, initiator
+    /// and IP version; only the name is compared. A dial made on its way through another node
+    /// does not see them.
+    pub fn with_found(mut self, found: Option<&'a Found>) -> Self {
+        self.found = found;
+        self
+    }
+
+    pub fn found(&self) -> Option<&'a Found> {
+        self.found
+    }
+
+    pub fn reach(&self, ip: IpAddr) {
+        if let Some(reached) = self.reached {
+            let _ = reached.set(ip);
+        }
     }
 
     pub fn mark(&self, step: ConnStep) {
@@ -363,6 +498,9 @@ impl<'a> DialCx<'a> {
             node,
             barred: self.barred,
             trace: self.trace,
+            found: None,
+            inbound: None,
+            reached: None,
         })
     }
 

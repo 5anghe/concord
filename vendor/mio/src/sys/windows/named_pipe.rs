@@ -84,28 +84,17 @@ pub struct NamedPipe {
 /// `ptr_from_*_overlapped` methods depend on it, see the `ptr_from` test.
 #[repr(C)]
 struct Inner {
-    // NOTE: careful modifying the order of these three fields, the `ptr_from_*`
+    // NOTE: careful modifying the order of these four fields, the `ptr_from_*`
     // methods depend on the layout!
     connect: Overlapped,
     read: Overlapped,
     write: Overlapped,
+    event: Overlapped,
     // END NOTE.
     handle: Handle,
     connecting: AtomicBool,
     io: Mutex<Io>,
     pool: Mutex<BufferPool>,
-}
-
-// Concord: per-packet heap allocation for `NamedPipe::schedule_event` so self-posted packets use
-// fixed `NAMED_PIPE_EVENT_KEY` (disjoint from `CONNECT_EX_KEY`) while preserving the full-width
-// user `Token` and `flags` captured at post time. `overlapped` MUST remain at offset 0 for
-// `selector.rs` callback dispatch.
-#[repr(C)]
-struct PostedEvent {
-    overlapped: Overlapped,
-    inner: Arc<Inner>,
-    token: Token,
-    flags: u32,
 }
 
 // SAFETY: `Handles`s are, in general, not thread-safe. However, we only used `Handle`s for
@@ -137,6 +126,11 @@ impl Inner {
     unsafe fn ptr_from_write_overlapped(ptr: *mut OVERLAPPED) -> *const Inner {
         // `write` is after `connect: Overlapped` and `read: Overlapped`.
         (ptr as *mut Overlapped).wrapping_sub(2) as *const Inner
+    }
+
+    /// Same as [`ptr_from_conn_overlapped`] but for `Inner.event`.
+    unsafe fn ptr_from_event_overlapped(ptr: *mut OVERLAPPED) -> *const Inner {
+        (ptr as *mut Overlapped).wrapping_sub(3) as *const Inner
     }
 
     /// Issue a connection request with the specified overlapped operation.
@@ -349,6 +343,11 @@ fn ptr_from() {
         unsafe { Inner::ptr_from_write_overlapped(&inner.write as *const _ as *mut OVERLAPPED) },
         "`ptr_from_write_overlapped` incorrect"
     );
+    assert_eq!(
+        inner as *const Inner,
+        unsafe { Inner::ptr_from_event_overlapped(inner.event.as_ptr() as *mut OVERLAPPED) },
+        "`ptr_from_event_overlapped` incorrect"
+    );
 }
 
 // Concord: successful IOCP + selector association published atomically only after `add_handle`.
@@ -375,36 +374,8 @@ enum State {
     Err(io::Error),
 }
 
-// Odd tokens are for named pipes.
-// Concord: `TIMER_KEY` (1), `NAMED_PIPE_EVENT_KEY` (3), and `CONNECT_EX_KEY` (5) are reserved and
-// skipped across wrap-around.
-static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(5);
-
-pub(super) fn next_named_pipe_token_from(counter: &AtomicUsize) -> usize {
-    loop {
-        let token = counter.fetch_add(2, Relaxed).wrapping_add(2);
-        let reserved_connect_ex = {
-            #[cfg(feature = "net")]
-            {
-                token == super::CONNECT_EX_KEY
-            }
-            #[cfg(not(feature = "net"))]
-            {
-                false
-            }
-        };
-        if token != super::TIMER_KEY
-            && token != super::NAMED_PIPE_EVENT_KEY
-            && !reserved_connect_ex
-        {
-            return token;
-        }
-    }
-}
-
-pub(super) fn next_named_pipe_token() -> usize {
-    next_named_pipe_token_from(&NEXT_TOKEN)
-}
+// Odd keys dispatch through the embedded Overlapped callback, including after wrap-around.
+static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 
 fn would_block() -> io::Error {
     io::ErrorKind::WouldBlock.into()
@@ -543,6 +514,7 @@ impl FromRawHandle for NamedPipe {
                 connecting: AtomicBool::new(false),
                 read: Overlapped::new(read_done),
                 write: Overlapped::new(write_done),
+                event: Overlapped::new(event_done),
                 io: Mutex::new(Io {
                     assoc: None,
                     token: None,
@@ -682,7 +654,7 @@ impl Source for NamedPipe {
 
         if io.assoc.is_none() {
             let selector = registry.selector();
-            let inner_token = next_named_pipe_token();
+            let inner_token = NEXT_TOKEN.fetch_add(2, Relaxed).wrapping_add(2);
             selector.inner.cp.add_handle(inner_token, self)?;
             // Concord: publish the IOCP port and `Weak<SelectorInner>` together ONLY after
             // `add_handle` succeeds so a failed association leaves `io.assoc` as `None`.
@@ -1039,27 +1011,14 @@ fn write_done(status: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
 fn event_done(status: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
     let status = CompletionStatus::from_entry(status);
 
-    // Concord: reclaim the per-packet `Box<PostedEvent>` allocated by `deliver` (once per
-    // dequeued packet, during both live dispatch and `SelectorInner::drop` terminal drain).
-    // SAFETY: `deliver` posted `Box::into_raw(Box<PostedEvent>)` with `Overlapped` at offset 0
-    // under `NAMED_PIPE_EVENT_KEY`, and `classify_iocp_packet` dispatches each dequeued packet at
-    // most once.
-    let packet = unsafe { Box::from_raw(status.overlapped().cast::<PostedEvent>()) };
-
-    let io = packet.inner.io.lock().unwrap();
-
-    // Make sure the I/O handle is still registered with the selector.
-    if io.token.is_some() {
-        // This method is also called during `SelectorInner::drop` to perform
-        // cleanup. In this case, `events` is `None` and we don't need to track
-        // the event.
-        if let Some(events) = events {
-            // Concord: preserve exact full-width `Token` and `flags` captured at post time
-            // (matching upstream baseline semantics even across `reregister`).
-            events.push(Event {
-                flags: packet.flags,
-                data: usize::from(packet.token) as u64,
-            });
+    // SAFETY: each dequeued self-posted packet owns one Arc given to IOCP by `deliver`.
+    let me = unsafe { Arc::from_raw(Inner::ptr_from_event_overlapped(status.overlapped())) };
+    let io = me.io.lock().unwrap();
+    if let Some(events) = events {
+        if io.token.is_some() {
+            let mut event = Event::from_completion_status(status);
+            event.data >>= 1;
+            events.push(event);
         }
     }
 }
@@ -1073,7 +1032,7 @@ enum PipeReady {
 }
 
 // Concord: single delivery boundary for `NamedPipe` readiness notifications. Consumes the `me.io`
-// guard so direct pushes stay in-place while self-posted `PostedEvent` packets upgrade
+// guard so direct pushes stay in-place while self-posted packets upgrade
 // `Weak<SelectorInner>`, release `me.io`, call `selector.cp.post`, and drop `Arc<SelectorInner>`
 // strictly outside `me.io`.
 fn deliver(
@@ -1104,21 +1063,14 @@ fn deliver(
     // Release `me.io` strictly BEFORE `post` and BEFORE `selector` drops.
     drop(io);
 
-    let packet = Box::into_raw(Box::new(PostedEvent {
-        overlapped: Overlapped::new(event_done),
-        inner: Arc::clone(me),
-        token,
-        flags: ev.flags,
-    }));
-    let completion_status = Event {
-        flags: 0,
-        data: super::NAMED_PIPE_EVENT_KEY as u64,
-    }
-    .to_completion_status_with_overlapped(packet.cast::<Overlapped>());
-
-    if selector.cp.post(completion_status).is_err() {
-        // SAFETY: `post` failed, so IOCP never took ownership of `packet`.
-        drop(unsafe { Box::from_raw(packet) });
+    // Keep the upstream odd key encoding. IOCP stores a pointer-width key, leaving
+    // one fewer bit for the original token on this path.
+    ev.data = (ev.data << 1) | 1;
+    let status = ev.to_completion_status_with_overlapped(me.event.as_ptr() as *mut _);
+    let packet_ref = Arc::into_raw(Arc::clone(me));
+    if selector.cp.post(status).is_err() {
+        // SAFETY: IOCP did not enqueue the packet, so the reference still belongs to us.
+        drop(unsafe { Arc::from_raw(packet_ref) });
     }
 }
 

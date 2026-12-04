@@ -53,6 +53,9 @@ mod claims {
 
         fn addr(&self, ip: IpAddr) -> Option<Arc<str>>;
 
+        /// The accepted subnet route that holds `ip`, not a peer's own address.
+        fn subnet(&self, ip: IpAddr) -> Option<Arc<str>>;
+
         /// Whether the network routes subnets, which a name outside it may resolve into.
         fn has_subnets(&self) -> bool;
 
@@ -196,6 +199,7 @@ mod control {
     /// The host's view of a joined network and the runtime controls on it.
     #[async_trait]
     pub trait MeshControl: Send + Sync {
+        /// Carries the traffic sampled so far and asks for a new sample, which a later call returns.
         async fn status(&self) -> MeshStatus;
 
         /// Bumps whenever `status` may have changed (excluding live traffic counters).

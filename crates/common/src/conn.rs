@@ -59,6 +59,9 @@ pub struct ConnRecord {
     pub dns_queries: Box<[u64]>,
     pub upload: AtomicU64,
     pub download: AtomicU64,
+    /// How much of `upload` and `download` the usage ledger has already counted.
+    pub counted_upload: AtomicU64,
+    pub counted_download: AtomicU64,
     pub cancel: CancellationToken,
     /// Decided after the dial: a held connection is marked as it is listed.
     pub mitm: AtomicBool,
@@ -199,6 +202,8 @@ impl ConnRecord {
             dns_queries: Box::new([]),
             upload: AtomicU64::new(upload),
             download: AtomicU64::new(0),
+            counted_upload: AtomicU64::new(0),
+            counted_download: AtomicU64::new(0),
             cancel: CancellationToken::new(),
             mitm: AtomicBool::new(false),
             mitm_refused: AtomicBool::new(false),

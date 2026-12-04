@@ -107,6 +107,10 @@ fn a_tokio_sleep_never_ends_early_and_can_finish_sub_millisecond() {
     }
 }
 
+// This checks actual cross-thread wake and delivery latency. Scheduler contention can exceed
+// the latency bound even when the timer driver is correct, so the normal test suite skips it.
+// On a quiet Linux host, run:
+// cargo test -p concord-platform --test timer_deadline a_multi_thread_tokio_sleep_delivers_near_its_deadline -- --ignored --exact
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an exclusive or quiet Linux host; checks multi-thread timer delivery precision"]
