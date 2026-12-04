@@ -1,7 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -38,9 +38,15 @@ impl Foreign {
     }
 }
 
-impl Drop for Foreign {
-    fn drop(&mut self) {
-        self.closed.cancel();
+/// Takes a socket out under `state` and tells its reader once unlocked.
+fn retire(
+    mut state: MutexGuard<'_, ReplyState>,
+    take: impl FnOnce(&mut ReplyState) -> Option<Arc<Foreign>>,
+) {
+    let retired = take(&mut state);
+    drop(state);
+    if let Some(foreign) = retired {
+        foreign.closed.cancel();
     }
 }
 
@@ -113,6 +119,13 @@ enum ReplyState {
 }
 
 impl ReplyState {
+    fn take_primary(&mut self) -> Option<Arc<Foreign>> {
+        match self {
+            Self::Closed => None,
+            Self::Open(primary) => primary.take(),
+        }
+    }
+
     fn close(&mut self) -> Option<Arc<Foreign>> {
         match self {
             Self::Closed => None,
@@ -150,50 +163,36 @@ impl Reply {
     }
 
     fn retire_socket(&self, held: &Arc<Foreign>) {
-        let retired = {
-            let mut state = lock(&self.state);
-            match &mut *state {
-                ReplyState::Open(primary)
-                    if primary.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, held)) =>
-                {
-                    primary.take()
-                }
-                _ => None,
-            }
-        };
-        if let Some(foreign) = retired {
-            foreign.closed.cancel();
-        }
+        self.retire_if(held, || true);
     }
 
     /// Retires only the expired primary socket while leaving `Reply` open so a multi-destination
     /// session keeps answering from other sources and cleanly rebinds the primary on later traffic.
     fn retire_idle_socket(&self, held: &Arc<Foreign>, now_ms: u64) -> bool {
-        let retired = {
-            let mut state = lock(&self.state);
-            let ReplyState::Open(primary) = &mut *state else {
-                return true;
-            };
-            if !primary.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, held)) {
-                return true;
-            }
-            let idle_ms = u64::try_from(FOREIGN_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
-            if now_ms.saturating_sub(held.last_active_ms.load(Ordering::Acquire)) < idle_ms {
-                return false;
-            }
-            primary.take()
+        let idle_ms = u64::try_from(FOREIGN_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+        self.retire_if(held, || {
+            now_ms.saturating_sub(held.last_active_ms.load(Ordering::Acquire)) >= idle_ms
+        })
+    }
+
+    /// False only when `held` is still the primary socket and `due` keeps it.
+    fn retire_if(&self, held: &Arc<Foreign>, due: impl FnOnce() -> bool) -> bool {
+        let state = lock(&self.state);
+        let ReplyState::Open(Some(primary)) = &*state else {
+            return true;
         };
-        if let Some(foreign) = retired {
-            foreign.closed.cancel();
+        if !Arc::ptr_eq(primary, held) {
+            return true;
         }
+        if !due() {
+            return false;
+        }
+        retire(state, ReplyState::take_primary);
         true
     }
 
     fn close(&self) {
-        let retired = lock(&self.state).close();
-        if let Some(foreign) = retired {
-            foreign.closed.cancel();
-        }
+        retire(lock(&self.state), ReplyState::close);
     }
 }
 
@@ -237,13 +236,7 @@ impl UdpReply for Reply {
             let poll = held.socket.poll_send(cx, payload).map_ok(drop);
             match &poll {
                 Poll::Ready(Ok(())) => held.touch(self.table.now_ms()),
-                Poll::Ready(Err(_)) => {
-                    let retired = primary.take();
-                    drop(state);
-                    if let Some(foreign) = retired {
-                        foreign.closed.cancel();
-                    }
-                }
+                Poll::Ready(Err(_)) => retire(state, ReplyState::take_primary),
                 Poll::Pending => {}
             }
             return poll;
@@ -518,6 +511,49 @@ mod tests {
             .unwrap()
             .unwrap();
         buf.get(..n).unwrap().to_vec()
+    }
+
+    #[tokio::test]
+    async fn tproxy_closes_the_sockets_it_answered_from_when_the_session_ends() {
+        let (mut table, transparent, _) = test_table(1);
+        let (tasks, scope) = table.tasks.child_scope(table.cancel.child_token());
+        Arc::get_mut(&mut table).unwrap().tasks = tasks;
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = client_socket.local_addr().unwrap();
+        let destination = "203.0.113.9:5353".parse().unwrap();
+        let entry = Reply::new(&table, destination, client);
+
+        let reply = entry.open_session().unwrap();
+        send_reply(reply.as_ref(), b"first", destination)
+            .await
+            .unwrap();
+        assert_eq!(recv_packet(&client_socket).await, b"first");
+        assert_eq!(quota_used(&table.quota), 1);
+
+        reply.session_ended();
+        assert_eq!(
+            send_reply(reply.as_ref(), b"late", destination)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        scope.close();
+        tokio::time::timeout(Duration::from_secs(2), scope.wait())
+            .await
+            .expect("session end must join the reply socket reader");
+        assert_eq!(quota_used(&table.quota), 0);
+
+        let next_reply = entry.open_session().unwrap();
+        send_reply(next_reply.as_ref(), b"second", destination)
+            .await
+            .unwrap();
+        assert_eq!(recv_packet(&client_socket).await, b"second");
+        assert_eq!(transparent.bound.load(Ordering::SeqCst), 2);
+        next_reply.session_ended();
+        tokio::time::timeout(Duration::from_secs(2), scope.wait())
+            .await
+            .expect("the second reply reader must also exit");
     }
 
     #[tokio::test]
@@ -829,5 +865,20 @@ mod tests {
         r1.session_ended();
         r3.session_ended();
         table.cancel.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn descriptor_pressure_refuses_both_kinds_of_reply_socket() {
+        let (mut table, transparent, _) = test_table(4);
+        Arc::get_mut(&mut table).unwrap().fd_pressure =
+            Arc::new(FdPressure::with_limit_source(Box::new(|| Some(1))));
+        let destination = "203.0.113.9:5353".parse().unwrap();
+        let other = "203.0.113.10:5353".parse().unwrap();
+        let reply = Reply::new(&table, destination, "127.0.0.1:9".parse().unwrap());
+        for from in [destination, other] {
+            assert!(send_reply(reply.as_ref(), b"x", from).await.is_err());
+            assert_eq!(transparent.bound.load(Ordering::SeqCst), 0, "{from}");
+        }
     }
 }

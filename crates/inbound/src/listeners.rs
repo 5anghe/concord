@@ -4,15 +4,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use concord_common::quota::{OwnedQuotaGuard, Quota};
-use concord_common::serve::{InboundCx, ReloadOutcome, RunningUdpEndpoint};
+use concord_common::serve::{
+    HeldUdp, InboundCx, ReloadOutcome, RunningUdpEndpoint, ServeFuture, UdpServe,
+};
 use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
 use concord_platform::FdPressure;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::task::JoinError;
 use tokio::time::timeout;
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::DropGuard;
 
 use crate::accept::accept_loop;
 use crate::bind::{BindHost, BindKey, bind_tcp, bind_udp, bind_udp_alone, resolve_host};
@@ -47,19 +49,22 @@ struct Port {
     slot: Arc<Slot>,
     tasks: Tasks,
     endpoint: Option<RunningUdpEndpoint>,
-    cancel: DropGuard,
-    handles: Vec<JoinHandle<()>>,
+    _cancel: DropGuard,
+    stopped: ServeFuture,
 }
 
 async fn drain_stops(ports: Vec<Port>) {
-    let mut handles = Vec::new();
-    for port in ports {
-        drop(port.endpoint);
-        drop(port.cancel);
-        handles.extend(port.handles);
+    // Drop every endpoint and cancellation guard before waiting for any port.
+    let draining: Vec<_> = ports.into_iter().map(|port| port.stopped).collect();
+    for stopped in draining {
+        stopped.await;
     }
-    for handle in handles {
-        let _ = handle.await;
+}
+
+fn owner_cancellation(err: JoinError) -> JoinError {
+    match err.try_into_panic() {
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(cancelled) => cancelled,
     }
 }
 
@@ -172,7 +177,6 @@ impl Listeners {
         tls: Option<Arc<dyn TlsDialer>>,
         tasks: Tasks,
     ) -> Vec<ListenError> {
-        let mut running = self.running.clone().lock_owned().await;
         let snapshot = Arc::new(Snapshot {
             handler,
             policy: Arc::new(Policy::from_spec(spec)),
@@ -180,6 +184,7 @@ impl Listeners {
         });
         let mut errors = Vec::new();
         let wants = collect_wants(spec, named, &mut errors);
+        let mut running = self.running.clone().lock_owned().await;
         let runtime = self.runtime.clone();
         let owner = tasks.clone();
         owner
@@ -190,40 +195,32 @@ impl Listeners {
             })
             .await
             .unwrap_or_else(|err| {
-                if err.is_panic() {
-                    std::panic::resume_unwind(err.into_panic());
-                }
-                let mut errors: Vec<_> = ListenerKind::ALL
-                    .into_iter()
-                    .filter_map(|kind| {
-                        let port = spec.port(kind)?;
-                        Some(ListenError::new(
-                            ListenerId::Global(kind),
-                            kind.label(),
-                            port.to_string(),
-                            io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "listener owner runtime stopped",
-                            ),
-                        ))
-                    })
-                    .collect();
-                if errors.is_empty() {
-                    errors.push(ListenError::new(
-                        ListenerId::Default("reload"),
-                        "profile listener",
-                        "owner runtime".to_string(),
-                        io::Error::new(io::ErrorKind::Interrupted, err),
-                    ));
-                }
-                errors
+                let err = owner_cancellation(err);
+                vec![ListenError::new(
+                    ListenerId::Default("reload"),
+                    "profile listener",
+                    "owner runtime".to_string(),
+                    io::Error::new(io::ErrorKind::Interrupted, err),
+                )]
             })
     }
 
-    pub async fn stop_all(&self) {
-        let mut running = self.running.lock().await;
-        let stopped = running.drain().flat_map(|(_, ports)| ports).collect();
-        drain_stops(stopped).await;
+    /// Stop on the caller's lifecycle runtime, which must remain active through the drain.
+    pub async fn stop_all(&self, owner: &Tasks) {
+        let mut running = self.running.clone().lock_owned().await;
+        if running.is_empty() {
+            return;
+        }
+        if let Err(err) = owner
+            .spawn_to_end_join(async move {
+                drain_stops(running.drain().flat_map(|(_, ports)| ports).collect()).await;
+                drop(running);
+            })
+            .await
+        {
+            let err = owner_cancellation(err);
+            tracing::warn!(%err, "listener owner runtime stopped before draining listeners");
+        }
     }
 
     pub async fn bound(&self) -> Vec<Bound> {
@@ -247,6 +244,17 @@ impl Listeners {
             .get(id)
             .map(|ports| ports.iter().map(|port| port.local).collect())
             .unwrap_or_default()
+    }
+}
+
+fn bound_addr(tcp: Option<SocketAddr>, udp: Option<&UdpSocket>) -> io::Result<SocketAddr> {
+    match (tcp, udp) {
+        (Some(local), _) => Ok(local),
+        (None, Some(udp)) => udp.local_addr(),
+        (None, None) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no network to listen on",
+        )),
     }
 }
 
@@ -299,17 +307,17 @@ impl ListenerRuntime {
                 pending.push((want, port.key));
                 rebinds.push(port);
             } else {
-                remaining.push((want, port, live));
+                remaining.push((port.slot.clone(), live));
+                running.entry(want.id.clone()).or_default().push(port);
             }
         }
         drain_stops(rebinds).await;
 
-        let mut started = Vec::new();
         for (want, key) in pending {
             match self.start(&want, key, tasks, &snapshot) {
                 Ok(port) => {
                     tracing::info!("{} proxy listening at: {}", want.label, port.local);
-                    started.push((want, port));
+                    running.entry(want.id.clone()).or_default().push(port);
                 }
                 Err(err) => {
                     let error =
@@ -320,12 +328,8 @@ impl ListenerRuntime {
             }
         }
         self.shared.publish(snapshot);
-        for (want, port, live) in remaining {
-            port.slot.store(live);
-            running.entry(want.id.clone()).or_default().push(port);
-        }
-        for (want, port) in started {
-            running.entry(want.id.clone()).or_default().push(port);
+        for (slot, live) in remaining {
+            slot.store(live);
         }
         errors
     }
@@ -386,16 +390,7 @@ impl ListenerRuntime {
             (Udp::Plain | Udp::Endpoint, None) => Some(bind_udp_alone(&bind)?),
             _ => None,
         };
-        let local = match (tcp_local, &udp) {
-            (Some(local), _) => local,
-            (None, Some(udp)) => udp.local_addr()?,
-            (None, None) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "no network to listen on",
-                ));
-            }
-        };
+        let local = bound_addr(tcp_local, udp.as_ref())?;
         let transparent_udp = match transparent
             .clone()
             .filter(|_| sockets.udp == Udp::Transparent)
@@ -416,21 +411,24 @@ impl ListenerRuntime {
 
         let live = self.live(want, bind.mark, tasks, snapshot);
         let slot = Arc::new(Slot::new(live.clone()));
-        let cancel = CancellationToken::new();
+        let cancel = tasks.child_token();
         let mut handles = Vec::new();
-        let mut endpoint = None;
-        match (udp, want.service.endpoint()) {
+        let (endpoint, udp_stopped) = match (udp, want.service.endpoint()) {
             (Some(socket), Some(service)) => {
-                let (running, run) = service.start(socket.into_std()?, live.cx.clone())?;
-                handles.push(tasks.spawn(run));
-                endpoint = Some(running);
+                let (running, serve) = service.start(socket.into_std()?, live.cx.clone())?;
+                (Some(running), Some(serve.spawn(tasks)))
             }
             (Some(socket), None) => {
-                let out = UdpOut::new(Arc::new(socket), tasks.clone());
-                handles.push(tasks.spawn(crate::udp::run(slot.clone(), out, cancel.clone())));
+                let (socket, released) = HeldUdp::new(socket);
+                let out = UdpOut::new(socket, tasks.with_stop(cancel.clone()));
+                let run = crate::udp::run(slot.clone(), out, cancel.clone());
+                (
+                    None,
+                    Some(UdpServe::with_release(Box::pin(run), released).spawn(tasks)),
+                )
             }
-            (None, _) => {}
-        }
+            (None, _) => (None, None),
+        };
         if let Some((transparent, socket)) = transparent_udp {
             handles.push(tasks.spawn(crate::tproxy_udp::run(
                 slot.clone(),
@@ -476,8 +474,13 @@ impl ListenerRuntime {
             slot,
             tasks: tasks.clone(),
             endpoint,
-            cancel: cancel.drop_guard(),
-            handles,
+            _cancel: cancel.drop_guard(),
+            stopped: Box::pin(async move {
+                for handle in handles {
+                    let _ = handle.await;
+                }
+                let _ = futures_util::future::OptionFuture::from(udp_stopped).await;
+            }),
         })
     }
 }
@@ -672,12 +675,12 @@ mod tests {
     use std::time::Duration;
 
     use concord_common::serve::{
-        OnUdp, Protocol, ServeFuture, UdpEndpoint, UdpEndpointService, UdpReload,
+        OnUdp, Protocol, StartedUdp, UdpEndpoint, UdpEndpointService, UdpReload,
     };
     use concord_common::{BoxStream, FlowMeta, UdpFlow, UdpPayload, UdpReply};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UdpSocket;
     use tokio::sync::{Notify, watch};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
 
@@ -725,7 +728,7 @@ mod tests {
             self: Arc<Self>,
             socket: StdUdpSocket,
             cx: Arc<InboundCx>,
-        ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+        ) -> io::Result<StartedUdp<UdpReload<Self>>> {
             socket.set_nonblocking(true)?;
             let socket = UdpSocket::from_std(socket)?;
             let key = self.key;
@@ -762,7 +765,7 @@ mod tests {
                     }
                 }
             });
-            Ok((reload, fut))
+            Ok((reload, UdpServe::in_task(fut)))
         }
     }
 
@@ -804,7 +807,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_reconcile_mid_rebind_commits_complete_new_generation() {
+    async fn same_address_reload_waits_for_the_last_udp_holder() {
+        let listeners = Listeners::new();
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let want = named_want(
+            &ListenSpec::default(),
+            named_endpoint("rebind", addr, b"new", 1, None),
+        );
+        let id = want.id.clone();
+        let snapshot = listeners.runtime.shared.load();
+        let cancel = tasks.child_token();
+        let (held, released) = HeldUdp::new(socket);
+        let tracker = tokio_util::task::TaskTracker::new();
+        let serving = Tasks::current(tracker.clone(), cancel.clone());
+        let stopped =
+            UdpServe::with_release(Box::pin(std::future::pending()), released).spawn(&serving);
+        cancel.cancel();
+        tracker.close();
+        timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .unwrap();
+        // The cancelled service is gone. Only the external holder has the descriptor.
+        let port = Port {
+            key: PortKey {
+                bind: want.binds[0],
+                sockets: Sockets {
+                    tcp: Tcp::None,
+                    udp: Udp::Plain,
+                },
+            },
+            local: addr,
+            slot: Arc::new(Slot::new(
+                listeners.runtime.live(&want, 0, &tasks, &snapshot),
+            )),
+            tasks: tasks.clone(),
+            endpoint: None,
+            _cancel: cancel.drop_guard(),
+            stopped,
+        };
+        let mut running = HashMap::from([(id, vec![port])]);
+        let mut reload = std::pin::pin!(listeners.runtime.reconcile(
+            &mut running,
+            vec![want],
+            snapshot,
+            &tasks,
+            Vec::new(),
+        ));
+        assert!(
+            futures_util::poll!(&mut reload).is_pending(),
+            "reload attempted to bind while the old UDP socket was still held"
+        );
+        drop(held);
+        assert!(
+            timeout(Duration::from_secs(2), reload)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(udp_roundtrip(addr, b"ping").await, b"new:ping");
+    }
+
+    #[tokio::test]
+    async fn cancelling_reload_and_stop_preserve_port_ownership() {
         let listeners = Listeners::new();
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = CancellationToken::new();
@@ -857,7 +923,13 @@ mod tests {
         };
         let named2 = vec![
             named_endpoint("ep-applied", applied_addr, b"v2", 1, None),
-            named_endpoint("ep-rebind", rebind_addr, b"v2", 2, None),
+            named_endpoint(
+                "ep-rebind",
+                rebind_addr,
+                b"v2",
+                2,
+                Some((entered.clone(), release.clone())),
+            ),
         ];
 
         let mut fut =
@@ -908,7 +980,28 @@ mod tests {
                 .verify(b"u2", b"p2")
         );
 
-        listeners.stop_all().await;
+        let mut stop = Box::pin(listeners.stop_all(&tasks));
+        tokio::select! {
+            () = &mut stop => panic!("stop finished while the old endpoint held its socket"),
+            result = timeout(Duration::from_secs(2), entered.notified()) => result.unwrap(),
+        }
+        drop(stop);
+        assert!(
+            listeners.running.try_lock().is_err(),
+            "dropping stop_all unlocked the live endpoint"
+        );
+        release.notify_one();
+
+        let named = vec![named_endpoint("ep-rebind", rebind_addr, b"v3", 3, None)];
+        let errors = timeout(
+            Duration::from_secs(2),
+            listeners.reconcile_with(&ListenSpec::default(), named, h2, None, tasks.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(errors.is_empty(), "same-port reload failed: {errors:?}");
+        assert_eq!(udp_roundtrip(rebind_addr, b"hi").await, b"v3:hi");
+        listeners.stop_all(&tasks).await;
         tracker.close();
         timeout(Duration::from_secs(2), tracker.wait())
             .await
@@ -973,7 +1066,7 @@ mod tests {
             .collect();
         assert_eq!(kinds, [ListenerKind::Http]);
         assert_eq!(udp_roundtrip(rebind_addr, b"ok").await, b"v2:ok");
-        listeners.stop_all().await;
+        listeners.stop_all(&tasks).await;
         tracker.close();
         timeout(Duration::from_secs(2), tracker.wait())
             .await
@@ -1002,12 +1095,13 @@ mod tests {
         });
         let spec = ListenSpec {
             http_port: Some(0),
+            socks_port: Some(0),
             ..Default::default()
         };
 
-        let errors = listeners.reconcile(&spec, handler, tasks).await;
+        let errors = listeners.reconcile(&spec, handler, tasks.clone()).await;
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].kind(), Some(ListenerKind::Http));
+        assert_eq!(errors[0].id, ListenerId::Default("reload"));
         assert_eq!(errors[0].source.kind(), io::ErrorKind::Interrupted);
         assert!(listeners.bound().await.is_empty());
     }
@@ -1062,8 +1156,9 @@ mod tests {
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
+        let port = concord_test_support::port_to_bind_later();
         let spec = ListenSpec {
-            tproxy_port: Some(0),
+            tproxy_port: Some(port),
             ..Default::default()
         };
 
@@ -1075,6 +1170,7 @@ mod tests {
             1,
             "transparent UDP bind failure must report error"
         );
+        assert_eq!(errors[0].source.kind(), io::ErrorKind::PermissionDenied);
         assert!(
             listeners.bound().await.is_empty(),
             "failed TProxy port must not be published as TCP-only"
@@ -1087,7 +1183,7 @@ mod tests {
 
         // Recovering transparent UDP allows the next reload to bind and publish the TProxy port.
         transparent.fail_udp.store(false, Ordering::SeqCst);
-        let errors = listeners.reconcile(&spec, handler, tasks).await;
+        let errors = listeners.reconcile(&spec, handler, tasks.clone()).await;
         assert!(
             errors.is_empty(),
             "retry after recovery must succeed: {errors:?}"
@@ -1095,8 +1191,14 @@ mod tests {
         let bound = listeners.bound().await;
         assert_eq!(bound.len(), 1);
         assert_eq!(bound[0].kind, ListenerKind::TProxy);
+        assert_eq!(bound[0].addr.port(), port);
+        assert!(
+            std::net::UdpSocket::bind(bound[0].addr).is_err(),
+            "retried TProxy port must own its UDP socket"
+        );
 
-        listeners.stop_all().await;
+        listeners.stop_all(&tasks).await;
+        std::net::UdpSocket::bind(bound[0].addr).expect("stop must release the UDP port");
         tracker.close();
         timeout(Duration::from_secs(2), tracker.wait())
             .await
@@ -1118,7 +1220,7 @@ mod tests {
             mixed_port: Some(0),
             ..Default::default()
         };
-        let errors = listeners.reconcile(&spec, handler, tasks).await;
+        let errors = listeners.reconcile(&spec, handler, tasks.clone()).await;
         assert!(errors.is_empty(), "{errors:?}");
         let addr = listeners.bound().await[0].addr;
         let base_tasks = tracker.len();
@@ -1184,7 +1286,7 @@ mod tests {
         drop(stall2);
         drop(admitted);
         drop(second);
-        listeners.stop_all().await;
+        listeners.stop_all(&tasks).await;
         tracker.close();
         timeout(Duration::from_secs(2), tracker.wait())
             .await
@@ -1308,6 +1410,42 @@ mod tests {
             "handler 2 received a connection authenticated under policy 1"
         );
         assert!(h1.hits.load(Ordering::SeqCst) + h2.hits.load(Ordering::SeqCst) > 0);
-        listeners.stop_all().await;
+        listeners.stop_all(&tasks).await;
+    }
+
+    #[test]
+    fn the_default_handshake_quota_is_the_descriptor_ceiling() {
+        let ceiling = concord_platform::fd_pressure_ceiling().unwrap_or(u64::MAX);
+        assert_eq!(default_handshake_quota().limit(), ceiling);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_accept_under_descriptor_pressure_is_closed() {
+        let mut listeners = Listeners::new();
+        Arc::get_mut(&mut listeners.runtime).unwrap().fd_pressure =
+            Arc::new(FdPressure::with_limit_source(Box::new(|| Some(1))));
+        let spec = ListenSpec {
+            http_port: Some(concord_test_support::port_to_bind_later()),
+            ..Default::default()
+        };
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let errors = listeners.reconcile(&spec, handler, tasks.clone()).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let addr = listeners.bound().await[0].addr;
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", addr.port()))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("a pressured accept must be closed");
+        assert!(!matches!(read, Ok(1..)));
+        listeners.stop_all(&tasks).await;
     }
 }

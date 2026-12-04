@@ -8,9 +8,11 @@ mod runtime;
 mod smart;
 pub mod sniff;
 pub mod table;
+mod target;
 mod tcp;
 mod udp;
 mod upstream;
+mod usage;
 
 use concord_common::intercept;
 
@@ -20,6 +22,7 @@ pub use runtime::{
     DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, RouteExplanation, Runtime, Tunnel, TunnelStatus,
 };
 pub use table::{ConnTable, Registration, Tracked};
+pub use usage::{SLOT_SECONDS, UsageBytes, UsageKey};
 
 #[cfg(test)]
 pub(crate) fn test_tasks() -> concord_common::Tasks {

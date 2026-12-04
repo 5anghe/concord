@@ -381,52 +381,6 @@ pub fn start_fake(options: &TunOptions, recorder: Recorder) -> io::Result<Starti
     ))
 }
 
-#[cfg(target_os = "linux")]
-struct Gated {
-    inner: crate::runner::BoxedBackend,
-    gate: Arc<crate::route::fake::Gate>,
-    done: usize,
-}
-
-#[cfg(target_os = "linux")]
-#[async_trait::async_trait]
-impl crate::route::RouteBackend for Gated {
-    async fn apply(&mut self, op: crate::route::Op, step: &crate::route::Step) -> io::Result<()> {
-        let result = self.inner.apply(op, step).await;
-        if op == self.gate.op {
-            if self.done == self.gate.at {
-                self.gate.reached.notify_one();
-                self.gate.release.notified().await;
-            }
-            self.done += 1;
-        }
-        result
-    }
-
-    async fn sweep_rules(
-        &mut self,
-        range: crate::route::RuleRange,
-    ) -> io::Result<crate::route::Swept> {
-        self.inner.sweep_rules(range).await
-    }
-}
-
-/// A real start whose route backend holds at `gate`, counting only applied steps.
-#[cfg(target_os = "linux")]
-pub fn start_gated(
-    options: &TunOptions,
-    deps: TunDeps,
-    gate: Arc<crate::route::fake::Gate>,
-) -> Starting {
-    TunRunner::start_wrapped(options, deps, move |inner| {
-        Box::new(Gated {
-            inner,
-            gate,
-            done: 0,
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

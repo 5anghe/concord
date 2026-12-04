@@ -154,13 +154,24 @@ impl Slot {
 }
 
 /// Who a proxy client proved to be: the user it named, or the host itself, which names none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Client {
     pub(crate) user: Option<Arc<str>>,
     pub(crate) host: bool,
 }
 
+impl Default for Client {
+    fn default() -> Self {
+        Self::ANONYMOUS
+    }
+}
+
 impl Client {
+    pub(crate) const ANONYMOUS: Self = Client {
+        user: None,
+        host: false,
+    };
+
     pub(crate) fn host() -> Self {
         Client {
             user: None,

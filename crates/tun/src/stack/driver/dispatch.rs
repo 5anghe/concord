@@ -145,7 +145,6 @@ impl<D: Device> Driver<D> {
         let src = SocketAddr::new(view.src, src_port);
         let dst = SocketAddr::new(view.dst, dst_port);
         self.pool.stats.udp_packets.fetch_add(1, Ordering::Relaxed);
-        let reply = self.udp.reply_for(src);
         if Self::hijacks(self.dns.as_deref(), dst) {
             self.pool.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
             if let Some(dns) = self.dns.as_ref() {
@@ -161,6 +160,7 @@ impl<D: Device> Driver<D> {
             }
             return;
         }
+        let reply = self.udp.reply_for(src);
         self.sink
             .udp(flow_key(Network::Udp, src, dst), payload, reply);
     }

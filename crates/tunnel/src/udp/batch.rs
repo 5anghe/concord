@@ -162,13 +162,6 @@ pub(super) fn forget_round_flow() {
     drop(forgotten);
 }
 
-pub(super) fn batch_target(session: &Session, target: &Address) -> Option<SocketAddr> {
-    match target {
-        Address::Socket(dst) if session.inner.batches() => Some(*dst),
-        _ => None,
-    }
-}
-
 /// True when the datagram now waits for the end of the round.
 pub(super) fn stage(
     inner: &Arc<Inner>,

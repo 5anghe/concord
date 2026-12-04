@@ -55,6 +55,7 @@ mio = { workspace = true }
 rtnetlink = { workspace = true }
 
 [dev-dependencies]
+concord-test-support = { workspace = true }
 concord-tun = { path = ".", features = ["testing"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 smoltcp = { workspace = true, features = [

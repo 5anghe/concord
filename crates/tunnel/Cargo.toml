@@ -18,6 +18,7 @@ concord-group = { workspace = true }
 concord-net = { workspace = true }
 concord-platform = { workspace = true }
 concord-rules = { workspace = true }
+bytes = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }

@@ -18,10 +18,9 @@ pub(crate) mod testdata;
 #[cfg(test)]
 mod testkit;
 
-pub use dispatcher::{
-    Dispatcher, DispatcherConfig, QuicPlan, SniffTarget, SnifferEntry, SnifferKind,
-};
-pub use quic::{QUIC_WAIT, QuicSniffer, SniffOutcome};
+pub(crate) use dispatcher::QuicPlan;
+pub use dispatcher::{Dispatcher, DispatcherConfig, SniffTarget, SnifferEntry, SnifferKind};
+pub(crate) use quic::{QUIC_WAIT, QuicSniffer, SniffOutcome};
 
 pub trait DomainMatch: Send + Sync {
     fn matches(&self, domain: &str) -> bool;

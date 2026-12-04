@@ -250,7 +250,7 @@ async fn a_session_that_outlives_its_listener_does_not_hold_the_udp_port() {
         .unwrap();
     wait_for(|| !lock(&sessions.replies).is_empty()).await;
 
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 
     std::net::UdpSocket::bind(tcp).expect("the stopped listener still holds its UDP port");
 }
@@ -445,7 +445,7 @@ async fn closing_control_connection_rejects_in_flight_replies_and_frees_relay_po
         late.is_err(),
         "late reply reached client after control close"
     );
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -528,7 +528,7 @@ async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
     assert_eq!(reply, [5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
     assert!(read_to_close(&mut control).await.is_empty());
     assert_eq!(fake.datagram_count(), 0);
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -701,7 +701,7 @@ async fn dynamic_lan_deny_drops_bound_datagrams_and_reload_preserves_unverified_
         [5, 2, 0, 1, 0, 0, 0, 0, 0, 0]
     );
     assert!(read_to_close(&mut skip_ctrl).await.is_empty());
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -744,5 +744,5 @@ async fn authenticated_handshake_allows_cross_ip_after_policy_reload() {
     assert_eq!(relay.ip(), tcp.ip());
     assert_ne!(relay.port(), 0);
     drop(auth_ctrl);
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }

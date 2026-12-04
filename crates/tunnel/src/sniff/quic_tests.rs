@@ -153,7 +153,9 @@ fn captured_handshakes() {
                 let mode = format!("{} stale={stale} order={n}", vector.name);
                 assert!(q.finished(), "{mode}");
                 assert_eq!(
-                    q.into_outcome().as_ref().map(SniffOutcome::host),
+                    q.take_outcome()
+                        .as_ref()
+                        .map(|outcome| outcome.host.as_str()),
                     Some(vector.domain),
                     "{mode}"
                 );
@@ -168,7 +170,9 @@ fn coalesced_initial_packets() {
     let mut q = sniffer();
     q.feed(&joined);
     assert_eq!(
-        q.into_outcome().as_ref().map(SniffOutcome::host),
+        q.take_outcome()
+            .as_ref()
+            .map(|outcome| outcome.host.as_str()),
         Some("quic.nginx.org")
     );
 }
@@ -178,7 +182,7 @@ fn invalid_packet_finishes_without_a_result() {
     let mut q = sniffer();
     q.feed(&unhex("00000000000000000000"));
     assert!(q.finished());
-    assert!(q.into_outcome().is_none());
+    assert!(q.take_outcome().is_none());
 }
 
 #[test]
@@ -188,7 +192,9 @@ fn a_finished_sniffer_ignores_further_packets() {
     assert!(q.finished());
     q.feed(&unhex(QUIC_CLOUDFLARE[0]));
     assert_eq!(
-        q.into_outcome().as_ref().map(SniffOutcome::host),
+        q.take_outcome()
+            .as_ref()
+            .map(|outcome| outcome.host.as_str()),
         Some("www.google.com")
     );
 }
@@ -361,7 +367,9 @@ fn continues_after_a_delayed_packet_outside_the_reconstruction_window() {
     let (next, _) = protected_initial(&V1, dest_conn_id, &labels, 201, 1, &crypto_frame(0, &hello));
     q.feed(&next);
     assert_eq!(
-        q.into_outcome().as_ref().map(SniffOutcome::host),
+        q.take_outcome()
+            .as_ref()
+            .map(|outcome| outcome.host.as_str()),
         Some("example.com")
     );
 }
@@ -387,7 +395,9 @@ fn every_version_decodes_a_generated_initial() {
             let mut q = sniffer();
             q.feed(&packet);
             assert_eq!(
-                q.into_outcome().as_ref().map(SniffOutcome::host),
+                q.take_outcome()
+                    .as_ref()
+                    .map(|outcome| outcome.host.as_str()),
                 Some("generated.example"),
                 "{:#x}",
                 version.id
@@ -409,7 +419,9 @@ fn retry_and_short_header_packets_consume_the_rest_of_the_datagram() {
     let mut q = sniffer();
     q.feed(&datagram);
     assert_eq!(
-        q.into_outcome().as_ref().map(SniffOutcome::host),
+        q.take_outcome()
+            .as_ref()
+            .map(|outcome| outcome.host.as_str()),
         Some("retry.example")
     );
 
@@ -417,7 +429,7 @@ fn retry_and_short_header_packets_consume_the_rest_of_the_datagram() {
     let mut q = sniffer();
     q.feed(&retry);
     assert!(!q.finished());
-    assert!(q.into_outcome().is_none());
+    assert!(q.take_outcome().is_none());
 
     let mut q = sniffer();
     q.feed(&[0x40, 1, 2, 3]);
@@ -454,7 +466,7 @@ fn frames_other_than_the_initial_set_are_rejected() {
 }
 
 #[test]
-fn completing_or_closing_drops_reassembly_state_and_keys() {
+fn completing_drops_reassembly_state_and_keys() {
     let first = unhex(QUIC_NGINX[0]);
     let second = unhex(QUIC_NGINX[1]);
 
@@ -467,13 +479,6 @@ fn completing_or_closing_drops_reassembly_state_and_keys() {
     ));
     q.feed(&second);
     assert!(matches!(&q.state, QuicState::Found(h) if h == "quic.nginx.org"));
-
-    // Explicit close transitions to Closed and drops Reassembler.
-    let mut q = sniffer();
-    q.feed(&first);
-    q.close();
-    assert!(matches!(q.state, QuicState::Closed));
-    assert!(q.into_outcome().is_none());
 
     // Invalid SNI (IP literal) is rejected at outcome construction.
     let dest_conn_id = [3u8; 8];
@@ -490,7 +495,7 @@ fn completing_or_closing_drops_reassembly_state_and_keys() {
     let mut q = sniffer();
     q.feed(&pkt);
     assert!(q.finished());
-    assert!(q.into_outcome().is_none());
+    assert!(q.take_outcome().is_none());
 }
 
 #[test]

@@ -28,8 +28,7 @@ pub async fn accept_loop(
     accept_loop_with(|| listener.accept(), cancel, on_accept).await;
 }
 
-#[doc(hidden)]
-pub async fn accept_loop_with<T, F, Fut>(
+async fn accept_loop_with<T, F, Fut>(
     mut accept: F,
     cancel: CancellationToken,
     mut on_accept: impl FnMut(T, SocketAddr),

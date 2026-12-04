@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use concord_common::addr::unmap;
 use concord_common::sync::lock;
-use concord_common::task::until_cancelled;
 use concord_common::{
     Address, FlowHandler, InboundInfo, InboundKind, PacketBuf, UdpAssoc, UdpFlow, UdpPayload,
     UdpReply, next_conn,
@@ -16,7 +15,6 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::coop::consume_budget;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use crate::accept::next_backoff;
 use crate::bind::{bind_udp_ephemeral, ephemeral_addr};
@@ -85,7 +83,6 @@ struct RelayOut {
     deadline: Mutex<Instant>,
     waiters: Mutex<Vec<Waker>>,
     want_write: Notify,
-    done: CancellationToken,
     tunnel_assoc: Arc<dyn UdpAssoc>,
 }
 
@@ -100,31 +97,23 @@ impl RelayOut {
             deadline: Mutex::new(idle_deadline()),
             waiters: Mutex::new(Vec::new()),
             want_write: Notify::new(),
-            done: CancellationToken::new(),
             tunnel_assoc,
         })
     }
 
+    /// An expired deadline refuses every send and datagram, so it is set before the tunnel side
+    /// is closed; taking the lock also waits out a send in progress.
     fn stop(&self) {
-        if self.done.is_cancelled() {
-            return;
-        }
         *lock(&self.deadline) = Instant::now();
-        self.finish();
-    }
-
-    fn finish(&self) {
         self.tunnel_assoc.close();
-        self.done.cancel();
         wake_all(&self.waiters);
     }
 
-    async fn watch_idle(&self) {
+    async fn idle_expired(&self) {
         loop {
             let deadline = *lock(&self.deadline);
             tokio::time::sleep_until(deadline).await;
             if self.active_deadline().is_none() {
-                self.finish();
                 return;
             }
         }
@@ -466,14 +455,23 @@ impl DedicatedRelay {
         let closed = async {
             tokio::select! {
                 biased;
-                () = out.watch_idle() => {}
-                () = watch_control_until_closed(&mut control) => out.stop(),
+                () = out.idle_expired() => {}
+                () = watch_control_until_closed(&mut control) => {}
             }
+            Err::<(), ()>(())
         };
-        tokio::join!(
+        // `closed` ends the group by failing it. `try_join!` rotates which branch it polls first,
+        // so a busy receive cannot keep spending the task's budget ahead of `closed`.
+        let _ = tokio::try_join!(
             closed,
-            until_cancelled(&out.done, out.drive_writable(&self.socket)),
-            until_cancelled(&out.done, self.assoc.receive(&self.socket, out)),
+            async {
+                out.drive_writable(&self.socket).await;
+                Ok(())
+            },
+            async {
+                self.assoc.receive(&self.socket, out).await;
+                Ok(())
+            },
         );
         drop(guard);
     }
@@ -626,12 +624,9 @@ mod tests {
             assert!(futures_util::poll!(&mut run).is_pending());
             capture_reply(&capture).await;
             control.write_all(&burst).await.unwrap();
-            // Poll after the timer has fired. `join!` may have polled an I/O branch before the
-            // idle watcher cancelled it, so permit one more poll in the same cooperative budget.
             tokio::time::sleep(ASSOC_IDLE_TIMEOUT + Duration::from_millis(1)).await;
             assert!(
-                futures_util::poll!(&mut run).is_ready()
-                    || futures_util::poll!(&mut run).is_ready(),
+                futures_util::poll!(&mut run).is_ready(),
                 "the expired relay must close before draining control traffic"
             );
         })
@@ -856,11 +851,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_out_stop_closes_tunnel_assoc_before_done_becomes_visible() {
+    async fn relay_out_stop_refuses_sends_before_it_closes_the_tunnel_assoc() {
         struct OrderProbe {
-            closed: AtomicBool,
             close_calls: AtomicUsize,
-            done_was_cancelled_during_close: AtomicBool,
             out: Mutex<Weak<RelayOut>>,
         }
 
@@ -882,49 +875,19 @@ mod tests {
                     out.poll_send(cx, b"late", target),
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
                 ));
-                let cancelled = out.done.is_cancelled();
-                self.done_was_cancelled_during_close
-                    .store(cancelled, Ordering::SeqCst);
-                self.closed.store(true, Ordering::SeqCst);
             }
         }
 
         let probe = Arc::new(OrderProbe {
-            closed: AtomicBool::new(false),
             close_calls: AtomicUsize::new(0),
-            done_was_cancelled_during_close: AtomicBool::new(false),
             out: Mutex::new(Weak::new()),
         });
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let out = RelayOut::new(&socket, probe.clone());
         *lock(&probe.out) = Arc::downgrade(&out);
 
-        let seen_closed_at_done = Arc::new(AtomicBool::new(false));
-        let watcher = tokio::spawn({
-            let done = out.done.clone();
-            let probe = probe.clone();
-            let seen = seen_closed_at_done.clone();
-            async move {
-                done.cancelled().await;
-                seen.store(probe.closed.load(Ordering::SeqCst), Ordering::SeqCst);
-            }
-        });
-        tokio::task::yield_now().await;
-
         out.stop();
-        // Repeated stop() calls are idempotent and must not close twice.
-        out.stop();
-        watcher.await.unwrap();
-
         assert_eq!(probe.close_calls.load(Ordering::SeqCst), 1);
-        assert!(
-            !probe.done_was_cancelled_during_close.load(Ordering::SeqCst),
-            "tunnel_assoc.close() must run before done.cancel()"
-        );
-        assert!(
-            seen_closed_at_done.load(Ordering::SeqCst),
-            "external done wakeup must observe tunnel_assoc already closed"
-        );
     }
 
     #[tokio::test]
@@ -1222,5 +1185,10 @@ mod tests {
                 port: 5353,
             }
         );
+    }
+
+    #[test]
+    fn the_default_association_gate_admits_sixteen_thousand() {
+        assert_eq!(AssocGate::default().0.available_permits(), 16_384);
     }
 }

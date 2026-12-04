@@ -200,7 +200,7 @@ fn established(
 ) -> (Tunnel, Arc<Inner>, Arc<Session>) {
     let (tunnel, inner) = inner();
     tunnel.set_status(TunnelStatus::Running);
-    let session = session_with(&inner, socket, reply, 1);
+    let session = session_with(&inner, socket, reply);
     let id = FlowId {
         src: source(),
         conn: 0,
@@ -332,7 +332,8 @@ async fn a_download_its_writer_adopted_does_not_allocate() {
     assert!(adopt(
         &inner,
         &session,
-        &(writer.clone() as Arc<dyn UdpReply>)
+        &(writer.clone() as Arc<dyn UdpReply>),
+        ReplyGate::Plain
     ));
     let source = lock(&writer.source).take().unwrap();
     let mut cx = Context::from_waker(Waker::noop());

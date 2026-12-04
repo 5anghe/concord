@@ -5,10 +5,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use concord_common::Tasks;
-use concord_common::serve::{DatagramSeal, DatagramService};
+use concord_common::serve::{DatagramSeal, DatagramService, HeldUdp};
 use concord_common::sync::lock;
 use concord_common::{Address, InboundInfo, InboundKind, PacketBuf, UdpFlow, UdpPayload, UdpReply};
-use tokio::net::UdpSocket;
 use tokio::task::coop::consume_budget;
 use tokio_util::sync::CancellationToken;
 
@@ -49,15 +48,18 @@ pub(crate) fn wake_all(waiters: &Mutex<Vec<Waker>>) {
 /// tokio socket keeps only the latest waker per direction, so a send that would
 /// block parks its waker here and a single task wakes them all.
 pub(crate) struct UdpOut {
-    socket: Arc<UdpSocket>,
+    socket: HeldUdp,
     v6: bool,
     waiters: Mutex<Vec<Waker>>,
     tasks: Tasks,
 }
 
 impl UdpOut {
-    pub(crate) fn new(socket: Arc<UdpSocket>, tasks: Tasks) -> Arc<Self> {
-        let v6 = socket.local_addr().is_ok_and(|addr| addr.is_ipv6());
+    pub(crate) fn new(socket: HeldUdp, tasks: Tasks) -> Arc<Self> {
+        let v6 = socket
+            .socket()
+            .local_addr()
+            .is_ok_and(|addr| addr.is_ipv6());
         Arc::new(UdpOut {
             socket,
             v6,
@@ -78,7 +80,7 @@ impl UdpOut {
             }
             (_, target) => target,
         };
-        poll_try_send(self.socket.try_send_to(data, target), || {
+        poll_try_send(self.socket.socket().try_send_to(data, target), || {
             self.park(cx.waker());
         })
     }
@@ -88,10 +90,16 @@ impl UdpOut {
         if first {
             let out = self.clone();
             self.tasks.spawn(async move {
-                let _ = out.socket.writable().await;
+                let _ = out.socket.socket().writable().await;
                 wake_all(&out.waiters);
             });
         }
+    }
+}
+
+impl Drop for UdpOut {
+    fn drop(&mut self) {
+        wake_all(&self.waiters);
     }
 }
 
@@ -139,12 +147,13 @@ impl UdpReply for SealedReply {
 }
 
 pub(crate) async fn run(slot: Arc<Slot>, out: Arc<UdpOut>, cancel: CancellationToken) {
-    let local = out.socket.local_addr().ok();
+    let socket = out.socket.socket();
+    let local = socket.local_addr().ok();
     let mut delay = Duration::ZERO;
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
-            ready = out.socket.readable() => {
+            ready = socket.readable() => {
                 if ready.is_err() {
                     delay = next_backoff(delay);
                     tokio::time::sleep(delay).await;
@@ -157,7 +166,7 @@ pub(crate) async fn run(slot: Arc<Slot>, out: Arc<UdpOut>, cancel: CancellationT
             // keeps reporting ready would hold the worker and any task woken into its slot.
             consume_budget().await;
             let mut packet = PacketBuf::take();
-            match out.socket.try_recv_from(packet.spare_mut()) {
+            match socket.try_recv_from(packet.spare_mut()) {
                 Ok((len, from)) => {
                     packet.advance(len);
                     dispatch(&slot, &out, local, packet, from);
@@ -261,6 +270,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
 
+    use tokio::net::UdpSocket;
+
     use super::*;
 
     #[derive(Default)]
@@ -275,9 +286,28 @@ mod tests {
     async fn out() -> Arc<UdpOut> {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         UdpOut::new(
-            Arc::new(socket),
+            HeldUdp::new(socket).0,
             Tasks::current(Default::default(), Default::default()),
         )
+    }
+
+    #[tokio::test]
+    async fn stopping_wakes_parked_udp_writers_and_releases_the_socket() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (socket, mut released) = HeldUdp::new(socket);
+        let stop = CancellationToken::new();
+        let out = UdpOut::new(socket, Tasks::current(Default::default(), stop.clone()));
+        let woken = Arc::new(Counter::default());
+        out.park(&Waker::from(woken.clone()));
+        drop(out);
+        assert!(futures_util::poll!(&mut released).is_pending());
+        stop.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), released)
+            .await
+            .unwrap();
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+        std::net::UdpSocket::bind(addr).unwrap();
     }
 
     #[derive(Default)]
@@ -350,7 +380,7 @@ mod tests {
         let task = tokio::spawn(run(
             slot,
             UdpOut::new(
-                Arc::new(socket),
+                HeldUdp::new(socket).0,
                 Tasks::current(Default::default(), Default::default()),
             ),
             cancel.clone(),
@@ -517,7 +547,7 @@ mod tests {
         let udp_task = tokio::spawn(run(
             slot,
             UdpOut::new(
-                Arc::new(udp),
+                HeldUdp::new(udp).0,
                 Tasks::current(Default::default(), Default::default()),
             ),
             cancel.clone(),

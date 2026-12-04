@@ -278,13 +278,13 @@ enum PeekStatus {
     Ended,
 }
 
-pub struct QuicPlan {
+pub(crate) struct QuicPlan {
     policy: Arc<Policy>,
     override_dest: DestOverride,
 }
 
 impl QuicPlan {
-    pub fn into_sniffer(self) -> Box<QuicSniffer> {
+    pub(crate) fn into_sniffer(self) -> Box<QuicSniffer> {
         Box::new(QuicSniffer::new(self.policy, self.override_dest))
     }
 }
@@ -418,7 +418,7 @@ impl Dispatcher {
 
     /// Evaluates sniffing policy and port eligibility outside NAT locks; call
     /// [`QuicPlan::into_sniffer`] only for the winning `Vacant` flow without re-invoking matchers.
-    pub fn plan_udp(&self, target: &SniffTarget<'_>) -> Option<QuicPlan> {
+    pub(crate) fn plan_udp(&self, target: &SniffTarget<'_>) -> Option<QuicPlan> {
         let quic = self
             .sniffers
             .iter()

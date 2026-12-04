@@ -6,10 +6,10 @@ use crate::options::{Prefix, TunOptions};
 /// interface alone, Windows through the address after the interface's own.
 pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
     let mut plan = Plan::default();
-    if !options.auto_route && options.route_address.is_empty() {
+    let darwin = os == Os::MacOs;
+    if !options.auto_route && (!darwin || options.route_address.is_empty()) {
         return plan;
     }
-    let darwin = os == Os::MacOs;
     // sing-tun deletes its macOS routes only once all of them went in (`tun_darwin.go:558`,
     // `:565-567`) and leaves its Windows ones to the adapter (`tun_windows.go:676-701`).
     plan.route_undo = if darwin {
@@ -22,7 +22,7 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
             .first()
             .and_then(|first| first.next_host().or(Some(first.addr())))
     };
-    for dest in auto_route_ranges(options, darwin) {
+    for dest in auto_route_ranges(options, os) {
         let gateway = if darwin {
             None
         } else if dest.is_ipv4() {
@@ -53,7 +53,7 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
         if darwin {
             plan.warnings
                 .push("strict-route has no effect on this platform".into());
-        } else if options.auto_route {
+        } else {
             plan.steps.push(Step::StrictRoute(StrictRoute {
                 if_index: iface.index,
                 inet4: !options.inet4_address.is_empty(),
@@ -148,20 +148,20 @@ mod manager {
 
     /// sing-tun's delete names the prefix and gateway (`tun_darwin.go:597-622`) and so reaches
     /// whatever holds the prefix unscoped; this one goes ahead only while that is still the
-    /// interface the route was added on.
+    /// interface the route was added on. `Ok(false)` when the route is already gone.
     #[cfg(target_os = "macos")]
-    pub(super) fn still_ours(listed: &[Route], route: &Route) -> io::Result<()> {
+    pub(super) fn still_ours(listed: &[Route], route: &Route) -> io::Result<bool> {
         let holder = listed.iter().find(|held| {
             !held.if_scope()
                 && held.destination() == route.destination()
                 && held.prefix() == route.prefix()
         });
         match holder.and_then(Route::if_index) {
-            Some(index) if Some(index) == route.if_index() => Ok(()),
+            Some(index) if Some(index) == route.if_index() => Ok(true),
             Some(index) => Err(io::Error::other(format!(
                 "interface {index} holds it now, so it is left in place"
             ))),
-            None => Err(io::Error::new(io::ErrorKind::NotFound, "it is gone")),
+            None => Ok(false),
         }
     }
 
@@ -218,10 +218,10 @@ mod manager {
                 match op {
                     Op::Add => add(&mut manager, &route),
                     #[cfg(target_os = "macos")]
-                    Op::Delete => {
-                        still_ours(&manager.list()?, &route)?;
-                        manager.delete(&route)
-                    }
+                    Op::Delete => match still_ours(&manager.list()?, &route)? {
+                        true => manager.delete(&route),
+                        false => Ok(()),
+                    },
                     #[cfg(windows)]
                     Op::Delete => manager.delete(&route),
                 }
@@ -355,11 +355,11 @@ mod tests {
                 .with_if_scope(scoped)
         };
         let ours = at(8, 14, false);
-        assert!(manager::still_ours(&[at(8, 4, true), at(8, 14, false)], &ours).is_ok());
+        assert!(manager::still_ours(&[at(8, 4, true), at(8, 14, false)], &ours).unwrap());
         let taken = manager::still_ours(&[at(8, 14, true), at(8, 4, false)], &ours);
         assert!(taken.is_err(), "another interface took the prefix over");
         let gone = manager::still_ours(&[at(8, 14, true), at(9, 14, false)], &ours);
-        assert_eq!(gone.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(!gone.unwrap(), "a route already gone is not a failure");
     }
 
     #[test]
@@ -371,5 +371,18 @@ mod tests {
             &plan.steps[0],
             Step::Route(RouteSpec { gateway: Some(gateway), .. }) if gateway.to_string() == "198.18.0.1"
         ));
+    }
+
+    #[test]
+    fn windows_without_auto_route_plans_nothing_even_with_route_address() {
+        let mut o = options();
+        o.auto_route = false;
+        o.strict_route = true;
+        o.route_address = vec![Prefix::parse("8.8.0.0/16").unwrap()];
+        assert_eq!(plan_desktop(Os::Windows, &o, &iface()), Plan::default());
+        assert_eq!(
+            dests(&plan_desktop(Os::MacOs, &o, &iface())),
+            ["8.8.0.0/16", "198.18.0.0/30"]
+        );
     }
 }

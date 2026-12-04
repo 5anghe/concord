@@ -1,3 +1,4 @@
+use super::Os;
 #[cfg(test)]
 use crate::options::to_bits;
 use crate::options::{IdRange, Prefix, TunOptions, from_bits};
@@ -125,8 +126,10 @@ fn eight_ranges(v4: bool) -> Vec<Prefix> {
 
 /// The prefixes the tunnel's route table gets: `route-address`, or the default route
 /// (split in eight on macOS), minus `route-exclude-address`. A family without an interface
-/// address gets none.
-pub fn auto_route_ranges(options: &TunOptions, darwin: bool) -> Vec<Prefix> {
+/// address gets none. Without `auto_route`, Linux still adds `::/0` after exclusions when the
+/// interface carries IPv6 and no explicit IPv6 prefix was configured (`tun_linux.go:729-736`).
+pub(super) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
+    let darwin = os == Os::MacOs;
     let mut out = Vec::new();
     for v4 in [true, false] {
         let addresses = if v4 {
@@ -149,7 +152,8 @@ pub fn auto_route_ranges(options: &TunOptions, darwin: bool) -> Vec<Prefix> {
                 .filter(|a| a.len() < 32)
                 .map(Prefix::masked)
         };
-        let mut ranges = if !explicit.is_empty() {
+        let has_explicit = !explicit.is_empty();
+        let mut ranges = if has_explicit {
             let mut ranges = explicit;
             if darwin {
                 ranges.extend(own());
@@ -174,6 +178,9 @@ pub fn auto_route_ranges(options: &TunOptions, darwin: bool) -> Vec<Prefix> {
             .collect();
         if !excludes.is_empty() {
             ranges = subtract(&ranges, &excludes);
+        }
+        if os == Os::Linux && !v4 && !options.auto_route && !has_explicit {
+            ranges.push(Prefix::DEFAULT_V6);
         }
         out.extend(ranges);
     }
@@ -299,19 +306,28 @@ mod tests {
 
     #[test]
     fn auto_route_is_the_default_route_per_family() {
-        let ranges = auto_route_ranges(&tun(true), false);
+        let ranges = auto_route_ranges(&tun(true), Os::Linux);
         assert_eq!(texts(&ranges), ["0.0.0.0/0", "::/0"]);
         let mut v4_only = tun(true);
         v4_only.inet6_address.clear();
-        assert_eq!(texts(&auto_route_ranges(&v4_only, false)), ["0.0.0.0/0"]);
-        assert!(auto_route_ranges(&tun(false), false).is_empty());
+        assert_eq!(
+            texts(&auto_route_ranges(&v4_only, Os::Linux)),
+            ["0.0.0.0/0"]
+        );
+        assert!(auto_route_ranges(&tun(false), Os::Windows).is_empty());
+        let mut linux_non_auto = tun(false);
+        linux_non_auto.route_exclude_address = vec![p("2001:db8::/32")];
+        assert_eq!(
+            texts(&auto_route_ranges(&linux_non_auto, Os::Linux)),
+            ["::/0"]
+        );
     }
 
     #[test]
     fn macos_splits_the_default_route_in_eight_and_excludes_leave_holes() {
         let mut options = tun(true);
         options.inet6_address.clear();
-        let ranges = auto_route_ranges(&options, true);
+        let ranges = auto_route_ranges(&options, Os::MacOs);
         assert_eq!(
             texts(&ranges),
             [
@@ -326,7 +342,7 @@ mod tests {
             ]
         );
         options.route_exclude_address = vec![p("10.0.0.0/8")];
-        let ranges = auto_route_ranges(&options, true);
+        let ranges = auto_route_ranges(&options, Os::MacOs);
         assert!(!contains_all(&ranges, "10.9.9.9".parse().unwrap()));
         assert!(contains_all(&ranges, "9.255.255.255".parse().unwrap()));
         assert!(contains_all(&ranges, "11.0.0.0".parse().unwrap()));
@@ -337,9 +353,12 @@ mod tests {
         let mut options = tun(true);
         options.inet6_address.clear();
         options.route_address = vec![p("8.8.0.0/16")];
-        assert_eq!(texts(&auto_route_ranges(&options, false)), ["8.8.0.0/16"]);
         assert_eq!(
-            texts(&auto_route_ranges(&options, true)),
+            texts(&auto_route_ranges(&options, Os::Linux)),
+            ["8.8.0.0/16"]
+        );
+        assert_eq!(
+            texts(&auto_route_ranges(&options, Os::MacOs)),
             ["8.8.0.0/16", "198.18.0.0/30"]
         );
     }

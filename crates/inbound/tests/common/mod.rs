@@ -139,6 +139,11 @@ pub async fn start(spec: ListenSpec, fake: Arc<Fake>) -> Running {
     }
 }
 
+pub async fn stop_listeners(listeners: &Listeners) {
+    let owner = Tasks::current(Default::default(), Default::default());
+    listeners.stop_all(&owner).await;
+}
+
 pub async fn reconcile(running: &Running, spec: &ListenSpec) -> Vec<ListenError> {
     open(&running.listeners, spec, running.fake.clone()).await
 }

@@ -64,7 +64,6 @@ pub struct Parts {
     pub geo: Arc<GeoStore>,
     pub platform: Arc<dyn Platform>,
     pub scripts: Arc<dyn ScriptHooks>,
-    pub mesh: Option<Arc<dyn MeshClaims>>,
     /// What `dns` dials its upstreams through.
     pub upstreams: DnsUpstreams,
     /// The options that come into force with the config.
@@ -78,17 +77,18 @@ impl Runtime {
 
     fn seated(parts: Parts, seated: &Weak<Runtime>) -> Runtime {
         parts.upstreams.seat(seated);
+        let mesh = parts.outbounds.env().mesh.clone();
         Runtime {
             program: parts.program,
             outbounds: parts.outbounds,
             inner_dns: parts.dns.unscripted(),
-            own_dns: parts.mesh.as_ref().map(|_| parts.dns.outside_mesh()),
+            own_dns: mesh.as_ref().map(|_| parts.dns.outside_mesh()),
             dns: parts.dns,
             sniffer: parts.sniffer,
             geo: parts.geo,
             platform: parts.platform,
             scripts: parts.scripts,
-            mesh: parts.mesh,
+            mesh,
             upstreams: parts.upstreams,
             live: ArcSwap::from_pointee(parts.live),
             owner_cache: OwnerCache::default(),
@@ -119,20 +119,33 @@ impl Runtime {
         }
     }
 
+    /// The joined network, when it may take `flow` on its own: not when the inbound names the
+    /// proxy the flow goes through, which is taken as written.
+    pub(crate) fn mesh_for(&self, flow: &FlowState) -> Option<&dyn MeshClaims> {
+        self.usable_mesh(flow)
+            .filter(|_| flow.special_proxy.is_none())
+            .map(|mesh| mesh.as_ref())
+    }
+
+    /// The joined network, when `flow` may be dialed through it at all.
+    fn usable_mesh(&self, flow: &FlowState) -> Option<&Arc<dyn MeshClaims>> {
+        self.mesh
+            .as_ref()
+            .filter(|_| flow.mesh_use == MeshUse::Allowed)
+    }
+
     /// The outbounds' dial environment, resolving without `dns` scripts for the core's own flows.
     pub(crate) fn env_for(&self, flow: &FlowState) -> Arc<DialEnv> {
         let env = self.outbounds.env();
-        if !flow.is_inner() {
+        let mesh = self.usable_mesh(flow);
+        if !flow.is_inner() && mesh.is_some() == env.mesh.is_some() {
             return env;
         }
-        let mut env = DialEnv {
+        Arc::new(DialEnv {
             resolver: Arc::clone(self.inner_resolver(flow)),
+            mesh: mesh.cloned(),
             ..(*env).clone()
-        };
-        if flow.mesh_use == MeshUse::Barred {
-            env.mesh = None;
-        }
-        Arc::new(env)
+        })
     }
 
     fn inner_resolver(&self, flow: &FlowState) -> &Arc<dyn HostResolver> {

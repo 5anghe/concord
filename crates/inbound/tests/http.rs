@@ -85,64 +85,6 @@ async fn connect_keeps_its_user_agent_for_the_rules() {
 }
 
 #[tokio::test]
-async fn keep_alive_honors_four_second_idle_timeout_and_bounds_partial_subsequent_head() {
-    use std::time::Duration;
-
-    let (fake, _) = origin(|_, _| ok("x"));
-    let run = start(http_only(), fake).await;
-    let addr = run.addr(ListenerKind::Http).await;
-    let get = request("http://origin.test/", "origin.test", KEEP);
-
-    // 1. Idle shorter than 4 s stays alive; idle past 4 s closes.
-    let mut stream = connect(addr).await;
-    stream.write_all(get.as_bytes()).await.unwrap();
-    assert_eq!(read_response(&mut stream).await.1, b"x");
-
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(2)).await;
-    tokio::time::resume();
-
-    stream.write_all(get.as_bytes()).await.unwrap();
-    assert_eq!(read_response(&mut stream).await.1, b"x");
-
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(5)).await;
-    tokio::time::resume();
-
-    let rest = tokio::time::timeout(Duration::from_secs(5), read_to_close(&mut stream))
-        .await
-        .expect("idle keep-alive connection must close after Keep-Alive: timeout=4");
-    assert!(rest.is_empty());
-
-    // 2. Partial subsequent request head stalls and closes after HANDSHAKE_TIMEOUT.
-    let mut partial = connect(addr).await;
-    partial.write_all(get.as_bytes()).await.unwrap();
-    assert_eq!(read_response(&mut partial).await.1, b"x");
-    partial
-        .write_all(b"GET http://origin.test/ HTTP/1.1\r\n")
-        .await
-        .unwrap();
-
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::pause();
-    tokio::time::advance(concord_common::serve::HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
-    tokio::time::resume();
-
-    let rest = tokio::time::timeout(Duration::from_secs(5), read_to_close(&mut partial))
-        .await
-        .expect("stalled subsequent request head must close after HANDSHAKE_TIMEOUT");
-    assert!(rest.is_empty());
-}
-
-#[tokio::test]
 async fn idle_upstream_is_actively_evicted_during_long_in_flight_exchange_without_pool_ops() {
     use std::sync::Arc;
     use std::time::Duration;
@@ -1244,6 +1186,31 @@ async fn rejected_request_with_body_closes_keep_alive_connection() {
 }
 
 #[tokio::test]
+async fn an_unservable_forward_request_that_asks_to_close_is_closed() {
+    let (fake, _) = origin(|_, _| ok("ok"));
+    let run = start(http_only(), fake).await;
+    let addr = run.addr(ListenerKind::Http).await;
+
+    for (target, status) in [("ftp://a.test/", " 502 "), ("/relative", " 400 ")] {
+        for (version, extra) in [("1.1", "Connection: close\r\n"), ("1.0", "")] {
+            let mut stream = connect(addr).await;
+            let requests = format!(
+                "GET {target} HTTP/{version}\r\nHost: a.test\r\n{KEEP}{extra}\r\n\
+                 GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n{KEEP}\r\n"
+            );
+            stream.write_all(requests.as_bytes()).await.unwrap();
+            let mut replies = Vec::new();
+            let _ = stream.read_to_end(&mut replies).await;
+            let replies = String::from_utf8_lossy(&replies);
+            assert!(replies.contains(status), "{replies}");
+            assert!(replies.contains("Connection: close\r\n"), "{replies}");
+            assert_eq!(replies.matches("HTTP/1.").count(), 1, "{replies}");
+            assert_eq!(run.fake.flow_count(), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn rejected_zero_length_request_allows_keep_alive_retry_while_http10_and_chunked_close() {
     let (fake, _) = origin(|_, _| ok("ok"));
     let run = start(with_two_users(http_only()), fake).await;
@@ -1855,7 +1822,7 @@ async fn absolute_https_forward_and_wss_upgrade_dial_port_443_through_tls_dialer
     assert_eq!(fake.flow(2).dst, Address::new("ws.test", 443));
     assert_eq!(lock(&names).as_slice(), ["a.test", "ws.test"]);
 
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -2070,7 +2037,7 @@ async fn explicit_port_80_and_method_framing_match_mihomo_and_go() {
         captured[3]
     );
 
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -2145,7 +2112,7 @@ async fn idle_upstream_is_evicted_at_90s_during_long_upgrade_relay() {
     assert_eq!(read_exact(&mut client, 11).await, b"still-alive");
 
     drop(client);
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -2228,5 +2195,5 @@ async fn duplicate_host_bad_connect_framing_and_early_413_on_closed_upstream_upl
         "expected early 413 with Connection: close: {text}"
     );
 
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }

@@ -21,7 +21,7 @@ use concord_common::sync::lock;
 use crate::options::{Prefix, TunOptions};
 
 pub use desktop::{ManagerBackend, plan_desktop};
-pub use linux::{plan_linux, rules_for};
+pub use linux::plan_linux;
 pub use ranges::{excluded_uids, subtract};
 pub use strict::{Cond, FilterSpec, Layer, StrictRoute, Verdict};
 
@@ -42,10 +42,16 @@ pub enum RuleAction {
     Unreachable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulePriority {
+    Fixed(u32),
+    FromTable,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleSpec {
     pub family: Family,
-    pub priority: u32,
+    pub priority: RulePriority,
     pub action: RuleAction,
     pub invert: bool,
     pub iif: Option<String>,
@@ -59,7 +65,7 @@ pub struct RuleSpec {
 }
 
 impl RuleSpec {
-    pub fn new(family: Family, priority: u32, action: RuleAction) -> Self {
+    pub fn new(family: Family, priority: RulePriority, action: RuleAction) -> Self {
         RuleSpec {
             family,
             priority,
@@ -110,9 +116,14 @@ impl Step {
                 Some(gateway) => format!("route {} via {gateway}", route.dest),
                 None => format!("route {}", route.dest),
             },
-            Step::Rule(rule) => {
-                format!("rule {} {:?} {:?}", rule.priority, rule.family, rule.action)
-            }
+            Step::Rule(rule) => match rule.priority {
+                RulePriority::Fixed(priority) => {
+                    format!("rule {priority} {:?} {:?}", rule.family, rule.action)
+                }
+                RulePriority::FromTable => {
+                    format!("rule dynamic {:?} {:?}", rule.family, rule.action)
+                }
+            },
             Step::Dns { ifname, .. } => format!("dns on {ifname}"),
             Step::RpFilter { ifname } => format!("rp_filter on {ifname}"),
             Step::StrictRoute(strict) => format!("strict-route on interface {}", strict.if_index),
@@ -145,14 +156,18 @@ pub struct RuleRange {
 
 impl RuleRange {
     pub fn new(start: u32) -> io::Result<RuleRange> {
-        let end = start.checked_add(10).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "iproute2-rule-index {start} leaves no room for the 10 priorities above it"
-                ),
-            )
-        })?;
+        let end = (start > 0)
+            .then(|| start.checked_add(10))
+            .flatten()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "iproute2-rule-index {start} must be in 1..={}",
+                        u32::MAX - 10
+                    ),
+                )
+            })?;
         Ok(RuleRange { start, end })
     }
 }
@@ -288,7 +303,7 @@ fn sweep_name(range: RuleRange) -> String {
 pub struct RouteSession<B: RouteBackend> {
     backend: B,
     plan: Plan,
-    /// The steps that went in and are not undone yet.
+    /// The steps that went in.
     held: BTreeSet<usize>,
 }
 
@@ -348,7 +363,7 @@ impl<B: RouteBackend> RouteSession<B> {
         Ok(())
     }
 
-    /// Deletes, last first, what of `steps` it still holds; the plan's rules go with
+    /// Deletes, last first, what of `steps` went in; the plan's rules go with
     /// [`clear_rules`](Self::clear_rules) instead.
     async fn undo(&mut self, steps: Range<usize>, failures: &mut Vec<RouteError>) {
         for index in steps.rev() {
@@ -361,8 +376,8 @@ impl<B: RouteBackend> RouteSession<B> {
                     Step::Rule(_) => false,
                     _ => true,
                 };
-            if undone && delete(&mut self.backend, step, failures).await {
-                self.held.remove(&index);
+            if undone {
+                delete(&mut self.backend, step, failures).await;
             }
         }
     }
@@ -401,7 +416,7 @@ impl<B: RouteBackend> RouteSession<B> {
         (removed, failures)
     }
 
-    pub async fn teardown(&mut self) -> Vec<RouteError> {
+    pub async fn teardown(mut self) -> Vec<RouteError> {
         let mut failures = Vec::new();
         let at = self.plan.sweep_at();
         self.undo(at..self.plan.steps.len(), &mut failures).await;
@@ -411,19 +426,13 @@ impl<B: RouteBackend> RouteSession<B> {
     }
 }
 
-async fn delete<B: RouteBackend>(
-    backend: &mut B,
-    step: &Step,
-    failures: &mut Vec<RouteError>,
-) -> bool {
-    let Err(source) = backend.apply(Op::Delete, step).await else {
-        return true;
-    };
-    failures.push(RouteError {
-        step: step.describe(),
-        source,
-    });
-    false
+async fn delete<B: RouteBackend>(backend: &mut B, step: &Step, failures: &mut Vec<RouteError>) {
+    if let Err(source) = backend.apply(Op::Delete, step).await {
+        failures.push(RouteError {
+            step: step.describe(),
+            source,
+        });
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -547,7 +556,11 @@ mod tests {
     }
 
     fn rule(priority: u32) -> Step {
-        Step::Rule(RuleSpec::new(Family::V4, priority, RuleAction::Table(2022)))
+        Step::Rule(RuleSpec::new(
+            Family::V4,
+            RulePriority::Fixed(priority),
+            RuleAction::Table(2022),
+        ))
     }
 
     fn dns() -> Step {
@@ -635,63 +648,6 @@ mod tests {
         assert!(session.install().await.is_err());
         assert!(session.teardown().await.is_empty());
         assert_eq!(deletes(&recorder), ["route 10.0.0.0/8"]);
-    }
-
-    #[tokio::test]
-    async fn a_session_installs_from_the_start_each_time_and_undoes_a_route_once() {
-        let recorder = Recorder {
-            fail_add_at: Some(1),
-            ..Recorder::default()
-        };
-        let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::Installed));
-        assert!(session.install().await.is_err());
-        session.install().await.unwrap();
-        assert_eq!(
-            adds(&recorder)[2..],
-            [
-                "route 10.0.0.0/8",
-                "route 20.0.0.0/8",
-                "route 30.0.0.0/8",
-                "dns on tun0"
-            ]
-        );
-        assert!(session.teardown().await.is_empty());
-        assert!(session.teardown().await.is_empty());
-        assert_eq!(deletes(&recorder), ALL_UNDONE);
-    }
-
-    const ALL_UNDONE: [&str; 4] = [
-        "dns on tun0",
-        "route 30.0.0.0/8",
-        "route 20.0.0.0/8",
-        "route 10.0.0.0/8",
-    ];
-
-    #[tokio::test]
-    async fn a_failed_reinstall_keeps_what_the_session_holds() {
-        let recorder = Recorder {
-            fail_add_at: Some(4),
-            ..Recorder::default()
-        };
-        let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::Installed));
-        session.install().await.unwrap();
-        assert!(session.install().await.is_err());
-        assert!(session.teardown().await.is_empty());
-        assert_eq!(deletes(&recorder), ALL_UNDONE);
-    }
-
-    #[tokio::test]
-    async fn a_refused_delete_is_tried_again_and_a_done_one_is_not() {
-        let recorder = Recorder {
-            fail_delete_of: Some(1),
-            ..Recorder::default()
-        };
-        let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::Installed));
-        session.install().await.unwrap();
-        assert_eq!(session.teardown().await.len(), 1);
-        assert!(session.teardown().await.is_empty());
-        assert!(session.teardown().await.is_empty());
-        assert_eq!(deletes(&recorder)[4..], ["route 30.0.0.0/8"]);
     }
 
     #[tokio::test]

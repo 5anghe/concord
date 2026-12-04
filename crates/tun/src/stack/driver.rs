@@ -656,6 +656,47 @@ mod owner_tests {
     }
 
     #[tokio::test]
+    async fn a_hijacked_query_evicts_no_session_from_a_full_table() {
+        struct Never;
+
+        #[async_trait::async_trait]
+        impl crate::DnsHijack for Never {
+            async fn answer(&self, _: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let options = StackOptions {
+            dns: Some(Arc::new(DnsConfig {
+                matcher: crate::DnsMatcher::parse(["any:53"]).unwrap(),
+                handler: Arc::new(Never),
+            })),
+            ..StackOptions::new(Tasks::current(Default::default(), Default::default()))
+        };
+        let mut driver = Driver::new(options, Silent, Arc::new(Idle), QueueRole::Single);
+        driver.udp = UdpTable::new(
+            1_000_000,
+            Arc::clone(&driver.pool),
+            Default::default(),
+            1500,
+        )
+        .with_limit(1);
+        let session = "10.0.0.2:5000".parse().unwrap();
+        let held = Arc::clone(driver.udp.reply_for(session));
+        let mut packet = [0; 128];
+        let len = concord_netstack::wire::build_udp(
+            &mut packet,
+            "10.0.0.2:5001".parse().unwrap(),
+            "10.0.0.1:53".parse().unwrap(),
+            &[0; 12],
+            L4Checksum::Full,
+        )
+        .unwrap();
+        driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
+        assert!(Arc::ptr_eq(&held, driver.udp.reply_for(session)));
+    }
+
+    #[tokio::test]
     async fn a_directed_broadcast_fragment_does_not_enter_reassembly() {
         use concord_netstack::wire::{emit_ip, finish, sum_bytes};
 

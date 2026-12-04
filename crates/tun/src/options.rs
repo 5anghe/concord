@@ -1,6 +1,9 @@
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::Duration;
+
+use crate::route::RuleRange;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Prefix {
@@ -9,6 +12,11 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    pub(crate) const DEFAULT_V6: Self = Prefix {
+        addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        len: 0,
+    };
+
     pub fn new(addr: IpAddr, len: u8) -> Option<Self> {
         let max = if addr.is_ipv4() { 32 } else { 128 };
         (len <= max).then_some(Prefix { addr, len })
@@ -212,6 +220,20 @@ impl TunOptions {
         let prefix = self.inet4_address.first()?;
         Some(from_bits(true, prefix.range().1))
     }
+
+    pub(crate) fn linux_routing(&self) -> io::Result<(u32, Option<RuleRange>)> {
+        if self.iproute2_table_index == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "iproute2-table-index must be non-zero",
+            ));
+        }
+        let range = self
+            .auto_route
+            .then(|| RuleRange::new(self.iproute2_rule_index))
+            .transpose()?;
+        Ok((self.iproute2_table_index, range))
+    }
 }
 
 #[cfg(test)]
@@ -287,5 +309,28 @@ mod tests {
         );
         assert_eq!(IdRange::parse("2000:1000"), None);
         assert_eq!(IdRange::parse("1000"), None);
+    }
+
+    #[test]
+    fn linux_routing_rejects_zero_table_and_zero_rule_index() {
+        let mut o = TunOptions {
+            auto_route: true,
+            ..TunOptions::default()
+        };
+        assert_eq!(
+            o.linux_routing().unwrap(),
+            (2022, Some(RuleRange::new(9000).unwrap()))
+        );
+        o.iproute2_table_index = 0;
+        assert_eq!(
+            o.linux_routing().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        o.iproute2_table_index = 2022;
+        o.iproute2_rule_index = 0;
+        assert_eq!(
+            o.linux_routing().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use concord_common::serve::{
-    InboundCx, OnUdp, Protocol, ReloadOutcome, ServeFuture, UdpEndpoint, UdpEndpointService,
-    UdpReload,
+    InboundCx, OnUdp, Protocol, ReloadOutcome, StartedUdp, UdpEndpoint, UdpEndpointService,
+    UdpReload, UdpServe,
 };
 use concord_common::{InboundKind, Tasks};
 use concord_inbound::{
@@ -123,7 +123,7 @@ async fn stopping_releases_every_named_port() {
             .await
             .is_empty()
     );
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
     assert!(TcpStream::connect(addr).await.is_err());
     assert!(StdListener::bind(addr).is_ok(), "the port is still held");
 }
@@ -141,7 +141,7 @@ async fn a_listener_listed_twice_runs_once_and_its_port_is_still_released() {
         assert!(errors.is_empty(), "{errors:?}");
         assert!(TcpStream::connect(addr).await.is_ok());
     }
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
     assert!(StdListener::bind(addr).is_ok(), "the port is still held");
 }
 
@@ -156,7 +156,7 @@ impl UdpEndpoint for EchoEndpoint {
         self: Arc<Self>,
         socket: StdUdpSocket,
         cx: Arc<InboundCx>,
-    ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+    ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         self.starts.fetch_add(1, Ordering::Relaxed);
         socket.set_nonblocking(true)?;
         let socket = UdpSocket::from_std(socket)?;
@@ -191,7 +191,7 @@ impl UdpEndpoint for EchoEndpoint {
                 }
             }
         });
-        Ok((reload, fut))
+        Ok((reload, UdpServe::in_task(fut)))
     }
 }
 
@@ -204,7 +204,7 @@ impl UdpEndpoint for AltEndpoint {
         self: Arc<Self>,
         socket: StdUdpSocket,
         _cx: Arc<InboundCx>,
-    ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+    ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         self.starts.fetch_add(1, Ordering::Relaxed);
         socket.set_nonblocking(true)?;
         let socket = UdpSocket::from_std(socket)?;
@@ -231,7 +231,7 @@ impl UdpEndpoint for AltEndpoint {
                 }
             }
         });
-        Ok((reload, fut))
+        Ok((reload, UdpServe::in_task(fut)))
     }
 }
 
@@ -330,7 +330,7 @@ async fn an_endpoint_keeps_its_socket_on_compatible_reload_rebinds_on_change_and
     assert_eq!(alt_starts.load(Ordering::Relaxed), 1);
     assert_eq!(udp_roundtrip(addr, b"swap").await, b"alt:swap");
 
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
     assert!(
         StdUdpSocket::bind(addr).is_ok(),
         "the UDP port is still held"

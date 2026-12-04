@@ -409,3 +409,34 @@ impl TunDevice {
 pub(crate) struct Keeper {
     pub(crate) _held: Option<Box<dyn Send + Sync>>,
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+    async fn the_keeper_holds_the_interface_after_the_device_closes() {
+        const NAME: &str = "concord-keep";
+        let exists = || {
+            Command::new("ip")
+                .args(["link", "show", "dev", NAME])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let options = TunOptions {
+            device: Some(NAME.to_owned()),
+            ..TunOptions::default()
+        };
+        let device = TunDevice::create(&options).unwrap();
+        let keeper = device.keeper().unwrap();
+        drop(device);
+        assert!(exists(), "the interface went with the device");
+        drop(keeper);
+        assert!(!exists(), "the interface outlived its keeper");
+    }
+}
