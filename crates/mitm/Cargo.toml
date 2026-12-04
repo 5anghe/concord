@@ -62,7 +62,6 @@ rquickjs = { workspace = true, optional = true }
 rquickjs = { workspace = true, optional = true, features = ["bindgen"] }
 
 [dev-dependencies]
-concord-platform = { workspace = true, features = ["testing"] }
 concord-test-support = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile = { workspace = true }

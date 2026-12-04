@@ -18,7 +18,7 @@ use crate::script::{
 };
 use crate::testing::{Reply, start_server};
 
-struct Loopback(Option<SocketAddr>);
+pub(super) struct Loopback(pub(super) Option<SocketAddr>);
 
 #[async_trait]
 impl ScriptDial for Loopback {
@@ -75,6 +75,7 @@ fn request_invocation() -> ScriptInvocation {
     invocation.name = "test".into();
     invocation.kind = "http-request".into();
     invocation.max_body_size = 1 << 20;
+    invocation.input_pool = Some(crate::body_pool::BodyPool::new(1 << 20));
     invocation.request = Some(ScriptRequest {
         id: "id-1".into(),
         url: "https://example.test/a?b=1".into(),
@@ -122,6 +123,22 @@ async fn run(
     tokio::time::timeout(Duration::from_secs(10), program.run(invocation))
         .await
         .expect("the script did not finish")
+}
+
+#[tokio::test]
+async fn a_script_input_is_charged_to_the_pool_its_run_brings() {
+    let rig = rig();
+    let body = Some(Bytes::from(vec![b'a'; 3000]));
+    let mut invocation = response_invocation();
+    invocation.response.as_mut().unwrap().body.clone_from(&body);
+    invocation.input_pool = Some(crate::body_pool::BodyPool::new(2000));
+    assert!(run(&rig, "$done({})", invocation).await.is_err());
+    let pool = crate::body_pool::BodyPool::new(1 << 16);
+    let mut invocation = response_invocation();
+    invocation.response.as_mut().unwrap().body = body;
+    invocation.input_pool = Some(pool.clone());
+    run(&rig, "$done({})", invocation).await.unwrap();
+    assert_eq!(pool.used(), 0);
 }
 
 #[tokio::test]
@@ -555,10 +572,12 @@ async fn http_client_requests_go_through_the_dial() {
     let result = run(
         &rig,
         r#"
-        $httpClient.post({url: 'http://remote.test/p?q=1', headers: {'X-Mine': 'yes'}, body: {a: 1}}, (error, response, body) => {
+        $httpClient.post({url: 'http://remote.test/p?q=1', headers: {'X-Mine': 'yes'}, body: {a: 1}}, function received(error, response, body) {
+          'use strict';
           if (error) return $done({error});
+          const receiver = this?.callback === received && this.binary === false;
           $httpClient.get({url: 'http://remote.test/b', 'binary-mode': true}, (e2, r2, b2) => {
-            $done({status: response.status, body, seen: response.headers['x-seen'], binary: b2 instanceof Uint8Array, length: b2.length});
+            $done({status: response.status, body, seen: response.headers['x-seen'], binary: b2 instanceof Uint8Array, length: b2.length, receiver});
           });
         });
         "#,
@@ -568,7 +587,7 @@ async fn http_client_requests_go_through_the_dial() {
     .unwrap();
     assert_eq!(
         String::from_utf8(result.value).unwrap(),
-        r#"{"status":200,"body":"POST /p?q=1 {\"a\":1}","seen":"1","binary":true,"length":7}"#
+        r#"{"status":200,"body":"POST /p?q=1 {\"a\":1}","seen":"1","binary":true,"length":7,"receiver":true}"#
     );
     let seen = server.requests();
     assert_eq!(seen[0].headers.get("x-mine").unwrap(), "yes");
@@ -580,18 +599,195 @@ async fn http_client_requests_go_through_the_dial() {
 }
 
 #[tokio::test]
+async fn http_client_refuses_a_response_the_shared_pool_cannot_collect_or_encode() {
+    let server = start_server(false, &[], Arc::new(|_| Reply::ok(&"a".repeat(3000)))).await;
+    let rig = rig();
+    let script = r#"
+        $httpClient.get('http://remote.test/', (error, response, body) => {
+            if (error && (response !== undefined || body !== undefined)) throw new Error('partial response');
+            $done(error ? {error} : {length: body.length});
+        });
+    "#;
+    for (limit, expected) in [
+        (
+            2000,
+            r#"{"error":"the response exceeds its 1048576-byte limit or the MITM memory budget is full"}"#,
+        ),
+        (5000, r#"{"error":"the MITM memory budget is full"}"#),
+        (1 << 16, r#"{"length":3000}"#),
+    ] {
+        let pool = crate::body_pool::BodyPool::new(limit);
+        let mut invocation = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
+        invocation.max_body_size = 1 << 20;
+        invocation.input_pool = Some(pool.clone());
+        let result = run(&rig, script, invocation).await.unwrap();
+        assert_eq!(
+            String::from_utf8(result.value).unwrap(),
+            expected,
+            "{limit}"
+        );
+        assert_eq!(pool.used(), 0, "{limit}");
+    }
+}
+
+#[tokio::test]
+async fn http_client_only_decodes_implicit_gzip_within_the_pool_budget() {
+    use std::io::Write;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(b"\"\n\xff").unwrap();
+    encoder.write_all(&[b'a'; 3000]).unwrap();
+    let wire = encoder.finish().unwrap();
+    let packed = wire.clone();
+    let server = start_server(
+        false,
+        &[],
+        Arc::new(move |seen| {
+            let encoding = if seen.path == "/alias" {
+                "x-gzip"
+            } else {
+                "GZip"
+            };
+            Reply {
+                status: 200,
+                headers: vec![("Content-Encoding".into(), encoding.into())],
+                body: packed.clone(),
+            }
+        }),
+    )
+    .await;
+    let rig = rig();
+    let script = r#"
+        const request = (options, done) => $httpClient.get(options, (error, response, body) => {
+            done(error ? {error} : {
+                encoding: response.headers['Content-Encoding'] ?? null,
+                length: response.headers['Content-Length'] ?? null,
+                body: body instanceof Uint8Array ? Array.from(body) : body,
+            });
+        });
+        request('http://remote.test/gzip', auto => {
+            request({url: 'http://remote.test/gzip', headers: {'Accept-Encoding': 'gzip'}, 'binary-mode': true}, raw => {
+                request({url: 'http://remote.test/alias', 'binary-mode': true}, alias => $done({auto, raw, alias}));
+            });
+        });
+    "#;
+    for limit in [512, 1 << 16] {
+        let pool = crate::body_pool::BodyPool::new(limit);
+        let mut invocation = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
+        invocation.max_body_size = 1 << 20;
+        invocation.input_pool = Some(pool.clone());
+        let result = run(&rig, script, invocation).await.unwrap();
+        let values: serde_json::Value = serde_json::from_slice(&result.value).unwrap();
+        let auto = if limit == 512 {
+            serde_json::json!({
+                "error": "the response exceeds its 1048576-byte limit or the MITM memory budget is full",
+            })
+        } else {
+            serde_json::json!({
+                "encoding": null,
+                "length": null,
+                "body": format!("\"\n\u{fffd}{}", "a".repeat(3000)),
+            })
+        };
+        assert_eq!(values["auto"], auto);
+        for (key, encoding) in [("raw", "GZip"), ("alias", "x-gzip")] {
+            assert_eq!(
+                values[key],
+                serde_json::json!({ "encoding": encoding, "length": wire.len().to_string(), "body": wire })
+            );
+        }
+        assert_eq!(pool.used(), 0);
+    }
+}
+
+#[tokio::test]
 async fn http_client_errors_reach_the_callback() {
     let rig = rig();
     let result = run(
         &rig,
-        "$httpClient.get('http://nowhere.test/', (error) => $done({error: typeof error}))",
+        r#"
+        $httpClient.get({'url': 'http://nowhere.test/', 'binary-mode': true}, function failed(error, response, body) {
+          'use strict';
+          $done({error: typeof error, receiver: this?.callback === failed && this.binary === true,
+                 empty: response === undefined && body === undefined});
+        });
+        "#,
         ScriptInvocation::base(Arc::new(Loopback(None))),
     )
     .await
     .unwrap();
     assert_eq!(
         String::from_utf8(result.value).unwrap(),
-        r#"{"error":"string"}"#
+        r#"{"error":"string","receiver":true,"empty":true}"#
+    );
+}
+
+#[tokio::test]
+async fn http_client_preserves_multiple_content_encodings() {
+    let server = start_server(
+        false,
+        &[],
+        Arc::new(|seen| {
+            let reply = Reply::ok("wire");
+            if seen.path == "/separate" {
+                reply
+                    .with("Content-Encoding", "gzip")
+                    .with("Content-Encoding", "br")
+            } else {
+                reply.with("Content-Encoding", "gzip, br")
+            }
+        }),
+    )
+    .await;
+    let rig = rig();
+    let mut invocation = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
+    invocation.max_body_size = 1 << 20;
+    let result = run(
+        &rig,
+        r#"
+        const get = (path) => new Promise(resolve => {
+            $httpClient.get({url: 'http://remote.test' + path, 'binary-mode': true}, (error, response, body) => {
+                resolve(error ? {error} : {
+                    body: Array.from(body),
+                    encoding: response.headers['Content-Encoding'],
+                    length: response.headers['Content-Length'],
+                });
+            });
+        });
+        Promise.all([get('/separate'), get('/list')]).then($done);
+        "#,
+        invocation,
+    )
+    .await
+    .unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(&result.value).unwrap();
+    let expected = serde_json::json!({
+        "body": b"wire",
+        "encoding": "gzip, br",
+        "length": "4",
+    });
+    assert_eq!(actual, serde_json::json!([expected, expected]));
+}
+
+#[tokio::test]
+async fn http_client_text_ignores_inherited_binary_tags() {
+    let server = start_server(false, &[], Arc::new(|_| Reply::ok("text"))).await;
+    let rig = rig();
+    let mut invocation = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
+    invocation.max_body_size = 1 << 20;
+    let result = run(
+        &rig,
+        r#"
+        Object.prototype.b = 'YQ==';
+        $httpClient.get('http://remote.test/', (error, response, body) => $done({body}));
+        "#,
+        invocation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(result.value).unwrap(),
+        r#"{"body":"text"}"#
     );
 }
 
@@ -833,7 +1029,12 @@ async fn run_phases() {
     let eval = |ctx: &rquickjs::Ctx<'_>, source: &str| {
         ctx.eval::<rquickjs::Value<'_>, _>(source).unwrap();
     };
-    let input = serde_json::to_string(&super::run::build_input(&request_invocation())).unwrap();
+    let input = serde_json::to_string(
+        &super::run::build_input(&request_invocation(), &input_pool())
+            .unwrap()
+            .text,
+    )
+    .unwrap();
     let natives = format!("globalThis.__native = {{ input: () => {input} }};");
     let shared = Runtime::new().unwrap();
     let phases = [
@@ -905,6 +1106,23 @@ async fn run_phases() {
 }
 
 #[test]
+fn the_input_is_charged_before_it_holds_a_body() {
+    let mut invocation = request_invocation();
+    invocation.binary_body = true;
+    if let Some(request) = invocation.request.as_mut() {
+        request.body = Some(vec![7; 3000].into());
+    }
+    let small = crate::body_pool::BodyPool::new(2000);
+    assert!(super::run::build_input(&invocation, &small).is_err());
+    let pool = crate::body_pool::BodyPool::new(1 << 16);
+    let input = super::run::build_input(&invocation, &pool).unwrap();
+    let written = input.text.len();
+    assert!(pool.used() >= written, "{} < {written}", pool.used());
+    drop(input);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn build_input_serializes_request_response_and_optional_fields() {
     let mut inv = response_invocation();
     inv.event = Some(ScriptEvent {
@@ -915,7 +1133,8 @@ fn build_input_serializes_request_response_and_optional_fields() {
     inv.domain = Some("example.test".into());
     inv.response.as_mut().unwrap().trailers = Some(headers(&[("Grpc-Status", &["0"])]));
 
-    let parsed: serde_json::Value = serde_json::from_str(&super::run::build_input(&inv)).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&super::run::build_input(&inv, &input_pool()).unwrap().text).unwrap();
     assert_eq!(parsed["name"], "test");
     assert_eq!(parsed["kind"], "http-response");
     assert_eq!(parsed["event"], "network-changed");
@@ -936,7 +1155,8 @@ fn build_input_serializes_request_response_and_optional_fields() {
 
     inv.binary_body = true;
     inv.response.as_mut().unwrap().body = Some(Bytes::from_static(&[1, 2, 3]));
-    let bin: serde_json::Value = serde_json::from_str(&super::run::build_input(&inv)).unwrap();
+    let bin: serde_json::Value =
+        serde_json::from_str(&super::run::build_input(&inv, &input_pool()).unwrap().text).unwrap();
     assert_eq!(bin["response"]["body"], serde_json::json!({"b": "AQID"}));
 }
 
@@ -1306,4 +1526,165 @@ async fn quickjs_cancel_holds_script_permit_until_runtime_thread_exits() {
     assert_eq!(next.memory_limit(), 16 << 20);
     drop(next);
     assert_eq!(pool.in_flight_bytes(), 0);
+}
+
+#[tokio::test]
+async fn http_client_follows_twenty_redirects_and_stops_at_the_twenty_first() {
+    let server = start_server(
+        false,
+        &[],
+        Arc::new(|seen| {
+            let left: u32 = seen
+                .path
+                .strip_prefix("/hops/")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            if left == 0 {
+                return Reply::ok("arrived");
+            }
+            Reply {
+                status: 302,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+            .with("Location", &format!("/hops/{}", left - 1))
+        }),
+    )
+    .await;
+    let rig = rig();
+    for (hops, expected) in [
+        (20, r#"{"error":null,"body":"arrived"}"#),
+        (21, r#"{"error":"stopped after 20 redirects","body":null}"#),
+    ] {
+        let mut inv = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
+        inv.max_body_size = 1 << 20;
+        let script = format!(
+            "$httpClient.get('http://redirects.test/hops/{hops}', (error, response, body) => \
+             $done({{error, body: body === undefined ? null : body}}));"
+        );
+        let res = run(&rig, &script, inv).await.unwrap();
+        assert_eq!(
+            String::from_utf8(res.value).unwrap(),
+            expected,
+            "{hops} hops"
+        );
+    }
+}
+
+async fn silent_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    (addr, silent)
+}
+
+/// Runs a request to a server that never answers, under `option` and a `guard` in ms, and gives
+/// back its error, or `pending` if the guard went first, with how long that took.
+async fn stalled(rig: &Rig, addr: SocketAddr, option: &str, guard: u32) -> (String, Duration) {
+    let inv = ScriptInvocation::base(Arc::new(Loopback(Some(addr))));
+    let script = format!(
+        "const guard = setTimeout(() => $done({{error: 'pending'}}), {guard}); \
+         $httpClient.get({{url: 'https://stalled.test/'{option}}}, (error) => \
+         {{ clearTimeout(guard); $done({{error}}); }});"
+    );
+    let started = std::time::Instant::now();
+    let res = run(rig, &script, inv).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&res.value).unwrap();
+    (
+        value["error"].as_str().unwrap().to_string(),
+        started.elapsed(),
+    )
+}
+
+#[tokio::test]
+async fn http_client_gives_up_on_a_stalled_tls_handshake_at_its_timeout() {
+    let (addr, silent) = silent_server().await;
+    let (error, took) = stalled(&rig(), addr, ", timeout: 1", 5000).await;
+    assert_eq!(error, "the request timed out");
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    silent.abort();
+}
+
+#[test]
+fn http_client_reads_a_timeout_below_300_as_seconds_and_from_300_as_milliseconds() {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let input = serde_json::to_string(
+        &super::run::build_input(&request_invocation(), &input_pool())
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    let sent: Vec<String> = context.with(|ctx| {
+        let natives = format!(
+            "globalThis.sent = []; \
+             globalThis.__native = {{ input: () => {input}, http: (id, json) => sent.push(json) }};"
+        );
+        ctx.eval::<(), _>(natives).unwrap();
+        ctx.eval::<(), _>(super::run::POLYFILL).unwrap();
+        ctx.eval::<(), _>(super::run::PRELUDE).unwrap();
+        ctx.eval(
+            "for (const timeout of [299, 300, undefined, 0, -1, 'soon']) \
+             $httpClient.get({url: 'https://a.test/', timeout}, () => {}); sent",
+        )
+        .unwrap()
+    });
+    let timeouts: Vec<u128> = sent
+        .iter()
+        .map(|json| super::run::fetch_of(json).unwrap().timeout.as_millis())
+        .collect();
+    assert_eq!(timeouts, [299_000, 300, 5000, 5000, 5000, 5000]);
+}
+
+#[tokio::test]
+async fn http_client_turns_only_a_post_into_a_get_on_301_and_302() {
+    let server = start_server(
+        false,
+        &[],
+        Arc::new(|seen| match seen.path.strip_prefix("/moved/") {
+            Some(status) => Reply {
+                status: status.parse().unwrap(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+            .with("Location", "/landed"),
+            None => Reply::ok(&format!(
+                "{}|{}",
+                seen.method,
+                String::from_utf8_lossy(&seen.body)
+            )),
+        }),
+    )
+    .await;
+    let rig = rig();
+    for (status, method, landed) in [
+        (301, "put", "PUT|data"),
+        (302, "patch", "PATCH|data"),
+        (301, "post", "GET|"),
+        (302, "post", "GET|"),
+        (303, "put", "GET|"),
+        (307, "post", "POST|data"),
+    ] {
+        let mut inv = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
+        inv.max_body_size = 1 << 20;
+        let script = format!(
+            "$httpClient.{method}({{url: 'http://redirects.test/moved/{status}', body: 'data'}}, \
+             (error, response, body) => $done({{body}}));"
+        );
+        let res = run(&rig, &script, inv).await.unwrap();
+        assert_eq!(
+            String::from_utf8(res.value).unwrap(),
+            format!(r#"{{"body":"{landed}"}}"#),
+            "{method} redirected by {status}"
+        );
+    }
+}
+
+fn input_pool() -> std::sync::Arc<crate::body_pool::BodyPool> {
+    crate::body_pool::BodyPool::new(1 << 20)
 }

@@ -27,8 +27,6 @@ mod resource;
 mod views;
 
 #[cfg(test)]
-pub(crate) use resource::ResourceReadHook;
-#[cfg(test)]
 pub(crate) use resource::read_resource;
 pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources, ResourceSeen};
 pub use resource::{LocalBody, ResourceDir};
@@ -308,19 +306,22 @@ impl BodyRewrite {
         &self,
         body: &str,
         max_bytes: usize,
-        lease: &mut crate::body::WorkLease,
+        charge: crate::body::Charge<'_>,
     ) -> RuleRewrite {
         match &self.action {
             BodyAction::Replace(replacements) => {
                 let mut current: Option<String> = None;
                 for replacement in replacements {
                     let input = current.as_deref().unwrap_or(body);
+                    let step = crate::body::Charge {
+                        held: charge.held + current.as_ref().map_or(0, String::capacity),
+                        lease: charge.lease,
+                    };
                     match replacement.pattern.replace_if_matched_bounded(
                         input,
                         &replacement.with,
-                        true,
                         max_bytes,
-                        lease,
+                        step,
                     ) {
                         crate::pattern::ReplaceOutcome::Replaced(replaced) => {
                             current = Some(replaced);
@@ -335,7 +336,7 @@ impl BodyRewrite {
                     None => RuleRewrite::Unchanged,
                 }
             }
-            BodyAction::Jq(jq) => match jq.run_bounded(body, max_bytes, lease) {
+            BodyAction::Jq(jq) => match jq.run_bounded(body, max_bytes, charge) {
                 JqOutcome::Rewritten(rewritten) => RuleRewrite::Rewritten(rewritten),
                 JqOutcome::Overflow => RuleRewrite::Overflow,
                 JqOutcome::NotJson => {
@@ -1013,9 +1014,16 @@ mod tests {
         )
         .unwrap();
         assert!(jq.conditions.response.is_some() && jq.conditions.request.is_some());
-        let mut lease = crate::body::WorkLease::for_test(4096);
+        let mut lease = crate::body_pool::BodyLease::for_test(4096);
         assert_eq!(
-            jq.apply(r#"{"ad":true}"#, usize::MAX, &mut lease),
+            jq.apply(
+                r#"{"ad":true}"#,
+                usize::MAX,
+                crate::body::Charge {
+                    held: 0,
+                    lease: &mut lease
+                }
+            ),
             RuleRewrite::Rewritten(r#"{"ad":false}"#.to_string())
         );
         for line in [
@@ -1078,8 +1086,15 @@ mod tests {
             r#"http-response ^https://a\.test "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
         )
         .unwrap();
-        let mut lease = crate::body::WorkLease::for_test(4096);
-        let got = rule.apply("{\"ad\":true}\nline\nkeep line", usize::MAX, &mut lease);
+        let mut lease = crate::body_pool::BodyLease::for_test(4096);
+        let got = rule.apply(
+            "{\"ad\":true}\nline\nkeep line",
+            usize::MAX,
+            crate::body::Charge {
+                held: 0,
+                lease: &mut lease,
+            },
+        );
         assert_eq!(
             got,
             RuleRewrite::Rewritten("{\"ad\":false}\nreplaced\nkeep line".to_string())

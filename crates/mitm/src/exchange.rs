@@ -1,4 +1,6 @@
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use concord_common::HttpFacts;
@@ -11,12 +13,17 @@ use hyper::body::{Body as HttpBody, Incoming};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use rand::Rng;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use crate::body::{Body, DataHook, EndHook, Tap, empty, file_body, from_incoming, full};
-use crate::body_pool::BodyPermit;
+use crate::body::{
+    Body, DataHook, EndHook, ExchangeBody, Tap, empty, file_body, from_incoming, full,
+};
+use crate::body_pool::BodyLease;
 use crate::capture::{AnsweredBy, Cap};
 use crate::forward::request_text;
-use crate::headers::{remove_hop_by_hop, text, to_list, version_text, with_host};
+use crate::headers::{
+    is_streamed_request, remove_hop_by_hop, text, to_list, version_text, with_host,
+};
 use crate::heads::Heads;
 use crate::rules::{LocalBody, RequestScan, UrlAction, tiny_gif};
 use crate::session::{ActivityGuard, Routed, Session};
@@ -66,10 +73,17 @@ pub(crate) struct Target {
     pub id: String,
     pub answer: Option<Answer>,
     pub abort: bool,
+    /// Set once a request body a rewrite limits proves longer than the limit.
+    pub over_limit: Option<Arc<AtomicBool>>,
     pub cap: Cap,
 }
 
 impl Target {
+    fn past_limit(&self) -> bool {
+        let over = self.over_limit.as_ref();
+        over.is_some_and(|over| over.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn request_id(&mut self) -> String {
         if self.id.is_empty() {
             self.id = new_request_id();
@@ -84,13 +98,10 @@ pub(crate) struct OutRequest {
     pub headers: HeaderMap,
     pub host: Option<String>,
     pub url: TargetUrl,
-    pub body: Body,
+    pub body: ExchangeBody,
     pub has_body: bool,
-    pub length: Option<u64>,
-    pub body_meta: crate::rewrite::OutboundBodyMeta,
-    /// Request-phase body-pool permits, attached to `body` when sent upstream so they release as
-    /// soon as the request finishes sending instead of lingering across the response phase.
-    pub reserved: Vec<Arc<BodyPermit>>,
+    /// Chunked or awaiting 100 Continue as it arrived: never overwritten, whatever the head says since.
+    pub streamed: bool,
 }
 
 impl OutRequest {
@@ -98,11 +109,6 @@ impl OutRequest {
         self.host
             .clone()
             .unwrap_or_else(|| self.url.authority.clone())
-    }
-
-    pub fn set_body(&mut self, body: Body, length: Option<u64>) {
-        self.body = body;
-        self.length = length;
     }
 }
 
@@ -557,8 +563,8 @@ impl Session {
     pub(crate) async fn handle(
         self: Arc<Self>,
         mut request: Request<Incoming>,
+        guard: ActivityGuard,
     ) -> Result<Response<Body>, Abort> {
-        let guard = self.begin_request();
         if request.method() == Method::CONNECT {
             return Ok(bare(StatusCode::METHOD_NOT_ALLOWED));
         }
@@ -596,18 +602,17 @@ impl Session {
             id: String::new(),
             answer: None,
             abort: false,
+            over_limit: None,
             cap: cap.clone(),
         };
         let mut out = OutRequest {
             method: parts.method.clone(),
+            streamed: is_streamed_request(&parts.headers),
             headers: std::mem::take(&mut parts.headers),
             host: Some(in_host),
             url: target.url.clone(),
-            body,
+            body: self.exchange_body(body, length),
             has_body,
-            length,
-            body_meta: crate::rewrite::OutboundBodyMeta::default(),
-            reserved: Vec::new(),
         };
         let mut scan = self.core.config.rules.scan_request(&out.url.raw);
         if let Some((status, headers, data)) = self.rewrite_head(&mut out, &mut target, &mut scan) {
@@ -615,83 +620,74 @@ impl Session {
         }
         tracing::debug!("[MITM] {} {}", out.method, target.url.raw);
         let resp_plan = self.rewrite_request(&mut out, &mut target, &scan).await;
-        if target.abort {
-            return Err(aborted(&cap, "aborted by a script"));
+        if target.abort || target.past_limit() {
+            return Err(aborted(&cap, "aborted while rewriting the request"));
         }
-        let (response, meta, upgrades, permits) = if let Some(answer) = target.answer.take() {
+        let (response, upgrades) = if let Some(answer) = target.answer.take() {
             drop(out);
-            let mut res = Response::new(full(answer.body));
+            let mut res = Response::new(self.exchange_body(full(answer.body), None));
             *res.status_mut() = answer.status;
             *res.headers_mut() = answer.headers;
-            (
-                res,
-                crate::rewrite::OutboundBodyMeta::default(),
-                None,
-                Vec::new(),
-            )
+            (res, None)
         } else {
             let sent = Sent::of(&out, resp_plan.needs_sent_headers);
             let (response, upstream_upgrade) = match self.round_trip(out, &target).await {
                 Ok(reply) => reply,
+                Err(_) if target.past_limit() => {
+                    return Err(aborted(&cap, "the request body is past the limit"));
+                }
                 Err(unsent) => return self.unsent(unsent, &cap, guard),
             };
             let (mut head, incoming) = response.into_parts();
-            let mut body = from_incoming(incoming);
-            let mut permits = Vec::new();
-            let meta = match self
-                .rewrite_response(
-                    &mut head,
-                    &mut body,
-                    &sent,
-                    &mut target,
-                    &resp_plan,
-                    &mut permits,
-                )
+            let length = incoming.size_hint().exact();
+            let mut body = self.exchange_body(from_incoming(incoming), length);
+            match self
+                .rewrite_response(&mut head, &mut body, &sent, &mut target, &resp_plan)
                 .await
             {
-                Ok(meta) => meta,
+                Ok(()) => {}
                 Err(ReplyError::Abort) => return Err(aborted(&cap, "aborted by a script")),
                 Err(ReplyError::Failed(message)) => return self.proxy_error(&cap, &message, guard),
-            };
+            }
             (
                 Response::from_parts(head, body),
-                meta,
                 client_upgrade.zip(upstream_upgrade),
-                permits,
             )
         };
-        self.finalize_response(response, &meta, upgrades, &cap, permits, guard)
+        self.finalize_response(response, upgrades, &cap, guard)
+    }
+
+    /// One direction's body, holding no quota until something of it is buffered.
+    fn exchange_body(&self, stream: Body, length: Option<u64>) -> ExchangeBody {
+        let lease = BodyLease::empty(self.core.shared.bodies.clone());
+        ExchangeBody::open(stream, length, lease)
     }
 
     fn finalize_response(
         &self,
-        response: Response<Body>,
-        meta: &crate::rewrite::OutboundBodyMeta,
+        response: Response<ExchangeBody>,
         upgrades: Option<(OnUpgrade, OnUpgrade)>,
         cap: &Cap,
-        permits: Vec<Arc<BodyPermit>>,
         guard: ActivityGuard,
     ) -> Result<Response<Body>, Abort> {
-        let (mut head, mut body) = response.into_parts();
-        if head.status == StatusCode::SWITCHING_PROTOCOLS {
+        let (mut head, body) = response.into_parts();
+        let body = if head.status == StatusCode::SWITCHING_PROTOCOLS {
             let Some((client, upstream)) = upgrades else {
                 return self.proxy_error(cap, "unexpected 101 Switching Protocols", guard);
             };
             self.spawn_relay(relay(client, upstream));
-            body = empty();
+            empty()
         } else {
             remove_hop_by_hop(&mut head.headers, false);
-            crate::rewrite::finalize_outbound_headers(&mut head.headers, meta);
-        }
+            crate::rewrite::finalize_outbound_headers(&mut head.headers, &body.framing);
+            body.into_body()
+        };
         head.version = Version::HTTP_11;
         head.extensions = Extensions::new();
         Ok(tap_response(
             cap,
             Response::from_parts(head, body),
-            move || {
-                drop(permits);
-                drop(guard);
-            },
+            move || drop(guard),
         ))
     }
 
@@ -718,6 +714,30 @@ async fn relay(client: OnUpgrade, upstream: OnUpgrade) {
     let (Ok(client), Ok(upstream)) = (client, upstream) else {
         return;
     };
-    let (mut client, mut upstream) = (TokioIo::new(client), TokioIo::new(upstream));
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = splice(TokioIo::new(client), TokioIo::new(upstream)).await;
+}
+
+/// Copies both ways until each side has ended, or either fails to be read or written.
+pub(crate) async fn splice(
+    client: impl AsyncRead + AsyncWrite,
+    upstream: impl AsyncRead + AsyncWrite,
+) -> io::Result<()> {
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    let (mut from_upstream, mut to_upstream) = tokio::io::split(upstream);
+    tokio::try_join!(
+        forward(&mut from_client, &mut to_upstream),
+        forward(&mut from_upstream, &mut to_client),
+    )?;
+    Ok(())
+}
+
+async fn forward(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    tokio::io::copy(from, to).await?;
+    // A peer already gone cannot be told of the end, and the other direction may still have
+    // data to deliver.
+    let _ = to.shutdown().await;
+    Ok(())
 }

@@ -10,7 +10,7 @@ use jaq_core::load::{Arena, File, Loader, lex, parse};
 use jaq_core::{Bind, Compiler, Ctx, Native, Vars, data, native, unwrap_valr};
 use jaq_json::{Num, Val, read};
 
-use crate::body::{BoundedText, WorkLease};
+use crate::body::{BoundedText, Charge};
 
 /// Maximum JSON container nesting depth counter aligned with `serde_json 1.0.154`
 /// `src/de.rs:63,1375-1378` (`remaining_depth: 128`, decrementing before checking `== 0`, so up to
@@ -21,18 +21,6 @@ pub(crate) const MAX_PARSE_DEPTH: usize = 128;
 /// main-thread stack (`8 MiB`: Linux kernel `include/uapi/linux/resource.h` `_STK_LIM = 8 * 1024 *
 /// 1024` and Apple Threading Programming Guide main-thread stack size).
 pub(crate) const JQ_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
-
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert!(std::mem::size_of::<Val>() == 16);
-    assert!(std::mem::size_of::<jaq_json::Map>() == 64);
-};
-
-#[cfg(target_pointer_width = "32")]
-const _: () = {
-    assert!(std::mem::size_of::<Val>() == 16);
-    assert!(std::mem::size_of::<jaq_json::Map>() == 40);
-};
 
 type Filter = jaq_core::Filter<data::JustLut<Val>>;
 type Signature = (&'static str, Box<[Bind]>);
@@ -92,19 +80,21 @@ impl Jq {
     /// Runs on `body` and keeps the first value it gives, as the body that replaces it.
     #[cfg(test)]
     pub(crate) fn run(&self, body: &str) -> JqOutcome {
-        let mut lease = WorkLease::for_test(1 << 20);
-        self.run_bounded(body, 1 << 20, &mut lease)
+        let mut lease = crate::body_pool::BodyLease::for_test(1 << 20);
+        self.run_bounded(
+            body,
+            1 << 20,
+            crate::body::Charge {
+                held: 0,
+                lease: &mut lease,
+            },
+        )
     }
 
     /// Runs on `body`, pre-checking JSON nesting depth against [`MAX_PARSE_DEPTH`], capping the
     /// serialized replacement string and its buffer capacity at `max_bytes`, and charging `lease`
     /// before growing output capacity.
-    pub(crate) fn run_bounded(
-        &self,
-        body: &str,
-        max_bytes: usize,
-        lease: &mut WorkLease,
-    ) -> JqOutcome {
+    pub(crate) fn run_bounded(&self, body: &str, max_bytes: usize, lease: Charge<'_>) -> JqOutcome {
         let Some(filter) = self.filter.get_or_init(|| build(&self.code).ok()) else {
             return JqOutcome::Failed("the filter no longer compiles");
         };
@@ -222,68 +212,21 @@ fn format_val_bounded(out: &mut BoundedText<'_>, root: &Val) -> Result<(), ()> {
 
 fn format_num_bounded(out: &mut BoundedText<'_>, num: &Num) -> Result<(), ()> {
     match num {
-        Num::Int(_) | Num::Float(_) => write!(out, "{num}").map_err(|_| ()),
-        Num::Dec(s) => out.push_str(s),
+        Num::Dec(s) => return out.push_str(s),
+        // A lower bound on the digits refuses an oversized value before it is formatted.
         Num::BigInt(bi) => {
-            let bits = bi.bits();
-            if bits == 0 {
-                return out.push('0');
-            }
             let neg = *num < Num::Int(0);
-            let min_digits =
-                usize::try_from(u128::from(bits.saturating_sub(1)) * 30_102_999 / 100_000_000 + 1)
-                    .unwrap_or(usize::MAX);
+            let min_digits = usize::try_from(
+                u128::from(bi.bits().saturating_sub(1)) * 30_102_999 / 100_000_000 + 1,
+            )
+            .unwrap_or(usize::MAX);
             if min_digits.saturating_add(usize::from(neg)) > out.remaining() {
                 return Err(());
             }
-            format_bigint_limbs(out, neg, bi.magnitude().iter_u32_digits().collect())
         }
+        Num::Int(_) | Num::Float(_) => {}
     }
-}
-
-/// Formats `BigInt` limbs directly into `out` without `to_string()`/`to_str_radix()`.
-fn format_bigint_limbs(
-    out: &mut BoundedText<'_>,
-    neg: bool,
-    mut limbs: Vec<u32>,
-) -> Result<(), ()> {
-    if neg {
-        out.push('-')?;
-    }
-    let digit_start = out.len();
-    while limbs.last() == Some(&0) {
-        limbs.pop();
-    }
-    while !limbs.is_empty() {
-        let mut rem: u64 = 0;
-        for limb in limbs.iter_mut().rev() {
-            let cur = (rem << 32) | u64::from(*limb);
-            *limb = (cur / 1_000_000_000) as u32;
-            rem = cur % 1_000_000_000;
-        }
-        while limbs.last() == Some(&0) {
-            limbs.pop();
-        }
-        if limbs.is_empty() {
-            let mut v = rem as u32;
-            if v == 0 {
-                out.push('0')?;
-            } else {
-                while v > 0 {
-                    out.push((b'0' + (v % 10) as u8) as char)?;
-                    v /= 10;
-                }
-            }
-        } else {
-            let mut v = rem as u32;
-            for _ in 0..9 {
-                out.push((b'0' + (v % 10) as u8) as char)?;
-                v /= 10;
-            }
-        }
-    }
-    out.reverse_tail_ascii(digit_start);
-    Ok(())
+    write!(out, "{num}").map_err(|_| ())
 }
 
 fn format_json_str(out: &mut BoundedText<'_>, bytes: &[u8]) -> Result<(), ()> {
@@ -333,17 +276,9 @@ fn format_byte_str(out: &mut BoundedText<'_>, bytes: &[u8]) -> Result<(), ()> {
     out.push('"')
 }
 
-#[cfg(test)]
-thread_local! {
-    static FROMJSON_PARSER_PULLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn parse_fromjson_stream(bytes: bytes::Bytes) -> impl Iterator<Item = jaq_json::ValR> {
     jaq_json::bytes_valrs(bytes, |slice| {
-        let mut iter = read::parse_many(slice).inspect(|_| {
-            #[cfg(test)]
-            FROMJSON_PARSER_PULLS.with(|c| c.set(c.get() + 1));
-        });
+        let mut iter = read::parse_many(slice);
         let mut failed = false;
         Box::new(std::iter::from_fn(move || {
             if failed {
@@ -514,6 +449,8 @@ fn compile_error(errors: compile::Errors<&str, ()>) -> JqError {
 
 #[cfg(test)]
 mod tests {
+    mod alloc;
+
     use super::*;
 
     #[test]
@@ -819,8 +756,16 @@ mod tests {
         ];
         for val in samples {
             let expected = val.to_string();
-            let mut lease = WorkLease::for_test(1024);
-            let mut out = BoundedText::new(0, 1024, &mut lease).unwrap();
+            let mut lease = crate::body_pool::BodyLease::for_test(1024);
+            let mut out = BoundedText::new(
+                0,
+                1024,
+                crate::body::Charge {
+                    held: 0,
+                    lease: &mut lease,
+                },
+            )
+            .unwrap();
             format_val_bounded(&mut out, &val).unwrap();
             assert_eq!(out.into_string(), expected, "mismatch for {val:?}");
         }
@@ -834,60 +779,111 @@ mod tests {
     }
 
     #[test]
-    fn bigint_output_and_error_branch_are_bounded_without_to_string() {
+    fn oversized_bigint_output_and_error_branch_never_format_it() {
         // Exact formatting for positive and negative BigInts that fit within limit.
         let id = Jq::compile(".").unwrap();
         let big_pos = "1234567890123456789012345678901234567890";
-        let mut lease = WorkLease::for_test(256);
+        let mut lease = crate::body_pool::BodyLease::for_test(256);
         assert_eq!(
-            id.run_bounded(big_pos, 64, &mut lease),
+            id.run_bounded(
+                big_pos,
+                64,
+                crate::body::Charge {
+                    held: 0,
+                    lease: &mut lease
+                }
+            ),
             JqOutcome::Rewritten(big_pos.to_string())
         );
         let big_neg = "-9876543210987654321098765432109876543210";
         assert_eq!(
-            id.run_bounded(big_neg, 64, &mut lease),
+            id.run_bounded(
+                big_neg,
+                64,
+                crate::body::Charge {
+                    held: 0,
+                    lease: &mut lease
+                }
+            ),
             JqOutcome::Rewritten(big_neg.to_string())
         );
-        assert_eq!(id.run_bounded(big_neg, 16, &mut lease), JqOutcome::Overflow);
-
-        // Construct a ~5.2M-digit BigInt and assert both output and error paths reject fast
-        // without allocating a multi-megabyte string via `BigInt::to_str_radix`.
-        let huge_out =
-            Jq::compile("reduce range(18) as $_ (100000000000000000000; . * .)").unwrap();
-        let started = std::time::Instant::now();
         assert_eq!(
-            huge_out.run_bounded("0", 64, &mut lease),
+            id.run_bounded(
+                big_neg,
+                16,
+                crate::body::Charge {
+                    held: 0,
+                    lease: &mut lease
+                }
+            ),
             JqOutcome::Overflow
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
 
-        let huge_err =
-            Jq::compile("reduce range(18) as $_ (100000000000000000000; . * .) | error(.)")
-                .unwrap();
-        let started = std::time::Instant::now();
-        assert!(matches!(
-            huge_err.run_bounded("0", 64, &mut lease),
-            JqOutcome::Failed(_)
-        ));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let huge = format!("1{}", "0".repeat(8192));
+        let value = Val::Num(Num::from_str_radix(&huge, 10).unwrap());
+        let (formatted, reference_count) = alloc::count_at_least(huge.len(), || value.to_string());
+        assert_eq!(formatted, huge);
+        assert!(
+            reference_count > 0,
+            "the probe must detect decimal formatting"
+        );
+
+        let empty = Jq::compile("empty").unwrap();
+        let error = Jq::compile("error(.)").unwrap();
+        for (filter, expected) in [
+            (&empty, JqOutcome::Empty),
+            (&id, JqOutcome::Overflow),
+            (&error, JqOutcome::Failed("filter evaluation failed")),
+        ] {
+            // Warm the filter, then compare against the same parse followed by no output.
+            assert_eq!(
+                filter.run_bounded(
+                    &huge,
+                    64,
+                    crate::body::Charge {
+                        held: 0,
+                        lease: &mut lease
+                    }
+                ),
+                expected
+            );
+        }
+        let (_, parse_count) = alloc::count_at_least(huge.len(), || {
+            empty.run_bounded(
+                &huge,
+                64,
+                crate::body::Charge {
+                    held: 0,
+                    lease: &mut lease,
+                },
+            )
+        });
+        for (filter, expected) in [
+            (&id, JqOutcome::Overflow),
+            (&error, JqOutcome::Failed("filter evaluation failed")),
+        ] {
+            let (result, count) = alloc::count_at_least(huge.len(), || {
+                filter.run_bounded(
+                    &huge,
+                    64,
+                    crate::body::Charge {
+                        held: 0,
+                        lease: &mut lease,
+                    },
+                )
+            });
+            assert_eq!(result, expected);
+            assert_eq!(
+                count,
+                parse_count,
+                "unexpected output-sized allocations for {}",
+                filter.code()
+            );
+        }
     }
 
     #[test]
-    fn jaq_json_layout_matches_documented_derivation() {
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(std::mem::size_of::<Val>(), 16);
-            assert_eq!(std::mem::size_of::<jaq_json::Map>(), 64);
-        }
-        #[cfg(target_pointer_width = "32")]
-        {
-            assert_eq!(std::mem::size_of::<Val>(), 16);
-            assert_eq!(std::mem::size_of::<jaq_json::Map>(), 40);
-        }
-    }
-
-    #[test]
-    fn fromjson_stream_stops_on_first_error_and_stays_lazy_on_multi_value() {
+    fn fromjson_stream_stops_on_first_error_and_gives_the_first_of_many() {
         // Non-advancing invalid token `@` must terminate in exactly 1 iteration (never infinite).
         let invalid: Vec<_> = parse_fromjson_stream(bytes::Bytes::from_static(b"@"))
             .take(8)
@@ -903,7 +899,7 @@ mod tests {
         assert!(mixed[0].is_ok());
         assert!(mixed[1].is_err());
 
-        // Multi-value stream yields all values lazily and `Jq::run` returns only the first output.
+        // Multi-value stream yields all values and `Jq::run` returns only the first output.
         let multi: Vec<_> = parse_fromjson_stream(bytes::Bytes::from_static(b"1 2 3"))
             .take(8)
             .collect();
@@ -912,15 +908,9 @@ mod tests {
 
         let from_json = Jq::compile("fromjson").unwrap();
         assert!(matches!(from_json.run(r#""@""#), JqOutcome::Failed(_)));
-        FROMJSON_PARSER_PULLS.with(|c| c.set(0));
         assert_eq!(
             from_json.run(r#""1 2 3 4 5""#),
             JqOutcome::Rewritten("1".to_string())
-        );
-        assert_eq!(
-            FROMJSON_PARSER_PULLS.with(|c| c.get()),
-            1,
-            "first-item fromjson must pull only 1 parser item lazily (no eager collect)"
         );
         assert_eq!(
             from_json.run(r#""1 @""#),

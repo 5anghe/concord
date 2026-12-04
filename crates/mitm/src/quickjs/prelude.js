@@ -186,7 +186,7 @@
   };
 
   const bodyValue = (body) => {
-    if (body.b !== undefined) return b64ToBytes(body.b);
+    if (Object.hasOwn(body, 'b')) return b64ToBytes(body.b);
     return body.s;
   };
 
@@ -416,7 +416,7 @@
   let nextRequest = 0;
   const httpMethod = (method) => (options, callback) => {
     if (requests.size >= MAX_REQUESTS) throw new Error('more than ' + MAX_REQUESTS + ' requests are running');
-    const request = { method, headers: [], timeout: 5000, redirect: true, binary: false, insecure: false };
+    const request = { method, headers: [], redirect: true, binary: false, insecure: false };
     if (!isObject(options)) {
       request.url = toText(options);
     } else {
@@ -433,7 +433,7 @@
       }
       if (!isNil(options.timeout)) {
         const value = Number(options.timeout);
-        if (value > 0) request.timeout = value >= MS_TIMEOUTS ? value : value * 1000;
+        request.timeout = value >= MS_TIMEOUTS ? value : value * 1000;
       }
       if (options['auto-redirect'] !== undefined) request.redirect = !!options['auto-redirect'];
       request.binary = !!options['binary-mode'];
@@ -458,8 +458,7 @@
     const header = {};
     for (const [name, values] of result.headers) header[name] = values;
     const response = { status: result.status, statusCode: result.status, headers: headerObject(header) };
-    const body = pending.binary ? b64ToBytes(result.body.b) : result.body.s;
-    pending.callback(null, response, body);
+    pending.callback(null, response, bodyValue(result.body));
   };
 
   global.$environment = {

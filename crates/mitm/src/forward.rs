@@ -1,5 +1,6 @@
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 #[cfg(test)]
 use bytes::Bytes;
@@ -11,24 +12,24 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, V
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 
-use crate::body::{Body, BodyLease, Tap, empty, failing, file_body, full};
-use crate::body_pool::BodyPermit;
+use crate::body::{Body, Coding, ExchangeBody, Tap, failing, file_body, full};
+use crate::body_pool::BodyLease;
 use crate::capture::{Cap, PHASE_REQUEST, PHASE_RESPONSE};
 use crate::exchange::{OutRequest, ReplyError, Sent, Target, Unsent, has_response_body};
 use crate::headers::{
     head_text, is_grpc, parse_head, remove_hop_by_hop, response_head, text, version_text, with_host,
 };
 use crate::heads::Heads;
-use crate::limits::{BODY_WAIT, PRESSURE_NO_BODIES};
+use crate::limits::{BODY_WAIT, PRESSURE_NO_BODIES, REQUEST_REWRITE_LIMIT};
 use crate::pattern::Pattern;
-use crate::rewrite::{PhaseBody, RewriteInput, ScriptDemand, rewrite_body};
+use crate::rewrite::{RewriteInput, rewrite_body};
 #[cfg(test)]
-use crate::rewrite::{RewriteOutcome, RewriteWork, run_work_off_runtime};
+use crate::rewrite::{RewriteOutcome, apply_rules, run_work_off_runtime};
 use crate::rules::{BodyRewrite, HeaderRewrite, LocalBody, RequestScan, ResponsePlan};
 use crate::script::DEFAULT_SCRIPT_TIMEOUT;
 use crate::session::{PoolKey, Routed, Sender, Session};
 use crate::target::TargetUrl;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 
 impl Session {
     /// Applies the rules to a request about to go upstream and prepares the response-phase plan
@@ -45,19 +46,21 @@ impl Session {
             return plan;
         }
         cap.set_request_length(
-            out.length
+            out.body
+                .length()
                 .and_then(|length| i64::try_from(length).ok())
                 .unwrap_or(-1),
         );
         if out.has_body {
             let kept = cap.clone();
-            let body = std::mem::replace(&mut out.body, empty());
-            out.body = Tap::new(
-                body,
-                Some(Box::new(move |data| kept.keep_request(data))),
-                None,
-            )
-            .boxed_unsync();
+            out.body.wrap(|body| {
+                Tap::new(
+                    body,
+                    Some(Box::new(move |data| kept.keep_request(data))),
+                    None,
+                )
+                .boxed_unsync()
+            });
         }
         cap.sent(&out.url.raw, || with_host(&out.headers, &out.host_header()));
         plan
@@ -135,57 +138,72 @@ impl Session {
             tracing::info!("[MITM] mock the request body of {address}");
         }
         let grpc = is_grpc(&out.headers);
-        let mut phase_body =
-            PhaseBody::Stream(std::mem::replace(&mut out.body, empty()), out.length);
-        if !body_rules.is_empty()
-            && !grpc
-            && out.has_body
+        let streamed = out.streamed;
+        let rewrites = !body_rules.is_empty() && !grpc && !streamed;
+        if !body_rules.is_empty() && streamed {
+            tracing::warn!("[MITM] the request body of {address} is streamed and not rewritten");
+        }
+        if rewrites {
+            if out
+                .body
+                .length()
+                .is_some_and(|length| length > REQUEST_REWRITE_LIMIT as u64)
+            {
+                tracing::warn!("[MITM] the request body of {address} is past the rewrite limit");
+                target.abort = true;
+                return rules.prepare_response(&out.url.raw);
+            }
+            let over = target.over_limit.insert(Arc::default()).clone();
+            out.body.wrap(|body| {
+                let limited = Limited::new(body, REQUEST_REWRITE_LIMIT).map_err(move |err| {
+                    if err.is::<LengthLimitError>() {
+                        over.store(true, Ordering::Relaxed);
+                    }
+                    io::Error::other(err)
+                });
+                limited.boxed_unsync()
+            });
+        }
+        let length = out.body.length();
+        if rewrites
             && self.core.shared.pressure.level() < PRESSURE_NO_BODIES
+            && let Some(coding) = Coding::of(&out.headers)
             && let Some(lease) = self
-                .reserve_body_lease(&address, &out.headers, out.length, max_body)
+                .reserve_body_lease(&address, coding, length, max_body)
                 .await
         {
-            let (body, length) = phase_body.into_body();
+            *out.body.lease_mut() = lease;
             let notes = body_notes(&target.cap, &body_rules);
+            let input = RewriteInput {
+                limit: REQUEST_REWRITE_LIMIT as i64,
+                rules: body_rules,
+                coding,
+                jq_slots: self.core.shared.jq_slots.clone(),
+            };
             match rewrite_body(
                 &mut out.headers,
-                RewriteInput {
-                    body,
-                    length,
-                    limit: max_body,
-                    rules: body_rules,
-                    script_demand: ScriptDemand::for_script(script),
-                    lease,
-                    jq_slots: self.core.shared.jq_slots.clone(),
-                },
-                &mut out.reserved,
+                &mut out.body,
+                input,
                 &self.core.tasks,
                 DEFAULT_SCRIPT_TIMEOUT,
             )
             .await
             {
-                Ok(outcome) => {
-                    if outcome.rewritten {
+                Ok(rewritten) => {
+                    if rewritten {
+                        out.has_body = true;
                         note_body(&target.cap, PHASE_REQUEST, notes);
                         tracing::info!("[MITM] rewrite request body of {address}");
                     }
-                    if let Some(meta) = outcome.meta {
-                        out.body_meta = meta;
-                    }
-                    phase_body = outcome.body;
                 }
                 Err(err) => {
-                    out.body = failing(err);
+                    out.body.set_stream(failing(err), length);
                     return rules.prepare_response(&out.url.raw);
                 }
             }
         }
         if let Some(script) = script {
-            self.run_request_script(out, target, script, phase_body)
-                .await;
-        } else {
-            let (body, length) = phase_body.into_body();
-            out.set_body(body, length);
+            self.run_request_script(out, target, script).await;
         }
         let plan = rules.prepare_response(&out.url.raw);
         if !grpc && rules.response_plan_rewrites_body(&plan) {
@@ -195,74 +213,68 @@ impl Session {
         plan
     }
 
-    /// Reserves a fresh [`BodyLease`] to cover a body about to be read whole.
+    /// A [`BodyLease`] that covers a body of `length` about to be read whole.
     pub(crate) async fn reserve_body_lease(
         &self,
         address: &str,
-        headers: &HeaderMap,
+        coding: Coding,
         length: Option<u64>,
         limit: i64,
     ) -> Option<BodyLease> {
-        let lease = BodyLease::empty(self.core.shared.bodies.clone());
-        self.top_up_body_lease(lease, address, headers, length, limit)
-            .await
-            .ok()
+        let mut lease = BodyLease::empty(self.core.shared.bodies.clone());
+        let granted = self.top_up_body_lease(&mut lease, address, coding, length, limit);
+        granted.await.then_some(lease)
     }
 
-    /// Tops up an existing [`BodyLease`] by only the delta needed for `limit`, checking `want`
-    /// against the pool's current limit under lock; returns `Err(lease)` unchanged on failure.
+    /// Tops up `lease` by what reading the body still needs, waiting a turn only for an
+    /// empty one; `false` leaves it as it was.
     pub(crate) async fn top_up_body_lease(
         &self,
-        mut lease: BodyLease,
+        lease: &mut BodyLease,
         address: &str,
-        headers: &HeaderMap,
+        coding: Coding,
         length: Option<u64>,
         limit: i64,
-    ) -> Result<BodyLease, BodyLease> {
+    ) -> bool {
         let cap = u64::try_from(limit).unwrap_or(0);
-        if length.is_some_and(|length| length > cap) {
-            return Ok(lease);
-        }
-        let encoding = text(headers, CONTENT_ENCODING).trim().to_ascii_lowercase();
         let want = match length {
-            Some(length) if encoding.is_empty() || encoding == "identity" => length,
+            Some(length) if coding == Coding::Identity => length,
             _ => cap,
         };
-        let held = lease.accounted();
-        if want <= held as u64 {
-            return Ok(lease);
-        }
         let target = usize::try_from(want).unwrap_or(usize::MAX);
-        match tokio::time::timeout(
-            BODY_WAIT,
-            self.core.shared.bodies.acquire_up_to(held, target),
-        )
-        .await
-        {
-            Ok(Some(permit)) => {
-                lease.add_permit(permit);
-                Ok(lease)
+        let granted = if lease.accounted() > 0 {
+            // Queueing while holding some can leave the head of the queue waiting for us.
+            lease.ensure(target)
+        } else if target == 0 {
+            true
+        } else {
+            let acquire = self.core.shared.bodies.acquire(target);
+            match tokio::time::timeout(BODY_WAIT, acquire).await {
+                Ok(Some(permit)) => {
+                    lease.add_permit(permit);
+                    true
+                }
+                Ok(None) | Err(_) => false,
             }
-            Ok(None) | Err(_) => {
-                tracing::info!(
-                    "[MITM] the body of {address} passes on as it came: the bodies being worked on fill the buffer"
-                );
-                Err(lease)
-            }
+        };
+        if !granted {
+            tracing::info!(
+                "[MITM] the body of {address} passes on as it came: the bodies being worked on fill the buffer"
+            );
         }
+        granted
     }
 
     pub(crate) async fn rewrite_response(
         self: &Arc<Self>,
         head: &mut http::response::Parts,
-        body: &mut Body,
+        body: &mut ExchangeBody,
         sent: &Sent,
         target: &mut Target,
         plan: &ResponsePlan,
-        permits: &mut Vec<Arc<BodyPermit>>,
-    ) -> Result<crate::rewrite::OutboundBodyMeta, ReplyError> {
+    ) -> Result<(), ReplyError> {
         if plan.headers.is_empty() && plan.bodies.is_empty() && plan.scripts.is_empty() {
-            return Ok(crate::rewrite::OutboundBodyMeta::default());
+            return Ok(());
         }
         let rules = &self.core.config.rules;
         let max_body = self.core.config.limits.max_body_size;
@@ -292,64 +304,46 @@ impl Session {
             tracing::info!("[MITM] rewrite response headers of {address}");
         }
         if head.status == StatusCode::SWITCHING_PROTOCOLS {
-            return Ok(crate::rewrite::OutboundBodyMeta::default());
+            return Ok(());
         }
-        let length = hyper::body::Body::size_hint(body).exact();
-        let mut phase_body = PhaseBody::Stream(std::mem::replace(body, empty()), length);
-        let mut meta = crate::rewrite::OutboundBodyMeta::default();
+        let length = body.length();
         if !body_rules.is_empty()
             && has_response_body(&sent.method, head.status)
             && !is_grpc(&head.headers)
             && self.core.shared.pressure.level() < PRESSURE_NO_BODIES
+            && let Some(coding) =
+                Coding::for_body(&head.headers, length, u64::try_from(max_body).unwrap_or(0))
             && let Some(lease) = self
-                .reserve_body_lease(&address, &head.headers, length, max_body)
+                .reserve_body_lease(&address, coding, length, max_body)
                 .await
         {
-            let (source, length) = phase_body.into_body();
+            *body.lease_mut() = lease;
             let notes = body_notes(&target.cap, &body_rules);
-            let outcome = rewrite_body(
+            let input = RewriteInput {
+                limit: max_body,
+                rules: body_rules,
+                coding,
+                jq_slots: self.core.shared.jq_slots.clone(),
+            };
+            let tasks = &self.core.tasks;
+            if rewrite_body(
                 &mut head.headers,
-                RewriteInput {
-                    body: source,
-                    length,
-                    limit: max_body,
-                    rules: body_rules,
-                    script_demand: ScriptDemand::for_script(script),
-                    lease,
-                    jq_slots: self.core.shared.jq_slots.clone(),
-                },
-                permits,
-                &self.core.tasks,
+                body,
+                input,
+                tasks,
                 DEFAULT_SCRIPT_TIMEOUT,
             )
-            .await?;
-            if outcome.rewritten {
+            .await?
+            {
                 note_body(&target.cap, PHASE_RESPONSE, notes);
                 tracing::info!("[MITM] rewrite response body of {address}");
             }
-            if let Some(next_meta) = outcome.meta {
-                meta = next_meta;
-            }
-            phase_body = outcome.body;
         }
         if let Some(script) = script {
-            self.run_response_script(
-                crate::session_script::ResponseScriptState {
-                    head,
-                    body,
-                    meta: &mut meta,
-                    permits,
-                },
-                sent,
-                target,
-                script,
-                phase_body,
-            )
-            .await?;
-        } else {
-            *body = phase_body.into_body().0;
+            self.run_response_script(head, body, sent, target, script)
+                .await?;
         }
-        Ok(meta)
+        Ok(())
     }
 
     /// Sends a request upstream by its own route when it needs one.
@@ -458,8 +452,8 @@ async fn mock_body(
     }
     out.headers.remove(CONTENT_ENCODING);
     out.headers.remove(TRANSFER_ENCODING);
-    out.body_meta.set_known_body(len, None);
-    out.set_body(body, Some(len));
+    out.body.framing.set_known_body(len, None);
+    out.body.set_stream(body, Some(len));
     out.has_body = true;
 }
 
@@ -572,20 +566,14 @@ fn build_request(out: OutRequest, upgrading: bool) -> io::Result<Request<Body>> 
     let mut headers = out.headers;
     let upgrade_type = text(&headers, UPGRADE).to_string();
     remove_hop_by_hop(&mut headers, false);
-    crate::rewrite::finalize_outbound_headers(&mut headers, &out.body_meta);
+    crate::rewrite::finalize_outbound_headers(&mut headers, &out.body.framing);
     if upgrading && !upgrade_type.is_empty() {
         headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         if let Ok(value) = HeaderValue::from_str(&upgrade_type) {
             headers.insert(UPGRADE, value);
         }
     }
-    let body = if out.reserved.is_empty() {
-        out.body
-    } else {
-        let permits = out.reserved;
-        Tap::new(out.body, None, Some(Box::new(move || drop(permits)))).boxed_unsync()
-    };
-    let mut request = Request::new(body);
+    let mut request = Request::new(out.body.into_body());
     *request.method_mut() = out.method;
     *request.headers_mut() = headers;
     Ok(request)
@@ -671,615 +659,5 @@ fn note_body(cap: &Cap, phase: &str, notes: Vec<(String, Option<Arc<str>>)>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rules::parse_body_rewrite;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-
-    async fn apply_off_runtime(
-        data: Bytes,
-        rules: Vec<Arc<BodyRewrite>>,
-        max_bytes: usize,
-        budget: Duration,
-    ) -> Bytes {
-        let pool = crate::body_pool::BodyPool::new(max_bytes.max(1));
-        let initial = data.len().min(max_bytes);
-        let lease = match pool.try_acquire(initial) {
-            Some(permit) if initial > 0 => BodyLease::from_permit(permit),
-            _ => BodyLease::empty(pool),
-        };
-        let work = RewriteWork {
-            lease: lease.into_work().0,
-            raw: std::collections::VecDeque::from([data.clone()]),
-            decoded: None,
-            trailers: None,
-            was_encoded: false,
-            orig_length: Some(data.len() as u64),
-            max_bytes,
-        };
-        let jq_slots = crate::limits::JqSlots::new(2);
-        let tasks = concord_common::Tasks::current(
-            tokio_util::task::TaskTracker::new(),
-            tokio_util::sync::CancellationToken::new(),
-        );
-        match run_work_off_runtime(work, rules, budget, jq_slots, &tasks).await {
-            Some((RewriteOutcome::Rewritten(out), _)) => out,
-            _ => data,
-        }
-    }
-
-    fn rules(lines: &[&str]) -> Vec<Arc<BodyRewrite>> {
-        lines
-            .iter()
-            .map(|line| Arc::new(parse_body_rewrite(line).unwrap()))
-            .collect()
-    }
-
-    const SLOW: &str =
-        r"http-response-jq ^http:// '.n = (reduce range(3000000) as $i (0; . + $i))'";
-
-    #[tokio::test]
-    async fn a_long_rewrite_leaves_the_runtime_free() {
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let ticker = tokio::spawn({
-            let ticks = ticks.clone();
-            async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                    ticks.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        });
-        let started = Instant::now();
-        let out = apply_off_runtime(
-            Bytes::from_static(b"{}"),
-            rules(&[SLOW]),
-            1 << 20,
-            Duration::from_secs(600),
-        )
-        .await;
-        ticker.abort();
-        assert_eq!(&out[..], br#"{"n":4499998500000}"#);
-        assert!(
-            ticks.load(Ordering::Relaxed) > 0,
-            "the ticker on the same thread never ran in {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rewrite_past_its_budget_keeps_the_body() {
-        let out = apply_off_runtime(
-            Bytes::from_static(b"{}"),
-            rules(&[SLOW]),
-            1 << 20,
-            Duration::from_millis(1),
-        )
-        .await;
-        assert_eq!(&out[..], b"{}");
-        let out = apply_off_runtime(
-            Bytes::from_static(b"{\"ad\":1}"),
-            rules(&[
-                r"http-response ^http:// ad noad",
-                "http-response-jq ^http:// '.x = 1'",
-            ]),
-            1 << 20,
-            Duration::from_secs(600),
-        )
-        .await;
-        assert_eq!(&out[..], br#"{"noad":1,"x":1}"#);
-        let raw = Bytes::from_static(&[0xff, 0xfe]);
-        assert_eq!(
-            apply_off_runtime(
-                raw.clone(),
-                rules(&[SLOW]),
-                1 << 20,
-                Duration::from_secs(600)
-            )
-            .await,
-            raw
-        );
-
-        // Replacement and jq outputs exceeding max_bytes are rejected without growing past the cap.
-        let regex_over = apply_off_runtime(
-            Bytes::from_static(b"aaaa"),
-            rules(&[r"http-response ^http:// a bbbbbbbb"]),
-            16,
-            Duration::from_secs(10),
-        )
-        .await;
-        assert_eq!(&regex_over[..], b"aaaa");
-        let jq_over = apply_off_runtime(
-            Bytes::from_static(br#"{"a":"1234"}"#),
-            rules(&[r#"http-response-jq ^http:// '.a = "01234567890123456789"'"#]),
-            16,
-            Duration::from_secs(10),
-        )
-        .await;
-        assert_eq!(&jq_over[..], br#"{"a":"1234"}"#);
-    }
-
-    #[test]
-    fn a_request_adapts_to_http1_and_http2() {
-        let mut out = http::Request::new(empty());
-        *out.method_mut() = http::Method::GET;
-        adapt(&mut out, true, true, "example.test:8443", "/p?q=1", false).unwrap();
-        assert_eq!(out.uri().to_string(), "https://example.test:8443/p?q=1");
-        assert!(out.headers().get(HOST).is_none());
-        adapt(&mut out, false, true, "example.test:8443", "/p?q=1", false).unwrap();
-        assert_eq!(out.uri().to_string(), "/p?q=1");
-        assert_eq!(out.headers().get(HOST).unwrap(), "example.test:8443");
-        assert_eq!(out.version(), Version::HTTP_11);
-    }
-
-    #[tokio::test]
-    async fn zero_hit_body_rewrite_reuses_input_bytes() {
-        let input = Bytes::from("plain text without any token".repeat(64));
-        let ptr = input.as_ptr();
-        let out = apply_off_runtime(
-            input.clone(),
-            rules(&[
-                r"http-response ^http:// never_matches replaced",
-                "http-response-jq ^http:// '.x = 1'",
-            ]),
-            1 << 20,
-            Duration::from_secs(10),
-        )
-        .await;
-        assert_eq!(out, input);
-        assert_eq!(out.as_ptr(), ptr);
-
-        let chained = apply_off_runtime(
-            Bytes::from_static(b"alpha beta"),
-            rules(&[
-                r"http-response ^http:// missing hit",
-                r"http-response ^http:// beta gamma",
-                r"http-response ^http:// also_missing hit",
-            ]),
-            1 << 20,
-            Duration::from_secs(10),
-        )
-        .await;
-        assert_eq!(&chained[..], b"alpha gamma");
-    }
-
-    #[tokio::test]
-    async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_lease() {
-        // 1. Small known-length bodies growing concurrently charge the shared body pool.
-        let pool = crate::body_pool::BodyPool::new(64);
-        let make_work =
-            |pool: &Arc<crate::body_pool::BodyPool>, text: &'static [u8], max: usize| {
-                let p = pool.try_acquire(text.len()).unwrap();
-                let mut raw = std::collections::VecDeque::new();
-                raw.push_back(Bytes::from_static(text));
-                RewriteWork {
-                    lease: BodyLease::from_permit(p).into_work().0,
-                    raw,
-                    decoded: None,
-                    trailers: None,
-                    was_encoded: false,
-                    orig_length: Some(text.len() as u64),
-                    max_bytes: max,
-                }
-            };
-        let expand_rule = rules(&[r"http-response ^http:// a bbbbbbbbbbbb"]);
-        let (first_outcome, first_lease) = make_work(&pool, b"aaaa", 64).run(expand_rule.clone());
-        match first_outcome {
-            RewriteOutcome::Rewritten(out) => assert_eq!(out.len(), 48),
-            _ => panic!("first small body must acquire extra permits and expand"),
-        }
-        assert!(first_lease.accounted() >= 48);
-        assert!(pool.available_permits() <= 16);
-
-        let (second_outcome, second_lease) = make_work(&pool, b"aaaa", 64).run(expand_rule);
-        assert!(
-            matches!(second_outcome, RewriteOutcome::Overflow),
-            "second concurrent growth must overflow once shared pool cannot cover capacity"
-        );
-        drop((first_lease, second_lease));
-        assert_eq!(pool.available_permits(), 64);
-
-        // 2. Chained rules: rule 1 rewrites, rule 2 overflows -> entire exchange overflows and
-        // discards rule 1's partial rewrite.
-        let (chained_over, _) = make_work(&pool, b"alpha beta", 16).run(rules(&[
-            r"http-response ^http:// alpha ALPHA",
-            r"http-response ^http:// beta 01234567890123456789",
-        ]));
-        assert!(matches!(chained_over, RewriteOutcome::Overflow));
-
-        // 3. Timeout abandons waiting only; RewriteWork keeps BOTH its BodyLease permits AND its
-        //    jq_slots concurrency permit until the dedicated "mitm-jq" thread actually exits.
-        let timeout_pool = crate::body_pool::BodyPool::new(1024);
-        let jq_slots = crate::limits::JqSlots::new(1);
-        let p = timeout_pool.try_acquire(512).unwrap();
-        let mut raw = std::collections::VecDeque::new();
-        raw.push_back(Bytes::from_static(b"{}"));
-        let work = RewriteWork {
-            lease: BodyLease::from_permit(p).into_work().0,
-            raw,
-            decoded: None,
-            trailers: None,
-            was_encoded: false,
-            orig_length: Some(2),
-            max_bytes: 1024,
-        };
-        let test_tasks = concord_common::Tasks::current(
-            tokio_util::task::TaskTracker::new(),
-            tokio_util::sync::CancellationToken::new(),
-        );
-        let timed = run_work_off_runtime(
-            work,
-            rules(&[SLOW]),
-            Duration::from_millis(1),
-            jq_slots.clone(),
-            &test_tasks,
-        )
-        .await;
-        assert!(timed.is_none());
-        assert!(
-            timeout_pool.available_permits() <= 512,
-            "body permits must remain held while timed-out jq thread is still running"
-        );
-        assert_eq!(
-            jq_slots.in_flight(),
-            1,
-            "timed-out jq job must keep occupying its jq_slots permit until thread exit"
-        );
-
-        // While the timed-out job still holds the sole jq slot, a second jq rewrite bypasses
-        // without spawning another thread.
-        let busy = run_work_off_runtime(
-            make_work(&timeout_pool, b"{}", 64),
-            rules(&[r"http-response-jq ^http:// '.'"]),
-            Duration::from_millis(20),
-            jq_slots.clone(),
-            &test_tasks,
-        )
-        .await;
-        assert!(
-            busy.is_none(),
-            "second jq rewrite must bypass when jq_slots are saturated"
-        );
-
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while timeout_pool.available_permits() < 1024 || jq_slots.in_flight() > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("both body and jq_slots permits released once jq thread actually finished");
-
-        // 4. Production jq dispatcher spawns `"mitm-jq"` with explicit `JQ_THREAD_STACK_BYTES`
-        //    stack (verified from OS thread stack size) and evaluates full accepted depth (127).
-        crate::rewrite::tests::LAST_JQ_THREAD_STACK_BYTES
-            .store(0, std::sync::atomic::Ordering::SeqCst);
-        let ok_arr = format!(
-            "{}1{}",
-            "[".repeat(crate::jq::MAX_PARSE_DEPTH - 1),
-            "]".repeat(crate::jq::MAX_PARSE_DEPTH - 1)
-        );
-        let ok_obj = format!(
-            "{}1{}",
-            r#"{"a":"#.repeat(crate::jq::MAX_PARSE_DEPTH - 1),
-            "}".repeat(crate::jq::MAX_PARSE_DEPTH - 1)
-        );
-        let deep_pool = crate::body_pool::BodyPool::new(64 * 1024);
-        for deep in [ok_arr, ok_obj] {
-            let expected = Bytes::from(deep);
-            let permit = deep_pool.try_acquire(expected.len()).unwrap();
-            let mut raw = std::collections::VecDeque::new();
-            raw.push_back(expected.clone());
-            let work = RewriteWork {
-                lease: BodyLease::from_permit(permit).into_work().0,
-                raw,
-                decoded: None,
-                trailers: None,
-                was_encoded: false,
-                orig_length: Some(expected.len() as u64),
-                max_bytes: 16 * 1024,
-            };
-            let done = run_work_off_runtime(
-                work,
-                rules(&[r"http-response-jq ^http:// '.'"]),
-                Duration::from_secs(5),
-                jq_slots.clone(),
-                &test_tasks,
-            )
-            .await
-            .expect("full accepted depth must succeed through production jq dispatcher");
-            assert!(matches!(done.0, RewriteOutcome::Rewritten(ref bytes) if bytes == &expected));
-        }
-        assert_eq!(jq_slots.in_flight(), 0);
-        if concord_platform::current_thread_stack_size().is_some() {
-            let observed = crate::rewrite::tests::LAST_JQ_THREAD_STACK_BYTES
-                .load(std::sync::atomic::Ordering::SeqCst);
-            assert!(
-                observed >= crate::jq::JQ_THREAD_STACK_BYTES,
-                "production mitm-jq thread stack ({observed} B) must be >= JQ_THREAD_STACK_BYTES ({} B)",
-                crate::jq::JQ_THREAD_STACK_BYTES
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_drop() {
-        use http_body_util::BodyExt;
-
-        let tasks = concord_common::Tasks::current(
-            tokio_util::task::TaskTracker::new(),
-            tokio_util::sync::CancellationToken::new(),
-        );
-        let jq_slots = crate::limits::JqSlots::new(1);
-
-        // 1. Overflow: raw_permit stays pinned in permits until dropped (while discarded
-        //    expansion headroom is released immediately).
-        let pool = crate::body_pool::BodyPool::new(64);
-        let raw_bytes = Bytes::from_static(b"aaaaaaaaaaaaaaaa");
-        let permit = pool.try_acquire(raw_bytes.len()).unwrap();
-        let mut headers = HeaderMap::new();
-        let mut permits = Vec::new();
-        let outcome = rewrite_body(
-            &mut headers,
-            RewriteInput {
-                body: full(raw_bytes.clone()),
-                length: Some(raw_bytes.len() as u64),
-                limit: 64,
-                rules: rules(&[r"http-response ^http:// a bbbbbbbbbbbb"]),
-                script_demand: ScriptDemand::KeepBody,
-                lease: BodyLease::from_permit(permit),
-                jq_slots: jq_slots.clone(),
-            },
-            &mut permits,
-            &tasks,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert!(!outcome.rewritten);
-        assert!(matches!(outcome.body, PhaseBody::Bypass(..)));
-        assert_eq!(
-            pool.used(),
-            raw_bytes.len(),
-            "overflow must retain raw-frame permit until exchange finishes sending"
-        );
-        let collected = outcome
-            .body
-            .into_body()
-            .0
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
-        assert_eq!(collected, raw_bytes);
-        drop(permits);
-        assert_eq!(pool.used(), 0);
-
-        // 2. Timeout: even AFTER the timed-out background worker exits, raw_permit stays held
-        //    until permits drop after fallback_raw finishes sending.
-        let tpool = crate::body_pool::BodyPool::new(1024);
-        let tpermit = tpool.try_acquire(128).unwrap();
-        let mut theaders = HeaderMap::new();
-        let mut tpermits = Vec::new();
-        let toutcome = rewrite_body(
-            &mut theaders,
-            RewriteInput {
-                body: full(Bytes::from_static(b"{}")),
-                length: Some(2),
-                limit: 1024,
-                rules: rules(&[SLOW]),
-                script_demand: ScriptDemand::KeepBody,
-                lease: BodyLease::from_permit(tpermit),
-                jq_slots: jq_slots.clone(),
-            },
-            &mut tpermits,
-            &tasks,
-            Duration::from_millis(5),
-        )
-        .await
-        .unwrap();
-        assert!(!toutcome.rewritten);
-        assert!(matches!(toutcome.body, PhaseBody::Bypass(..)));
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while jq_slots.in_flight() > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("timed-out jq thread exited");
-        assert_eq!(
-            tpool.used(),
-            128,
-            "raw-frame permit must stay accounted after worker exit while fallback_raw is held"
-        );
-        let collected = toutcome
-            .body
-            .into_body()
-            .0
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
-        assert_eq!(&collected[..], b"{}");
-        drop(tpermits);
-        assert_eq!(tpool.used(), 0);
-
-        // 3. Unchanged with KeepBody assembles PreBuffered without pre-copying before rewrite,
-        //    and retains permits until dropped.
-        let upool = crate::body_pool::BodyPool::new(256);
-        let ubytes = Bytes::from_static(b"unchanged-body");
-        let upermit = upool.try_acquire(ubytes.len()).unwrap();
-        let mut uheaders = HeaderMap::new();
-        let mut upermits = Vec::new();
-        let uoutcome = rewrite_body(
-            &mut uheaders,
-            RewriteInput {
-                body: full(ubytes.clone()),
-                length: Some(ubytes.len() as u64),
-                limit: 256,
-                rules: rules(&[r"http-response ^http:// no-match replacement"]),
-                script_demand: ScriptDemand::KeepBody,
-                lease: BodyLease::from_permit(upermit),
-                jq_slots,
-            },
-            &mut upermits,
-            &tasks,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert!(!uoutcome.rewritten);
-        match uoutcome.body {
-            PhaseBody::PreBuffered(_, _, data, _) => assert_eq!(data, ubytes),
-            _ => panic!("expected PreBuffered on Unchanged with KeepBody"),
-        }
-        assert_eq!(upool.used(), ubytes.len());
-        drop(upermits);
-        assert_eq!(upool.used(), 0);
-    }
-
-    #[test]
-    fn run_work_off_runtime_non_jq_registers_blocking_work_in_tasks_tracker() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            // Occupy the sole blocking worker so the non-jq Tasks::spawn_blocking rewrite stays
-            // deterministically queued in the tracker across timeout with zero timing race.
-            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let blocker = tokio::task::spawn_blocking(move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-            });
-            entered_rx.await.unwrap();
-
-            let tracker = tokio_util::task::TaskTracker::new();
-            let tasks = concord_common::Tasks::current(
-                tracker.clone(),
-                tokio_util::sync::CancellationToken::new(),
-            );
-            let pool = crate::body_pool::BodyPool::new(1024);
-            let payload = Bytes::from_static(b"hello world");
-            let permit = pool.try_acquire(payload.len()).unwrap();
-            let mut raw = std::collections::VecDeque::new();
-            raw.push_back(payload.clone());
-            let work = RewriteWork {
-                lease: BodyLease::from_permit(permit).into_work().0,
-                raw,
-                decoded: None,
-                trailers: None,
-                was_encoded: false,
-                orig_length: Some(payload.len() as u64),
-                max_bytes: 1024,
-            };
-            let timed = run_work_off_runtime(
-                work,
-                rules(&[r"http-response ^http:// hello hi"]),
-                Duration::from_millis(5),
-                crate::limits::JqSlots::new(1),
-                &tasks,
-            )
-            .await;
-            assert!(timed.is_none());
-            assert_eq!(
-                tracker.len(),
-                1,
-                "non-jq spawn_blocking work must stay tracked by Tasks::tracker"
-            );
-
-            drop(release_tx);
-            blocker.await.unwrap();
-            tracker.close();
-            tokio::time::timeout(Duration::from_secs(5), tracker.wait())
-                .await
-                .expect("tracked blocking rewrite drained cleanly");
-            assert_eq!(tracker.len(), 0);
-        });
-    }
-
-    #[tokio::test]
-    async fn body_lease_accounting_and_multiframe_rewritten_without_precopy() {
-        use futures_util::stream;
-        use http_body_util::BodyExt;
-        use hyper::body::Frame;
-
-        // 1. BodyLease -> WorkLease accounted() always equals live BodyPool::used().
-        let pool = crate::body_pool::BodyPool::new(256);
-        let mut lease = BodyLease::empty(pool.clone());
-        assert_eq!(lease.accounted(), 0);
-        assert_eq!(pool.used(), 0);
-        assert!(lease.ensure(24));
-        assert_eq!(lease.accounted(), 24);
-        assert_eq!(pool.used(), 24);
-        let (mut work_lease, shared_raw) = lease.into_work();
-        let shared_raw = shared_raw.expect("raw permit frozen");
-        assert_eq!(shared_raw.bytes(), 24);
-        assert!(work_lease.ensure(60));
-        assert_eq!(work_lease.accounted(), 60);
-        assert_eq!(pool.used(), 60);
-        // Dropping WorkLease releases rewrite-phase extra (36 B) while shared_raw retains 24 B.
-        drop(work_lease);
-        assert_eq!(pool.used(), 24);
-        drop(shared_raw);
-        assert_eq!(pool.used(), 0);
-
-        // 2. Real multi-frame Rewritten through the single production rewrite_body entry point.
-        let frames = vec![
-            Ok::<Frame<Bytes>, io::Error>(Frame::data(Bytes::from_static(b"alpha "))),
-            Ok(Frame::data(Bytes::from_static(b"beta "))),
-            Ok(Frame::data(Bytes::from_static(b"gamma"))),
-        ];
-        let body: Body = http_body_util::StreamBody::new(stream::iter(frames)).boxed_unsync();
-        let initial = pool.try_acquire(16).unwrap();
-        let tasks = concord_common::Tasks::current(
-            tokio_util::task::TaskTracker::new(),
-            tokio_util::sync::CancellationToken::new(),
-        );
-        let mut headers = HeaderMap::new();
-        let mut permits = Vec::new();
-        let outcome = rewrite_body(
-            &mut headers,
-            RewriteInput {
-                body,
-                length: Some(16),
-                limit: 128,
-                rules: rules(&[r"http-response ^http:// beta BETA"]),
-                script_demand: ScriptDemand::KeepBody,
-                lease: BodyLease::from_permit(initial),
-                jq_slots: crate::limits::JqSlots::new(1),
-            },
-            &mut permits,
-            &tasks,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert!(outcome.rewritten);
-        let PhaseBody::PreBuffered(body, _, data, _) = outcome.body else {
-            panic!("expected PreBuffered handoff");
-        };
-        assert_eq!(&data[..], b"alpha BETA gamma");
-        assert_eq!(pool.used(), 16);
-        let collected = body.collect().await.unwrap().to_bytes();
-        assert_eq!(&collected[..], b"alpha BETA gamma");
-        assert_eq!(
-            collected.as_ptr(),
-            data.as_ptr(),
-            "Rewritten output and PreBuffered handoff must share the same Bytes allocation"
-        );
-        drop(permits);
-        assert_eq!(pool.used(), 0);
-    }
-
-    #[test]
-    #[should_panic(expected = "BodyPermit belongs to a different BodyPool")]
-    fn body_lease_rejects_cross_pool_permit() {
-        let pool_a = crate::body_pool::BodyPool::new(64);
-        let pool_b = crate::body_pool::BodyPool::new(64);
-        let mut lease = BodyLease::from_permit(pool_a.try_acquire(16).unwrap());
-        lease.add_permit(pool_b.try_acquire(16).unwrap());
-    }
-}
+#[path = "forward_tests.rs"]
+mod tests;

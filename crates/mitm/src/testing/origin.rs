@@ -78,6 +78,8 @@ pub(crate) struct TestServer {
     pub addr: SocketAddr,
     pub seen: Arc<Mutex<Vec<Seen>>>,
     pub connections: Arc<AtomicUsize>,
+    /// Request heads received, whether or not their bodies ever ended.
+    pub heads: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -178,9 +180,11 @@ pub(crate) async fn start_server(tls: bool, alpn: &[&str], handler: Handler) -> 
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let connections = Arc::new(AtomicUsize::new(0));
+    let heads = Arc::new(AtomicUsize::new(0));
     let acceptor = tls.then(|| server_tls(alpn));
     let task = tokio::spawn({
         let (seen, connections) = (seen.clone(), connections.clone());
+        let heads = heads.clone();
         async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -188,9 +192,14 @@ pub(crate) async fn start_server(tls: bool, alpn: &[&str], handler: Handler) -> 
                 };
                 connections.fetch_add(1, Ordering::SeqCst);
                 let (seen, handler, acceptor) = (seen.clone(), handler.clone(), acceptor.clone());
+                let heads = heads.clone();
                 tokio::spawn(async move {
                     let service = |seen: Arc<Mutex<Vec<Seen>>>, handler: Handler| {
-                        service_fn(move |request| answer(request, seen.clone(), handler.clone()))
+                        let heads = heads.clone();
+                        service_fn(move |request| {
+                            heads.fetch_add(1, Ordering::SeqCst);
+                            answer(request, seen.clone(), handler.clone())
+                        })
                     };
                     match acceptor {
                         Some(acceptor) => {
@@ -224,6 +233,7 @@ pub(crate) async fn start_server(tls: bool, alpn: &[&str], handler: Handler) -> 
         addr,
         seen,
         connections,
+        heads,
         task,
     }
 }
@@ -286,6 +296,7 @@ pub(crate) async fn start_service(alpn: &[&str], service: Service) -> TestServer
         addr,
         seen: Arc::default(),
         connections,
+        heads: Arc::default(),
         task,
     }
 }

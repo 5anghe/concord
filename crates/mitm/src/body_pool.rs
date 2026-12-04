@@ -4,10 +4,28 @@ use std::sync::{Arc, Mutex};
 use concord_common::sync::lock;
 use tokio::sync::oneshot;
 
+/// Gives `buf` room for `need` bytes: its capacity, doubled up to `cap` when it is short,
+/// is put to `charge` first, and nothing is reserved if that refuses.
+pub(crate) fn reserve_charged(
+    buf: &mut Vec<u8>,
+    need: usize,
+    cap: usize,
+    charge: impl FnOnce(usize) -> bool,
+) -> bool {
+    let mut target = buf.capacity();
+    if need > target {
+        target = target.saturating_mul(2).min(cap).max(need);
+    }
+    if !charge(target) {
+        return false;
+    }
+    buf.reserve_exact(target - buf.len());
+    true
+}
+
 struct Waiter {
     id: u64,
     bytes: usize,
-    total: usize,
     tx: oneshot::Sender<BodyPermit>,
 }
 
@@ -16,6 +34,12 @@ struct State {
     limit: usize,
     next_id: u64,
     waiters: VecDeque<Waiter>,
+}
+
+impl State {
+    fn fits(&self, bytes: usize) -> bool {
+        bytes <= self.limit.saturating_sub(self.used)
+    }
 }
 
 /// Cross-reload dynamic FIFO byte budget shared across all [`crate::engine::MitmEngine`]
@@ -31,19 +55,7 @@ pub(crate) struct BodyPermit {
 }
 
 impl BodyPermit {
-    pub(crate) fn pool(&self) -> &Arc<BodyPool> {
-        &self.pool
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub(crate) fn merge(&mut self, mut other: BodyPermit) {
-        assert!(
-            Arc::ptr_eq(&self.pool, &other.pool),
-            "BodyPermit belongs to a different BodyPool"
-        );
+    fn merge(&mut self, mut other: BodyPermit) {
         self.bytes = self.bytes.saturating_add(std::mem::take(&mut other.bytes));
     }
 }
@@ -56,6 +68,72 @@ impl Drop for BodyPermit {
             state.used = state.used.saturating_sub(bytes);
             self.pool.grant_waiters_locked(&mut state);
         }
+    }
+}
+
+/// Body-pool permits held for one body's buffers. A clone shares those held so far, each
+/// released once its last holder drops, and acquires apart from then on.
+#[derive(Clone)]
+pub(crate) struct BodyLease {
+    pool: Arc<BodyPool>,
+    held: Vec<Arc<BodyPermit>>,
+}
+
+impl BodyLease {
+    #[cfg(test)]
+    pub(crate) fn for_test(cap: usize) -> Self {
+        Self::empty(BodyPool::new(cap.max(1)))
+    }
+
+    pub(crate) fn empty(pool: Arc<BodyPool>) -> Self {
+        Self {
+            pool,
+            held: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_permit(permit: BodyPermit) -> Self {
+        let mut lease = Self::empty(Arc::clone(&permit.pool));
+        lease.add_permit(permit);
+        lease
+    }
+
+    pub(crate) fn accounted(&self) -> usize {
+        self.held.iter().map(|permit| permit.bytes).sum()
+    }
+
+    /// An empty lease on the same pool, for a buffer freed on its own.
+    pub(crate) fn sibling(&self) -> Self {
+        Self::empty(self.pool.clone())
+    }
+
+    /// Gives back what this lease alone holds.
+    pub(crate) fn release(&mut self) {
+        self.held.clear();
+    }
+
+    pub(crate) fn add_permit(&mut self, permit: BodyPermit) {
+        assert!(
+            Arc::ptr_eq(&self.pool, &permit.pool),
+            "BodyPermit belongs to a different BodyPool"
+        );
+        match self.held.last_mut().and_then(Arc::get_mut) {
+            Some(own) => own.merge(permit),
+            None => self.held.push(Arc::new(permit)),
+        }
+    }
+
+    pub(crate) fn ensure(&mut self, needed: usize) -> bool {
+        let current = self.accounted();
+        if needed <= current {
+            return true;
+        }
+        let Some(acquired) = self.pool.try_acquire(needed - current) else {
+            return false;
+        };
+        self.add_permit(acquired);
+        true
     }
 }
 
@@ -81,28 +159,24 @@ impl BodyPool {
         })
     }
 
-    fn permit(self: &Arc<Self>, bytes: usize) -> BodyPermit {
+    fn take_locked(self: &Arc<Self>, state: &mut State, bytes: usize) -> BodyPermit {
+        state.used += bytes;
         BodyPermit {
             pool: Arc::clone(self),
             bytes,
         }
     }
 
-    /// Evicts closed front waiters and grants eligible front waiters FIFO in O(1) when the head is
-    /// live and cannot yet fit. Oversized waiters (`total > limit`) are rejected on enqueue and
-    /// evicted across the whole queue on `set_limit`.
+    /// Grants front waiters FIFO while the head fits. Oversized waiters (`bytes > limit`) are
+    /// rejected on enqueue and evicted across the whole queue on `set_limit`; a cancelled one
+    /// leaves through its [`CancelWaiter`].
     fn grant_waiters_locked(self: &Arc<Self>, state: &mut State) {
         while let Some(front) = state.waiters.front() {
-            if front.tx.is_closed() {
-                state.waiters.pop_front();
-                continue;
-            }
-            if front.bytes > state.limit.saturating_sub(state.used) {
+            if !state.fits(front.bytes) {
                 break;
             }
             let waiter = state.waiters.pop_front().expect("checked front");
-            state.used += waiter.bytes;
-            if let Err(mut returned) = waiter.tx.send(self.permit(waiter.bytes)) {
+            if let Err(mut returned) = waiter.tx.send(self.take_locked(state, waiter.bytes)) {
                 state.used = state
                     .used
                     .saturating_sub(std::mem::take(&mut returned.bytes));
@@ -111,21 +185,15 @@ impl BodyPool {
     }
 
     fn try_take_locked(self: &Arc<Self>, state: &mut State, bytes: usize) -> Option<BodyPermit> {
-        self.grant_waiters_locked(state);
-        let fits = state.waiters.is_empty() && bytes <= state.limit.saturating_sub(state.used);
-        (bytes == 0 || fits).then(|| {
-            state.used += bytes;
-            self.permit(bytes)
-        })
+        let next = state.waiters.is_empty() && state.fits(bytes);
+        (bytes == 0 || next).then(|| self.take_locked(state, bytes))
     }
 
     pub(crate) fn set_limit(self: &Arc<Self>, limit: usize) {
         let mut state = lock(&self.state);
         let limit = limit.max(1);
         state.limit = limit;
-        state
-            .waiters
-            .retain(|w| !w.tx.is_closed() && w.total <= limit);
+        state.waiters.retain(|w| w.bytes <= limit);
         self.grant_waiters_locked(&mut state);
     }
 
@@ -133,33 +201,21 @@ impl BodyPool {
         self.try_take_locked(&mut lock(&self.state), bytes)
     }
 
-    /// Acquires `target - held`, rejecting `target > limit` under lock on enqueue and `set_limit`.
-    pub(crate) async fn acquire_up_to(
-        self: &Arc<Self>,
-        held: usize,
-        target: usize,
-    ) -> Option<BodyPermit> {
-        let delta = target.saturating_sub(held);
+    /// Waits its turn for `bytes`, for a caller that holds none: more than the limit is refused,
+    /// here and by `set_limit`.
+    pub(crate) async fn acquire(self: &Arc<Self>, bytes: usize) -> Option<BodyPermit> {
         let (id, rx) = {
             let mut state = lock(&self.state);
-            if delta == 0 {
-                return Some(self.permit(0));
-            }
-            if target > state.limit {
+            if bytes > state.limit {
                 return None;
             }
-            if let Some(permit) = self.try_take_locked(&mut state, delta) {
+            if let Some(permit) = self.try_take_locked(&mut state, bytes) {
                 return Some(permit);
             }
             let id = state.next_id;
             state.next_id = state.next_id.wrapping_add(1);
             let (tx, rx) = oneshot::channel();
-            state.waiters.push_back(Waiter {
-                id,
-                bytes: delta,
-                total: target,
-                tx,
-            });
+            state.waiters.push_back(Waiter { id, bytes, tx });
             (id, rx)
         };
         let guard = CancelWaiter(self, id);
@@ -177,10 +233,6 @@ mod tests {
     use super::*;
 
     impl BodyPool {
-        pub(crate) async fn acquire(self: &Arc<Self>, bytes: usize) -> Option<BodyPermit> {
-            self.acquire_up_to(0, bytes).await
-        }
-
         pub(crate) fn available_permits(&self) -> usize {
             let state = lock(&self.state);
             state.limit.saturating_sub(state.used)
@@ -225,7 +277,7 @@ mod tests {
             Poll::Ready(Some(permit)) => permit,
             _ => panic!("cancelling head waiter must wake queued smaller waiter"),
         };
-        assert_eq!(small_permit.bytes(), 20);
+        assert_eq!(small_permit.bytes, 20);
         assert_eq!(pool.used(), 80);
         drop(small_permit);
         assert_eq!(pool.used(), 60);
@@ -292,73 +344,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancelled_head_purged_by_other_thread_still_wakes_successor_with_barrier() {
-        let pool = BodyPool::new(100);
-        let p1 = pool.try_acquire(60).unwrap();
-
-        // Reproduce head waiter A paused at `rx_a.await` with outer `guard_a` still armed.
-        let (tx_a, rx_a) = oneshot::channel();
-        let id_a = {
-            let mut state = lock(&pool.state);
-            let id = state.next_id;
-            state.next_id = state.next_id.wrapping_add(1);
-            state.waiters.push_back(Waiter {
-                id,
-                bytes: 80,
-                total: 80,
-                tx: tx_a,
-            });
-            id
-        };
-        let guard_a = CancelWaiter(&pool, id_a);
-
-        // Spawn real task B behind A on the multi-thread runtime (real task waker, not noop).
-        let task_b = tokio::spawn({
-            let pool = Arc::clone(&pool);
-            async move { pool.acquire(20).await }
-        });
-        wait_for_waiters(&pool, 2).await;
-
-        // Force A's receiver to close while `guard_a` is still live, then have a second OS thread
-        // call `try_acquire(30)` between two barriers so it purges closed head A before `guard_a`
-        // ever drops.
-        let b1 = Arc::new(std::sync::Barrier::new(2));
-        let b2 = Arc::new(std::sync::Barrier::new(2));
-        let thr = std::thread::spawn({
-            let pool = Arc::clone(&pool);
-            let b1 = Arc::clone(&b1);
-            let b2 = Arc::clone(&b2);
-            move || {
-                b1.wait();
-                let denied = pool.try_acquire(30).is_none();
-                b2.wait();
-                denied
-            }
-        });
-
-        drop(rx_a);
-        b1.wait();
-        b2.wait();
-
-        // With `guard_a` still alive and `p1` still held (zero subsequent releases), B must wake.
-        let permit_b = tokio::time::timeout(std::time::Duration::from_secs(2), task_b)
-            .await
-            .expect("purging closed head waiter must immediately wake eligible successor B")
-            .unwrap()
-            .expect("successor B must receive its 20 B permit");
-        assert_eq!(permit_b.bytes(), 20);
-        assert_eq!(pool.used(), 80);
-
-        drop(guard_a);
-        assert!(
-            thr.join().unwrap(),
-            "remaining 20 B after granting B must not satisfy 30 B"
-        );
-        drop((permit_b, p1));
-        assert_eq!(pool.used(), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oversized_acquire_returns_none_on_enqueue_and_on_limit_shrink() {
         let pool = BodyPool::new(100);
         let p1 = pool.try_acquire(60).unwrap();
@@ -404,44 +389,25 @@ mod tests {
             .expect("live head must wake once p1 releases")
             .unwrap()
             .expect("live head must receive 50 B");
-        assert_eq!(head_permit.bytes(), 50);
+        assert_eq!(head_permit.bytes, 50);
         drop(head_permit);
         assert_eq!(pool.used(), 0);
 
-        // 3. Top-up (`acquire_up_to`) judges total = held + delta against `limit` on both enqueue
-        //    and `set_limit` shrink, and succeeds immediately when `held >= target`.
-        pool.set_limit(96);
-        let held = pool.try_acquire(64).unwrap();
-        let noop = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            pool.acquire_up_to(64, 48),
-        )
-        .await
-        .expect("held >= target must not wait")
-        .expect("held >= target returns 0-byte permit");
-        assert_eq!(noop.bytes(), 0);
-        let impossible = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            pool.acquire_up_to(64, 128),
-        )
-        .await
-        .expect("target 128 > limit 96 must fail immediately even though delta 64 <= 96");
-        assert!(impossible.is_none());
-
+        // 3. A shrink wakes and refuses a waiter the new limit can never cover.
         pool.set_limit(128);
         let other = pool.try_acquire(40).unwrap();
-        let queued_topup = tokio::spawn({
+        let queued = tokio::spawn({
             let pool = Arc::clone(&pool);
-            async move { pool.acquire_up_to(64, 128).await }
+            async move { pool.acquire(128).await }
         });
         wait_for_waiters(&pool, 1).await;
         pool.set_limit(96);
-        let evicted = tokio::time::timeout(std::time::Duration::from_secs(2), queued_topup)
+        let evicted = tokio::time::timeout(std::time::Duration::from_secs(2), queued)
             .await
-            .expect("queued top-up whose total exceeds shrunk limit must wake immediately")
+            .expect("a waiter over the shrunk limit must wake immediately")
             .unwrap();
         assert!(evicted.is_none());
-        drop((other, held));
+        drop(other);
         assert_eq!(pool.used(), 0);
     }
 }

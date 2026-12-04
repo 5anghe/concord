@@ -3,37 +3,36 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
 use concord_common::sync::lock;
-use concord_common::{BoxStream, CoreEvent, EventSink, PeekedStream, ScriptNotification};
+use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification};
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
-use tokio::time::{timeout, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::body_pool::BodyPool;
-use crate::ca::{Authority, Ca, PreparedCa};
+use crate::body_pool::{BodyLease, BodyPool};
+use crate::ca::Authority;
 use crate::capture::CaptureStore;
-use crate::clienthello::{ClientHello, Peeker, RECORD_TYPE_HANDSHAKE, peek_client_hello};
+use crate::clienthello::{Alpn, ClientHello, Peeker, RECORD_TYPE_HANDSHAKE, peek_client_hello};
 use crate::config::Config;
 use crate::cron::LocalClock;
-use crate::limits::{JqSlots, PRESSURE_RELAY, Pressure, ScriptPool};
+use crate::leave::{Authorization, Section};
+use crate::limits::{PRESSURE_RELAY, Pressure, ScriptPool};
 use crate::script::{Script, ScriptDial, ScriptError, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
 use crate::task::Tasks;
 
-/// mihomo's sniffer waits this long for a connection's first byte, then gives the rest of
-/// its reads one fresh window as long.
-pub(crate) const SNIFF_WINDOW: Duration = Duration::from_secs(1);
-pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
+const HEAD_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
-const QUIC_MEMORY: Duration = Duration::from_secs(60);
 const QUIC_CACHE_SIZE: usize = 4096;
 const HTTP_METHODS: [&[u8]; 8] = [
     b"GET ",
@@ -60,40 +59,36 @@ pub(crate) struct Shared {
     pub scripts: Arc<ScriptHost>,
     pub clock: Arc<dyn LocalClock>,
     pub events: Arc<dyn EventSink>,
-    pub trusted_ca: ArcSwapOption<String>,
     pub script_pool: ScriptPool,
-    /// Cross-reload concurrency gate for dedicated `"mitm-jq"` OS threads.
-    pub jq_slots: Arc<JqSlots>,
+    /// Cross-reload gate for dedicated `"mitm-jq"` OS threads: a timed-out thread keeps its permit
+    /// until it exits, even after a reload tightens the limit.
+    pub jq_slots: ScriptPool,
     /// Cross-reload dynamic byte budget shared across winding-down and active engines.
     pub bodies: Arc<BodyPool>,
 }
 
 #[derive(Default)]
 struct QuicCache {
-    drops: HashMap<(IpAddr, u16), (bool, Instant)>,
+    drops: HashMap<(IpAddr, u16), bool>,
 }
 
 impl QuicCache {
     fn get(&self, key: &(IpAddr, u16)) -> Option<bool> {
-        self.drops
-            .get(key)
-            .filter(|(_, at)| at.elapsed() < QUIC_MEMORY)
-            .map(|(drop, _)| *drop)
+        self.drops.get(key).copied()
     }
 
     fn set(&mut self, key: (IpAddr, u16), drop: bool) {
         if self.drops.len() >= QUIC_CACHE_SIZE {
-            self.drops.retain(|_, (_, at)| at.elapsed() < QUIC_MEMORY);
-            if self.drops.len() >= QUIC_CACHE_SIZE {
-                self.drops.clear();
-            }
+            self.drops.clear();
         }
-        self.drops.insert(key, (drop, Instant::now()));
+        self.drops.insert(key, drop);
     }
 }
 
 pub(crate) struct Core {
     pub config: Config,
+    /// What `config` lets decrypt.
+    section: Section,
     pub shared: Arc<Shared>,
     /// Where this section's sessions, scripts and schedule run; the engine stops them.
     pub tasks: concord_common::Tasks,
@@ -146,6 +141,10 @@ fn looks_like_http(data: &[u8]) -> bool {
     HTTP_METHODS.iter().any(|method| data.starts_with(method))
 }
 
+fn may_become_http(data: &[u8]) -> bool {
+    HTTP_METHODS.iter().any(|method| method.starts_with(data))
+}
+
 fn refused_certificate(err: &io::Error) -> bool {
     let Some(rustls::Error::AlertReceived(alert)) = err
         .get_ref()
@@ -196,36 +195,15 @@ impl Core {
         .map_err(io::Error::other)
     }
 
-    /// The CA decrypted connections are signed with, `None` while TLS is not to be decrypted.
-    pub fn authority(&self) -> Option<Arc<Ca>> {
-        if !self.config.decrypt_tls {
-            return None;
-        }
-        let ca = self.shared.authority.available()?;
-        if !self.config.ca_fingerprint.is_empty()
-            && (ca.fingerprint() != self.config.ca_fingerprint
-                || self
-                    .shared
-                    .trusted_ca
-                    .load()
-                    .as_deref()
-                    .is_some_and(|trusted| *trusted != self.config.ca_fingerprint))
-        {
-            return None;
-        }
-        ca.set_cache_size(self.config.limits.certificate_cache);
-        Some(ca)
+    /// Fast check for whether TLS decryption currently has the leave, avoiding `Arc<Ca>` clone.
+    fn has_authority(&self) -> bool {
+        self.shared.authority.may_decrypt(&self.section)
     }
 
-    /// Fast check for whether TLS decryption currently has a valid CA, avoiding `Arc<Ca>` clone.
-    fn has_authority(&self) -> bool {
-        if !self.config.decrypt_tls {
-            return false;
-        }
-        if self.config.ca_fingerprint.is_empty() {
-            return self.shared.authority.has_available();
-        }
-        self.authority().is_some()
+    /// The CA decrypted connections are signed with and the leave to use it, `None` while
+    /// TLS is not to be decrypted.
+    pub fn authority(&self) -> Option<Authorization> {
+        self.shared.authority.authorize(&self.section)
     }
 
     /// Runs for every TCP connection, so it has to be cheap. Without TLS
@@ -325,7 +303,7 @@ impl Core {
         mut invocation: ScriptInvocation,
         dial: Arc<dyn ScriptDial>,
     ) -> Result<ScriptResult, ScriptError> {
-        let deadline = tokio::time::Instant::now() + script.timeout;
+        let deadline = Instant::now() + script.timeout;
         let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
             return Err(ScriptError("every script slot stayed taken".to_string()));
         };
@@ -339,6 +317,7 @@ impl Core {
         invocation.memory_limit = slot.memory_limit();
         invocation.dial = dial;
         invocation.permit = Some(slot);
+        invocation.input_pool = Some(self.shared.bodies.clone());
         invocation.trust = Some(self.trust.clone());
         let events = self.shared.events.clone();
         let (connection, exchange) = (invocation.connection, invocation.exchange);
@@ -370,10 +349,8 @@ impl MitmEngine {
         shared: Arc<Shared>,
         trust: Arc<TrustStore>,
         pin: Arc<crate::facade::SnapshotPin>,
-        prepared_ca: Option<PreparedCa>,
         tasks: concord_common::Tasks,
     ) -> MitmEngine {
-        shared.authority.install_prepared(prepared_ca);
         shared
             .authority
             .set_cache_size(config.limits.certificate_cache);
@@ -386,11 +363,12 @@ impl MitmEngine {
         shared
             .script_pool
             .configure(limits.script_memory as usize, limits.script_concurrency);
-        shared.jq_slots.set_limit(limits.script_concurrency);
+        shared.jq_slots.set_slots(limits.script_concurrency);
         shared
             .bodies
             .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));
         let core = Arc::new(Core {
+            section: Section::of(config.decrypt_tls, &config.ca_fingerprint),
             config,
             shared,
             trust,
@@ -436,11 +414,17 @@ impl MitmEngine {
     async fn offer_tls(
         &self,
         flow: &InterceptFlow,
-        peeker: Peeker,
-        hello: ClientHello,
-        ca: Arc<Ca>,
+        mut peeker: Peeker,
+        deadline: Instant,
     ) -> Offer {
         let core = &self.core;
+        if !core.has_authority() {
+            return declined(peeker);
+        }
+        let protocols = core.client_protocols();
+        let Some(hello) = read_hello(flow, &mut peeker, protocols, deadline).await else {
+            return declined(peeker);
+        };
         let mut flow = flow.clone();
         let server_name = if hello.server_name.is_empty() {
             host_of(&flow)
@@ -454,17 +438,8 @@ impl MitmEngine {
         if !core.config.hosts.matches_sniffed(&server_name, flow.port) {
             return declined(peeker);
         }
-        let protocols = core.client_protocols();
-        if !hello.protocols.is_empty()
-            && !hello
-                .protocols
-                .iter()
-                .any(|offered| protocols.contains(&offered.as_str()))
-        {
-            tracing::debug!(
-                "[MITM] {server_name} offers {:?} only, relayed as is",
-                hello.protocols
-            );
+        if hello.alpn == Alpn::Unserved {
+            tracing::debug!("[MITM] {server_name} offers no protocol served here, relayed as is");
             return declined(peeker);
         }
         let Some(_slot) = core.enter_session() else {
@@ -483,30 +458,42 @@ impl MitmEngine {
             );
             return declined(peeker);
         }
-        let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
-        let config = match timeout_at(
-            deadline,
-            ca.server_config_async(&server_name, protocols, &core.tasks),
-        )
-        .await
-        {
-            Ok(Ok(config)) => config,
-            Ok(Err(err)) => {
-                tracing::debug!("[MITM] no certificate for {server_name}: {err}");
-                session.release();
-                return Offer::Taken;
-            }
-            Err(_) => {
-                tracing::debug!(
-                    "[MITM] certificate for {} ({server_name}) timed out",
-                    flow.meta.src
-                );
-                session.release();
-                return Offer::Taken;
-            }
+        // Taken only now, so trust withdrawn while the hello and the upstream were awaited holds.
+        let Some(authorized) = core.authority() else {
+            session.release();
+            return declined(peeker);
         };
-        let io = PeekedStream::new(peeker.buf, peeker.stream);
-        let accepted = timeout_at(deadline, TlsAcceptor::from(config).accept(io)).await;
+        let ca = &authorized.ca;
+        let deadline = Instant::now() + ACCEPT_TIMEOUT;
+        let handshake = async {
+            let signing = ca.server_config_async(&server_name, protocols, &core.tasks);
+            let config = match timeout_at(deadline, signing).await {
+                Ok(Ok(config)) => config,
+                Ok(Err(err)) => {
+                    tracing::debug!("[MITM] no certificate for {server_name}: {err}");
+                    return None;
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "[MITM] certificate for {} ({server_name}) timed out",
+                        flow.meta.src
+                    );
+                    return None;
+                }
+            };
+            let io = peeker.into_replay();
+            Some(timeout_at(deadline, TlsAcceptor::from(config).accept(io)).await)
+        };
+        let handshake = authorized.revoked.run_until_cancelled(handshake).await;
+        let Some(accepted) = authorized.admits(handshake) else {
+            tracing::debug!("[MITM] trust was withdrawn while {server_name} was in handshake");
+            session.release();
+            return Offer::Taken;
+        };
+        let Some(accepted) = accepted else {
+            session.release();
+            return Offer::Taken;
+        };
         match accepted {
             Ok(Ok(tls)) => {
                 session.decrypted();
@@ -540,53 +527,80 @@ impl MitmEngine {
     }
 }
 
-fn declined(peeker: Peeker) -> Offer {
-    Offer::Declined {
-        stream: peeker.stream,
-        head: peeker.buf,
+enum Sniffed {
+    /// A TLS record, whose ClientHello is due by the deadline.
+    Tls(Instant),
+    Http,
+    Other,
+}
+
+/// What a connection's first bytes begin: a TLS record, an HTTP request, or neither.
+async fn sniff(peeker: &mut Peeker) -> Sniffed {
+    if !matches!(timeout(FIRST_BYTE_WAIT, peeker.fill(1)).await, Ok(Ok(()))) {
+        return Sniffed::Other;
     }
+    let deadline = Instant::now() + HEAD_WAIT;
+    if peeker.buf.first() == Some(&RECORD_TYPE_HANDSHAKE) {
+        return Sniffed::Tls(deadline);
+    }
+    let method = async {
+        while !looks_like_http(&peeker.buf) {
+            let more = peeker.buf.len() + 1;
+            if !may_become_http(&peeker.buf) || peeker.fill(more).await.is_err() {
+                return Sniffed::Other;
+            }
+        }
+        Sniffed::Http
+    };
+    timeout_at(deadline, method).await.unwrap_or(Sniffed::Other)
+}
+
+/// The ClientHello due by `deadline`; `None`, logged when it is malformed, to relay as is.
+async fn read_hello(
+    flow: &InterceptFlow,
+    peeker: &mut Peeker,
+    served: &[&str],
+    deadline: Instant,
+) -> Option<ClientHello> {
+    match timeout_at(deadline, peek_client_hello(peeker, served)).await {
+        Ok(Ok(hello)) => Some(hello),
+        Ok(Err(err)) => {
+            tracing::debug!(
+                "[MITM] {} --> {} is relayed as is: {err}",
+                flow.meta.src,
+                flow.meta.dst
+            );
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+fn declined(peeker: Peeker) -> Offer {
+    let (stream, head) = peeker.into_parts();
+    Offer::Declined { stream, head }
 }
 
 #[async_trait]
 impl ConnInterceptor for MitmEngine {
     async fn offer(&self, flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer {
         let core = &self.core;
-        let mut peeker = Peeker::new(stream, head);
         if !core.match_tcp(flow) {
-            return declined(peeker);
+            let head = head.into();
+            return Offer::Declined { stream, head };
         }
-        if !matches!(timeout(SNIFF_WINDOW, peeker.fill(1)).await, Ok(Ok(()))) {
-            return declined(peeker);
-        }
-        let deadline = tokio::time::Instant::now() + SNIFF_WINDOW;
-        if peeker.buf.first() == Some(&RECORD_TYPE_HANDSHAKE) {
-            let Some(ca) = core.authority() else {
-                return declined(peeker);
-            };
-            return match timeout_at(deadline, peek_client_hello(&mut peeker)).await {
-                Ok(Ok(hello)) => self.offer_tls(flow, peeker, hello, ca).await,
-                Ok(Err(err)) => {
-                    tracing::debug!(
-                        "[MITM] {} --> {} is relayed as is: {err}",
-                        flow.meta.src,
-                        flow.meta.dst
-                    );
-                    declined(peeker)
-                }
-                Err(_) => declined(peeker),
-            };
-        }
-        let _ = timeout_at(deadline, peeker.fill_up_to(8)).await;
-        if !looks_like_http(&peeker.buf) {
-            return declined(peeker);
+        let lease = BodyLease::empty(core.shared.bodies.clone());
+        let mut peeker = Peeker::new(stream, head, lease);
+        match sniff(&mut peeker).await {
+            Sniffed::Tls(deadline) => return self.offer_tls(flow, peeker, deadline).await,
+            Sniffed::Other => return declined(peeker),
+            Sniffed::Http => {}
         }
         let Some(_slot) = core.enter_session() else {
             return declined(peeker);
         };
         let session = Session::new(core.clone(), Scheme::Http, host_of(flow), flow.clone());
-        session
-            .serve(PeekedStream::new(peeker.buf, peeker.stream), false, None)
-            .await;
+        session.serve(peeker.into_replay(), false, None).await;
         Offer::Taken
     }
 
@@ -597,6 +611,8 @@ impl ConnInterceptor for MitmEngine {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
 
     #[test]
@@ -607,8 +623,62 @@ mod tests {
         assert!(!looks_like_http(b"GE"));
     }
 
+    fn peeker() -> (tokio::io::DuplexStream, Peeker) {
+        let (far, near) = tokio::io::duplex(1 << 16);
+        let lease = BodyLease::empty(BodyPool::new(1 << 20));
+        (far, Peeker::new(Box::new(near), Vec::new(), lease))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_first_byte_and_a_slow_hello_are_still_read() {
+        let wire = crate::engine_tests::hello("slow.example.test", &["http/1.1"]);
+        let (mut far, mut peeker) = peeker();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(4900)).await;
+            far.write_all(wire.get(..1).unwrap()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            far.write_all(wire.get(1..).unwrap()).await.unwrap();
+            far
+        });
+        let Sniffed::Tls(deadline) = sniff(&mut peeker).await else {
+            panic!("the first byte was not read");
+        };
+        let flow = crate::testing::flow("slow.example.test", 443);
+        let hello = read_hello(&flow, &mut peeker, &[ALPN_HTTP1], deadline).await;
+        assert_eq!(hello.unwrap().server_name, "slow.example.test");
+        drop(writer.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_given_up_on_after_five_seconds() {
+        let (_far, mut peeker) = peeker();
+        let started = Instant::now();
+        assert!(matches!(sniff(&mut peeker).await, Sniffed::Other));
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bytes_no_request_starts_with_are_relayed_at_once() {
+        for wire in [&b"\x00\x01"[..], b"GEX"] {
+            let (mut far, mut peeker) = peeker();
+            far.write_all(wire).await.unwrap();
+            let started = Instant::now();
+            assert!(matches!(sniff(&mut peeker).await, Sniffed::Other));
+            assert_eq!(started.elapsed(), Duration::ZERO, "{wire:?}");
+        }
+        let (mut far, mut peeker) = peeker();
+        far.write_all(b"GET").await.unwrap();
+        let started = Instant::now();
+        assert!(matches!(sniff(&mut peeker).await, Sniffed::Other));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(10),
+            "a method still arriving"
+        );
+    }
+
     #[test]
-    fn the_quic_cache_forgets_and_stays_bounded() {
+    fn the_quic_cache_stays_bounded() {
         let mut cache = QuicCache::default();
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
         assert_eq!(cache.get(&(ip, 443)), None);

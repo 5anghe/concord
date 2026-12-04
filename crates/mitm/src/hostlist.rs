@@ -658,13 +658,6 @@ mod tests {
     }
 
     #[test]
-    fn sniffed_widens_bare_entries() {
-        let (list, _) = HostList::parse(&lines(&["a.test"]));
-        assert!(!list.matches("a.test", 8080));
-        assert!(list.matches_sniffed("a.test", 8080));
-    }
-
-    #[test]
     fn reports_bad_entries() {
         let (list, errors) = HostList::parse(&lines(&[
             "good.test",

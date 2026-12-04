@@ -1,5 +1,5 @@
 use concord_config::mitm::text::canonical_header;
-use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue, TRANSFER_ENCODING};
 use http::{StatusCode, Version};
 
 use crate::script::HeaderList;
@@ -22,7 +22,13 @@ pub(crate) fn with_host(map: &HeaderMap, host: &str) -> HeaderList {
 
 /// Names and values that cannot be put on the wire are left out.
 pub(crate) fn from_list(list: &HeaderList) -> HeaderMap {
+    parse_header_list(list).0
+}
+
+/// Reports any invalid framing value even when other values of the field are valid.
+pub(crate) fn parse_header_list(list: &HeaderList) -> (HeaderMap, bool) {
     let mut map = HeaderMap::new();
+    let mut invalid_framing = false;
     for (name, values) in list {
         let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
             continue;
@@ -30,15 +36,16 @@ pub(crate) fn from_list(list: &HeaderList) -> HeaderMap {
         for value in values {
             if let Ok(value) = HeaderValue::from_str(value) {
                 map.append(name.clone(), value);
+            } else {
+                invalid_framing |= name == CONTENT_LENGTH || name == TRANSFER_ENCODING;
             }
         }
     }
-    map
+    (map, invalid_framing)
 }
 
 /// What frames the message is the body sent's to decide.
-pub(crate) fn script_header(list: &HeaderList) -> HeaderMap {
-    let mut map = from_list(list);
+pub(crate) fn script_header(mut map: HeaderMap) -> HeaderMap {
     for name in [
         "content-length",
         "transfer-encoding",
@@ -49,6 +56,22 @@ pub(crate) fn script_header(list: &HeaderList) -> HeaderMap {
         map.remove(name);
     }
     map
+}
+
+/// Chunked, or waiting for a 100 Continue.
+pub(crate) fn is_streamed_request(headers: &HeaderMap) -> bool {
+    [
+        (http::header::TRANSFER_ENCODING, "chunked"),
+        (http::header::EXPECT, "100-continue"),
+    ]
+    .iter()
+    .any(|(name, token)| {
+        let values = headers.get_all(name).iter();
+        let mut listed = values
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','));
+        listed.any(|listed| listed.trim().eq_ignore_ascii_case(token))
+    })
 }
 
 /// The head of a response in the same form: the status line, then every header.
@@ -202,7 +225,7 @@ mod tests {
             ("Connection".to_string(), vec!["close".to_string()]),
             ("X-A".to_string(), vec!["b".to_string()]),
         ]);
-        let map = script_header(&list);
+        let map = script_header(from_list(&list));
         assert_eq!(map.len(), 1);
         assert!(map.contains_key("x-a"));
     }

@@ -12,6 +12,7 @@ use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use rquickjs::{CatchResultExt, Context, Runtime};
 
+use crate::body_pool::BodyPool;
 use crate::limits::{Limits, LimitsProfile, script_slot_bytes};
 use crate::script::{
     CompileError, ScriptBatch, ScriptError, ScriptInvocation, ScriptProgram, ScriptResult,
@@ -61,6 +62,8 @@ pub struct QuickJs {
     trust: Arc<ArcSwap<TrustStore>>,
     default_compile_limit: usize,
     compile_gate: Arc<CompileGate>,
+    /// Charges the body in an input whose caller brings no pool.
+    inputs: Arc<BodyPool>,
 }
 
 impl QuickJs {
@@ -74,6 +77,7 @@ impl QuickJs {
                 defaults.script_concurrency,
             ),
             compile_gate: Arc::new(CompileGate::default()),
+            inputs: BodyPool::new(usize::try_from(defaults.body_buffer).unwrap_or(1)),
         })
     }
 
@@ -86,6 +90,7 @@ impl QuickJs {
             store: self.store.clone(),
             trust: self.trust.clone(),
             compile_gate: self.compile_gate.clone(),
+            inputs: self.inputs.clone(),
             memory_limit,
             checker: None,
         }
@@ -108,6 +113,7 @@ impl ScriptRuntime for QuickJs {
 }
 
 struct QuickJsBatch {
+    inputs: Arc<BodyPool>,
     store: Arc<Store>,
     trust: Arc<ArcSwap<TrustStore>>,
     compile_gate: Arc<CompileGate>,
@@ -142,6 +148,7 @@ impl ScriptBatch for QuickJsBatch {
             compiled: Arc::new(run::Compiled::new(quantumult_only(&text), text)),
             store: self.store.clone(),
             trust: self.trust.clone(),
+            inputs: self.inputs.clone(),
         }))
     }
 }
@@ -157,6 +164,7 @@ fn check_syntax_in(context: &Context, source: &str) -> Result<(), CompileError> 
 }
 
 struct Program {
+    inputs: Arc<BodyPool>,
     compiled: Arc<run::Compiled>,
     store: Arc<Store>,
     trust: Arc<ArcSwap<TrustStore>>,
@@ -164,12 +172,21 @@ struct Program {
 
 #[async_trait]
 impl ScriptProgram for Program {
-    async fn run(&self, invocation: ScriptInvocation) -> Result<ScriptResult, ScriptError> {
+    async fn run(&self, mut invocation: ScriptInvocation) -> Result<ScriptResult, ScriptError> {
+        let pool = invocation.input_pool.take();
+        let pool = pool.unwrap_or_else(|| self.inputs.clone());
         let trust = invocation
             .trust
             .clone()
             .unwrap_or_else(|| self.trust.load_full());
-        run::execute(self.compiled.clone(), self.store.clone(), trust, invocation).await
+        run::execute(
+            self.compiled.clone(),
+            self.store.clone(),
+            trust,
+            &pool,
+            invocation,
+        )
+        .await
     }
 }
 

@@ -4,8 +4,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-#[cfg(test)]
-use concord_common::budget::read_chunks_bounded;
 use concord_common::budget::{BudgetExceeded, DEFAULT_RESOURCE_LIMIT, read_to_vec_bounded};
 use concord_config::mitm::text::quote;
 use concord_config::mitm::{BodyActionDef, LineError, MapLocalBody, MitmDef, Read};
@@ -14,17 +12,12 @@ use sha2::{Digest, Sha256};
 
 use super::LOCAL_PIECE;
 
-#[cfg(test)]
-pub(crate) type ResourceReadHook = Arc<dyn Fn(&str, std::thread::ThreadId) + Send + Sync>;
-
 /// The MITM resources directory paired with its owning [`HomeDir`], so all reads and opens stay
 /// handle-relative and refuse symlinks, junctions, and hard links when elevated.
 #[derive(Clone)]
 pub struct ResourceDir {
     home: Arc<HomeDir>,
     dir: PathBuf,
-    #[cfg(test)]
-    read_hook: Option<ResourceReadHook>,
 }
 
 impl std::fmt::Debug for ResourceDir {
@@ -37,18 +30,7 @@ impl std::fmt::Debug for ResourceDir {
 
 impl ResourceDir {
     pub fn new(home: Arc<HomeDir>, dir: PathBuf) -> Self {
-        ResourceDir {
-            home,
-            dir,
-            #[cfg(test)]
-            read_hook: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_read_hook(mut self, hook: Option<ResourceReadHook>) -> Self {
-        self.read_hook = hook;
-        self
+        ResourceDir { home, dir }
     }
 
     #[cfg(test)]
@@ -57,7 +39,6 @@ impl ResourceDir {
         ResourceDir {
             home: Arc::new(HomeDir::new(dir.clone())),
             dir,
-            read_hook: None,
         }
     }
 
@@ -340,18 +321,6 @@ pub(crate) enum ResourceSeen {
     ReadAtAnswer,
 }
 
-#[cfg(test)]
-pub(crate) fn resource_digest(
-    dir: &ResourceDir,
-    param: &str,
-    name: &str,
-) -> Result<ResourceSeen, LineError> {
-    let file = open_resource_bounded(dir, param, name, DEFAULT_RESOURCE_LIMIT)?;
-    digest_open_file(file, DEFAULT_RESOURCE_LIMIT)
-        .map(ResourceSeen::Content)
-        .map_err(|err| resource_read_error(param, name, err))
-}
-
 enum LocalEntry {
     Inline(File),
     StreamAtAnswer(PathBuf),
@@ -366,12 +335,6 @@ fn open_local_entry(dir: &ResourceDir, name: &str) -> Result<LocalEntry, LineErr
     }
 }
 
-#[cfg(test)]
-fn digest_open_file(file: File, limit: u64) -> std::io::Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    read_chunks_bounded(file, limit, LOCAL_PIECE, |chunk| hasher.update(chunk))?;
-    Ok(hasher.finalize().into())
-}
 /// Opens a regular file inside the resources directory via [`HomeDir::open_read`].
 fn open_resource(
     dir: &ResourceDir,
@@ -399,10 +362,6 @@ fn open_resource(
         LineError::resource(format!("{param} {}: {reason}", quote(name)))
     };
     let path = dir.path().join(name);
-    #[cfg(test)]
-    if let Some(hook) = &dir.read_hook {
-        hook(name, std::thread::current().id());
-    }
     let file = dir.home().open_read(&path).map_err(map_io)?;
     let info = file.metadata().map_err(map_io)?;
     if !info.is_file() {
@@ -445,7 +404,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_resource_and_digest_reject_files_over_default_64_mib_limit() {
+    fn read_resource_rejects_files_over_default_64_mib_limit() {
         let dir = tempfile::tempdir().unwrap();
         let home = std::sync::Arc::new(concord_platform::HomeDir::new(dir.path()));
         let res_dir = ResourceDir::new(home, std::path::PathBuf::from("resources"));
@@ -463,20 +422,10 @@ mod tests {
             "{text}"
         );
 
-        let digest_err = resource_digest(&res_dir, "script-path", "huge.js").unwrap_err();
-        let digest_text = digest_err.to_string();
-        assert!(
-            digest_text.contains("length limit exceeded")
-                && digest_text.contains(&DEFAULT_RESOURCE_LIMIT.to_string()),
-            "{digest_text}"
-        );
-
         // Descriptor-level enforcement bypassing metadata pre-check (catches removing BoundedReader).
         let grown = dir.path().join("resources").join("grown.js");
         std::fs::write(&grown, vec![b'x'; 4096]).unwrap();
         let read_fd_err = read_open_file(File::open(&grown).unwrap(), 1024).unwrap_err();
         assert_eq!(BudgetExceeded::from_io(&read_fd_err).unwrap().limit, 1024);
-        let digest_fd_err = digest_open_file(File::open(&grown).unwrap(), 1024).unwrap_err();
-        assert_eq!(BudgetExceeded::from_io(&digest_fd_err).unwrap().limit, 1024);
     }
 }

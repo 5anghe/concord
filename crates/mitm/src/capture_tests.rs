@@ -7,7 +7,6 @@ use concord_common::exchange_query::{ContentKind, ExchangeQuery, StatusClass};
 use concord_common::sync::lock;
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use concord_config::mitm::MitmDef;
 
@@ -16,8 +15,8 @@ use crate::limits::PRESSURE_NO_BODIES;
 use crate::script::testkit::{FakeRuntime, sync_program};
 use crate::script::{ScriptProgram, ScriptResponse, ScriptResult, ScriptRuntime};
 use crate::testing::{
-    Client, Handler, Reply, Rig, Service, TEST_APP, TestServer, Wire, echo, flow, header_value,
-    offer_on, rig_for, start_server, start_service,
+    Client, Handler, Reply, Rig, Service, TEST_APP, TestServer, Wire, decrypting, echo,
+    header_value, rig_for, start_server, start_service,
 };
 use concord_test_support::eventually;
 
@@ -67,21 +66,16 @@ async fn exchanges_are_filed_under_the_connection_they_went_out_on() {
     let (_server, rig) = tls_rig(echo(), &["http/1.1"]).await;
     capture(
         &rig,
-        json!({
-            "enable": true,
-            "hostname": ["example.test"],
-            "skip-server-cert-verify": true,
+        decrypting(json!({
             "url-rewrite": [
                 r"^https://example\.test/ad _ reject-img",
                 r"^https://example\.test/old/(.*) https://example.test/new/$1",
             ],
             "header-rewrite": [r"http-request ^https://example\.test header-add X-Added yes"],
-        }),
+        })),
     )
     .await;
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     client.get("/ad").await;
     client.get("/old/x").await;
     let request = client.request("POST", "/echo", &[], "payload");
@@ -168,17 +162,12 @@ async fn the_capture_across_connections_names_the_app_and_connection_of_each_exc
     let (_server, rig) = tls_rig(echo(), &["http/1.1"]).await;
     capture(
         &rig,
-        json!({
-            "enable": true,
-            "hostname": ["example.test"],
-            "skip-server-cert-verify": true,
+        decrypting(json!({
             "url-rewrite": [r"^https://example\.test/ad _ reject-img"],
-        }),
+        })),
     )
     .await;
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     client.get("/ad").await;
     client.get("/page").await;
     settled(&rig, "conn-1", 1).await;
@@ -246,10 +235,7 @@ async fn a_request_answered_in_place_is_listed_as_a_connection() {
     }
     capture(
         &rig,
-        json!({
-            "enable": true,
-            "hostname": ["example.test"],
-            "skip-server-cert-verify": true,
+        decrypting(json!({
             "url-rewrite": [
                 r"^https://example\.test/ad _ reject",
                 r"^https://example\.test/moved https://example.test:8443/new 302",
@@ -259,7 +245,7 @@ async fn a_request_answered_in_place_is_listed_as_a_connection() {
                 r"answer = type=http-request,pattern=^https://example\.test/answer,script-path=answer.js",
                 r"abort = type=http-request,pattern=^https://example\.test/abort,script-path=abort.js",
             ],
-        }),
+        })),
     ).await;
     let want = [
         ("/ad", "REJECT", AnsweredBy::Reject, "url-rewrite"),
@@ -269,9 +255,7 @@ async fn a_request_answered_in_place_is_listed_as_a_connection() {
         ("/abort", "SCRIPT", AnsweredBy::Script, "script"),
     ];
     for (path, ..) in want {
-        let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-            .await
-            .unwrap();
+        let mut client = rig.client().await;
         let request = client.request("POST", path, &[], "");
         let _ = client.send(request).await;
     }
@@ -297,9 +281,7 @@ async fn a_request_answered_in_place_is_listed_as_a_connection() {
     }
 
     rig.mitm.set_capture(false);
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     client.get("/ad").await;
     assert_eq!(
         lock(&rig.dialer.closed).len(),
@@ -328,20 +310,15 @@ async fn a_request_whose_server_was_not_reached_is_listed_with_its_error() {
     rig.dialer.route("broken.test", broken_addr);
     capture(
         &rig,
-        json!({
-            "enable": true,
-            "hostname": ["example.test"],
-            "skip-server-cert-verify": true,
+        decrypting(json!({
             "url-rewrite": [
                 r"^https://example\.test/blocked https://blocked.test/",
                 r"^https://example\.test/broken https://broken.test/",
             ],
-        }),
+        })),
     )
     .await;
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     for path in ["/blocked", "/broken"] {
         assert_eq!(client.get(path).await.status.as_u16(), 502, "{path}");
     }
@@ -380,10 +357,7 @@ async fn http2_streams_are_kept_on_their_connection() {
     let handler: Handler =
         Arc::new(|seen| Reply::ok(seen.path.split("n=").nth(1).unwrap_or_default()));
     let (_server, rig) = tls_rig(handler, &["h2"]).await;
-    capture(
-        &rig,
-        json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true, "h2": true}),
-    ).await;
+    capture(&rig, decrypting(json!({"h2": true}))).await;
     let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
         .await
         .unwrap();
@@ -414,24 +388,8 @@ async fn http2_streams_are_kept_on_their_connection() {
 #[tokio::test]
 async fn the_handshake_of_a_websocket_is_recorded() {
     let (_server, rig) = tls_rig(echo(), &["http/1.1"]).await;
-    capture(
-        &rig,
-        json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
-    )
-    .await;
-    let (near, _offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
-    let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
-    let connector =
-        tokio_rustls::TlsConnector::from(crate::testing::client_config(&rig.root, &["http/1.1"]));
-    let mut tls = connector.connect(name, near).await.unwrap();
-    tls.write_all(b"GET /socket HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
-        .await
-        .unwrap();
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(tls.read_u8().await.unwrap());
-    }
-    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+    capture(&rig, decrypting(json!({}))).await;
+    let (_tls, _offer) = rig.websocket().await;
 
     let exchanges = settled(&rig, "conn-1", 1).await;
     let handshake = rig.mitm.exchange(exchanges[0].id).unwrap();
@@ -498,9 +456,7 @@ fn encoding_handler() -> Handler {
 /// Sends each request on one decrypted connection and answers the ids of
 /// their records by path.
 async fn captured_paths(rig: &Rig, paths: &[&str]) -> Vec<(String, i64)> {
-    let mut client = Client::tls(rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     for path in paths {
         client.get(path).await;
     }
@@ -517,16 +473,14 @@ async fn captured_paths(rig: &Rig, paths: &[&str]) -> Vec<(String, i64)> {
 }
 
 fn section(limits: serde_json::Value) -> serde_json::Value {
-    json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true, "limits": limits})
+    decrypting(json!({"limits": limits}))
 }
 
 #[tokio::test]
 async fn the_body_of_each_side_is_kept() {
     let (_server, rig) = tls_rig(echo(), &["http/1.1"]).await;
     capture(&rig, section(json!({}))).await;
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     let request = client.request("POST", "/echo", &[], "payload");
     client.send(request).await.unwrap();
     let id = settled(&rig, "conn-1", 1).await[0].id;
@@ -570,10 +524,12 @@ async fn bodies_are_decoded_from_their_content_encoding() {
 #[tokio::test]
 async fn a_body_is_kept_up_to_the_size_limit() {
     let (_server, rig) = tls_rig(encoding_handler(), &["http/1.1"]).await;
-    capture(&rig, section(json!({"max-body-size": 16}))).await;
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    capture(
+        &rig,
+        section(json!({"max-body-size": 16, "body-buffer": 8192})),
+    )
+    .await;
+    let mut client = rig.client().await;
     assert_eq!(client.get("/plain").await.text(), BODY_TEXT);
     let id = settled(&rig, "conn-1", 1).await[0].id;
     let body = rig.mitm.body(id, true).unwrap();
@@ -587,9 +543,7 @@ async fn a_body_is_kept_up_to_the_size_limit() {
 async fn bodies_are_left_out_and_let_go_under_memory_pressure() {
     let (_server, rig) = tls_rig(encoding_handler(), &["http/1.1"]).await;
     capture(&rig, section(json!({}))).await;
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     client.get("/plain").await;
     let kept = settled(&rig, "conn-1", 1).await[0].id;
     assert_eq!(
@@ -637,9 +591,7 @@ async fn the_memory_a_body_holds_is_counted() {
     let rig = rig_for(&server, None);
     capture(&rig, section(json!({}))).await;
     let captures = rig.mitm.engine().unwrap().core.shared.captures.clone();
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     let mut before = captures.tracked_bytes();
     for (index, path) in ["/declared", "/chunked"].into_iter().enumerate() {
         assert_eq!(client.get(path).await.body.len(), SIZE);
@@ -665,9 +617,7 @@ async fn bodies_count_against_the_byte_limit() {
     });
     let (_server, rig) = tls_rig(handler, &["http/1.1"]).await;
     capture(&rig, section(json!({"capture-bytes": 2048}))).await;
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     client.get("/small").await;
     settled(&rig, "conn-1", 1).await;
     client.get("/large").await;
@@ -678,13 +628,10 @@ async fn bodies_count_against_the_byte_limit() {
 async fn each_action_names_its_line_and_the_module_it_came_from() {
     let (_server, rig) = tls_rig(echo(), &["http/1.1"]).await;
     let section = |value| MitmDef::read(&serde_json::from_value(value).unwrap());
-    let mut def = section(json!({
-        "enable": true,
-        "hostname": ["example.test"],
-        "skip-server-cert-verify": true,
+    let mut def = section(decrypting(json!({
         "header-rewrite": [r"http-request ^https://example\.test header-add X-Added yes"],
         "body-rewrite": [r"http-response ^https://example\.test/new yes YES"],
-    }));
+    })));
     let mut module = section(json!({
         "url-rewrite": [r"^https://example\.test/old/(.*) https://example.test/new/$1"],
         "header-rewrite": [
@@ -698,26 +645,11 @@ async fn each_action_names_its_line_and_the_module_it_came_from() {
     def.header_rewrite.append(&mut module.header_rewrite);
     def.body_rewrite.append(&mut module.body_rewrite);
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let limits = crate::resolve_limits(def.limits, false).unwrap();
-    let prepared = rig
-        .mitm
-        .prepare(
-            crate::PrepareTarget::from_def(
-                def,
-                limits,
-                rig.mitm.current_trust(),
-                crate::SnapshotPin::empty(),
-                std::collections::HashMap::new(),
-            ),
-            &tasks,
-        )
-        .await
-        .unwrap();
+    let target = crate::testing::target_from_def(def, false, rig.mitm.current_trust());
+    let prepared = rig.mitm.prepare(target, &tasks).await.unwrap();
     assert!(rig.mitm.commit(prepared, tasks).errors.is_empty());
     rig.mitm.set_capture(true);
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     assert_eq!(
         client.get("/old/x").await.text(),
         "example.test|/new/x|YES|"

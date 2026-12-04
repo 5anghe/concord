@@ -30,8 +30,7 @@ use crate::capture::Cap;
 use crate::engine::{ALPN_H2, ALPN_HTTP1, Core, HANDSHAKE_TIMEOUT};
 use crate::script::ScriptDial;
 
-const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDLE_PER_HOST: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,12 +305,7 @@ impl Session {
     ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
         let config = self.core.client_config(protocols, host, port)?;
         let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
-        tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            TlsConnector::from(config).connect(name, stream),
-        )
-        .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        TlsConnector::from(config).connect(name, stream).await
     }
 
     /// Whether a request to `host` and `port` is routed on its own: the session's route
@@ -416,9 +410,10 @@ impl Session {
             } else {
                 &[ALPN_H2, ALPN_HTTP1]
             };
-            let tls = self
-                .tls_connect(stream, &key.host, key.port, protocols)
-                .await?;
+            let handshake = self.tls_connect(stream, &key.host, key.port, protocols);
+            let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
             let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
             self.start(tls, h2, upstream, hop).await?
         } else {
@@ -513,7 +508,10 @@ impl Session {
         let this = self.clone();
         let service = service_fn(move |request| {
             let session = this.clone();
-            async move { session.handle(request).await }
+            // Counted as hyper takes the request: an h2 stream task first runs later, and
+            // `idle_watch` must not find the connection idle in between.
+            let guard = session.begin_request();
+            session.handle(request, guard)
         });
         let idle = idle_watch(self.activity.clone());
         let gone = async {
@@ -537,8 +535,9 @@ impl Session {
             drive(conn, |conn| conn.graceful_shutdown(), ends, replaced).await;
         } else {
             let conn = server1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(READ_HEADER_TIMEOUT)
+                // hyper's head timer also runs while a kept-alive connection waits for its next
+                // request; `idle_watch` bounds both, as for h2, since a partial head is no activity.
+                .header_read_timeout(None)
                 .title_case_headers(true)
                 .serve_connection(TokioIo::new(io), service)
                 .with_upgrades();
@@ -603,22 +602,14 @@ async fn idle_watch(activity: Arc<Activity>) {
     let mut started = None;
     loop {
         if activity.inflight.load(Ordering::Acquire) > 0 {
-            let notified = activity.done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if activity.inflight.load(Ordering::Acquire) > 0 {
-                notified.await;
-            }
+            activity.done.notified().await;
             continue;
         }
         let now = Instant::now();
         let since = lock(&activity.last).unwrap_or_else(|| *started.get_or_insert(now));
         let deadline = since + IDLE_TIMEOUT;
         if now >= deadline {
-            if activity.inflight.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            continue;
+            return;
         }
         tokio::time::sleep_until(deadline).await;
     }

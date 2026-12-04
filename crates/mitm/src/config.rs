@@ -509,23 +509,15 @@ pub(crate) fn check_def_for(
 
 /// Upper-case hex pairs joined by colons.
 pub fn normalize_fingerprint(text: &str) -> String {
-    let hex: String = text
-        .trim()
-        .chars()
-        .filter(|c| *c != ':' && *c != ' ')
-        .collect::<String>()
-        .to_uppercase();
-    let mut pairs = Vec::with_capacity(hex.len() / 2 + 1);
-    let mut rest = hex.as_str();
-    while rest.len() > 2 {
-        let (pair, tail) = rest.split_at(2);
-        pairs.push(pair);
-        rest = tail;
+    let hex = text.trim().chars().filter(|c| !matches!(c, ':' | ' '));
+    let mut pairs = String::new();
+    for (index, c) in hex.flat_map(char::to_uppercase).enumerate() {
+        if index > 0 && index % 2 == 0 {
+            pairs.push(':');
+        }
+        pairs.push(c);
     }
-    if !rest.is_empty() {
-        pairs.push(rest);
-    }
-    pairs.join(":")
+    pairs
 }
 
 #[cfg(test)]
@@ -782,6 +774,7 @@ mod tests {
         assert_eq!(normalize_fingerprint("aa bb cc"), "AA:BB:CC");
         assert_eq!(normalize_fingerprint("AA:BB:CC:DD"), "AA:BB:CC:DD");
         assert_eq!(normalize_fingerprint("abc"), "AB:C");
+        assert_eq!(normalize_fingerprint("a中文b"), "A中:文B");
         assert_eq!(normalize_fingerprint(""), "");
     }
 

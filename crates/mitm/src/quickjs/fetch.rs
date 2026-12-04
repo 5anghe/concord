@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,17 +8,18 @@ use concord_config::mitm::text::canonical_header;
 use concord_tls::TrustStore;
 use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HOST};
 use http::{HeaderName, HeaderValue, Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls_pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+use crate::body::{BodyState, Coding, ResumedBody, collect_body, from_incoming};
+use crate::body_pool::{BodyLease, BodyPool};
 use crate::script::ScriptDial;
 
-const MAX_REDIRECTS: usize = 10;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REDIRECTS: usize = 20;
 
 pub(crate) struct Fetch {
     pub method: String,
@@ -28,19 +28,22 @@ pub(crate) struct Fetch {
     pub body: Option<Vec<u8>>,
     pub timeout: Duration,
     pub redirect: bool,
+    pub binary: bool,
     pub insecure: bool,
 }
 
 pub(crate) struct Fetched {
     pub status: u16,
     pub headers: Vec<(String, Vec<String>)>,
-    pub body: Vec<u8>,
+    pub body: Bytes,
+    pub lease: BodyLease,
 }
 
 pub(crate) struct Client {
     pub dial: Arc<dyn ScriptDial>,
     pub trust: Arc<TrustStore>,
     pub max_body: i64,
+    pub pool: Arc<BodyPool>,
     /// Scoped to the script run: its connections end when the run does.
     pub tasks: Tasks,
 }
@@ -124,7 +127,8 @@ impl Client {
         let mut target = RequestTarget::from_url(url.clone()).map_err(|err| err.message(&url))?;
         let mut body = request.body.clone();
         let mut scope = HeaderScope::new(target.origin(), request.headers.clone());
-        for hop in 0..=MAX_REDIRECTS {
+        let mut redirects = 0;
+        loop {
             let fetched = self
                 .once(
                     &method,
@@ -143,14 +147,20 @@ impl Client {
             let (true, true, Some(location)) = (request.redirect, moved, location) else {
                 return Ok(fetched);
             };
-            if hop == MAX_REDIRECTS {
+            if redirects == MAX_REDIRECTS {
                 return Err(format!("stopped after {MAX_REDIRECTS} redirects"));
             }
+            redirects += 1;
             let next = target
                 .url
                 .join(&location)
                 .map_err(|err| format!("{location:?}: {err}"))?;
-            if matches!(fetched.status, 301..=303) && method != Method::HEAD {
+            let to_get = match fetched.status {
+                301 | 302 => method == Method::POST,
+                303 => method != Method::GET && method != Method::HEAD,
+                _ => false,
+            };
+            if to_get {
                 method = Method::GET;
                 body = None;
                 scope.retain_headers(|name| !name.starts_with("Content-"));
@@ -160,7 +170,6 @@ impl Client {
             scope.advance(&next_target.origin());
             target = next_target;
         }
-        Err(format!("stopped after {MAX_REDIRECTS} redirects"))
     }
 
     async fn once(
@@ -183,13 +192,10 @@ impl Client {
                         .map_err(|err| err.to_string())?;
                 let name =
                     ServerName::try_from(target.host.clone()).map_err(|err| err.to_string())?;
-                let tls = tokio::time::timeout(
-                    HANDSHAKE_TIMEOUT,
-                    TlsConnector::from(config).connect(name, stream),
-                )
-                .await
-                .map_err(|_| "the TLS handshake timed out".to_string())?
-                .map_err(|err| err.to_string())?;
+                let tls = TlsConnector::from(config)
+                    .connect(name, stream)
+                    .await
+                    .map_err(|err| err.to_string())?;
                 self.talk(tls, method, target, headers, body).await
             }
             Scheme::Http => self.talk(stream, method, target, headers, body).await,
@@ -267,41 +273,38 @@ impl Client {
             .send_request(request)
             .await
             .map_err(|err| err.to_string())?;
-        let (parts, mut incoming) = response.into_parts();
-        let limit = usize::try_from(self.max_body).unwrap_or(0);
-        let mut data = Vec::new();
-        while let Some(frame) = incoming.frame().await {
-            let frame = frame.map_err(|err| err.to_string())?;
-            if let Ok(chunk) = frame.into_data() {
-                data.extend_from_slice(&chunk);
-                if data.len() > limit {
-                    return Err(format!("the response is larger than {limit} bytes"));
-                }
-            }
-        }
+        let (parts, incoming) = response.into_parts();
         let mut headers = parts.headers;
-        if headers
-            .get(CONTENT_ENCODING)
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"))
-            && !has_encoding
-        {
-            let mut plain = Vec::new();
-            let mut reader =
-                flate2::read::MultiGzDecoder::new(data.as_slice()).take(limit as u64 + 1);
-            reader
-                .read_to_end(&mut plain)
-                .map_err(|err| err.to_string())?;
-            if plain.len() > limit {
-                return Err(format!("the response is larger than {limit} bytes"));
+        let mut encodings = headers.get_all(CONTENT_ENCODING).iter();
+        let coding = match (!has_encoding, encodings.next(), encodings.next()) {
+            (true, Some(value), None) if value.as_bytes().eq_ignore_ascii_case(b"gzip") => {
+                Coding::Gzip
             }
-            data = plain;
-            headers.remove(CONTENT_ENCODING);
+            _ => Coding::Identity,
+        };
+        let source = ResumedBody::stream(
+            from_incoming(incoming),
+            None,
+            BodyLease::empty(self.pool.clone()),
+        );
+        let read = collect_body(source, self.max_body, coding)
+            .await
+            .map_err(|err| err.to_string())?;
+        let BodyState::Whole { content, lease, .. } = read else {
+            let limit = self.max_body.max(0);
+            return Err(format!(
+                "the response exceeds its {limit}-byte limit or the MITM memory budget is full"
+            ));
+        };
+        let body = content.into_plain(&mut headers);
+        if coding == Coding::Gzip {
             headers.remove(CONTENT_LENGTH);
         }
         Ok(Fetched {
             status: parts.status.as_u16(),
             headers: group(&headers),
-            body: data,
+            body,
+            lease,
         })
     }
 }

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use concord_config::mitm::{IssueKind, LineError, parses, regex_source};
 use fancy_regex::{Captures, Regex};
 
-use crate::body::{BoundedText, WorkLease};
+use crate::body::{BoundedText, Charge};
 
 pub(crate) enum ReplaceOutcome {
     Unchanged,
@@ -97,7 +97,7 @@ impl Pattern {
         template: &str,
         all: bool,
     ) -> Option<Option<String>> {
-        match self.replace_impl(text, template, all, usize::MAX, None) {
+        match self.replace_impl(text, template, all, |len| Ok(BoundedText::for_header(len))) {
             ReplaceOutcome::Unchanged => Some(None),
             ReplaceOutcome::Replaced(out) => Some(Some(out)),
             ReplaceOutcome::Overflow | ReplaceOutcome::Failed => None,
@@ -110,51 +110,47 @@ impl Pattern {
         &self,
         text: &str,
         template: &str,
-        all: bool,
         max_bytes: usize,
-        lease: &mut WorkLease,
+        lease: Charge<'_>,
     ) -> ReplaceOutcome {
-        self.replace_impl(text, template, all, max_bytes, Some(lease))
+        self.replace_impl(text, template, true, |len| {
+            BoundedText::new(len, max_bytes, lease)
+        })
     }
 
-    fn replace_impl(
+    /// `start` builds the output once something matched, and its `Err` is an output with no room.
+    fn replace_impl<'a>(
         &self,
         text: &str,
         template: &str,
         all: bool,
-        max_bytes: usize,
-        mut lease: Option<&mut WorkLease>,
+        start: impl FnOnce(usize) -> Result<BoundedText<'a>, ()>,
     ) -> ReplaceOutcome {
         let Some(regex) = self.regex() else {
             return ReplaceOutcome::Failed;
         };
-        let mut out: Option<BoundedText<'_>> = None;
+        let mut matches = regex.captures_iter(text);
+        let first = match matches.next() {
+            None => return ReplaceOutcome::Unchanged,
+            Some(Err(_)) => return ReplaceOutcome::Failed,
+            Some(first) => first,
+        };
+        let Ok(mut buf) = start(text.len()) else {
+            return ReplaceOutcome::Overflow;
+        };
         let mut last = 0;
-        for caps in regex.captures_iter(text) {
+        for caps in std::iter::once(first).chain(matches) {
             let Ok(caps) = caps else {
                 return ReplaceOutcome::Failed;
             };
             let Some(whole) = caps.get(0) else {
                 return ReplaceOutcome::Failed;
             };
-            let buf = match &mut out {
-                Some(buf) => buf,
-                None => {
-                    let created = match lease.take() {
-                        Some(lease) => match BoundedText::new(text.len(), max_bytes, lease) {
-                            Ok(buf) => buf,
-                            Err(()) => return ReplaceOutcome::Overflow,
-                        },
-                        None => BoundedText::for_header(text.len()),
-                    };
-                    out.insert(created)
-                }
-            };
             let Some(prefix) = text.get(last..whole.start()) else {
                 return ReplaceOutcome::Failed;
             };
             if buf.push_str(prefix).is_err()
-                || Self::expand(regex, &caps, template, text, buf).is_err()
+                || Self::expand(regex, &caps, template, text, &mut buf).is_err()
             {
                 return ReplaceOutcome::Overflow;
             }
@@ -163,9 +159,6 @@ impl Pattern {
                 break;
             }
         }
-        let Some(mut buf) = out else {
-            return ReplaceOutcome::Unchanged;
-        };
         let Some(tail) = text.get(last..) else {
             return ReplaceOutcome::Failed;
         };

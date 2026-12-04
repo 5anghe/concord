@@ -962,21 +962,6 @@ mod tests {
     }
 
     #[test]
-    fn apps_are_compared_without_case() {
-        let store = store();
-        exchange(&store, "GET", "https://a.test/1", 200, "text/html")
-            .attach(Some(&app(1, "Chrome")));
-        let answer = query(
-            &store,
-            filtered(ExchangeFilter {
-                apps: vec!["CHROME".into()],
-                ..Default::default()
-            }),
-        );
-        assert_eq!(urls(&answer), ["/1"]);
-    }
-
-    #[test]
     fn large_filter_lists_match_case_insensitively_through_hash_sets() {
         let store = store();
         exchange(

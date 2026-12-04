@@ -14,10 +14,16 @@ use async_trait::async_trait;
 use concord_common::intercept::{
     ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, UpstreamDialer, UpstreamRequest,
 };
-use concord_mitm::{Mitm, MitmEnv, RawConfig, UtcClock};
+use concord_mitm::{FilePinOwner, Mitm, MitmEnv, RawConfig, SnapshotPin, UtcClock};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use serde_json::json;
+
+struct NoFiles;
+
+impl FilePinOwner for NoFiles {
+    fn release_files(&self, _files: &[String]) {}
+}
 
 struct Counting;
 
@@ -118,7 +124,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
                         def,
                         limits,
                         mitm.current_trust(),
-                        concord_mitm::SnapshotPin::empty(),
+                        SnapshotPin::new(std::sync::Weak::<NoFiles>::new(), Vec::new()),
                         std::collections::HashMap::new(),
                     ),
                     &tasks,
